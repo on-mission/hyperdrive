@@ -14,9 +14,10 @@ const { values: flags } = parseArgs({
 })
 const reportPath = flags.report === undefined ? undefined : resolve(flags.report)
 const workspace = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'))
-const env = Object.fromEntries(Object.entries(process.env).filter(([name]) =>
-  !/^HYPER_(?:.*LIVE(?:_|$)|STANDARD_|.*PROBE(?:_|$)|KEEPER_(?:TEST_)?BINARY$)/i.test(name)
-))
+const liveGate = /(?:^|_)(?:LIVE|PROBE)(?:_|$)|^HYPER_(?:STANDARD_|KEEPER_(?:TEST_)?BINARY$)/i
+const filteredEnvironment = Object.keys(process.env).filter(name => liveGate.test(name)).sort()
+const env = { ...process.env }
+for (const name of filteredEnvironment) delete env[name]
 env.TURBO_FORCE = 'true'
 const pnpm = (...args) => {
   if (!env.npm_execpath) throw new Error('Run this command with pnpm run verify.')
@@ -44,6 +45,7 @@ const summary = {
   rustc: null,
   sha: null,
   dirty: null,
+  filteredEnvironment,
   steps: [],
   tests: {}
 }
@@ -201,6 +203,7 @@ try {
   summary.passed = process.exitCode !== 1
   console.log(`\nVerify ${summary.passed ? 'PASSED' : 'FAILED'} on ${summary.platform} at ${summary.sha} (dirty: ${summary.dirty})`)
   console.log(`Node ${summary.node}, pnpm ${summary.pnpm}, Rust ${summary.rustc ?? 'not checked'}`)
+  console.log(`Filtered environment: ${filteredEnvironment.join(', ') || 'none'}`)
   for (const { name, status } of summary.steps) console.log(`  ${name}: ${status}`)
   for (const [name, counts] of Object.entries(summary.tests)) {
     console.log(`  ${name}: ${counts.passed} passed, ${counts.failed} failed, ${counts.skipped} skipped`)
