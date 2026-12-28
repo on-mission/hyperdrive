@@ -330,7 +330,10 @@ jobs:
       - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
         with:
           node-version: ${{ needs.verify.outputs.node }}
-          registry-url: https://registry.npmjs.org
+          # No registry-url: with it, setup-node writes an .npmrc with
+          # `_authToken=${NODE_AUTH_TOKEN}` and a placeholder token. Trusted
+          # publishing authenticates with OIDC, and every npm call below names
+          # the registry itself.
           # setup-node v5 probes the packageManager (pnpm) before corepack puts
           # it on PATH and fails the job; ci.yml does the same. No cache here.
           package-manager-cache: false
