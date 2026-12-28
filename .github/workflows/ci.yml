@@ -1,9 +1,9 @@
 name: CI
 
+# Pull requests only: a push to main runs no CI. What lands on main is the
+# PR head these jobs already checked.
 on:
   pull_request:
-  push:
-    branches: [main]
 
 permissions: {}
 

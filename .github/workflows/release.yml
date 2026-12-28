@@ -302,6 +302,7 @@ jobs:
   publish:
     name: publish ${{ needs.verify.outputs.version }}
     needs: [verify, tag]
+    if: needs.verify.outputs.release == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     # No reviewers: the environment only names this job for npm trusted publishing.
