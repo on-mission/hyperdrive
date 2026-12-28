@@ -12,6 +12,7 @@
     "type-check": "turbo run type-check",
     "test": "turbo run test",
     "build": "turbo run build",
+    "verify": "node scripts/verify.mjs",
     "check": "pnpm run lint && pnpm run type-check && pnpm run test && pnpm run build"
   },
   "pnpm": {
