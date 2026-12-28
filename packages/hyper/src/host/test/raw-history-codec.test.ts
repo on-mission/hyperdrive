@@ -1,4 +1,4 @@
-import { hash } from 'node:crypto'
+import { hash, randomBytes } from 'node:crypto'
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -21,7 +21,8 @@ import type { PumpCommit } from '../pump.js'
 import {
   chunkedRawHistory,
   literalRawHistory,
-  RawHistoryCodec
+  RawHistoryCodec,
+  rawHistoryWriteBudget
 } from '../raw-history-codec.js'
 import { encodeSavedValue } from '../saved-value.js'
 import {
@@ -463,6 +464,75 @@ test('a failed history commit rolls back new chunks, the row and the saved posit
       { part: 'raw', reason: 'Missing or invalid raw history chunk.' }
     ])
     expect(damaged && rawOf([damaged])).toEqual([])
+  } finally {
+    store.close()
+  }
+})
+
+test('cold large writes only probe a prefix and a fork seed shares one budget', () => {
+  const directory = temp()
+  const store = DurableSessionStore.create(directory, definition)
+  try {
+    sqlite(directory, db => {
+      const codec = new RawHistoryCodec(db)
+      const budget = rawHistoryWriteBudget()
+      const before = budget.remaining
+      const noisy = randomBytes(900 * 1024)
+      db.exec('BEGIN')
+      expect(
+        codec.encode(Buffer.alloc(4 * 1024 * 1024), 1, budget)
+      ).toBeUndefined()
+      expect(budget.remaining).toBe(before)
+      expect(codec.encode(noisy, 1, budget)).toBeUndefined()
+      // Count work charged rather than wall time on a loaded test runner.
+      expect(before - budget.remaining).toBe(64 * 1024)
+      expect(
+        db.prepare('SELECT count(*) AS total FROM raw_history_chunk').get()?.[
+          'total'
+        ]
+      ).toBe(0)
+      db.exec('ROLLBACK')
+    })
+    const seed: HistoryEntry<JsonValue>[] = Array.from(
+      { length: 5 },
+      (_, index) => ({
+        incarnation,
+        definition,
+        resume: undefined,
+        cursor: { entry: index + 1, eventIndex: null },
+        type: 'batch',
+        batch: {
+          ...batch(index + 1, 0),
+          raw: [
+            {
+              type: 'raw',
+              key: `seed-${index}` as SourceKey,
+              at: index,
+              frame: {
+                method: 'session/update',
+                params: {
+                  update: {
+                    sessionUpdate: 'tool_call_update',
+                    rawOutput: '0'.repeat(400_000)
+                  }
+                }
+              }
+            }
+          ]
+        }
+      })
+    )
+    store.stageCreation(definition, seed)
+    sqlite(directory, db => {
+      expect(rawRows(db).map(row => row['codec'])).toEqual([
+        chunkedRawHistory,
+        chunkedRawHistory,
+        literalRawHistory,
+        literalRawHistory,
+        literalRawHistory
+      ])
+    })
+    expect(rawOf(store.history())).toEqual(rawOf(seed))
   } finally {
     store.close()
   }

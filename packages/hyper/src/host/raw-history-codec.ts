@@ -8,6 +8,17 @@ const minChunkBytes = 1024
 const targetChunkBytes = 4096
 const maxChunkBytes = 16_384
 const minEncodeBytes = 8_192
+const sampleBytes = 64 * 1024
+const writeBudgetBytes = 1024 * 1024
+
+export const rawHistoryWriteBudget = () => ({ remaining: writeBudgetBytes })
+type WriteBudget = ReturnType<typeof rawHistoryWriteBudget>
+
+const spend = (budget: WriteBudget, bytes: number): boolean => {
+  if (budget.remaining < bytes) return false
+  budget.remaining -= bytes
+  return true
+}
 // This only caps the extra synchronous encoding work. Larger rows stay literal.
 const maxEncodeBytes = 4 * 1024 * 1024
 const chunkRowOverhead = 96
@@ -49,7 +60,8 @@ export class RawHistoryCodec {
   private insert?: StatementSync
   private read?: StatementSync
   private readLiteral?: StatementSync
-  private previousLiteral?: number
+  private previousLiteral?: { position: number; sample: ReadonlySet<string> }
+  private hasChunk?: StatementSync
 
   private readonly db: DatabaseSync
 
@@ -57,12 +69,40 @@ export class RawHistoryCodec {
     this.db = db
   }
 
-  /** Returns a chunk list only when its estimated cost beats the literal row. */
-  encode(bytes: Uint8Array, position?: number): Buffer | undefined {
-    if (bytes.length < minEncodeBytes || bytes.length > maxEncodeBytes)
+  /** A small prefix probe rejects cold candidates before the full encoding. */
+  encode(
+    bytes: Uint8Array,
+    position?: number,
+    budget = rawHistoryWriteBudget()
+  ): Buffer | undefined {
+    const sampleLength = Math.min(bytes.length, sampleBytes)
+    if (
+      bytes.length < minEncodeBytes ||
+      bytes.length + sampleLength > budget.remaining
+    )
       return undefined
     if (!this.db.isTransaction)
       throw new Error('Raw history encoding requires a history transaction.')
+    spend(budget, sampleLength)
+    this.hasChunk ??= this.db.prepare(
+      'SELECT 1 FROM raw_history_chunk WHERE digest = ? LIMIT 1'
+    )
+    const sample = new Set<string>()
+    let promising = false
+    for (const part of split(bytes.subarray(0, sampleLength))) {
+      const digest = hash('sha256', part, 'buffer')
+      const key = digest.toString('hex')
+      promising ||=
+        sample.has(key) ||
+        this.previousLiteral?.sample.has(key) === true ||
+        this.hasChunk.get(digest) !== undefined
+      sample.add(key)
+    }
+    if (!promising) {
+      if (position !== undefined) this.previousLiteral = { position, sample }
+      return undefined
+    }
+    spend(budget, bytes.length)
     this.find ??= this.db.prepare(
       'SELECT id, value FROM raw_history_chunk WHERE digest = ? LIMIT 5'
     )
@@ -99,9 +139,9 @@ export class RawHistoryCodec {
       // Seed the dictionary only after an exact repeat is observed. A first
       // literal stays intact. A later matching row can pay the small chunk
       // overhead once, even before later frames realize the full savings.
-      const shared = this.repeatedLiteralBytes(added)
+      const shared = this.repeatedLiteralBytes(added, budget)
       if (shared < bytes.length / 2 || size > bytes.length * 1.1) {
-        if (position !== undefined) this.previousLiteral = position
+        if (position !== undefined) this.previousLiteral = { position, sample }
         return undefined
       }
     }
@@ -123,15 +163,17 @@ export class RawHistoryCodec {
   }
 
   private repeatedLiteralBytes(
-    added: readonly { digest: Buffer; chunk: Chunk }[]
+    added: readonly { digest: Buffer; chunk: Chunk }[],
+    budget: WriteBudget
   ): number {
     if (this.previousLiteral === undefined) return 0
     this.readLiteral ??= this.db.prepare(
       'SELECT value FROM history_raw WHERE position = ? AND codec = 0 AND length(value) <= ?'
     )
-    const value = this.readLiteral.get(this.previousLiteral, maxEncodeBytes)?.[
-      'value'
-    ]
+    const value = this.readLiteral.get(
+      this.previousLiteral.position,
+      budget.remaining
+    )?.['value']
     if (!(value instanceof Uint8Array) || value.length > maxEncodeBytes)
       return 0
     const candidates = new Map<string, Buffer[]>()

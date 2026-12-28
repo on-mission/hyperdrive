@@ -88,7 +88,8 @@ import type { PumpCommit, PumpStore } from './pump.js'
 import {
   chunkedRawHistory,
   literalRawHistory,
-  RawHistoryCodec
+  RawHistoryCodec,
+  rawHistoryWriteBudget
 } from './raw-history-codec.js'
 import { decodeSavedValue, encodeSavedValue } from './saved-value.js'
 import { repairCodexToolPages } from './store-migrations/9-codex-tool-page.js'
@@ -1261,6 +1262,7 @@ export class DurableSessionStore<Body extends JsonValue> {
       )
       const recorded = new Set<Incarnation>([this.definition.incarnation])
       const seedResumes = new Map<Incarnation, ResumeHandle>()
+      const rawBudget = rawHistoryWriteBudget()
       for (const row of seed) {
         if (!recorded.has(row.incarnation)) {
           saveDefinition.run(row.incarnation, this.encode(row.definition), null)
@@ -1271,7 +1273,7 @@ export class DurableSessionStore<Body extends JsonValue> {
           row.incarnation !== this.definition.incarnation
         )
           seedResumes.set(row.incarnation, row.resume)
-        this.writeHistory('seed', row, null)
+        this.writeHistory('seed', row, null, undefined, rawBudget)
       }
       const saveResume = this.db.prepare(
         'UPDATE bindings SET archived_resume = ? WHERE id = ?'
@@ -1878,12 +1880,13 @@ export class DurableSessionStore<Body extends JsonValue> {
 
   async repairSavedHistory(
     repair: HistoryRepair,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    reportUnreadable?: (position: number) => void
   ): Promise<boolean> {
     const work =
       repair === 'codex-tool-page'
         ? repairCodexToolPages(this.db)
-        : repairGrokFinishedTools(this.db)
+        : repairGrokFinishedTools(this.db, reportUnreadable)
     await runHistoryRepair(work, signal)
     return changedHistoryRepair(this.db, repair)
   }
@@ -2515,7 +2518,8 @@ export class DurableSessionStore<Body extends JsonValue> {
     source: HistorySource,
     row: StoredHistory<Body>,
     seq: Seq | null,
-    messageKey?: string
+    messageKey?: string,
+    rawBudget?: ReturnType<typeof rawHistoryWriteBudget>
   ): number {
     const binding = row.incarnation
     let value: LocalHistory<Body>
@@ -2571,7 +2575,7 @@ export class DurableSessionStore<Body extends JsonValue> {
           )
         })
       const manifest = grokToolUpdate
-        ? this.rawCodec.encode(bytes, position)
+        ? this.rawCodec.encode(bytes, position, rawBudget)
         : undefined
       this.db
         .prepare(

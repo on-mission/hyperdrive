@@ -299,7 +299,8 @@ const openGrokCalls = (db: DatabaseSync) => {
 }
 
 export function* repairGrokFinishedTools(
-  db: DatabaseSync
+  db: DatabaseSync,
+  reportUnreadable?: (position: number) => void
 ): Generator<void, boolean> {
   const pendingRepair = openGrokCalls(db)
   if (pendingRepair === undefined || !exists(db, 'history')) return false
@@ -418,6 +419,7 @@ export function* repairGrokFinishedTools(
        FROM history_raw WHERE position = ?`
     )
     const codec = new RawHistoryCodec(db)
+    let reported = false
     for (const row of repairRows(
       db,
       `SELECT history_raw.position AS position, history.binding FROM history_raw
@@ -432,8 +434,18 @@ export function* repairGrokFinishedTools(
         continue
       const raw = readRaw.get(position)
       if (raw === undefined) continue
-      const bytes = codec.decode(raw['value'] as Uint8Array, raw['codec'])
-      for (const item of rawFrames(decodeSavedValue(bytes))) {
+      let evidence: unknown
+      try {
+        const bytes = codec.decode(raw['value'] as Uint8Array, raw['codec'])
+        evidence = decodeSavedValue(bytes)
+      } catch {
+        if (!reported) {
+          reported = true
+          reportUnreadable?.(position)
+        }
+        continue
+      }
+      for (const item of rawFrames(evidence)) {
         if (pending.size === 0) break
         yield
         const allowed: string[] = []

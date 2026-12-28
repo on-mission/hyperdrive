@@ -264,7 +264,17 @@ export const createSessionFiles = (options: {
             seen.push({ directory, repairs })
           }
           for (const repair of repairs) {
-            if (await store.repairSavedHistory(repair, signal)) {
+            if (
+              await store.repairSavedHistory(repair, signal, position => {
+                try {
+                  options.report?.(
+                    `Grok tool repair skipped unreadable raw history at row ${position} for session ${id}.`
+                  )
+                } catch {
+                  // Reporting cannot stop the repair or block a read.
+                }
+              })
+            ) {
               changed = true
               if (repair === 'grok-finished-tools') grok = true
             }

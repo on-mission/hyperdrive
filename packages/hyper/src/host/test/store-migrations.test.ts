@@ -2193,6 +2193,66 @@ test.each([
   }
 })
 
+test.each([
+  0,
+  chunkedRawHistory
+])('unreadable raw evidence (codec %s) is reported without blocking reads or other repairs', async codec => {
+  const dataDirectory = await copyOfFixture()
+  const sessionId = 'fixture-session' as SessionId
+  const directory = join(dataDirectory, 'sessions', sessionId)
+  DurableSessionStore.open(directory, { migrate: true }).close()
+  const file = join(directory, 'session.sqlite')
+  const writer = new DatabaseSync(file)
+  try {
+    plantStuckTools(writer, grokProviderId)
+    writer
+      .prepare(
+        'UPDATE history_raw SET value = ?, codec = ? WHERE position = 3201'
+      )
+      .run(Buffer.from([0xff, 0x10]), codec)
+    writer.exec('PRAGMA user_version = 10')
+  } finally {
+    writer.close()
+  }
+  DurableSessionStore.open(directory, { migrate: true }).close()
+  const report = vi.fn()
+  const manager = await createTestSessionManager({
+    dataDirectory,
+    socketRoot: dirname(dataDirectory),
+    keeperBinary: 'unused',
+    providers: [],
+    report
+  })
+  try {
+    await expect(manager.getSession({ sessionId })).resolves.toBeDefined()
+    await expect(
+      manager.read({ sessionId, raw: false }, () => {})
+    ).resolves.toBeDefined()
+    expect(
+      report.mock.calls.filter(([entry]) =>
+        entry.message.includes('skipped unreadable raw history')
+      )
+    ).toEqual([
+      [
+        expect.objectContaining({
+          message: expect.stringContaining('row 3201')
+        })
+      ]
+    ])
+    const store = DurableSessionStore.open(directory)
+    try {
+      expect(store.pendingHistoryRepairs()).toEqual([])
+      expect(store.historySummary().openTools).toEqual(
+        new Set([stuckIds.wrapped, stuckIds.open])
+      )
+    } finally {
+      store.close()
+    }
+  } finally {
+    await manager.close()
+  }
+})
+
 test('step 11 does not rewrite a store that is not Grok', async () => {
   const dataDirectory = await copyOfFixture()
   const directory = join(dataDirectory, 'sessions', 'fixture-session')
