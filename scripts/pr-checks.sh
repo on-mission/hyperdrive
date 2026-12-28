@@ -77,7 +77,9 @@ if [[ "$POST" == true ]]; then
   fi
   [[ -n "$PR_NUMBER" ]] || post_refuse "no pull request on $REPO has ${HEAD_SHA} (set PR=<number>)"
   [[ "$PR_NUMBER" =~ ^[0-9]+$ ]] || post_refuse "PR=${PR_NUMBER} is not a pull request number"
-  PR_HEAD="$(gh api "repos/$REPO/pulls/$PR_NUMBER" --jq .head.sha)"
+  PR_STATE="$(gh api "repos/$REPO/pulls/$PR_NUMBER" --jq '"\(.state) \(.head.sha)"')"
+  PR_HEAD="${PR_STATE#* }"
+  [[ "${PR_STATE%% *}" == open ]] || post_refuse "$REPO#$PR_NUMBER is not open"
   [[ "$PR_HEAD" == "$HEAD_SHA" ]] ||
     post_refuse "the head of $REPO#$PR_NUMBER is ${PR_HEAD}, not ${HEAD_SHA}, so CI's gate would not accept the comment"
 fi
