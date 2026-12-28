@@ -265,14 +265,21 @@ jobs:
             state="not published"; [ -z "$existing" ] || state="published with the same integrity"
             echo "$name@$version (npm latest: ${latest:-none}; this version: $state)"
           done < "$RUNNER_TEMP/publish-order.jsonl"
+      - name: Collect what publish needs into one folder
+        if: steps.pr.outputs.release == 'true'
+        run: |
+          set -euo pipefail
+          mkdir "$RUNNER_TEMP/verified"
+          cp "$RUNNER_TEMP"/candidate/*.tgz "$RUNNER_TEMP/candidate/manifest.json" "$RUNNER_TEMP/publish-order.jsonl" "$RUNNER_TEMP/verified/"
+          ls -l "$RUNNER_TEMP/verified"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: steps.pr.outputs.release == 'true'
         with:
           name: verified-release
-          path: |
-            ${{ runner.temp }}/candidate/*.tgz
-            ${{ runner.temp }}/candidate/manifest.json
-            ${{ runner.temp }}/publish-order.jsonl
+          # One flat folder: with several paths, upload-artifact roots the
+          # artifact at their common ancestor, and the tarballs would download
+          # into a subfolder that publish doesn't look in.
+          path: ${{ runner.temp }}/verified
           if-no-files-found: error
 
   tag:
@@ -340,6 +347,14 @@ jobs:
           REGISTRY: https://registry.npmjs.org/
         run: |
           set -euo pipefail
+          # Every listed tarball must be here before anything is published.
+          ls -l
+          missing=0
+          while IFS= read -r line; do
+            file="$(jq -r .file <<<"$line")"
+            [ -f "$file" ] || { echo "::error::$file is missing from the verified release"; missing=1; }
+          done < publish-order.jsonl
+          [ "$missing" = 0 ] || exit 1
           while IFS= read -r line; do
             name="$(jq -r .name <<<"$line")"; version="$(jq -r .version <<<"$line")"
             file="$(jq -r .file <<<"$line")"; integrity="$(jq -r .integrity <<<"$line")"
