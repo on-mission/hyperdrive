@@ -292,13 +292,16 @@ jobs:
           TAG: v${{ needs.verify.outputs.version }}
         run: |
           set -euo pipefail
-          existing="$(gh api "repos/$REPO/git/ref/tags/$TAG" --jq '.object.sha' 2>/dev/null || true)"
-          if [ -n "$existing" ]; then
+          # Absent only on HTTP 404: gh prints the error body on stdout, so the
+          # exit status, not the output, says whether the tag exists.
+          if existing="$(gh api "repos/$REPO/git/ref/tags/$TAG" --jq '.object.sha' 2>"$RUNNER_TEMP/tag.err")"; then
             if [ "$existing" != "$SHA" ]; then echo "::error::$TAG already points at $existing, not $SHA."; exit 1; fi
             echo "$TAG already at $SHA (a re-run)."
-          else
+          elif grep -q 'HTTP 404' "$RUNNER_TEMP/tag.err"; then
             gh api "repos/$REPO/git/refs" -f ref="refs/tags/$TAG" -f sha="$SHA" >/dev/null
             echo "Created $TAG at $SHA."
+          else
+            cat "$RUNNER_TEMP/tag.err"; echo "::error::Could not read $TAG."; exit 1
           fi
 
   publish:
