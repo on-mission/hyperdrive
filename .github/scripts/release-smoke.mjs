@@ -74,11 +74,12 @@ try {
   const typesRoot = dirname(dirname(checkout.resolve('@types/node/package.json')))
   execFileSync(process.execPath, [
     tsc, '--module', 'NodeNext', '--strict', '--noEmit',
-    '--skipLibCheck', 'false', '--resolveJsonModule',
+    '--skipLibCheck', 'false', '--resolveJsonModule', '--noUncheckedSideEffectImports',
     '--typeRoots', typesRoot, '--types', 'node', source
   ], { stdio: 'inherit' })
+  execFileSync(process.execPath, [source], { stdio: 'inherit' })
 } finally {
   rmSync(scratch, { recursive: true, force: true, maxRetries: 3 })
 }
 
-console.log(`release smoke: ${name}@${expected} resolves from @on-mission/hyperdrive@${expected}; Keeper, manager and strict TypeScript consumer passed`)
+console.log(`release smoke: ${name}@${expected} resolves from @on-mission/hyperdrive@${expected}; Keeper, manager, runtime exports and strict TypeScript consumer passed`)
