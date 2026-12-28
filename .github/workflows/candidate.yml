@@ -109,6 +109,12 @@ jobs:
       TRIPLE: ${{ matrix.triple }}
       VERSION: ${{ needs.main.outputs.version }}
     steps:
+      # Windows runners convert line endings on checkout (core.autocrlf true).
+      # .gitattributes already asks for LF; this also keeps any file git does
+      # not classify as text byte for byte, so the Keeper is built, tested and
+      # packed from the committed bytes on every platform.
+      - name: Check out files exactly as committed
+        run: git config --global core.autocrlf false
       - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
         with:
           # The PR head itself, not GitHub's merge preview: promotion compares

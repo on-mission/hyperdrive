@@ -1,0 +1,4 @@
+# Check out every text file with LF on every platform, as committed. Generated
+# files (packages/hyper/src/keeper/protocol.gen.ts) are compared byte for byte
+# with what the Keeper generates, so a CRLF checkout on Windows fails them.
+* text=auto eol=lf
