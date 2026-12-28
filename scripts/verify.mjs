@@ -66,9 +66,9 @@ const cargo = env.CARGO ?? 'cargo'
 const manifestPath = 'keeper/Cargo.toml'
 const scratch = mkdtempSync(join(tmpdir(), 'hyper-verify-'))
 const hyper = join(root, 'packages', 'hyper')
-const vitest = fileURLToPath(import.meta.resolve('vitest/vitest.mjs'))
 
 const testProject = (name, cwd, output, { file, localEnv = env } = {}) => {
+  const vitest = fileURLToPath(import.meta.resolve('vitest/vitest.mjs'))
   let failure
   try {
     command(process.execPath, [
@@ -78,7 +78,12 @@ const testProject = (name, cwd, output, { file, localEnv = env } = {}) => {
   } catch (error) {
     failure = error
   }
-  const result = JSON.parse(readFileSync(output, 'utf8'))
+  let result
+  try {
+    result = JSON.parse(readFileSync(output, 'utf8'))
+  } catch (error) {
+    throw failure ?? error
+  }
   const counts = {
     passed: result.numPassedTests,
     failed: result.numFailedTests,
