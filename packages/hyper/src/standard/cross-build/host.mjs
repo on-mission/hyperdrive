@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { readFile, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { setTimeout as delay } from 'node:timers/promises'
 
 // The owner may intentionally kill this host to exercise takeover. If the
@@ -16,7 +17,10 @@ const { z } = await import(
   join(checkout, 'packages/hyper/node_modules/zod/index.js')
 )
 const provider = providers[id].create(root)
-const source = join(checkout, 'packages/hyper/src/providers')
+// The cut points belong to this driver, including when the older host runs first.
+const source = scenario === 'helper-wake'
+  ? fileURLToPath(new URL('../../providers/', import.meta.url))
+  : join(checkout, 'packages/hyper/src/providers')
 const agent = new URL('./agent.mjs', import.meta.url).pathname
 const session = { sessionId: 'cross-build' }
 const snapshot = join(root, 'prefix.json')
