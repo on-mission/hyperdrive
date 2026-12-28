@@ -1,0 +1,152 @@
+import { hash } from 'node:crypto'
+import type { DatabaseSync, StatementSync } from 'node:sqlite'
+
+export const literalRawHistory = 0
+export const chunkedRawHistory = 1
+
+const minChunkBytes = 1024
+const targetChunkBytes = 4096
+const maxChunkBytes = 16_384
+const minEncodeBytes = 8_192
+// This only caps the extra synchronous encoding work. Larger rows stay literal.
+const maxEncodeBytes = 4 * 1024 * 1024
+const chunkRowOverhead = 96
+const digestBytes = 32
+const headerBytes = 4 + digestBytes
+const idBytes = 8
+
+const gear = new Uint32Array(256)
+let seed = 0x12345678
+for (let index = 0; index < gear.length; index++) {
+  seed ^= seed << 13
+  seed ^= seed >>> 17
+  seed ^= seed << 5
+  gear[index] = seed
+}
+
+function* split(bytes: Uint8Array): Generator<Buffer> {
+  const value = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+  let start = 0
+  let rolling = 0
+  for (let index = 0; index < value.length; index++) {
+    rolling = (rolling << 1) + gear[value[index]!]!
+    const length = index + 1 - start
+    if (
+      length >= minChunkBytes &&
+      (length === maxChunkBytes || (rolling & (targetChunkBytes - 1)) === 0)
+    ) {
+      yield value.subarray(start, index + 1)
+      start = index + 1
+    }
+  }
+  if (start < value.length) yield value.subarray(start)
+}
+
+type Chunk = { bytes: Buffer; id?: bigint }
+
+export class RawHistoryCodec {
+  private find?: StatementSync
+  private insert?: StatementSync
+  private readLiteral?: StatementSync
+  private previousLiteral?: number
+
+  private readonly db: DatabaseSync
+
+  constructor(db: DatabaseSync) {
+    this.db = db
+  }
+
+  /** Returns a chunk list only when its estimated cost beats the literal row. */
+  encode(bytes: Uint8Array, position?: number): Buffer | undefined {
+    if (bytes.length < minEncodeBytes || bytes.length > maxEncodeBytes)
+      return undefined
+    if (!this.db.isTransaction)
+      throw new Error('Raw history encoding requires a history transaction.')
+    this.find ??= this.db.prepare(
+      'SELECT id, value FROM raw_history_chunk WHERE digest = ? LIMIT 5'
+    )
+    this.find.setReadBigInts(true)
+    const known = new Map<string, Chunk[]>()
+    const added: { digest: Buffer; chunk: Chunk }[] = []
+    const chunks: Chunk[] = []
+    let size = headerBytes
+    for (const part of split(bytes)) {
+      const digest = hash('sha256', part, 'buffer')
+      const key = digest.toString('hex')
+      let matches = known.get(key)
+      if (matches === undefined) {
+        matches = this.find.all(digest).map(row => ({
+          id: row['id'] as bigint,
+          bytes: Buffer.from(row['value'] as Uint8Array)
+        }))
+        known.set(key, matches)
+      }
+      // A digest selects a bounded bucket. Only byte equality permits reuse.
+      let chunk = matches.find(candidate => candidate.bytes.equals(part))
+      if (chunk === undefined) {
+        if (matches.length >= 5) return undefined
+        chunk = { bytes: part }
+        matches.push(chunk)
+        added.push({ digest, chunk })
+        size += part.length + chunkRowOverhead
+      }
+      size += idBytes
+      chunks.push(chunk)
+    }
+
+    if (size >= bytes.length) {
+      // Seed the dictionary only after an exact repeat is observed. A first
+      // literal stays intact. A later matching row can pay the small chunk
+      // overhead once, even before later frames realize the full savings.
+      const shared = this.repeatedLiteralBytes(added)
+      if (shared < bytes.length / 2 || size > bytes.length * 1.1) {
+        if (position !== undefined) this.previousLiteral = position
+        return undefined
+      }
+    }
+
+    if (added.length > 0) {
+      this.insert ??= this.db.prepare(
+        'INSERT INTO raw_history_chunk (digest, value) VALUES (?, ?)'
+      )
+      this.insert.setReadBigInts(true)
+      for (const { digest, chunk } of added)
+        chunk.id = BigInt(this.insert.run(digest, chunk.bytes).lastInsertRowid)
+    }
+    const manifest = Buffer.allocUnsafe(headerBytes + chunks.length * idBytes)
+    manifest.writeUInt32LE(bytes.length)
+    hash('sha256', bytes, 'buffer').copy(manifest, 4)
+    for (const [index, chunk] of chunks.entries())
+      manifest.writeBigUInt64LE(chunk.id!, headerBytes + index * idBytes)
+    return manifest
+  }
+
+  private repeatedLiteralBytes(
+    added: readonly { digest: Buffer; chunk: Chunk }[]
+  ): number {
+    if (this.previousLiteral === undefined) return 0
+    this.readLiteral ??= this.db.prepare(
+      'SELECT value FROM history_raw WHERE position = ? AND codec = 0'
+    )
+    const value = this.readLiteral.get(this.previousLiteral)?.['value']
+    if (!(value instanceof Uint8Array) || value.length > maxEncodeBytes)
+      return 0
+    const candidates = new Map<string, Buffer[]>()
+    for (const { digest, chunk } of added) {
+      const key = digest.toString('hex')
+      const matches = candidates.get(key) ?? []
+      matches.push(chunk.bytes)
+      candidates.set(key, matches)
+    }
+    const seen = new Set<Buffer>()
+    let shared = 0
+    for (const part of split(value)) {
+      const digest = hash('sha256', part, 'hex')
+      const match = candidates.get(digest)?.find(bytes => bytes.equals(part))
+      if (match === undefined || seen.has(match)) continue
+      seen.add(match)
+      shared += match.length
+    }
+    return shared
+  }
+}

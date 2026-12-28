@@ -62,6 +62,7 @@ import type {
   ResumeHandle,
   SteerOutcome
 } from '../providers/contract.js'
+import { grokProviderId } from '../providers/grok-cli/provider-id.js'
 import type { DeferredCommand } from './commands.js'
 import { carriesMessage, isHeldQueueCommand, isPrompt } from './commands.js'
 import type {
@@ -84,6 +85,11 @@ import {
 } from './message-queue.js'
 import { MessageTailStore } from './message-tail-store.js'
 import type { PumpCommit, PumpStore } from './pump.js'
+import {
+  chunkedRawHistory,
+  literalRawHistory,
+  RawHistoryCodec
+} from './raw-history-codec.js'
 import { decodeSavedValue, encodeSavedValue } from './saved-value.js'
 import { repairCodexToolPages } from './store-migrations/9-codex-tool-page.js'
 import { repairGrokFinishedTools } from './store-migrations/11-grok-finished-tools.js'
@@ -525,6 +531,7 @@ export class DurableSessionStore<Body extends JsonValue> {
   private readonly db: DatabaseSync
   private insertLookup?: StatementSync
   private insertHistory?: StatementSync
+  private rawHistoryCodec?: RawHistoryCodec
   private insertType?: StatementSync
   private advanceTypeMark?: StatementSync
   private typeTable?: boolean
@@ -2541,10 +2548,39 @@ export class DurableSessionStore<Body extends JsonValue> {
       this.insertHistory.run(binding, source, seq, this.encode(value))
         .lastInsertRowid
     )
-    if (raw !== undefined)
+    if (raw !== undefined) {
+      const bytes = this.encode(raw)
+      const grokToolUpdate =
+        source === 'keeper' &&
+        row.definition.providerId === grokProviderId &&
+        row.type === 'batch' &&
+        row.batch.raw.some(({ frame }) => {
+          const method = fieldsOf(frame)?.['method']
+          if (
+            method !== 'session/update' &&
+            method !== '_x.ai/session/update' &&
+            method !== '_x.ai/session_notification'
+          )
+            return false
+          const params = fieldsOf(fieldsOf(frame)?.['params'])
+          return (
+            fieldsOf(params?.['update'])?.['sessionUpdate'] ===
+            'tool_call_update'
+          )
+        })
+      const manifest = grokToolUpdate
+        ? (this.rawHistoryCodec ??= new RawHistoryCodec(this.db)).encode(bytes, position)
+        : undefined
       this.db
-        .prepare('INSERT INTO history_raw (position, value) VALUES (?, ?)')
-        .run(position, this.encode(raw))
+        .prepare(
+          'INSERT INTO history_raw (position, value, codec) VALUES (?, ?, ?)'
+        )
+        .run(
+          position,
+          manifest ?? bytes,
+          manifest === undefined ? literalRawHistory : chunkedRawHistory
+        )
+    }
 
     const lookupDisplay = (
       event: Record<string, unknown> | undefined,
