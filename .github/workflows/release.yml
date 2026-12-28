@@ -64,6 +64,8 @@ concurrency:
 jobs:
   verify:
     name: verify the candidate
+    # tag and publish need verify, so the kill switch stops all three.
+    if: vars.GLOBAL_ACTIONS_KILL_SWITCH != 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:

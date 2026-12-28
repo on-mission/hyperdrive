@@ -51,7 +51,8 @@ jobs:
           IFS=, read -ra approvers <<< "$APPROVERS"
           for login in $posters; do
             for approver in "${approvers[@]}"; do
-              if [ "${login,,}" = "${approver,,}" ]; then echo "Attested by ${login}: ${MARKER}"; exit 0; fi
+              approver="${approver//[[:space:]]/}"
+              if [ -n "$approver" ] && [ "${login,,}" = "${approver,,}" ]; then echo "Attested by ${login}: ${MARKER}"; exit 0; fi
             done
           done
           echo "::error title=Local checks not attested::No \"${MARKER}\" comment from an approver (${APPROVERS}). Run scripts/pr-checks.sh --post on that commit."
