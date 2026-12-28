@@ -174,8 +174,7 @@ export class RawHistoryCodec {
       this.previousLiteral.position,
       budget.remaining
     )?.['value']
-    if (!(value instanceof Uint8Array) || value.length > maxEncodeBytes)
-      return 0
+    if (!(value instanceof Uint8Array) || !spend(budget, value.length)) return 0
     const candidates = new Map<string, Buffer[]>()
     for (const { digest, chunk } of added) {
       const key = digest.toString('hex')

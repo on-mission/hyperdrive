@@ -537,3 +537,42 @@ test('cold large writes only probe a prefix and a fork seed shares one budget', 
     store.close()
   }
 })
+
+test('prior literal scans count toward the shared transaction budget', () => {
+  const directory = temp()
+  DurableSessionStore.create(directory, definition).close()
+  sqlite(directory, db => {
+    const codec = new RawHistoryCodec(db)
+    const budget = rawHistoryWriteBudget()
+    const kib = 1024
+    const sample = 64 * kib
+    const rowSize = 260 * kib
+    // Each row has enough in common to pass the prefix probe, but less than
+    // the half-row match needed to turn its predecessor into chunk evidence.
+    const prefix = randomBytes(80 * kib)
+    const save = db.prepare(
+      'INSERT INTO history_raw (position, value) VALUES (?, ?)'
+    )
+    const tried = (position: number) => {
+      const bytes = Buffer.concat([
+        prefix,
+        randomBytes(rowSize - prefix.length)
+      ])
+      expect(codec.encode(bytes, position, budget)).toBeUndefined()
+      save.run(position, bytes)
+    }
+
+    db.exec('BEGIN')
+    tried(1)
+    expect(budget.remaining).toBe(1024 * kib - sample)
+    tried(2)
+    const scanned = sample * 2 + rowSize * 2
+    expect(budget.remaining).toBe(1024 * kib - scanned)
+    tried(3)
+    // The third row fits the probe and full scan, but its prior literal
+    // does not fit the remaining budget.
+    expect(budget.remaining).toBe(1024 * kib - scanned - sample - rowSize)
+    expect(budget.remaining).toBeGreaterThanOrEqual(0)
+    db.exec('ROLLBACK')
+  })
+})
