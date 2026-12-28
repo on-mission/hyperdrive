@@ -1,6 +1,7 @@
 # Contributing to Hyper
 
 Use Node from `.nvmrc`, the pnpm version pinned in `package.json`, and Rust.
+On Linux, the test Keeper reaper and the standard suite's process listing require `ps` from `procps`, which slim images such as `debian:12` omit.
 
 ```sh
 corepack enable

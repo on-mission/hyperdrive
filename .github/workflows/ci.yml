@@ -129,8 +129,9 @@ jobs:
           apt-get -o Acquire::Retries=3 update
           # git for checkout; ca-certificates for git over https; xz-utils in
           # case setup-node unpacks a .tar.xz; curl, gcc and libc6-dev for
-          # rustup and the Keeper's link step.
-          apt-get -o Acquire::Retries=3 install -y --no-install-recommends ca-certificates git xz-utils curl gcc libc6-dev
+          # rustup and the Keeper's link step; procps for ps, which the test
+          # Keeper reaper and process listing call (slim images lack it).
+          apt-get -o Acquire::Retries=3 install -y --no-install-recommends ca-certificates git xz-utils curl gcc libc6-dev procps
           # The workspace is handed to uid 1001 below. Root still runs the
           # checkout's post step against it, so git must trust it.
           git config --system --add safe.directory "$GITHUB_WORKSPACE"

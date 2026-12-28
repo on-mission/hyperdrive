@@ -208,6 +208,9 @@ jobs:
         if: steps.pr.outputs.release == 'true'
         with:
           node-version-file: trusted/.nvmrc
+          # setup-node v5 probes the packageManager (pnpm) before corepack puts
+          # it on PATH and fails the job; ci.yml does the same. No cache here.
+          package-manager-cache: false
       - name: Check the candidate against the merged commit
         id: check
         if: steps.pr.outputs.release == 'true'
@@ -315,6 +318,9 @@ jobs:
         with:
           node-version: ${{ needs.verify.outputs.node }}
           registry-url: https://registry.npmjs.org
+          # setup-node v5 probes the packageManager (pnpm) before corepack puts
+          # it on PATH and fails the job; ci.yml does the same. No cache here.
+          package-manager-cache: false
       - name: The pinned Node's npm supports trusted publishing (>= 11.5.1)
         run: |
           set -euo pipefail
