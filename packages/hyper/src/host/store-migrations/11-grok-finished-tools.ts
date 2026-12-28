@@ -7,6 +7,7 @@ import {
   hostCompletion,
   seedOpenCall
 } from '../../providers/grok-cli/tools.js'
+import { literalRawHistory, RawHistoryCodec } from '../raw-history-codec.js'
 import { decodeSavedValue } from '../saved-value.js'
 import {
   deferHistoryRepair,
@@ -407,9 +408,16 @@ export function* repairGrokFinishedTools(
       ...[...started.values()].map(call => call.position)
     )
     const passed = new Set<string>()
+    // Step 11 can run eagerly on a pre-13 store or lazily on a current one.
+    const hasCodec = db
+      .prepare('PRAGMA table_info(history_raw)')
+      .all()
+      .some(column => column['name'] === 'codec')
     const readRaw = db.prepare(
-      'SELECT value FROM history_raw WHERE position = ?'
+      `SELECT value, ${hasCodec ? 'codec' : `${literalRawHistory} AS codec`}
+       FROM history_raw WHERE position = ?`
     )
+    const codec = new RawHistoryCodec(db)
     for (const row of repairRows(
       db,
       `SELECT history_raw.position AS position, history.binding FROM history_raw
@@ -422,9 +430,10 @@ export function* repairGrokFinishedTools(
       yield
       if (typeof row['binding'] === 'string' && !bindingSet.has(row['binding']))
         continue
-      const raw = readRaw.get(position)?.['value']
+      const raw = readRaw.get(position)
       if (raw === undefined) continue
-      for (const item of rawFrames(decodeSavedValue(raw as Uint8Array))) {
+      const bytes = codec.decode(raw['value'] as Uint8Array, raw['codec'])
+      for (const item of rawFrames(decodeSavedValue(bytes))) {
         if (pending.size === 0) break
         yield
         const allowed: string[] = []

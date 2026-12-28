@@ -47,6 +47,7 @@ type Chunk = { bytes: Buffer; id?: bigint }
 export class RawHistoryCodec {
   private find?: StatementSync
   private insert?: StatementSync
+  private read?: StatementSync
   private readLiteral?: StatementSync
   private previousLiteral?: number
 
@@ -126,9 +127,11 @@ export class RawHistoryCodec {
   ): number {
     if (this.previousLiteral === undefined) return 0
     this.readLiteral ??= this.db.prepare(
-      'SELECT value FROM history_raw WHERE position = ? AND codec = 0'
+      'SELECT value FROM history_raw WHERE position = ? AND codec = 0 AND length(value) <= ?'
     )
-    const value = this.readLiteral.get(this.previousLiteral)?.['value']
+    const value = this.readLiteral.get(this.previousLiteral, maxEncodeBytes)?.[
+      'value'
+    ]
     if (!(value instanceof Uint8Array) || value.length > maxEncodeBytes)
       return 0
     const candidates = new Map<string, Buffer[]>()
@@ -148,5 +151,60 @@ export class RawHistoryCodec {
       shared += match.length
     }
     return shared
+  }
+
+  decode(bytes: Uint8Array, codec: unknown): Uint8Array {
+    if (codec === literalRawHistory) return bytes
+    if (codec !== chunkedRawHistory)
+      throw new Error('Unknown raw history codec.')
+    const manifest = Buffer.from(
+      bytes.buffer,
+      bytes.byteOffset,
+      bytes.byteLength
+    )
+    if (
+      manifest.length < headerBytes + idBytes ||
+      (manifest.length - headerBytes) % idBytes !== 0
+    )
+      throw new Error('Invalid raw history chunk list.')
+    const length = manifest.readUInt32LE()
+    const count = (manifest.length - headerBytes) / idBytes
+    if (
+      length < minEncodeBytes ||
+      length > maxEncodeBytes ||
+      count > Math.ceil(length / minChunkBytes)
+    )
+      throw new Error('Invalid raw history chunk length.')
+
+    this.read ??= this.db.prepare(
+      'SELECT value FROM raw_history_chunk WHERE id = ? AND length(value) BETWEEN 1 AND ?'
+    )
+    const value = Buffer.allocUnsafe(length)
+    let written = 0
+    for (
+      let offset = headerBytes;
+      offset < manifest.length;
+      offset += idBytes
+    ) {
+      const id = manifest.readBigUInt64LE(offset)
+      if (id === 0n || id > 0x7fffffffffffffffn)
+        throw new Error('Invalid raw history chunk id.')
+      const chunk = this.read.get(id, maxChunkBytes)?.['value']
+      if (
+        !(chunk instanceof Uint8Array) ||
+        chunk.length === 0 ||
+        chunk.length > maxChunkBytes ||
+        written + chunk.length > length
+      )
+        throw new Error('Missing or invalid raw history chunk.')
+      value.set(chunk, written)
+      written += chunk.length
+    }
+    if (
+      written !== length ||
+      !hash('sha256', value, 'buffer').equals(manifest.subarray(4, headerBytes))
+    )
+      throw new Error('Raw history chunk checksum does not match.')
+    return value
   }
 }

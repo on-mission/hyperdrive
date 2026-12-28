@@ -430,11 +430,13 @@ const unpack = <T>(row: Record<string, unknown>): T =>
 const decodeHistoryBlob = <T>(
   bytes: Uint8Array,
   part: HistoryDecodeIssue['part'],
-  readable?: (value: unknown) => boolean
+  readable?: (value: unknown) => boolean,
+  decodeBytes?: (bytes: Uint8Array) => Uint8Array
 ):
   | { value: T; issue?: never }
   | { value?: never; issue: HistoryDecodeIssue } => {
   try {
+    bytes = decodeBytes?.(bytes) ?? bytes
     const value = unpack<T>({ value: bytes })
     if (readable !== undefined && !readable(value))
       throw new Error('The saved value has an unreadable shape.')
@@ -2551,7 +2553,7 @@ export class DurableSessionStore<Body extends JsonValue> {
     if (raw !== undefined) {
       const bytes = this.encode(raw)
       const grokToolUpdate =
-        source === 'keeper' &&
+        (source === 'keeper' || source === 'seed') &&
         row.definition.providerId === grokProviderId &&
         row.type === 'batch' &&
         row.batch.raw.some(({ frame }) => {
@@ -2569,7 +2571,7 @@ export class DurableSessionStore<Body extends JsonValue> {
           )
         })
       const manifest = grokToolUpdate
-        ? (this.rawHistoryCodec ??= new RawHistoryCodec(this.db)).encode(bytes, position)
+        ? this.rawCodec.encode(bytes, position)
         : undefined
       this.db
         .prepare(
@@ -3052,9 +3054,20 @@ export class DurableSessionStore<Body extends JsonValue> {
 
   private historyRows(raw: boolean, where: string) {
     return this.db.prepare(
-      `SELECT history.position, history.binding, history.source, history.seq, history.value${raw ? ', history_raw.value AS raw' : ''}
+      `SELECT history.position, history.binding, history.source, history.seq, history.value${raw ? ', history_raw.value AS raw, history_raw.codec AS raw_codec' : ''}
        FROM history ${raw ? 'LEFT JOIN history_raw USING (position)' : ''} ${where}`
     )
+  }
+
+  private get rawCodec(): RawHistoryCodec {
+    this.rawHistoryCodec ??= new RawHistoryCodec(this.db)
+    return this.rawHistoryCodec
+  }
+
+  private decodeRawHistory(bytes: Uint8Array, codec: unknown): Uint8Array {
+    return codec === literalRawHistory
+      ? bytes
+      : this.rawCodec.decode(bytes, codec)
   }
 
   private unpackHistory(
@@ -3092,7 +3105,8 @@ export class DurableSessionStore<Body extends JsonValue> {
                         Object.hasOwn(entry, 'frame') &&
                         typeof entry['at'] === 'number'
                       )
-                    })
+                    }),
+              bytes => this.decodeRawHistory(bytes, row['raw_codec'])
             )
       const decodeIssues = [
         ...(saved.value?.decodeIssues ?? []),
@@ -3206,7 +3220,15 @@ export class DurableSessionStore<Body extends JsonValue> {
     ).iterate(this.definition.incarnation, after)
     return Array.from(rows, row => ({
       ...unpack<Extract<LocalHistory<Body>, { type: 'batch' }>>(row).batch,
-      raw: row['raw'] == null ? [] : unpack({ value: row['raw'] })
+      raw:
+        row['raw'] == null
+          ? []
+          : unpack({
+              value: this.decodeRawHistory(
+                row['raw'] as Uint8Array,
+                row['raw_codec']
+              )
+            })
     }))
   }
 
