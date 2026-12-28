@@ -269,6 +269,7 @@ export const createAgentRunner = ({
       socketRoot,
       nodeBinary,
       live,
+      report: hooks.report,
       epoch: lifecycle.epoch(),
       onReady: (foldedDurableSeq, child) => {
         live.child = child

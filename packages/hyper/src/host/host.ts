@@ -58,6 +58,7 @@ import { createSteers } from './send/steer.js'
 import { createWaits } from './send/waits.js'
 import type { DurableSessionStore } from './session-store.js'
 import { createStopSignals } from './stop-signals.js'
+import type { StoreSlice } from './store-work.js'
 import { versionsInUse } from './versions-in-use.js'
 
 export type { AttachResult } from './all-sessions.js'
@@ -78,7 +79,7 @@ export const createKeeperHost = (options: KeeperHostOptions) => {
       ? {}
       : { report: (message: string) => options.report?.({ message }) })
   })
-  const history = createSessionHistory(files)
+  const history = createSessionHistory(files, options.report)
   const lookup = createSessionLookup(files)
   const processes = createKeeperProcesses({
     keeperBinary: options.keeperBinary,
@@ -379,10 +380,11 @@ export const createKeeperHost = (options: KeeperHostOptions) => {
     writeReaderCache: (
       sessionId: SessionId,
       value: ReaderCache,
-      replaceInvalid = false
+      replaceInvalid = false,
+      timing?: StoreSlice
     ) =>
       withReaderStore(sessionId, store =>
-        store.saveReaderCache(value, replaceInvalid)
+        store.saveReaderCache(value, replaceInvalid, timing)
       ),
 
     forkConversation: (input: Parameters<typeof forkConversation>[0]) =>

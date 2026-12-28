@@ -77,6 +77,7 @@ import { UnreadableMessageTail } from '../host/message-tail-store.js'
 import type { SendResult } from '../host/send/types.js'
 import type { StoreMigrationProgress } from '../host/store-migrations/stores.js'
 import { storeOpenFailure } from '../host/store-migrations/stores.js'
+import { type StoreSlice, storeWork } from '../host/store-work.js'
 import { timeSlice } from '../host/time-slice.js'
 import type { RequestId } from '../keeper/record.js'
 import { dataFolder } from '../platform/data-folder.js'
@@ -407,6 +408,12 @@ export const createSessionManagerForKeeper = async (
     reportedRejections.add(entryId)
     options.report({ message })
   }
+  const pendingReaderSaves = new Set<string>()
+  const timedStoreWork = (
+    step: string,
+    sessionId: string,
+    incarnation: string | (() => string | undefined)
+  ) => storeWork(options.report, step, sessionId, incarnation)
   const saveReader = (
     sessionId: string,
     tail: ReturnType<KeeperHost['readLiveHistory']>['tail'],
@@ -424,7 +431,16 @@ export const createSessionManagerForKeeper = async (
       previous.entry === tail.entry
     )
       return
+    const timing = timedStoreWork(
+      'reader-checkpoint',
+      sessionId,
+      tail.incarnation
+    )
+    const slice = timing?.start()
     try {
+      const projection = project.readerCheckpoint(anchor)
+      slice?.phase('guardClone')
+      if (projection === undefined) return
       host.writeReaderCache(
         asId(sessionId),
         {
@@ -432,9 +448,10 @@ export const createSessionManagerForKeeper = async (
           sessionId,
           tail,
           anchor,
-          projection: project.checkpoint()
+          projection
         },
-        replaceInvalid
+        replaceInvalid,
+        slice
       )
       savedReaderTails.set(sessionId, tail)
     } catch (error) {
@@ -443,6 +460,9 @@ export const createSessionManagerForKeeper = async (
           message: `Could not save reader cache: ${String(error)}`
         })
       } catch {}
+    } finally {
+      slice?.end('storeWrite')
+      timing?.finish()
     }
   }
   const rememberReaderTail = (
@@ -833,14 +853,20 @@ export const createSessionManagerForKeeper = async (
     )
     liveCatchUps.set(sessionId, done)
   }
-  const advanceHistory = (sessionId: string, through?: number): boolean => {
+  const advanceHistory = (
+    sessionId: string,
+    through?: number,
+    timing?: {
+      slice: StoreSlice
+      incarnation: (incarnation: string) => void
+    }
+  ): boolean => {
     const listeners = subscriptions.get(sessionId)
     if (listeners === undefined || listeners.size === 0) {
-      routing.restoreObserved(
-        sessionId,
-        host.sessionSnapshot({ sessionId: asId(sessionId) }).summary
-          .observedQueue
-      )
+      const snapshot = host.sessionSnapshot({ sessionId: asId(sessionId) })
+      timing?.incarnation(snapshot.definition.incarnation)
+      timing?.slice.phase('queueSnapshot')
+      routing.restoreObserved(sessionId, snapshot.summary.observedQueue)
       liveReads.delete(sessionId)
       return true
     }
@@ -854,10 +880,12 @@ export const createSessionManagerForKeeper = async (
       state === undefined
         ? host.readLiveHistory(asId(sessionId), undefined, raw)
         : host.readLiveHistoryNear(asId(sessionId), state.tail, pageRows, raw)
+    timing?.slice.phase('subscriberHistory')
     if (near === undefined) {
       if (state !== undefined) catchUpLive(sessionId, state)
       return through === undefined
     }
+    timing?.incarnation(near.tail.incarnation)
     const read = near
     const entries =
       through === undefined
@@ -903,22 +931,50 @@ export const createSessionManagerForKeeper = async (
       }
       return true
     }
+    timing?.slice.phase('subscriberProjection')
     const projected = previous < 0 ? replay : replay.slice(previous + 1)
     const anchor = replay.at(-1) ?? (update.reset ? undefined : state?.anchor)
     liveReads.set(sessionId, { tail: update.tail, project, anchor })
     for (const listener of listeners ?? []) listener.push(projected)
-    if (projected.some(entry => entry.type === 'turn.completed'))
+    if (
+      projected.some(entry => entry.type === 'turn.completed') &&
+      !pendingReaderSaves.has(sessionId)
+    ) {
+      pendingReaderSaves.add(sessionId)
       setImmediate(() => {
+        pendingReaderSaves.delete(sessionId)
         if (phase !== 'open') return
         const current = liveReads.get(sessionId)
         if (current !== undefined)
           saveReader(sessionId, current.tail, current.project, current.anchor)
       })
+    }
     return true
   }
   const publish = (sessionId: string): void => {
-    advanceHistory(sessionId)
-    routing.wake(sessionId)
+    let incarnation: string | undefined =
+      liveReads.get(sessionId)?.tail.incarnation
+    const timing = timedStoreWork('publish', sessionId, () => incarnation)
+    const slice = timing?.start()
+    try {
+      advanceHistory(
+        sessionId,
+        undefined,
+        slice === undefined
+          ? undefined
+          : {
+              slice,
+              incarnation: value => {
+                incarnation = value
+              }
+            }
+      )
+      slice?.phase('subscriberFanOut')
+      routing.wake(sessionId)
+    } finally {
+      slice?.end('routingWake')
+      timing?.finish()
+    }
     if (!opening && phase === 'open') messageTail.committed(asId(sessionId))
   }
   const publishLater = (sessionId: string): void => {
@@ -1284,7 +1340,8 @@ export const createSessionManagerForKeeper = async (
     nameModel,
     reportRejectedEvent,
     admitRead,
-    (message, sessionId) => report(message, { sessionId })
+    (message, sessionId) => report(message, { sessionId }),
+    options.report === undefined ? undefined : timedStoreWork
   )
   const savedSettings = (sessionId: string, value: unknown) => {
     if (value === undefined) return {}

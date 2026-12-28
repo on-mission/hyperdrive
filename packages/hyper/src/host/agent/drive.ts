@@ -1,8 +1,10 @@
 import type { JsonValue } from '../../events/values.js'
+import type { Diagnostic } from '../../manager/public.js'
 import type { AnyProvider as Provider } from '../../providers/contract.js'
 import type { Failed } from '../failed.js'
 import { type PumpEffects, pump } from '../pump.js'
 import type { PendingHandoff } from '../session-store.js'
+import { storeWork } from '../store-work.js'
 import type { LiveAgent } from './live.js'
 import { startInput } from './start-input.js'
 
@@ -13,6 +15,7 @@ export const drive = async (
   provider: Provider,
   {
     live,
+    report,
     socketRoot,
     nodeBinary,
     epoch,
@@ -23,6 +26,7 @@ export const drive = async (
     onExited
   }: {
     live: LiveAgent
+    report: ((diagnostic: Diagnostic) => void) | undefined
     socketRoot: string
     nodeBinary: string
     epoch: number
@@ -101,11 +105,23 @@ export const drive = async (
             event.type === 'turn.completed' ? [event['turnId']] : []
           )
         )
-        await store.commit(
-          { ...batch, unconfirmedSteers },
-          agent.turnEnd.bodyVersion,
-          agent.turnEnd.withHostTools
+        const { sessionId, incarnation } = store.definition
+        const timing = storeWork(
+          report,
+          'keeper-commit',
+          sessionId,
+          incarnation
         )
+        try {
+          await store.commit(
+            { ...batch, unconfirmedSteers },
+            agent.turnEnd.bodyVersion,
+            agent.turnEnd.withHostTools,
+            timing
+          )
+        } finally {
+          timing?.finish()
+        }
         if (pending != null && store.state().pendingHandoff === null)
           onHandoffDelivered(pending)
         await effects.commit(batch, harnessAdvanced)

@@ -91,3 +91,24 @@ test.each([
     if (raw) expect(types).toContain('raw')
   }
 })
+
+test('an oversized reader checkpoint is skipped before cloning', () => {
+  const project = createSharedProjection('session-1')
+  const entries = rows(lateDecision())
+  const projected = project(
+    { definition, resume: undefined, historyRevision: entries.length, entries },
+    true
+  )
+  const anchor = projected.at(-1)!
+  expect(project.readerCheckpoint(anchor)).toEqual(project.checkpoint())
+  const oversized: LogEntry = {
+    id: anchor.id,
+    sessionId: anchor.sessionId,
+    at: anchor.at,
+    formatVersion: 1,
+    type: 'raw',
+    frame: 'x'.repeat(512 * 1024)
+  }
+  expect(project.readerCheckpoint(oversized)).toBeUndefined()
+  expect(project.readerCheckpoint(anchor)).toEqual(project.checkpoint())
+})
