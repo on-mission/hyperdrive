@@ -88,6 +88,7 @@ import { decodeSavedValue, encodeSavedValue } from './saved-value.js'
 import { repairCodexToolPages } from './store-migrations/9-codex-tool-page.js'
 import { repairGrokFinishedTools } from './store-migrations/11-grok-finished-tools.js'
 import { messageTailSchema } from './store-migrations/12-message-tail.js'
+import { rawHistoryChunkSchema } from './store-migrations/13-raw-history-chunks.js'
 import {
   changedHistoryRepair,
   finishHistoryRepair,
@@ -514,7 +515,7 @@ const writePortableValues = false
  * store's `PRAGMA user_version`. Raise it with a new step in
  * `store-migrations` whenever a saved shape changes.
  */
-export const sessionStoreVersion = 12
+export const sessionStoreVersion = 13
 
 export class DurableSessionStore<Body extends JsonValue> {
   private currentDefinition: SessionDefinition
@@ -617,7 +618,10 @@ export class DurableSessionStore<Body extends JsonValue> {
         );
         CREATE INDEX keeper_positions ON history(binding, seq)
           WHERE source = 'keeper';
-        CREATE TABLE history_raw (position INTEGER PRIMARY KEY, value BLOB NOT NULL);
+        CREATE TABLE history_raw (
+          position INTEGER PRIMARY KEY, value BLOB NOT NULL, codec INTEGER NOT NULL DEFAULT 0
+        );
+        ${rawHistoryChunkSchema}
         CREATE TABLE history_lookup (
           kind TEXT NOT NULL, id TEXT NOT NULL, binding TEXT NOT NULL,
           position INTEGER NOT NULL, offset INTEGER NOT NULL DEFAULT -1, detail TEXT,
@@ -2539,7 +2543,7 @@ export class DurableSessionStore<Body extends JsonValue> {
     )
     if (raw !== undefined)
       this.db
-        .prepare('INSERT INTO history_raw VALUES (?, ?)')
+        .prepare('INSERT INTO history_raw (position, value) VALUES (?, ?)')
         .run(position, this.encode(raw))
 
     const lookupDisplay = (
