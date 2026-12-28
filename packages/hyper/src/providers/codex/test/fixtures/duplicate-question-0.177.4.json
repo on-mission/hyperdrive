@@ -1,0 +1,42 @@
+[
+  {
+    "method": "item/started",
+    "params": {
+      "threadId": "thread",
+      "turnId": "turn",
+      "item": {
+        "type": "agentMessage",
+        "phase": "final_answer",
+        "delivery": "async",
+        "id": "call-fixture",
+        "text": "Choose a colour.",
+        "questions": [
+          {
+            "title": "Choose a colour.",
+            "options": ["BLUE", "GREEN"]
+          }
+        ]
+      }
+    }
+  },
+  {
+    "method": "item/completed",
+    "params": {
+      "threadId": "thread",
+      "turnId": "turn",
+      "item": {
+        "type": "agentMessage",
+        "phase": "final_answer",
+        "delivery": "async",
+        "id": "call-fixture",
+        "text": "Choose a colour.",
+        "questions": [
+          {
+            "title": "Choose a colour.",
+            "options": ["BLUE", "GREEN"]
+          }
+        ]
+      }
+    }
+  }
+]

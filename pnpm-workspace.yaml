@@ -1,0 +1,6 @@
+packages:
+  - "apps/hyper-cli"
+  - "packages/hyper"
+ignoredOptionalDependencies:
+  - "@anthropic-ai/claude-agent-sdk-*"
+  - "@on-mission/hyperdrive-keeper-*"

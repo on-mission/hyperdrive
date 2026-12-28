@@ -1,0 +1,483 @@
+import type {
+  HandoffResult,
+  SwitchPlan,
+  SwitchResult,
+  SwitchSessionInput
+} from '../conversation/handoff.js'
+import type { ConversationItem } from '../conversation/items.js'
+import type { RestoreInput } from '../conversation/restore.js'
+import type {
+  SummarizeInput,
+  SummarizeRangeInput,
+  SummarizeRangeResult
+} from '../conversation/summarize.js'
+import type { ConversationTurn } from '../conversation/turn-index.js'
+import type { ConversationPart, ReadTurnsInput } from '../conversation/turns.js'
+import type { CommandList, ListCommandsInput } from '../events/commands.js'
+import type { JsonValue } from '../events/json.js'
+import type {
+  AccountLimits,
+  AnswerResult,
+  ApprovalResolved,
+  CompactInput,
+  CompactResult,
+  ContinueTurnResult,
+  GoalResult,
+  ReleaseQueueResult,
+  RestoreResult,
+  SendRoute,
+  SharedEntry,
+  StopResult,
+  SummarizeResult
+} from '../events/schema.js'
+import type {
+  AnswerQuestionInput,
+  DeclineQuestionInput,
+  SendInput
+} from '../events/send-input.js'
+import type {
+  ChangeSelectionInput,
+  DeleteSessionInput,
+  ForkSessionInput,
+  ForkSessionResult,
+  SessionListEntry,
+  SessionView,
+  StartSessionInput,
+  SubscriberDrop,
+  UnreadableSession
+} from '../events/session-types.js'
+import type {
+  CallToolInput,
+  ReadResourceInput,
+  ResourceRead,
+  ToolCallResult
+} from '../events/tool-ui.js'
+import type { TurnId } from '../events/turn-id.js'
+import type { HistoryVersion } from '../events/values.js'
+import type { LeftAtOpen } from '../host/left-at-open.js'
+import type { Catalogue, ResolvedSelection } from '../providers/catalogue.js'
+import type {
+  ProviderStatus,
+  ProviderUpdate,
+  SignIn
+} from '../providers/index.js'
+import type {
+  InstallStart,
+  ResolvedProviderSetup,
+  SignInRequest
+} from '../providers/setup.js'
+import type { UsageHistory } from '../usage/history.js'
+import type { HyperVersions } from '../versions.js'
+import type { SetHostToolsInput, SetHostToolsResult } from './tool-selection.js'
+import type { ListWorkResult, WorkOutputResult, WorkReply } from './work.js'
+
+export type SubscribeInput = {
+  sessionId: string
+  after: string | null
+  raw?: boolean
+  /**
+   * Only entries of these types. The same list `read` takes. Live entries
+   * are filtered the same way.
+   */
+  types?: readonly SharedEntry['type'][]
+  onDrop?: (drop: SubscriberDrop) => void
+}
+
+/**
+ * For the calls that stop agents. Before an agent is stopped, its provider
+ * may ask it to end what it is running, and Hyper waits for the answer with
+ * no time limit of its own. Aborting `signal` ends that wait, for every
+ * agent the call is stopping; an already aborted signal skips it. The call
+ * is not cancelled: each agent is then stopped as usual, and the call
+ * returns as it would have. Without a signal the wait lasts until the agent
+ * answers or exits.
+ */
+export type StopWait = { signal?: AbortSignal }
+
+export type SessionManager = {
+  setup: (input: {
+    providerId: string
+    signal?: AbortSignal
+  }) => Promise<ResolvedProviderSetup>
+  install: (input: {
+    providerId: string
+    signal?: AbortSignal
+  }) => Promise<InstallStart>
+  cancelInstall: (input: { providerId: string; runId: string }) => Promise<void>
+  checkForUpdate: (input: {
+    providerId: string
+    signal?: AbortSignal
+  }) => Promise<ProviderUpdate | null>
+  status: (input: {
+    providerId: string
+    signal?: AbortSignal
+  }) => Promise<ProviderStatus>
+  startSignIn: (
+    input: SignInRequest & { providerId: string; signal?: AbortSignal }
+  ) => Promise<SignIn>
+  submitSignIn: (input: {
+    providerId: string
+    inputs: Record<string, string>
+    signal?: AbortSignal
+  }) => Promise<void>
+  listCatalogue: (input: {
+    providerId: string
+    refresh?: boolean
+    signal?: AbortSignal
+  }) => Promise<Catalogue>
+  /**
+   * The user's whole usage of each provider with a history reader, read
+   * from the vendors' own history files, with the part Hyper ran marked.
+   * Reads those files only when called: asking the user first is the
+   * caller's job.
+   */
+  usageHistory: (input: {
+    timeZone: string
+    since?: number
+  }) => Promise<UsageHistory>
+  /** The plan's limits, read now; null means there are no plan limits to report. */
+  planLimits: (input: {
+    providerId: string
+    signal?: AbortSignal
+  }) => Promise<AccountLimits | null>
+  /**
+   * The commands and skills the harness lists, asked now; Hyper keeps no
+   * copy. With `sessionId`: the session's list. A harness that only
+   * announces its list to a running session (Grok, Antigravity) needs the
+   * session's agent, which is started if it isn't running; no turn starts.
+   * With `providerId` and `folder`: a folder's list with no session, where
+   * `support.commands.withoutSession` is true. Throws
+   * `unsupported-by-provider` with capability `commands` when the provider
+   * lists nothing, and `commands.withoutSession` when it cannot list
+   * without a session.
+   */
+  listCommands: (input: ListCommandsInput) => Promise<CommandList>
+  /**
+   * Reads a resource, such as the page a tool call's `page` names, from one
+   * of the session's MCP servers with the harness's own call, through the
+   * session's running agent. No turn starts, the model sees nothing, and
+   * nothing is recorded. Refused when the agent is not running: Hyper starts
+   * none for it. Throws `unsupported-by-provider` with capability `toolUi`
+   * when the provider has no such call.
+   */
+  readResource: (input: ReadResourceInput) => Promise<ResourceRead>
+  /**
+   * Calls a tool on one of the session's MCP servers with the harness's own
+   * call, for a page and not the model, through the session's running
+   * agent. The harness applies its own permission checks where it has
+   * them; an approval it asks for arrives as any approval does. No turn
+   * starts and nothing is recorded. Refused when the agent is not running.
+   * Throws `unsupported-by-provider` with capability `toolUi` when the
+   * provider has no such call.
+   */
+  callTool: (input: CallToolInput) => Promise<ToolCallResult>
+  /**
+   * The work the session's harness is holding: running tasks, schedules and
+   * queued messages (see `HeldWork`). While the agent runs, the kinds the
+   * harness can list (`support.work.list`) are asked of it now; every other
+   * kind, and every kind while the agent is not running, comes from the
+   * session's record: what the harness last reported and hasn't ended.
+   * Never starts the agent: starting it can start held work. Throws
+   * `unsupported-by-provider` with capability `work` when the provider
+   * reports no held work.
+   */
+  listWork: (input: {
+    sessionId: string
+    signal?: AbortSignal
+  }) => Promise<ListWorkResult>
+  /**
+   * Calls the harness's own cancel for one held item (`support.work.cancel`)
+   * and returns its reply. The item's end arrives as `work.ended`. Needs the
+   * session's agent running; Hyper doesn't start it, since starting can start
+   * held work.
+   */
+  cancelWork: (input: {
+    sessionId: string
+    workId: string
+    signal?: AbortSignal
+  }) => Promise<WorkReply>
+  /**
+   * Calls the harness's own "cancel everything" (`support.work.cancelAll`),
+   * for a harness that offers nothing finer. Needs the agent running.
+   */
+  cancelAllWork: (input: {
+    sessionId: string
+    signal?: AbortSignal
+  }) => Promise<WorkReply>
+  /** A task's output, as the harness gives it (`support.work.readOutput`). */
+  readWorkOutput: (input: {
+    sessionId: string
+    workId: string
+    signal?: AbortSignal
+  }) => Promise<WorkOutputResult>
+  /**
+   * The harness's own controls for its queued messages, where
+   * `support.work.queuedControls` lists them: `reorderWork` puts them in the
+   * given order, `editWork` replaces one's text, `startWork` starts one now.
+   * Each needs the session's agent running.
+   */
+  reorderWork: (input: {
+    sessionId: string
+    workIds: readonly string[]
+    signal?: AbortSignal
+  }) => Promise<WorkReply>
+  editWork: (input: {
+    sessionId: string
+    workId: string
+    text: string
+    signal?: AbortSignal
+  }) => Promise<WorkReply>
+  startWork: (input: {
+    sessionId: string
+    workId: string
+    signal?: AbortSignal
+  }) => Promise<WorkReply>
+  startSession: (input: StartSessionInput) => Promise<{ sessionId: string }>
+  planSwitch: (input: {
+    sessionId: string
+    provider: string
+    model?: string
+  }) => Promise<SwitchPlan>
+  handoff: (input: {
+    sessionId: string
+    provider: string
+    model?: string
+    summary?: true | { words?: number | undefined }
+  }) => Promise<HandoffResult>
+  /**
+   * Its return value carries the history version taken when the read began;
+   * absent through an endpoint whose server predates it: not cacheable.
+   */
+  readTurns: (
+    input: ReadTurnsInput
+  ) => AsyncGenerator<
+    ConversationPart,
+    { historyVersion?: HistoryVersion },
+    undefined
+  >
+  readConversation: (input: {
+    sessionId: string
+    fromTurn?: TurnId
+    toTurn?: TurnId
+  }) => Promise<{
+    /** Use items for the conversation. turns is a short overview. */
+    turns: ConversationTurn[]
+    items: ConversationItem[]
+    /** The history version taken when the read began (see readTurns). */
+    historyVersion?: HistoryVersion
+  }>
+  ask: (input: { sessionId: string; text: string }) => Promise<string>
+  /**
+   * Moves the session to another provider. It is refused, with nothing
+   * changed, until the switch is logged; once it is, it resolves. A handoff
+   * the destination provider could not take yet is `delivery: pending`: it goes out
+   * before the next message, and a later switch, back included, replaces
+   * it. `throughEventId` is the last entry the handoff depends on
+   * (`Handoff.through`); a different one now means it is stale.
+   */
+  switchSession: (input: SwitchSessionInput & StopWait) => Promise<SwitchResult>
+  forkSession: (input: ForkSessionInput) => Promise<ForkSessionResult>
+  summarizeRange: (input: SummarizeRangeInput) => Promise<SummarizeRangeResult>
+  summarize: (input: SummarizeInput) => Promise<SummarizeResult>
+  restoreTo: (input: RestoreInput) => Promise<RestoreResult>
+  setHostTools: (input: SetHostToolsInput) => Promise<SetHostToolsResult>
+  deleteSession: (input: DeleteSessionInput & StopWait) => Promise<void>
+  changeSelection: (input: ChangeSelectionInput) => Promise<ResolvedSelection>
+  /**
+   * Sends one message: it answers the open question, steers the running
+   * turn, or hands over a prompt, and returns what is known. One sent with
+   * `queue` true only ever returns `queued`, at once. Repeating the same
+   * `commandId` with the same input never sends it twice; a prompt's route
+   * can advance from queued to handed-over to started as evidence arrives.
+   */
+  send: (input: SendInput) => Promise<SendRoute>
+  /**
+   * When each session's last turn ran, and whether Hyper cut it off. A
+   * snapshot from opening the data folder, read from the logs.
+   */
+  leftAtOpen: () => Promise<readonly LeftAtOpen[]>
+  /**
+   * Interrupts the open turn and returns `stopped`, or `idle` when there
+   * was none. A repeat of the same `commandId` returns the first result.
+   */
+  stop: (input: { sessionId: string; commandId: string }) => Promise<StopResult>
+  /**
+   * Clears Stop and reopen/failure holds so waiting queued messages can
+   * deliver again, returning `released` or `idle` when nothing was held.
+   * Never sends a message or answers an open question.
+   */
+  releaseQueue: (input: {
+    sessionId: string
+    commandId: string
+  }) => Promise<ReleaseQueueResult>
+  /**
+   * Asks the harness to carry on the session's last turn with no new
+   * message, on the harness's own continue path. The work is a new turn with
+   * no user message, whose `turn.started` carries
+   * `startedBy: { kind: 'continue', turnId }`. Resolves as a send that starts
+   * a turn does: `handed-over` or `started`. It releases a Stop hold once
+   * that turn has begun, so waiting messages follow it.
+   *
+   * Refused with `unsupported-by-provider` (capability `continueTurn`) when
+   * the provider has no continue, and with `invalid-request` when a turn is
+   * running, a question or approval is open, the session has no turn, or the
+   * harness says there is nothing to continue (its own code in
+   * `vendorCode`). After a refusal nothing has changed. A repeat of the same
+   * `commandId` returns the first outcome and never continues twice. Hyper
+   * never calls this itself.
+   */
+  continueTurn: (input: {
+    sessionId: string
+    commandId?: string
+  }) => Promise<ContinueTurnResult>
+  /**
+   * Gives the session a goal, which starts work: the harness keeps working
+   * toward the objective until it judges it met. Where the harness takes a
+   * goal as a typed command (`support.goals.setStartsTurn`) the request is a
+   * turn of its own and the work happens in it; where it starts turns by
+   * itself (`acrossTurns`) they are recorded as `startedBy: vendor`.
+   * Resolves once the harness has taken the request, not when the goal
+   * ends. No message is recorded. `objective` is passed as given; empty is
+   * `invalid-request`. Refused with `invalid-request` (refusal
+   * `turn-running`) while a turn runs or a question is open, and with
+   * `unsupported-by-provider` (capability `goals`, or `goalTokenBudget` for
+   * a `tokenBudget` the harness can't take). A goal that already exists is
+   * the harness's to replace or refuse. After Stop a goal may still be
+   * active, and the next message resumes it; starting a stopped agent whose
+   * harness pursues goals across turns (`send()`, a restart, a relaunch)
+   * may restart the loop. A repeat of the same `commandId` returns the first
+   * result and sends nothing twice.
+   */
+  setGoal: (input: {
+    sessionId: string
+    objective: string
+    tokenBudget?: number
+    commandId?: string
+  }) => Promise<GoalResult>
+  /**
+   * Pauses the session's goal: kept, not pursued. A running turn finishes.
+   * Refused with `unsupported-by-provider` (capability `goalPause`) where
+   * the harness has no pause. Otherwise as `setGoal()`, at any time.
+   */
+  pauseGoal: (input: {
+    sessionId: string
+    commandId?: string
+  }) => Promise<GoalResult>
+  /**
+   * Resumes a paused goal, which starts work again. Refused as
+   * `pauseGoal()`.
+   */
+  resumeGoal: (input: {
+    sessionId: string
+    commandId?: string
+  }) => Promise<GoalResult>
+  /**
+   * Clears the session's goal. Where the harness takes it as a typed
+   * command it is a turn of its own and is refused while a turn runs (stop
+   * the turn, then clear); elsewhere it is taken at any time and a running
+   * turn finishes. Otherwise as `setGoal()`.
+   */
+  clearGoal: (input: {
+    sessionId: string
+    commandId?: string
+  }) => Promise<GoalResult>
+  /**
+   * Restarts the agent of a session whose `failure` offers `restart-agent`
+   * (an agent on another Keeper protocol, for one): the old Keeper is
+   * stopped and a fresh harness resumes the same vendor conversation. It
+   * sends no message and requires a saved resume target. A session without a
+   * failure returns success immediately. Concurrent calls share one restart.
+   * Hyper never calls this itself.
+   */
+  restartAgent: (
+    input: { sessionId: string } & StopWait
+  ) => Promise<{ restarted: true }>
+  /**
+   * Answers one open approval. A repeat of the same `commandId` with the
+   * same approval and choice returns once the first answer has closed it.
+   * It resolves when the request closes, with no deadline or timer; if the
+   * vendor never reports a sent answer's result, Stop, turn end, or process
+   * loss closes it as `unknown`. `note` is text for the model: it goes, as
+   * given, into the harness's own field for it, and only with a choice that
+   * `takesNote`; otherwise it is refused with `invalid-request`.
+   */
+  answerApproval: (
+    input: {
+      sessionId: string
+      approvalId: string
+      commandId: string
+    } & (
+      | { choiceId: string; note?: string; response?: never }
+      | { response: JsonValue; choiceId?: never; note?: never }
+    )
+  ) => Promise<{ outcome: ApprovalResolved['outcome'] }>
+  /**
+   * Answers one open ask, every question in one go, keyed by question id.
+   * Refused with `invalid-request` when an answer does not fit the ask, and
+   * with `unsupported-by-provider` (capability `questions`) only when the
+   * provider declares no questions. A repeat of the same `commandId` with
+   * the same input returns the first result and never sends twice.
+   */
+  answerQuestion: (input: AnswerQuestionInput) => Promise<AnswerResult>
+  /**
+   * Declines one open ask: no answer is coming. The provider sends its
+   * harness's own refusal, or closes the ask itself when the harness is
+   * answered by a message. Resolves with `declined` once the ask has closed,
+   * so a message sent next is a message. The same one-per-ask rule and
+   * replay by `commandId` as `answerQuestion()`.
+   */
+  declineQuestion: (input: DeclineQuestionInput) => Promise<AnswerResult>
+  /**
+   * Asks the harness to compact its own context, in place, with its own
+   * summary. Resolves when the compaction has ended, with its outcome. No
+   * message is recorded. Refused with `unsupported-by-provider` (capability
+   * `compaction`) when the provider can't ask for it or can't take
+   * `instructions`, and with `invalid-request` (refusal `turn-running`)
+   * where `support.compaction.whileTurnRuns` is `refused` and a turn runs.
+   * Where it is `joins`, a request during a turn compacts inside that turn
+   * and resolves when the compaction ends, with that turn's id.
+   * A repeat of the same `commandId` returns the first result.
+   */
+  compact: (input: CompactInput) => Promise<CompactResult>
+  getSession: (input: { sessionId: string }) => Promise<
+    | (UnreadableSession & { lastTurn?: never })
+    | (SessionView & {
+        /** The session's history version now (see readTurns). */
+        historyVersion?: HistoryVersion
+        lastEntryId: string | null
+        lastTurn: Extract<SharedEntry, { type: 'turn.completed' }> | null
+      })
+  >
+  listSessions: () => Promise<readonly SessionListEntry[]>
+  versionsInUse: () => Promise<HyperVersions>
+  /**
+   * Plays the session's log as it stood when the read began, in order.
+   * `types` keeps only those entry types. The result is the full read
+   * filtered to that list: same snapshot, order, ids, and anchors.
+   */
+  read: (
+    input: {
+      sessionId: string
+      raw?: boolean
+      after?: string | null
+      before?: string
+      messages?: number
+      /** Only entries of these types, in log order. */
+      types?: readonly SharedEntry['type'][]
+    },
+    onEntry: (entry: SharedEntry) => void | Promise<void>
+  ) => Promise<{
+    older: boolean
+    newer: boolean
+    /** The history version taken when the read began (see readTurns). */
+    historyVersion?: HistoryVersion
+  }>
+  subscribe: (
+    input: SubscribeInput,
+    listener: (entry: SharedEntry) => void | Promise<void>
+  ) => Promise<() => void>
+  stopEverything: (options?: StopWait) => Promise<void>
+  readonly dataDirectory: string
+  close: (options?: StopWait) => Promise<void>
+  detach: () => Promise<void>
+}

@@ -1,0 +1,95 @@
+import {
+  appendFile,
+  mkdir,
+  mkdtemp,
+  rm,
+  stat,
+  writeFile
+} from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { afterEach, beforeEach, expect, test } from 'vitest'
+import type { JsonValue } from '../../events/json.js'
+import type { HistoryRecordCache } from '../history.js'
+import {
+  type FileRecords,
+  listNested,
+  readRecordFiles
+} from '../history-record-files.js'
+
+let root: string
+beforeEach(async () => {
+  root = await mkdtemp(join(tmpdir(), 'record-files-'))
+})
+afterEach(async () => {
+  await rm(root, { recursive: true, force: true })
+})
+
+const memoryCache = () => {
+  const kept = new Map<string, { fingerprint: string; value: JsonValue }>()
+  const cache: HistoryRecordCache = {
+    get: (path, fingerprint) => {
+      const found = kept.get(path)
+      return found?.fingerprint === fingerprint ? found.value : undefined
+    },
+    set: (path, fingerprint, value) => kept.set(path, { fingerprint, value }),
+    delete: path => kept.delete(path),
+    prune: remove => {
+      for (const path of kept.keys()) if (remove(path)) kept.delete(path)
+    }
+  }
+  return { cache, kept }
+}
+
+const file = async (name: string) => {
+  const folder = join(root, name)
+  await mkdir(folder, { recursive: true })
+  const path = join(folder, 'usage.json')
+  await writeFile(path, '{}')
+  return path
+}
+
+const empty: FileRecords = { records: [], malformed: 0 }
+
+const read = (
+  cache: HistoryRecordCache,
+  onRead: (path: string) => Promise<void> = async () => undefined
+) =>
+  readRecordFiles({
+    provider: 'demo',
+    folder: root,
+    list: () => listNested(root, [null], 'usage.json'),
+    fingerprint: async path => {
+      const info = await stat(path)
+      return `${info.size}:${info.mtimeMs}`
+    },
+    read: async path => {
+      await onRead(path)
+      return empty
+    },
+    signal: new AbortController().signal,
+    cache
+  })
+
+test('a file that changes during its read is not cached', async () => {
+  const path = await file('a')
+  const { cache, kept } = memoryCache()
+  await read(cache, changed => appendFile(changed, ' '))
+  expect(kept.has(path)).toBe(false)
+  await read(cache)
+  expect(kept.has(path)).toBe(true)
+  const { sources } = await read(cache)
+  expect(sources[0]?.filesFromCache).toBe(1)
+})
+
+test('a deleted file leaves the cache once the listing completes', async () => {
+  const kept1 = await file('a')
+  const gone = await file('b')
+  const { cache, kept } = memoryCache()
+  await read(cache)
+  expect([...kept.keys()].sort()).toEqual([kept1, gone].sort())
+  await rm(gone)
+  const { sources } = await read(cache)
+  expect([...kept.keys()]).toEqual([kept1])
+  expect(sources[0]).toMatchObject({ files: 1, filesFromCache: 1 })
+})

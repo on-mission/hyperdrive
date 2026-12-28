@@ -1,0 +1,203 @@
+import { tryit } from 'radash'
+import type { JsonValue, SessionId } from '../../events/values.js'
+import type { DurableSessionStore, HistorySummary } from '../session-store.js'
+import type { SessionFiles } from './session-files.js'
+
+export type SavedSnapshotTiming = {
+  openActive: number
+  state: number
+  snapshotState: number
+  historySummary: number
+  /** Includes summary and bindings reads made during the walk. */
+  pastIncarnations: number
+  pastStoresOpened: number
+  savedBindings: number
+  heldDeferred: number
+  close: number
+}
+
+const pastSummary = (summary: HistorySummary) => ({
+  start: summary.start,
+  forkedFrom: summary.forkedFrom,
+  since: summary.projection?.since
+})
+
+type Store = DurableSessionStore<JsonValue>
+type Timed = <T>(phase: keyof SavedSnapshotTiming, read: () => T) => T
+
+const readSnapshot = <Extra extends object>(
+  files: SessionFiles,
+  id: SessionId,
+  includePast: boolean,
+  timing: SavedSnapshotTiming | undefined,
+  extra: (
+    store: Store,
+    current: HistorySummary,
+    promotion: ReturnType<Store['promotion']>,
+    timed: Timed
+  ) => Extra
+) => {
+  const timed = <T>(phase: keyof SavedSnapshotTiming, read: () => T): T => {
+    if (timing === undefined) return read()
+    const started = performance.now()
+    try {
+      return read()
+    } finally {
+      timing[phase] += performance.now() - started
+    }
+  }
+  const { index, store, close } = timed('openActive', () =>
+    files.openActive(id)
+  )
+  try {
+    const promotion = index.promotion()
+    const state = timed('snapshotState', () => store.snapshotState())
+    const current = timed('historySummary', () => store.historySummary())
+    const past: ReturnType<typeof store.savedBindings>[number][] = []
+    let start = current.start
+    let forkedFrom = current.forkedFrom
+    let since = current.projection?.since
+    if (includePast && store === index)
+      past.push(...timed('savedBindings', () => store.savedBindings(state)))
+    if (includePast && store !== index) {
+      const walkStarted = timing === undefined ? 0 : performance.now()
+      const root = files.readPastView(
+        id,
+        undefined,
+        () => ({
+          bindings: timed('savedBindings', () => index.savedBindings()),
+          summary: pastSummary(
+            timed('historySummary', () => index.historySummary())
+          )
+        }),
+        () => index.historyVersion()
+      )
+      past.push(...(root?.bindings ?? []))
+      start = root?.summary?.start ?? start
+      forkedFrom ??= root?.summary?.forkedFrom
+      let previousSince = root?.summary?.since
+      for (const plan of index.replacements()) {
+        if (plan.step !== 'committed') continue
+        if (plan.result.to === promotion?.incarnation) {
+          past.push(...timed('savedBindings', () => store.savedBindings(state)))
+          break
+        }
+        const to = plan.result.to
+        const previousView = files.readPastView(id, to, () => {
+          const [openError, previous] = tryit(() => files.open(id, to))()
+          if (openError !== undefined || previous === undefined) {
+            files.reportPreviousError(id, to, openError)
+            return undefined
+          }
+          if (timing !== undefined) timing.pastStoresOpened++
+          try {
+            // Each read on its own: one failing never drops the other's result.
+            const [bindingsError, bindings] = tryit(() =>
+              timed('savedBindings', () => previous.savedBindings())
+            )()
+            if (bindingsError !== undefined)
+              files.reportPreviousError(id, to, bindingsError)
+            const [summaryError, summary] = tryit(() =>
+              timed('historySummary', () => previous.historySummary())
+            )()
+            if (summaryError !== undefined)
+              files.reportPreviousError(id, to, summaryError)
+            return {
+              bindings,
+              summary: summary === undefined ? undefined : pastSummary(summary)
+            }
+          } finally {
+            previous.close()
+          }
+        })
+        if (previousView?.bindings !== undefined)
+          past.push(...previousView.bindings)
+        start ??= previousView?.summary?.start
+        forkedFrom = previousView?.summary?.forkedFrom ?? forkedFrom
+        previousSince = previousView?.summary?.since ?? previousSince
+      }
+      since ??= previousSince
+      if (timing !== undefined)
+        timing.pastIncarnations += performance.now() - walkStarted
+    }
+    return {
+      definition: {
+        ...store.definition,
+        settings: current.settings ?? store.definition.settings
+      },
+      start,
+      summary: current,
+      forkedFrom,
+      since,
+      pastVendorSessionIds: [
+        ...new Set([
+          ...(current.seedVendorIds ?? []).filter(
+            id => id !== state.resume?.vendorSessionId
+          ),
+          ...past.flatMap(({ resume }) =>
+            resume === undefined ||
+            resume.vendorSessionId === state.resume?.vendorSessionId
+              ? []
+              : [resume.vendorSessionId]
+          )
+        ])
+      ],
+      ...state,
+      ...extra(store, current, promotion, timed)
+    }
+  } finally {
+    timed('close', close)
+  }
+}
+
+export const savedSnapshot = (
+  files: SessionFiles,
+  id: SessionId,
+  view?: boolean,
+  timing?: SavedSnapshotTiming
+) =>
+  readSnapshot(
+    files,
+    id,
+    view === true,
+    timing,
+    (store, current, promotion, timed) => {
+      const state = timed('state', () => store.state())
+      const position = store.historyRevision()
+      const historyRevision = (promotion?.historyBase ?? 0) + position
+      const incarnation = store.definition.incarnation
+      return {
+        ...(view === true ? { pendingHandoff: state.pendingHandoff } : {}),
+        hasUserMessages:
+          current.hasUserMessages === true ||
+          promotion?.hasUserMessages === true,
+        expected: { incarnation, historyRevision },
+        historyTail: { incarnation, position, entry: historyRevision },
+        ...(state.savedSeq == null ? {} : { savedSeq: state.savedSeq })
+      }
+    }
+  )
+
+export const savedViewSnapshot = (
+  files: SessionFiles,
+  id: SessionId,
+  held: boolean,
+  requests: Parameters<Store['hasHeldDeferredCommands']>[0],
+  timing?: SavedSnapshotTiming
+) =>
+  readSnapshot(files, id, true, timing, (store, current, _promotion, timed) => {
+    const queue = current.observedQueue?.queue
+    const stopped = queue?.stopped === true
+    const parked = queue?.parked === true || held
+    const hasQueuedWork =
+      (stopped || parked) &&
+      ((queue?.queued.length ?? 0) > 0 ||
+        timed('heldDeferred', () => store.hasHeldDeferredCommands(requests)))
+    return {
+      queueHold: hasQueuedWork
+        ? stopped
+          ? ('stopped' as const)
+          : ('opened' as const)
+        : null
+    }
+  })

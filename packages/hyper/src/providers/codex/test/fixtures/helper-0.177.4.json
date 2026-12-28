@@ -1,0 +1,179 @@
+[
+  {
+    "method": "turn/started",
+    "params": {
+      "threadId": "00000000-0000-4000-8000-000000000066",
+      "turn": {
+        "id": "00000000-0000-4000-8000-000000000067",
+        "clientTurnId": null,
+        "rootTurnId": "00000000-0000-4000-8000-000000000068",
+        "items": [],
+        "itemsView": "notLoaded",
+        "status": "inProgress",
+        "error": null
+      }
+    }
+  },
+  {
+    "method": "item/started",
+    "params": {
+      "item": {
+        "type": "collabAgentToolCall",
+        "id": "call_fixture_000000000000000000000069",
+        "tool": "wait",
+        "status": "inProgress",
+        "senderThreadId": "00000000-0000-4000-8000-000000000070",
+        "receiverThreadIds": [],
+        "prompt": null,
+        "model": null,
+        "reasoningEffort": null,
+        "agentsStates": {}
+      },
+      "threadId": "00000000-0000-4000-8000-000000000070",
+      "turnId": "00000000-0000-4000-8000-000000000068"
+    }
+  },
+  {
+    "method": "item/started",
+    "params": {
+      "item": {
+        "type": "agentMessage",
+        "moderation": null,
+        "id": "msg_fixture_000000000000000000000000000000000000000071",
+        "text": "",
+        "phase": "final_answer",
+        "memoryCitation": null,
+        "delivery": null,
+        "questions": null
+      },
+      "threadId": "00000000-0000-4000-8000-000000000066",
+      "turnId": "00000000-0000-4000-8000-000000000067"
+    }
+  },
+  {
+    "method": "item/agentMessage/delta",
+    "params": {
+      "threadId": "00000000-0000-4000-8000-000000000066",
+      "turnId": "00000000-0000-4000-8000-000000000067",
+      "itemId": "msg_fixture_000000000000000000000000000000000000000071",
+      "delta": "Hi"
+    }
+  },
+  {
+    "method": "item/agentMessage/delta",
+    "params": {
+      "threadId": "00000000-0000-4000-8000-000000000066",
+      "turnId": "00000000-0000-4000-8000-000000000067",
+      "itemId": "msg_fixture_000000000000000000000000000000000000000071",
+      "delta": "!"
+    }
+  },
+  {
+    "method": "item/completed",
+    "params": {
+      "item": {
+        "type": "agentMessage",
+        "moderation": null,
+        "id": "msg_fixture_000000000000000000000000000000000000000071",
+        "text": "Hi!",
+        "phase": "final_answer",
+        "memoryCitation": null,
+        "delivery": null,
+        "questions": null
+      },
+      "threadId": "00000000-0000-4000-8000-000000000066",
+      "turnId": "00000000-0000-4000-8000-000000000067",
+      "contentTokenCount": 3
+    }
+  },
+  {
+    "method": "thread/tokenUsage/updated",
+    "params": {
+      "threadId": "00000000-0000-4000-8000-000000000066",
+      "turnId": "00000000-0000-4000-8000-000000000067",
+      "tokenUsage": {
+        "total": {
+          "totalTokens": 15082,
+          "inputTokens": 15076,
+          "cachedInputTokens": 12484,
+          "cacheWriteInputTokens": 0,
+          "outputTokens": 6,
+          "reasoningOutputTokens": 0
+        },
+        "last": {
+          "totalTokens": 15082,
+          "inputTokens": 15076,
+          "cachedInputTokens": 12484,
+          "cacheWriteInputTokens": 0,
+          "outputTokens": 6,
+          "reasoningOutputTokens": 0
+        },
+        "modelContextWindow": 475000
+      }
+    }
+  },
+  {
+    "method": "turn/completed",
+    "params": {
+      "threadId": "00000000-0000-4000-8000-000000000066",
+      "turn": {
+        "id": "00000000-0000-4000-8000-000000000067",
+        "clientTurnId": null,
+        "rootTurnId": "00000000-0000-4000-8000-000000000068",
+        "items": [
+          {
+            "type": "agentMessage",
+            "moderation": null,
+            "id": "msg_fixture_000000000000000000000000000000000000000071",
+            "text": "Hi!",
+            "phase": "final_answer",
+            "memoryCitation": null,
+            "delivery": null,
+            "questions": null
+          }
+        ],
+        "itemsView": "summary",
+        "status": "completed",
+        "error": null
+      }
+    }
+  },
+  {
+    "method": "item/completed",
+    "params": {
+      "item": {
+        "type": "collabAgentToolCall",
+        "id": "call_fixture_000000000000000000000069",
+        "tool": "wait",
+        "status": "completed",
+        "senderThreadId": "00000000-0000-4000-8000-000000000070",
+        "receiverThreadIds": [],
+        "prompt": null,
+        "model": null,
+        "reasoningEffort": null,
+        "agentsStates": {}
+      },
+      "threadId": "00000000-0000-4000-8000-000000000070",
+      "turnId": "00000000-0000-4000-8000-000000000068",
+      "contentTokenCount": null
+    }
+  },
+  {
+    "method": "item/agentMessage/delta",
+    "params": {
+      "threadId": "00000000-0000-4000-8000-000000000070",
+      "turnId": "00000000-0000-4000-8000-000000000068",
+      "itemId": "msg_fixture_000000000000000000000000000000000000000072",
+      "delta": "Hi"
+    }
+  },
+  {
+    "method": "item/agentMessage/delta",
+    "params": {
+      "threadId": "00000000-0000-4000-8000-000000000070",
+      "turnId": "00000000-0000-4000-8000-000000000068",
+      "itemId": "msg_fixture_000000000000000000000000000000000000000072",
+      "delta": "!"
+    }
+  }
+]

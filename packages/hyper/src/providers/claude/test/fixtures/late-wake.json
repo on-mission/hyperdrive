@@ -1,0 +1,167 @@
+{
+  "provenance": "Minimized from a Haiku SDK worker capture: a background task notification, the next prompt, an unstamped wake generation, then lifecycle started and the stamped prompt answer. Account and session data removed.",
+  "frames": [
+    {
+      "dir": "out",
+      "frame": {
+        "kind": "input",
+        "route": "prompt",
+        "message": { "uuid": "first" }
+      }
+    },
+    {
+      "dir": "in",
+      "frame": {
+        "kind": "message",
+        "message": {
+          "type": "command_lifecycle",
+          "command_uuid": "first",
+          "state": "started"
+        }
+      }
+    },
+    {
+      "dir": "in",
+      "frame": {
+        "kind": "message",
+        "message": {
+          "type": "result",
+          "subtype": "success",
+          "is_error": false,
+          "user_message_uuids": ["first"],
+          "result": "Done."
+        }
+      }
+    },
+    {
+      "dir": "in",
+      "frame": {
+        "kind": "message",
+        "message": {
+          "type": "system",
+          "subtype": "task_notification",
+          "task_id": "task",
+          "status": "completed"
+        }
+      }
+    },
+    {
+      "dir": "out",
+      "frame": {
+        "kind": "input",
+        "route": "prompt",
+        "message": { "uuid": "second" }
+      }
+    },
+    {
+      "dir": "in",
+      "frame": {
+        "kind": "message",
+        "message": {
+          "type": "command_lifecycle",
+          "command_uuid": "second",
+          "state": "queued"
+        }
+      }
+    },
+    {
+      "dir": "in",
+      "frame": {
+        "kind": "message",
+        "message": {
+          "type": "stream_event",
+          "parent_tool_use_id": null,
+          "api_message_id": "wake",
+          "event": { "type": "message_start", "message": { "id": "wake" } }
+        }
+      }
+    },
+    {
+      "dir": "in",
+      "frame": {
+        "kind": "message",
+        "message": {
+          "type": "assistant",
+          "parent_tool_use_id": null,
+          "message": {
+            "id": "wake",
+            "model": "claude-haiku-5-5",
+            "content": [
+              {
+                "type": "text",
+                "text": "The background command finished with exit code 0."
+              }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "dir": "in",
+      "frame": {
+        "kind": "message",
+        "message": {
+          "type": "result",
+          "subtype": "success",
+          "is_error": false,
+          "result": "The background command finished with exit code 0.",
+          "usage": { "input_tokens": 4, "output_tokens": 201 }
+        }
+      }
+    },
+    {
+      "dir": "in",
+      "frame": {
+        "kind": "message",
+        "message": {
+          "type": "command_lifecycle",
+          "command_uuid": "second",
+          "state": "started"
+        }
+      }
+    },
+    {
+      "dir": "in",
+      "frame": {
+        "kind": "message",
+        "message": {
+          "type": "stream_event",
+          "parent_tool_use_id": null,
+          "user_message_uuids": ["second"],
+          "api_message_id": "answer",
+          "event": { "type": "message_start", "message": { "id": "answer" } }
+        }
+      }
+    },
+    {
+      "dir": "in",
+      "frame": {
+        "kind": "message",
+        "message": {
+          "type": "assistant",
+          "parent_tool_use_id": null,
+          "user_message_uuids": ["second"],
+          "message": {
+            "id": "answer",
+            "model": "claude-haiku-5-5",
+            "content": [{ "type": "text", "text": "SECOND" }]
+          }
+        }
+      }
+    },
+    {
+      "dir": "in",
+      "frame": {
+        "kind": "message",
+        "message": {
+          "type": "result",
+          "subtype": "success",
+          "is_error": false,
+          "user_message_uuids": ["second"],
+          "result": "SECOND",
+          "usage": { "input_tokens": 2, "output_tokens": 6 }
+        }
+      }
+    }
+  ]
+}

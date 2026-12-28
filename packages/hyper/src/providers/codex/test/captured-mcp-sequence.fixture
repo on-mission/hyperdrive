@@ -1,0 +1,290 @@
+[
+  [
+    {
+      "seq": 50,
+      "connection": "stdio#0",
+      "frame": {
+        "method": "item/started",
+        "params": {
+          "threadId": "thread-1",
+          "turnId": "turn-1",
+          "item": {
+            "type": "mcpToolCall",
+            "server": "capture_app",
+            "tool": "alpha_code",
+            "status": "inProgress",
+            "arguments": {},
+            "result": null,
+            "error": null,
+            "id": "exec-1"
+          }
+        }
+      }
+    },
+    {
+      "seq": 51,
+      "connection": "hyper-tools#0",
+      "frame": {
+        "id": 3,
+        "method": "tools/call",
+        "params": {
+          "name": "alpha_code",
+          "arguments": {},
+          "_meta": {
+            "threadId": "thread-1",
+            "callId": "exec-1",
+            "itemId": "ctc-1",
+            "x-codex-turn-metadata": {
+              "turn_id": "turn-1"
+            }
+          }
+        }
+      }
+    },
+    {
+      "seq": 57,
+      "connection": "stdio#0",
+      "frame": {
+        "method": "item/completed",
+        "params": {
+          "threadId": "thread-1",
+          "turnId": "turn-1",
+          "item": {
+            "type": "mcpToolCall",
+            "server": "capture_app",
+            "tool": "alpha_code",
+            "status": "completed",
+            "arguments": {},
+            "result": {
+              "content": [
+                {
+                  "type": "text",
+                  "text": "ALPHA_OK"
+                }
+              ],
+              "structuredContent": null,
+              "_meta": null
+            },
+            "error": null,
+            "id": "exec-1"
+          }
+        }
+      }
+    },
+    {
+      "seq": 102,
+      "connection": "stdio#0",
+      "frame": {
+        "method": "item/started",
+        "params": {
+          "threadId": "thread-1",
+          "turnId": "turn-2",
+          "item": {
+            "type": "mcpToolCall",
+            "server": "capture_app",
+            "tool": "alpha_code",
+            "status": "inProgress",
+            "arguments": {},
+            "result": null,
+            "error": null,
+            "id": "exec-2"
+          }
+        }
+      }
+    },
+    {
+      "seq": 103,
+      "connection": "hyper-tools#0",
+      "frame": {
+        "id": 4,
+        "method": "tools/call",
+        "params": {
+          "name": "alpha_code",
+          "arguments": {},
+          "_meta": {
+            "threadId": "thread-1",
+            "callId": "exec-2",
+            "itemId": "ctc-2",
+            "x-codex-turn-metadata": {
+              "turn_id": "turn-2"
+            }
+          }
+        }
+      }
+    },
+    {
+      "seq": 120,
+      "connection": "stdio#0",
+      "frame": {
+        "method": "item/started",
+        "params": {
+          "threadId": "thread-2",
+          "turnId": "turn-3",
+          "item": {
+            "type": "mcpToolCall",
+            "server": "capture_app",
+            "tool": "alpha_code",
+            "status": "inProgress",
+            "arguments": {},
+            "result": null,
+            "error": null,
+            "id": "exec-3"
+          }
+        }
+      }
+    },
+    {
+      "seq": 121,
+      "connection": "hyper-tools#1",
+      "frame": {
+        "id": 3,
+        "method": "tools/call",
+        "params": {
+          "name": "alpha_code",
+          "arguments": {},
+          "_meta": {
+            "threadId": "thread-2",
+            "callId": "exec-3",
+            "itemId": "ctc-3",
+            "x-codex-turn-metadata": {
+              "turn_id": "turn-3"
+            }
+          }
+        }
+      }
+    },
+    {
+      "seq": 126,
+      "connection": "stdio#0",
+      "frame": {
+        "method": "item/completed",
+        "params": {
+          "threadId": "thread-1",
+          "turnId": "turn-2",
+          "item": {
+            "type": "mcpToolCall",
+            "server": "capture_app",
+            "tool": "alpha_code",
+            "status": "completed",
+            "arguments": {},
+            "result": {
+              "content": [
+                {
+                  "type": "text",
+                  "text": "ALPHA_OK"
+                }
+              ],
+              "structuredContent": null,
+              "_meta": null
+            },
+            "error": null,
+            "id": "exec-2"
+          }
+        }
+      }
+    },
+    {
+      "seq": 132,
+      "connection": "stdio#0",
+      "frame": {
+        "method": "item/completed",
+        "params": {
+          "threadId": "thread-2",
+          "turnId": "turn-3",
+          "item": {
+            "type": "mcpToolCall",
+            "server": "capture_app",
+            "tool": "alpha_code",
+            "status": "completed",
+            "arguments": {},
+            "result": {
+              "content": [
+                {
+                  "type": "text",
+                  "text": "ALPHA_OK"
+                }
+              ],
+              "structuredContent": null,
+              "_meta": null
+            },
+            "error": null,
+            "id": "exec-3"
+          }
+        }
+      }
+    }
+  ],
+  [
+    {
+      "seq": 50,
+      "connection": "stdio#0",
+      "frame": {
+        "method": "item/started",
+        "params": {
+          "threadId": "thread-1",
+          "turnId": "turn-1",
+          "item": {
+            "type": "mcpToolCall",
+            "server": "capture_app",
+            "tool": "alpha_code",
+            "status": "inProgress",
+            "arguments": {},
+            "result": null,
+            "error": null,
+            "id": "exec-1"
+          }
+        }
+      }
+    },
+    {
+      "seq": 51,
+      "connection": "hyper-tools#0",
+      "frame": {
+        "id": 3,
+        "method": "tools/call",
+        "params": {
+          "name": "alpha_code",
+          "arguments": {},
+          "_meta": {
+            "threadId": "thread-1",
+            "callId": "exec-1",
+            "itemId": "ctc-1",
+            "x-codex-turn-metadata": {
+              "turn_id": "turn-1"
+            }
+          }
+        }
+      }
+    },
+    {
+      "seq": 57,
+      "connection": "stdio#0",
+      "frame": {
+        "method": "item/completed",
+        "params": {
+          "threadId": "thread-1",
+          "turnId": "turn-1",
+          "item": {
+            "type": "mcpToolCall",
+            "server": "capture_app",
+            "tool": "alpha_code",
+            "status": "failed",
+            "arguments": {},
+            "result": {
+              "content": [
+                {
+                  "type": "text",
+                  "text": "fixture failure"
+                }
+              ],
+              "structuredContent": null,
+              "_meta": null
+            },
+            "error": null,
+            "id": "exec-1"
+          }
+        }
+      }
+    }
+  ]
+]

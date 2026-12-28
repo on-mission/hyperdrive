@@ -1,0 +1,736 @@
+import { randomUUID } from 'node:crypto'
+import { join } from 'node:path'
+import type { CommandList } from '../events/commands.js'
+import type { ReaderCache } from '../events/reader-cache.js'
+import type { Failure, JsonValue, SessionId } from '../events/values.js'
+import { HyperFailure, operationFailure } from '../failure.js'
+import type { RequestId } from '../keeper/record.js'
+import type {
+  Command,
+  CommandsResult,
+  OpenRequest,
+  AnyProvider as Provider,
+  ResourceResult,
+  ToolCallAnswer,
+  WorkRequest,
+  WorkResult
+} from '../providers/contract.js'
+import { findProvider } from '../providers/contract.js'
+import {
+  createAgentRunner,
+  type GoalReplies,
+  type HostHooks,
+  type LiveAgent
+} from './agent/live.js'
+import { createKeeperProcesses } from './agent/process.js'
+import { createAllSessions } from './all-sessions.js'
+import { createAbandonReplacement } from './change/abandon-replacement.js'
+import { createAttach } from './change/attach.js'
+import { createCarryOutReplacement } from './change/carry-out-replacement.js'
+import type { ChangeContext } from './change/context.js'
+import { createSessionFactory } from './change/create.js'
+import { createDelete } from './change/delete.js'
+import { createEnsure } from './change/ensure.js'
+import { createExclusive } from './change/exclusively.js'
+import { createFork } from './change/fork.js'
+import { createForkSource } from './change/fork-source.js'
+import { createLaunchAgent } from './change/launch-agent.js'
+import { createReplace } from './change/replace.js'
+import { createRestart } from './change/restart.js'
+import { createScratch } from './change/scratch.js'
+import { createTakeAway } from './change/take-away.js'
+import { blocksDelivery, requestHoldsSession } from './commands.js'
+import { createSessionFiles } from './files/session-files.js'
+import { createSessionHistory } from './files/session-history.js'
+import { createSessionLookup } from './files/session-lookup.js'
+import {
+  type SavedSnapshotTiming,
+  savedSnapshot,
+  savedViewSnapshot
+} from './files/session-snapshot.js'
+import { createGates } from './gates.js'
+import { createLifecycle } from './lifecycle.js'
+import type { McpOutput } from './pump.js'
+import { createRoster } from './roster.js'
+import { createReceipts } from './send/receipt.js'
+import { createSend } from './send/send.js'
+import { createSteers } from './send/steer.js'
+import { createWaits } from './send/waits.js'
+import type { DurableSessionStore } from './session-store.js'
+import { createStopSignals } from './stop-signals.js'
+import { versionsInUse } from './versions-in-use.js'
+
+export type { AttachResult } from './all-sessions.js'
+export type KeeperHostOptions = HostHooks & {
+  readonly directory: string
+  readonly socketRoot: string
+  readonly keeperBinary: string
+  readonly nodeBinary: string
+  readonly providers: readonly Provider[]
+}
+
+export const createKeeperHost = (options: KeeperHostOptions) => {
+  const providerFor = (id: string) => findProvider(options.providers, id)
+  const sessionsRoot = join(options.directory, 'sessions')
+  const files = createSessionFiles({
+    sessionsRoot,
+    ...(options.report === undefined
+      ? {}
+      : { report: (message: string) => options.report?.({ message }) })
+  })
+  const history = createSessionHistory(files)
+  const lookup = createSessionLookup(files)
+  const processes = createKeeperProcesses({
+    keeperBinary: options.keeperBinary,
+    nodeBinary: options.nodeBinary,
+    socketRoot: options.socketRoot
+  })
+  const roster = createRoster<LiveAgent>()
+  const gates = createGates()
+  const lifecycle = createLifecycle(options.directory)
+  const goalReplies: GoalReplies = new Map()
+  const runner = createAgentRunner({
+    goalReplies,
+    hooks: options,
+    files,
+    roster,
+    gates,
+    lifecycle,
+    processes,
+    socketRoot: options.socketRoot,
+    nodeBinary: options.nodeBinary
+  })
+  const stopSignals = createStopSignals()
+  const context: ChangeContext = {
+    directory: options.directory,
+    socketRoot: options.socketRoot,
+    nodeBinary: options.nodeBinary,
+    hooks: options,
+    providerFor,
+    files,
+    history,
+    processes,
+    roster,
+    gates,
+    lifecycle,
+    runner,
+    stopSignals
+  }
+  const takeAway = createTakeAway(context)
+  const launchAgent = createLaunchAgent(context)
+  const change = createExclusive(context)
+  const abandonment = createAbandonReplacement(context, takeAway)
+  const attach = createAttach(context, takeAway, abandonment)
+  const forkConversation = createFork(context)
+  const carryOut = createCarryOutReplacement({
+    context,
+    takeAway,
+    launchAgent,
+    attach,
+    forkConversation,
+    abandonment
+  })
+  const restartAgent = createRestart({
+    context,
+    change,
+    takeAway,
+    launchAgent
+  })
+  const ensureAgent = createEnsure({
+    context,
+    attach,
+    restartAgent,
+    abandonment
+  })
+  const forkSource = createForkSource({
+    context,
+    ensureAgent,
+    forkConversation
+  })
+  const createSession = createSessionFactory({
+    context,
+    attach,
+    forkSource,
+    takeAway,
+    launchAgent
+  })
+  const replacement = createReplace({
+    context,
+    ensureAgent,
+    carryOut,
+    abandonment
+  })
+  const deleteScratch = createScratch(context, takeAway)
+  const deletion = createDelete({ context, change, takeAway })
+  const allSessions = createAllSessions({
+    sessionsRoot,
+    files,
+    roster,
+    gates,
+    lifecycle,
+    processes,
+    attach,
+    takeAway,
+    gone: runner.gone
+  })
+  const interactiveRequest = (sessionId: SessionId) =>
+    [...(roster.get(sessionId)?.requests.values() ?? [])].find(blocksDelivery)
+      ?.kind
+
+  const withReaderStore = <T>(
+    sessionId: SessionId,
+    read: (store: DurableSessionStore<JsonValue>) => T
+  ): T => {
+    const live = roster.get(sessionId)
+    return live === undefined
+      ? files.withActive(sessionId, read)
+      : read(live.store)
+  }
+
+  const releaseHeldQueue = (sessionId: SessionId): void => {
+    if (lifecycle.phase() === 'live' && gates.release(sessionId)) {
+      roster.get(sessionId)?.commands.notify()
+    }
+  }
+
+  const receipts = createReceipts({ lookup, files, roster, lifecycle })
+  const steers = createSteers({ lookup, history, roster, lifecycle })
+  const waits = createWaits({ roster })
+  const sender = createSend({
+    files,
+    gates,
+    lifecycle,
+    roster,
+    receipts,
+    steers,
+    interactiveRequest,
+    ensureAgent,
+    restart: restartAgent,
+    resend: input => host.send(input),
+    releaseHeldQueue,
+    goalReplies
+  })
+  /**
+   * Writes one MCP read to the session's running agent and waits for the
+   * fold's answer that `pick` takes. Null when the agent is not running,
+   * or ends before it answers.
+   */
+  const askMcp = async <T>(
+    sessionId: SessionId,
+    command: Extract<Command, { type: 'read-resource' | 'call-tool' }>,
+    pick: (output: McpOutput) => T | undefined,
+    signal?: AbortSignal
+  ): Promise<T | { refused: Failure } | null> => {
+    const attaching = reattachDeferred(sessionId)
+    if (attaching !== undefined) await attaching
+    const live = roster.get(sessionId)
+    if (live === undefined) return null
+    const id = `mcp/${randomUUID()}`
+    const reply = Promise.withResolvers<T>()
+    const aborted = Promise.withResolvers<null>()
+    const onAbort = (): void => aborted.resolve(null)
+    signal?.addEventListener('abort', onAbort, { once: true })
+    live.mcpReplies.set(id, output => {
+      const answer = pick(output)
+      if (answer !== undefined) reply.resolve(answer)
+    })
+    try {
+      signal?.throwIfAborted()
+      const written = await live.commands.send(id, command, null)
+      if (written.refused !== undefined) return { refused: written.refused }
+      const answer = await Promise.race([
+        reply.promise,
+        aborted.promise,
+        live.result.then(() => null)
+      ])
+      signal?.throwIfAborted()
+      return answer
+    } finally {
+      live.mcpReplies.delete(id)
+      signal?.removeEventListener('abort', onAbort)
+    }
+  }
+
+  const attachDeferred = (sessionId: SessionId) =>
+    lifecycle.phase() === 'live' && attach.deferred(sessionId)
+      ? attach.attachOne(sessionId, lifecycle.hostSignal())
+      : undefined
+
+  // Unlike ensureAgent, this only connects to a Keeper that was left
+  // running during startup. The same attach attempt serves concurrent calls.
+  const reattachDeferred = (sessionId: SessionId) =>
+    attachDeferred(sessionId)?.then(result => {
+      if (result.state === 'failed')
+        throw operationFailure(result.detail.failure, {
+          sessionId,
+          cause: result.detail.error
+        })
+    })
+
+  const prepareHistory = (sessionId: SessionId) =>
+    lifecycle.track(
+      (async () => {
+        if (!lifecycle.ownsFolder() || !lifecycle.acceptsCommands())
+          throw new HyperFailure(
+            'hyper-unavailable',
+            'Keeper host is not admitting work.',
+            { sessionId }
+          )
+        const signal = lifecycle.hostSignal()
+        await files.prepareHistory(sessionId, signal)
+        await attachDeferred(sessionId)
+      })()
+    )
+
+  const host = {
+    prepareHistory,
+    reattachDeferred,
+    ensureAgent,
+    duringWork: lifecycle.duringWork,
+    interactiveRequest,
+    cleanupWork: <T>(
+      action: () => Promise<T>,
+      signal: AbortSignal = lifecycle.hostSignal()
+    ) => lifecycle.runWith(signal, action),
+    stopAll: allSessions.stopAll,
+    /** Runs a call that may stop agents of one session, or of every session (null), under the caller's signal. */
+    whileStopping: stopSignals.during,
+    attach: allSessions.attachAll,
+    retrySession: allSessions.retry,
+    release: allSessions.release,
+    batchResult: receipts.batchResult,
+    batchTurn: receipts.batchTurn,
+    wasNotSubmitted: receipts.wasNotSubmitted,
+    readCommand: lookup.command,
+    steerHandover: steers.handover,
+    queueHeld(sessionId: SessionId): boolean {
+      return gates.isHeld(sessionId)
+    },
+    hasPendingDeferredCommands(sessionId: SessionId): boolean {
+      return files.withActive(sessionId, store =>
+        store.hasPendingDeferredCommands()
+      )
+    },
+    holdQueue(sessionId: SessionId, reason?: 'stop'): void {
+      gates.hold(sessionId, reason)
+    },
+    async releaseQueue(sessionId: SessionId): Promise<void> {
+      const available = await ensureAgent(sessionId, true)
+      if ('refused' in available)
+        throw new Error(available.refused.message, { cause: available.refused })
+      releaseHeldQueue(sessionId)
+    },
+    releaseHeldQueue,
+    versionsInUse: () =>
+      versionsInUse({
+        sessionsRoot,
+        files,
+        providers: options.providers,
+        connect: processes.connect
+      }),
+
+    hasCompletedTurn: lookup.hasCompletedTurn,
+    commandEvents: lookup.commandEvents,
+    lastTurn: lookup.lastTurn,
+    approvalEvents: lookup.approvalEvents,
+    hasHistoryEvent: lookup.hasEvent,
+    hasQuestion: lookup.hasQuestion,
+    savedBindings: lookup.savedBindings,
+    previousContext: lookup.usageContext,
+    readHistory: history.read,
+    readLiveHistory: history.readLive,
+    readLiveHistoryNear: history.readLiveNear,
+    historySnapshot: history.snapshot,
+    /** The session's history version now: taken before a read, it never runs ahead of what the read returns. */
+    historyVersion: (sessionId: SessionId) =>
+      history.snapshot(sessionId).version,
+    historyPages: history.pages,
+    messageTailPages(
+      view: Parameters<typeof history.pages>[0],
+      from: number,
+      through: number
+    ) {
+      return history.pages(
+        { ...view, through },
+        {
+          raw: true,
+          ...(from === 0 ? {} : { after: { entry: from, eventIndex: null } })
+        }
+      )
+    },
+    extendHistorySnapshot: history.extendSnapshot,
+    historyPagesTyped: history.typedPages,
+    withRecent<T>(
+      sessionId: SessionId,
+      read: (store: DurableSessionStore<JsonValue>) => T
+    ): T {
+      return files.withIndex(sessionId, read)
+    },
+    /** The derived turn index lives in the session's root store: it outlasts replacements. */
+    readTurnIndexRow: (sessionId: SessionId, id: number): unknown =>
+      files.withIndex(sessionId, store => store.turnIndexRow(id)),
+    saveTurnIndex: (
+      sessionId: SessionId,
+      rows: readonly { id: number; position: number; value: unknown }[],
+      fresh: boolean
+    ) => files.withIndex(sessionId, store => store.saveTurnIndex(rows, fresh)),
+    readReaderCache: (sessionId: SessionId) =>
+      withReaderStore(sessionId, store => store.readerCache()),
+    writeReaderCache: (
+      sessionId: SessionId,
+      value: ReaderCache,
+      replaceInvalid = false
+    ) =>
+      withReaderStore(sessionId, store =>
+        store.saveReaderCache(value, replaceInvalid)
+      ),
+
+    forkConversation: (input: Parameters<typeof forkConversation>[0]) =>
+      forkConversation(input),
+    async replaceConversation(
+      input: Parameters<typeof replacement.replaceConversation>[0]
+    ) {
+      await prepareHistory(input.sessionId)
+      return replacement.replaceConversation(input)
+    },
+    getConversationReplacement: replacement.getConversationReplacement,
+    abandonConversationReplacement: abandonment.abandonConversationReplacement,
+    continueConversationReplacement:
+      replacement.continueConversationReplacement,
+    createSession,
+    deleteScratch,
+    deleteSession: deletion.deleteSession,
+    stopAgent: deletion.stopAgent,
+    restartAgent,
+
+    appendHistory(input: {
+      sessionId: SessionId
+      operationId: string
+      entries: readonly JsonValue[]
+    }) {
+      if (!lifecycle.ownsFolder())
+        throw new HyperFailure(
+          'hyper-unavailable',
+          'Keeper host does not hold the session folder lock.',
+          { sessionId: input.sessionId }
+        )
+      return history.append(input)
+    },
+
+    waitForHostTools: waits.waitForHostTools,
+
+    hostToolsChangeMode(sessionId: SessionId) {
+      const live = roster.get(sessionId)
+      if (live === undefined || !live.ready || live.foldState === undefined)
+        return 'restart' as const
+      const agent = providerFor(live.store.definition.providerId)?.agent
+      if (
+        agent?.hostToolChanges === undefined ||
+        agent.turnEnd.withHostTools === undefined
+      )
+        return 'restart' as const
+      const body = live.store.state().settled.at(-1)?.body ?? null
+      const takeoverVersion = live.store.definition.takeoverVersion
+      return agent.hostToolChanges({
+        body,
+        state: live.foldState,
+        ...(takeoverVersion === undefined ? {} : { takeoverVersion })
+      })
+    },
+
+    /**
+     * Asks the session's running agent for its commands and skills. Null
+     * when the agent is not running or ends before it answers.
+     */
+    async askCommands(
+      sessionId: SessionId,
+      signal?: AbortSignal
+    ): Promise<CommandsResult | null> {
+      const attaching = reattachDeferred(sessionId)
+      if (attaching !== undefined) await attaching
+      const live = roster.get(sessionId)
+      if (live === undefined) return null
+      const id = `commands/${randomUUID()}`
+      const reply = Promise.withResolvers<CommandsResult>()
+      const aborted = Promise.withResolvers<null>()
+      const onAbort = (): void => aborted.resolve(null)
+      signal?.addEventListener('abort', onAbort, { once: true })
+      live.commandsReplies.set(id, reply.resolve)
+      try {
+        signal?.throwIfAborted()
+        const written = await live.commands.send(
+          id,
+          { type: 'list-commands' },
+          null
+        )
+        if (written.refused !== undefined) return { refused: written.refused }
+        const answer = await Promise.race([
+          reply.promise,
+          aborted.promise,
+          live.result.then(() => null)
+        ])
+        signal?.throwIfAborted()
+        return answer
+      } finally {
+        live.commandsReplies.delete(id)
+        signal?.removeEventListener('abort', onAbort)
+      }
+    },
+
+    /**
+     * Asks the session's running agent to read a resource from one of its
+     * MCP servers. Null when the agent is not running or ends before it
+     * answers.
+     */
+    readResource(
+      sessionId: SessionId,
+      command: Extract<Command, { type: 'read-resource' }>,
+      signal?: AbortSignal
+    ): Promise<ResourceResult | null> {
+      return askMcp(
+        sessionId,
+        command,
+        output =>
+          output.type === 'resource-result' ? output.result : undefined,
+        signal
+      )
+    },
+
+    /**
+     * Asks the session's running agent to call a tool on one of its MCP
+     * servers, with no turn. Null when the agent is not running or ends
+     * before it answers.
+     */
+    callTool(
+      sessionId: SessionId,
+      command: Extract<Command, { type: 'call-tool' }>,
+      signal?: AbortSignal
+    ): Promise<ToolCallAnswer | null> {
+      return askMcp(
+        sessionId,
+        command,
+        output =>
+          output.type === 'tool-call-result' ? output.result : undefined,
+        signal
+      )
+    },
+
+    /**
+     * Asks the session's running agent about the work it holds, or uses one
+     * of its own controls for it. Null when the agent is not running or ends
+     * before it answers. A read like `askCommands`: nothing is saved.
+     */
+    async askWork(
+      sessionId: SessionId,
+      request: WorkRequest,
+      signal?: AbortSignal
+    ): Promise<WorkResult | null> {
+      const attaching = reattachDeferred(sessionId)
+      if (attaching !== undefined) await attaching
+      const live = roster.get(sessionId)
+      if (!live?.ready) return null
+      const id = `work/${randomUUID()}`
+      const reply = Promise.withResolvers<WorkResult>()
+      const aborted = Promise.withResolvers<null>()
+      const onAbort = (): void => aborted.resolve(null)
+      signal?.addEventListener('abort', onAbort, { once: true })
+      live.workReplies.set(id, reply.resolve)
+      try {
+        signal?.throwIfAborted()
+        const written = await live.commands.send(
+          id,
+          { type: 'work', request },
+          null
+        )
+        if (written.refused !== undefined) return { refused: written.refused }
+        const answer = await Promise.race([
+          reply.promise,
+          aborted.promise,
+          live.result.then(() => null)
+        ])
+        signal?.throwIfAborted()
+        return answer
+      } finally {
+        live.workReplies.delete(id)
+        signal?.removeEventListener('abort', onAbort)
+      }
+    },
+
+    /**
+     * The list the session's running agent last announced, for a provider
+     * whose harness only announces it. Waits while a starting agent's
+     * announcement is still to come. `unannounced`: the agent runs and no
+     * announcement is known or coming. Null: the agent is not running or
+     * ended without one.
+     */
+    async announcedCommands(
+      sessionId: SessionId,
+      signal?: AbortSignal
+    ): Promise<CommandList | 'unannounced' | null> {
+      const attaching = reattachDeferred(sessionId)
+      if (attaching !== undefined) await attaching
+      const live = roster.get(sessionId)
+      const read = providerFor(live?.store.definition.providerId ?? '')?.agent
+        .announcedCommands
+      if (live === undefined || read === undefined) return null
+      const aborted = Promise.withResolvers<'ended'>()
+      const onAbort = (): void => aborted.resolve('ended')
+      signal?.addEventListener('abort', onAbort, { once: true })
+      try {
+        for (;;) {
+          signal?.throwIfAborted()
+          const moved = Promise.withResolvers<'moved'>()
+          const wake = (): void => moved.resolve('moved')
+          live.stateWaiters.add(wake)
+          try {
+            const list =
+              live.foldState === undefined ? 'pending' : read(live.foldState)
+            if (list === null) return 'unannounced'
+            if (list !== 'pending') return list
+            const next = await Promise.race([
+              moved.promise,
+              aborted.promise,
+              live.result.then(() => 'ended' as const)
+            ])
+            if (next === 'ended') {
+              signal?.throwIfAborted()
+              return null
+            }
+          } finally {
+            live.stateWaiters.delete(wake)
+          }
+        }
+      } finally {
+        signal?.removeEventListener('abort', onAbort)
+      }
+    },
+
+    /** Requests the agent's fold has opened and not closed, known before any subscriber sees their entries. */
+    knownRequests(sessionId: SessionId): ReadonlyMap<RequestId, OpenRequest> {
+      return roster.get(sessionId)?.known ?? new Map()
+    },
+
+    /** Resolves once a request the pump knows is exposed or closed, or its agent ends; at once if it is not waiting. */
+    requestExposed(sessionId: SessionId, request: RequestId): Promise<void> {
+      const live = roster.get(sessionId)
+      if (
+        live === undefined ||
+        !live.known.has(request) ||
+        live.requests.has(request) ||
+        live.controller.signal.aborted
+      )
+        return Promise.resolve()
+      const { promise, resolve } = Promise.withResolvers<void>()
+      const waiters = live.exposureWaiters.get(request) ?? new Set()
+      live.exposureWaiters.set(request, waiters)
+      waiters.add(resolve)
+      live.controller.signal.addEventListener('abort', () => resolve(), {
+        once: true
+      })
+      return promise
+    },
+
+    /**
+     * Resolves once a request has closed everywhere (the pump no longer knows
+     * it, and the manager was told if it was shown), or its agent ends; at
+     * once if it is not open.
+     */
+    requestClosed(sessionId: SessionId, request: RequestId): Promise<void> {
+      const live = roster.get(sessionId)
+      if (
+        live === undefined ||
+        (!live.known.has(request) && !live.requests.has(request)) ||
+        live.controller.signal.aborted
+      )
+        return Promise.resolve()
+      const { promise, resolve } = Promise.withResolvers<void>()
+      const waiters = live.closeWaiters.get(request) ?? new Set()
+      live.closeWaiters.set(request, waiters)
+      waiters.add(resolve)
+      live.controller.signal.addEventListener('abort', () => resolve(), {
+        once: true
+      })
+      return promise
+    },
+
+    sessionViewSnapshot(sessionId: SessionId, timing?: SavedSnapshotTiming) {
+      const live = roster.get(sessionId)
+      const saved = savedViewSnapshot(
+        files,
+        sessionId,
+        gates.isHeld(sessionId),
+        live?.requests,
+        timing
+      )
+      return {
+        ...saved,
+        child:
+          live?.store.definition.incarnation === saved.definition.incarnation
+            ? (live.child ?? undefined)
+            : undefined
+      }
+    },
+
+    sessionSnapshot(input: {
+      sessionId: SessionId
+      view?: boolean
+      timing?: SavedSnapshotTiming
+    }) {
+      const saved = savedSnapshot(
+        files,
+        input.sessionId,
+        input.view,
+        input.timing
+      )
+      const live = roster.get(input.sessionId)
+      return {
+        ...saved,
+        ...(live?.child != null &&
+        live.store.definition.incarnation === saved.definition.incarnation
+          ? { child: live.child }
+          : {}),
+        agentGone: live?.ready !== true,
+        idle:
+          !gates.isChanging(input.sessionId) &&
+          saved.activeTurnId === null &&
+          !requestHoldsSession(live?.requests.values()),
+        openRequests: live?.requests.size ?? 0
+      }
+    },
+
+    answerReceipt: receipts.answerReceipt,
+
+    /** `stopId`: the stop that cancels it, recorded for the provider. */
+    cancelWaitingPrompt(sessionId: SessionId, stopId?: string): boolean {
+      return roster.get(sessionId)?.commands.cancelAgentWait(stopId) === true
+    },
+
+    stopBarrier: waits.stopBarrier,
+
+    hasPendingSteer(sessionId: SessionId): boolean {
+      return roster.get(sessionId)?.steers.any() === true
+    },
+
+    hasPendingPrompt(sessionId: SessionId): boolean {
+      return roster.get(sessionId)?.prompts.any() === true
+    },
+
+    promptDelivery: receipts.promptDelivery,
+
+    questionConfirmsAnswers(sessionId: SessionId, request: RequestId): boolean {
+      const question = roster.get(sessionId)?.requests.get(request)
+      return question?.kind === 'question' && question.confirmsAnswers === true
+    },
+
+    waitForPendingPrompt: waits.waitForPendingPrompt,
+
+    promptReceipt: receipts.promptReceipt,
+
+    async send(input: Parameters<typeof sender.send>[0]) {
+      const attaching = reattachDeferred(input.sessionId)
+      if (attaching !== undefined) await attaching
+      return sender.send(input)
+    }
+  }
+  return host
+}

@@ -1,0 +1,335 @@
+import { statSync } from 'node:fs'
+import { readdir } from 'node:fs/promises'
+import { join, relative, sep } from 'node:path'
+import type { JsonValue, SessionId } from '../../events/values.js'
+import { HyperFailure } from '../../failure.js'
+import type { Incarnation } from '../../keeper/record.js'
+import {
+  DurableSessionStore,
+  HistoryDecodeError,
+  type HistorySummary,
+  type ReplacementPlan
+} from '../session-store.js'
+import type { HistoryRepair } from '../store-migrations/deferred-repair.js'
+
+type Store = DurableSessionStore<JsonValue>
+type PastView = {
+  bindings: ReturnType<Store['savedBindings']> | undefined
+  summary:
+    | {
+        start: HistorySummary['start']
+        forkedFrom: HistorySummary['forkedFrom']
+        since: number | undefined
+      }
+    | undefined
+}
+type PastViewKey = {
+  dev: number
+  ino: number
+  version: string | undefined
+}
+type CachedPastView = PastViewKey & { value: PastView }
+
+export const isSessionId = (id: string): boolean =>
+  /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,199}$/.test(id)
+
+export const createSessionFiles = (options: {
+  sessionsRoot: string
+  report?: (message: string) => void
+}) => {
+  const root = (id: string): string => {
+    if (!isSessionId(id)) throw new Error('Invalid Keeper session ID.')
+    return join(options.sessionsRoot, id)
+  }
+  const incarnation = (id: string, value: Incarnation) =>
+    join(root(id), 'incarnations', value)
+  const open = (id: string, value?: Incarnation): Store =>
+    DurableSessionStore.open<JsonValue>(
+      value === undefined ? root(id) : incarnation(id, value)
+    )
+  const pastViews = new Map<SessionId, Map<string, CachedPastView>>()
+  const readPastView = (
+    id: SessionId,
+    value: Incarnation | undefined,
+    read: () => PastView | undefined,
+    historyVersion?: () => string
+  ): PastView | undefined => {
+    const path = join(
+      value === undefined ? root(id) : incarnation(id, value),
+      'session.sqlite'
+    )
+    let key: PastViewKey | undefined
+    try {
+      const main = statSync(path, { throwIfNoEntry: false })
+      // Hyper is the sole writer while the host holds the folder lock.
+      // External in-place edits to frozen stores require reopening the host.
+      // Bypass the cache while a WAL exists. The root still records
+      // replacements, so key its cached view by history version.
+      if (
+        main !== undefined &&
+        statSync(`${path}-wal`, { throwIfNoEntry: false }) === undefined
+      )
+        key = { dev: main.dev, ino: main.ino, version: historyVersion?.() }
+    } catch {
+      // Let the normal read report an inaccessible store.
+    }
+    const entries = pastViews.get(id)
+    const cached = entries?.get(path)
+    if (
+      key !== undefined &&
+      cached?.dev === key.dev &&
+      cached.ino === key.ino &&
+      cached.version === key.version
+    )
+      return cached.value
+
+    entries?.delete(path)
+    const result = read()
+    // Retry failed or partial reads, which have their own diagnostics.
+    if (
+      key !== undefined &&
+      result?.bindings !== undefined &&
+      result.summary !== undefined
+    ) {
+      const session = entries ?? new Map<string, CachedPastView>()
+      session.set(path, { ...key, value: result })
+      pastViews.set(id, session)
+    }
+    return result
+  }
+  const reported = new Set<string>()
+  const has = (id: string, value: Incarnation): boolean => {
+    const directory = incarnation(id, value)
+    try {
+      statSync(join(directory, 'session.sqlite'))
+      return true
+    } catch (error) {
+      if (
+        !(error instanceof Error) ||
+        !('code' in error) ||
+        error.code !== 'ENOENT'
+      )
+        throw error
+    }
+    if (!reported.has(directory)) {
+      reported.add(directory)
+      options.report?.(
+        `${id}: A replaced session store is missing: ${directory}`
+      )
+    }
+    return false
+  }
+  const folders = async (id: string): Promise<string[]> => {
+    // Folder scans also see names that are not valid session IDs.
+    const directory = join(options.sessionsRoot, id)
+    const items = await readdir(join(directory, 'incarnations'), {
+      withFileTypes: true
+    }).catch(error => {
+      if (error instanceof Error && 'code' in error && error.code === 'ENOENT')
+        return []
+      throw error
+    })
+    return [
+      directory,
+      ...items
+        .filter(item => item.isDirectory())
+        .map(item => join(directory, 'incarnations', item.name))
+    ]
+  }
+  const withIndex = <T>(id: string, use: (index: Store) => T): T => {
+    const index = open(id)
+    try {
+      return use(index)
+    } finally {
+      index.close()
+    }
+  }
+  // Startup already opens every store to inspect its version. Keep its
+  // repair discoveries by session root, including archived incarnations.
+  const prepared = new Set<SessionId>()
+  let startupRepairs: Map<string, string[]> | undefined
+  const rememberHistoryRepairs = (directories: readonly string[]): void => {
+    prepared.clear()
+    startupRepairs = new Map()
+    for (const directory of directories) {
+      const id = relative(options.sessionsRoot, directory).split(sep)[0]
+      if (id === undefined) continue
+      const stores = startupRepairs.get(id) ?? []
+      stores.push(directory)
+      startupRepairs.set(id, stores)
+    }
+  }
+  const preparing = new Map<SessionId, Promise<void>>()
+  const prepareHistory = (
+    id: SessionId,
+    signal?: AbortSignal
+  ): Promise<void> => {
+    if (prepared.has(id) || startupRepairs?.has(id) === false)
+      return Promise.resolve()
+    const pending = preparing.get(id)
+    if (pending !== undefined) return pending
+    const run = (async () => {
+      const existingStores = async () =>
+        (await folders(id)).filter(directory =>
+          statSync(join(directory, 'session.sqlite'), {
+            throwIfNoEntry: false
+          })?.isFile()
+        )
+      const paths = startupRepairs?.get(id) ?? (await existingStores())
+      const seen: { directory: string; repairs: readonly HistoryRepair[] }[] =
+        []
+      let changed = false
+      let grok = false
+      for (const directory of paths) {
+        signal?.throwIfAborted()
+        const store = DurableSessionStore.open<JsonValue>(directory)
+        try {
+          const repairs = store.pendingHistoryRepairs()
+          if (repairs.length > 0) seen.push({ directory, repairs })
+          for (const repair of repairs) {
+            if (await store.repairSavedHistory(repair, signal)) {
+              changed = true
+              if (repair === 'grok-finished-tools') grok = true
+            }
+          }
+        } finally {
+          store.close()
+        }
+      }
+      // A root checkpoint covers the entire session. Clear it before retiring
+      // any marker, so a crash cannot leave a stale index looking current.
+      if (changed) {
+        pastViews.delete(id)
+        for (const directory of await existingStores()) {
+          signal?.throwIfAborted()
+          const store = DurableSessionStore.open<JsonValue>(directory)
+          try {
+            store.invalidateRepairedHistory(grok)
+          } finally {
+            store.close()
+          }
+        }
+      }
+      for (const { directory, repairs } of seen) {
+        signal?.throwIfAborted()
+        const store = DurableSessionStore.open<JsonValue>(directory)
+        try {
+          for (const repair of repairs) store.finishHistoryRepair(repair)
+        } finally {
+          store.close()
+        }
+      }
+      startupRepairs?.delete(id)
+      prepared.add(id)
+    })().finally(() => preparing.delete(id))
+    preparing.set(id, run)
+    return run
+  }
+  const active = (id: string): string =>
+    withIndex(id, index => {
+      const promotion = index.promotion()
+      return promotion === undefined
+        ? root(id)
+        : incarnation(id, promotion.incarnation)
+    })
+  const openActive = (id: string) => {
+    const index = open(id)
+    try {
+      const promotion = index.promotion()
+      const store =
+        promotion === undefined ? index : open(id, promotion.incarnation)
+      return {
+        index,
+        store,
+        close() {
+          if (store !== index) store.close()
+          index.close()
+        }
+      }
+    } catch (error) {
+      index.close()
+      throw error
+    }
+  }
+  const withActive = <T>(
+    id: string,
+    use: (store: Store, index: Store) => T
+  ): T => {
+    const current = openActive(id)
+    try {
+      return use(current.store, current.index)
+    } finally {
+      current.close()
+    }
+  }
+  const withEach = <T>(
+    id: SessionId,
+    read: (store: Store) => readonly T[]
+  ): T[] => {
+    const index = open(id)
+    try {
+      const matches = [...read(index)]
+      const promotion = index.promotion()
+      if (promotion === undefined) return matches
+      for (const plan of index.replacements()) {
+        if (plan.step !== 'committed') continue
+        if (
+          plan.result.to !== promotion.incarnation &&
+          !has(id, plan.result.to)
+        )
+          continue
+        const store = open(id, plan.result.to)
+        try {
+          matches.push(...read(store))
+        } finally {
+          store.close()
+        }
+      }
+      return matches
+    } catch (error) {
+      if (!(error instanceof HistoryDecodeError)) throw error
+      throw new HyperFailure(
+        'other',
+        `Saved history at position ${error.position} could not be read: ${error.message}`,
+        { sessionId: id, raw: error.issue.raw, cause: error }
+      )
+    } finally {
+      index.close()
+    }
+  }
+  return {
+    root,
+    incarnation,
+    open,
+    prepareHistory,
+    rememberHistoryRepairs,
+    readPastView,
+    invalidatePastViews(id: SessionId) {
+      pastViews.delete(id)
+      prepared.delete(id)
+      startupRepairs?.delete(id)
+    },
+    promoteReplacement(
+      index: Store,
+      plan: ReplacementPlan,
+      historyBase: number,
+      hasUserMessages: boolean
+    ) {
+      index.promoteReplacement(plan, historyBase, hasUserMessages)
+      pastViews.delete(plan.input.sessionId)
+    },
+    reportPreviousError(id: string, value: Incarnation, error: unknown) {
+      options.report?.(
+        `${id}: Replaced session store ${value} could not be read. ${String(error)}`
+      )
+    },
+    has,
+    folders,
+    active,
+    openActive,
+    withActive,
+    withIndex,
+    withEach
+  }
+}
+export type SessionFiles = ReturnType<typeof createSessionFiles>

@@ -1,0 +1,19 @@
+{
+  "id": 1,
+  "method": "tools/call",
+  "params": {
+    "name": "alpha",
+    "arguments": {},
+    "_meta": {
+      "threadId": "00000000-0000-4000-8000-000000000073",
+      "sessionId": "00000000-0000-4000-8000-000000000074",
+      "itemId": "ctc_06da83b699540377016b25c072d63c87d080be471854256b8d",
+      "x-codex-turn-metadata": {
+        "thread_id": "00000000-0000-4000-8000-000000000073",
+        "turn_id": "00000000-0000-4000-8000-000000000075",
+        "parent_thread_id": "00000000-0000-4000-8000-000000000074",
+        "subagent_kind": "thread_spawn"
+      }
+    }
+  }
+}

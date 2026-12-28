@@ -1,0 +1,27 @@
+{
+  "provenance": "Synthetic SDK worker frames for a local_bash task that completes after the root turn.",
+  "frames": [
+    {
+      "kind": "message",
+      "message": {
+        "type": "system",
+        "subtype": "task_started",
+        "task_id": "shell-1",
+        "task_type": "local_bash",
+        "tool_use_id": "bash-1",
+        "description": "Run a short command",
+        "is_backgrounded": true
+      }
+    },
+    { "kind": "message", "message": { "type": "result", "is_error": false } },
+    {
+      "kind": "message",
+      "message": {
+        "type": "system",
+        "subtype": "task_notification",
+        "task_id": "shell-1",
+        "status": "completed"
+      }
+    }
+  ]
+}

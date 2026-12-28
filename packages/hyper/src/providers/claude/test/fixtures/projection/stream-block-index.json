@@ -1,0 +1,261 @@
+{
+  "provenance": "SDK block-shaped messages for distinct text and reasoning identities.",
+  "frames": [
+    {
+      "kind": "message",
+      "message": {
+        "type": "stream_event",
+        "api_message_id": "msg_fixture_0000000000000035",
+        "event": {
+          "type": "content_block_start",
+          "index": 0,
+          "content_block": {
+            "type": "thinking",
+            "thinking": "",
+            "signature": ""
+          }
+        }
+      }
+    },
+    {
+      "kind": "message",
+      "message": {
+        "type": "stream_event",
+        "api_message_id": "msg_fixture_0000000000000035",
+        "event": {
+          "type": "content_block_delta",
+          "index": 0,
+          "delta": {
+            "type": "thinking_delta",
+            "thinking": "",
+            "estimated_tokens": null
+          }
+        }
+      }
+    },
+    {
+      "kind": "message",
+      "message": {
+        "type": "stream_event",
+        "api_message_id": "msg_fixture_0000000000000035",
+        "event": {
+          "type": "content_block_delta",
+          "index": 0,
+          "delta": {
+            "type": "signature_delta",
+            "signature": "fixture-signature"
+          }
+        }
+      }
+    },
+    {
+      "kind": "message",
+      "message": {
+        "type": "assistant",
+        "message": {
+          "id": "msg_fixture_0000000000000035",
+          "content": [
+            {
+              "type": "thinking",
+              "thinking": ""
+            }
+          ]
+        }
+      }
+    },
+    {
+      "kind": "message",
+      "message": {
+        "type": "stream_event",
+        "api_message_id": "msg_fixture_0000000000000035",
+        "event": {
+          "type": "content_block_stop",
+          "index": 0
+        }
+      }
+    },
+    {
+      "kind": "message",
+      "message": {
+        "type": "stream_event",
+        "api_message_id": "msg_fixture_0000000000000035",
+        "event": {
+          "type": "content_block_start",
+          "index": 1,
+          "content_block": {
+            "type": "text",
+            "text": ""
+          }
+        }
+      }
+    },
+    {
+      "kind": "message",
+      "message": {
+        "type": "stream_event",
+        "api_message_id": "msg_fixture_0000000000000035",
+        "event": {
+          "type": "content_block_delta",
+          "index": 1,
+          "delta": {
+            "type": "text_delta",
+            "text": "1"
+          }
+        }
+      }
+    },
+    {
+      "kind": "message",
+      "message": {
+        "type": "stream_event",
+        "api_message_id": "msg_fixture_0000000000000035",
+        "event": {
+          "type": "content_block_delta",
+          "index": 1,
+          "delta": {
+            "type": "text_delta",
+            "text": "\n2\n3\n4\n5"
+          }
+        }
+      }
+    },
+    {
+      "kind": "message",
+      "message": {
+        "type": "stream_event",
+        "api_message_id": "msg_fixture_0000000000000035",
+        "event": {
+          "type": "content_block_delta",
+          "index": 1,
+          "delta": {
+            "type": "text_delta",
+            "text": "\n6\n7\n8\n9"
+          }
+        }
+      }
+    },
+    {
+      "kind": "message",
+      "message": {
+        "type": "stream_event",
+        "api_message_id": "msg_fixture_0000000000000035",
+        "event": {
+          "type": "content_block_delta",
+          "index": 1,
+          "delta": {
+            "type": "text_delta",
+            "text": "\n10\n11\n12\n13"
+          }
+        }
+      }
+    },
+    {
+      "kind": "message",
+      "message": {
+        "type": "stream_event",
+        "api_message_id": "msg_fixture_0000000000000035",
+        "event": {
+          "type": "content_block_delta",
+          "index": 1,
+          "delta": {
+            "type": "text_delta",
+            "text": "\n14\n15\n16\n17"
+          }
+        }
+      }
+    },
+    {
+      "kind": "message",
+      "message": {
+        "type": "stream_event",
+        "api_message_id": "msg_fixture_0000000000000035",
+        "event": {
+          "type": "content_block_delta",
+          "index": 1,
+          "delta": {
+            "type": "text_delta",
+            "text": "\n18\n19\n20\n21"
+          }
+        }
+      }
+    },
+    {
+      "kind": "message",
+      "message": {
+        "type": "stream_event",
+        "api_message_id": "msg_fixture_0000000000000035",
+        "event": {
+          "type": "content_block_delta",
+          "index": 1,
+          "delta": {
+            "type": "text_delta",
+            "text": "\n22\n23\n24\n25"
+          }
+        }
+      }
+    },
+    {
+      "kind": "message",
+      "message": {
+        "type": "stream_event",
+        "api_message_id": "msg_fixture_0000000000000035",
+        "event": {
+          "type": "content_block_delta",
+          "index": 1,
+          "delta": {
+            "type": "text_delta",
+            "text": "\n26\n27\n28\n29"
+          }
+        }
+      }
+    },
+    {
+      "kind": "message",
+      "message": {
+        "type": "stream_event",
+        "api_message_id": "msg_fixture_0000000000000035",
+        "event": {
+          "type": "content_block_delta",
+          "index": 1,
+          "delta": {
+            "type": "text_delta",
+            "text": "\n30"
+          }
+        }
+      }
+    },
+    {
+      "kind": "message",
+      "message": {
+        "type": "assistant",
+        "message": {
+          "id": "msg_fixture_0000000000000035",
+          "content": [
+            {
+              "type": "text",
+              "text": "1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n11\n12\n13\n14\n15\n16\n17\n18\n19\n20\n21\n22\n23\n24\n25\n26\n27\n28\n29\n30"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "kind": "message",
+      "message": {
+        "type": "stream_event",
+        "api_message_id": "msg_fixture_0000000000000035",
+        "event": {
+          "type": "content_block_stop",
+          "index": 1
+        }
+      }
+    },
+    {
+      "kind": "message",
+      "message": {
+        "type": "result",
+        "is_error": false
+      }
+    }
+  ]
+}

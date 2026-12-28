@@ -1,0 +1,378 @@
+[
+  {
+    "dir": "out",
+    "t": 1429,
+    "frame": {
+      "jsonrpc": "2.0",
+      "id": "command/c1/0",
+      "method": "session/prompt",
+      "params": {
+        "sessionId": "00000000-0000-4000-8000-000000000019",
+        "prompt": [
+          {
+            "type": "text",
+            "text": "We are testing our tooling in a throwaway folder. Run exactly this shell command as a daemon background command (IsDaemon=true, WaitMsBeforeAsync=0): sleep 20; echo done. Call no other tools and end your turn. When the command finishes, reply with only the word: finished"
+          }
+        ]
+      }
+    }
+  },
+  {
+    "dir": "in",
+    "t": 1433,
+    "frame": {
+      "jsonrpc": "2.0",
+      "method": "session/update",
+      "params": {
+        "sessionId": "00000000-0000-4000-8000-000000000019",
+        "update": {
+          "sessionUpdate": "usage_update",
+          "used": 0,
+          "size": 1048576
+        }
+      }
+    }
+  },
+  {
+    "dir": "in",
+    "t": 3108,
+    "frame": {
+      "jsonrpc": "2.0",
+      "method": "session/update",
+      "params": {
+        "sessionId": "00000000-0000-4000-8000-000000000019",
+        "update": {
+          "sessionUpdate": "session_info_update",
+          "title": "Run background sleep daemon command"
+        }
+      }
+    }
+  },
+  {
+    "dir": "in",
+    "t": 3754,
+    "frame": {
+      "jsonrpc": "2.0",
+      "method": "session/update",
+      "params": {
+        "sessionId": "00000000-0000-4000-8000-000000000019",
+        "update": {
+          "sessionUpdate": "agent_thought_chunk",
+          "content": {
+            "type": "text",
+            "text": "**Executing Background Task**\n\nI am initiating a daemon background command to execute `sleep 20; echo done`. I will then await its completion and report the outcome.\n\n"
+          },
+          "messageId": "step-1"
+        }
+      }
+    }
+  },
+  {
+    "dir": "in",
+    "t": 6270,
+    "frame": {
+      "jsonrpc": "2.0",
+      "method": "session/update",
+      "params": {
+        "sessionId": "00000000-0000-4000-8000-000000000019",
+        "update": {
+          "sessionUpdate": "usage_update",
+          "used": 12235,
+          "size": 1048576,
+          "_meta": {
+            "antigravity": {
+              "turnUsage": {
+                "inputTokens": 12072,
+                "outputTokens": 163,
+                "cachedReadTokens": 0,
+                "cachedWriteTokens": 0,
+                "thoughtTokens": 116,
+                "totalTokens": 12235
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  {
+    "dir": "in",
+    "t": 6287,
+    "frame": {
+      "jsonrpc": "2.0",
+      "method": "session/update",
+      "params": {
+        "sessionId": "00000000-0000-4000-8000-000000000019",
+        "update": {
+          "sessionUpdate": "tool_call",
+          "toolCallId": "call_fixture_00000000020",
+          "name": "run_command",
+          "args": {
+            "CommandLine": "sleep 20; echo done",
+            "IsDaemon": true,
+            "WaitMsBeforeAsync": 0,
+            "toolSummary": "Daemon sleep command"
+          },
+          "status": "in_progress",
+          "kind": "execute",
+          "title": "sleep 20; echo done",
+          "rawInput": {
+            "CommandLine": "sleep 20; echo done",
+            "IsDaemon": true,
+            "WaitMsBeforeAsync": 0,
+            "toolSummary": "Daemon sleep command"
+          }
+        }
+      }
+    }
+  },
+  {
+    "dir": "in",
+    "t": 6291,
+    "frame": {
+      "jsonrpc": "2.0",
+      "method": "session/update",
+      "params": {
+        "sessionId": "00000000-0000-4000-8000-000000000019",
+        "update": {
+          "sessionUpdate": "tool_call_update",
+          "toolCallId": "call_fixture_00000000020",
+          "name": "run_command",
+          "args": {
+            "CommandLine": "sleep 20; echo done",
+            "IsDaemon": true,
+            "WaitMsBeforeAsync": 0,
+            "toolSummary": "Daemon sleep command"
+          },
+          "status": "pending",
+          "kind": "execute",
+          "title": "sleep 20; echo done",
+          "rawInput": {
+            "CommandLine": "sleep 20; echo done",
+            "IsDaemon": true,
+            "WaitMsBeforeAsync": 0,
+            "toolSummary": "Daemon sleep command"
+          }
+        }
+      }
+    }
+  },
+  {
+    "dir": "in",
+    "t": 6295,
+    "frame": {
+      "jsonrpc": "2.0",
+      "method": "session/request_permission",
+      "params": {
+        "sessionId": "00000000-0000-4000-8000-000000000019",
+        "toolCall": {
+          "sessionUpdate": "tool_call",
+          "toolCallId": "call_fixture_00000000020",
+          "name": "run_command",
+          "args": {
+            "CommandLine": "sleep 20; echo done",
+            "IsDaemon": true,
+            "WaitMsBeforeAsync": 0,
+            "toolSummary": "Daemon sleep command"
+          },
+          "status": "pending",
+          "kind": "execute",
+          "title": "sleep 20; echo done",
+          "rawInput": {
+            "CommandLine": "sleep 20; echo done",
+            "IsDaemon": true,
+            "WaitMsBeforeAsync": 0,
+            "toolSummary": "Daemon sleep command"
+          }
+        },
+        "options": [
+          { "optionId": "allow", "name": "Allow", "kind": "allow_once" },
+          { "optionId": "deny", "name": "Deny", "kind": "reject_once" }
+        ]
+      },
+      "id": "1"
+    }
+  },
+  {
+    "dir": "out",
+    "t": 6295,
+    "frame": {
+      "jsonrpc": "2.0",
+      "id": "1",
+      "result": { "outcome": { "outcome": "selected", "optionId": "allow" } }
+    }
+  },
+  {
+    "dir": "in",
+    "t": 6303,
+    "frame": {
+      "jsonrpc": "2.0",
+      "method": "session/update",
+      "params": {
+        "sessionId": "00000000-0000-4000-8000-000000000019",
+        "update": {
+          "sessionUpdate": "tool_call_update",
+          "toolCallId": "call_fixture_00000000020",
+          "name": "run_command",
+          "args": {
+            "CommandLine": "sleep 20; echo done",
+            "IsDaemon": true,
+            "WaitMsBeforeAsync": 0,
+            "toolSummary": "Daemon sleep command"
+          },
+          "status": "in_progress",
+          "kind": "execute",
+          "title": "sleep 20; echo done",
+          "rawInput": {
+            "CommandLine": "sleep 20; echo done",
+            "IsDaemon": true,
+            "WaitMsBeforeAsync": 0,
+            "toolSummary": "Daemon sleep command"
+          }
+        }
+      }
+    }
+  },
+  {
+    "dir": "in",
+    "t": 8590,
+    "frame": {
+      "jsonrpc": "2.0",
+      "method": "session/update",
+      "params": {
+        "sessionId": "00000000-0000-4000-8000-000000000019",
+        "update": {
+          "sessionUpdate": "agent_message_chunk",
+          "content": {
+            "type": "text",
+            "text": "Launched the daemon command and waiting for it to finish."
+          },
+          "messageId": "step-3"
+        }
+      }
+    }
+  },
+  {
+    "dir": "in",
+    "t": 8731,
+    "frame": {
+      "jsonrpc": "2.0",
+      "method": "session/update",
+      "params": {
+        "sessionId": "00000000-0000-4000-8000-000000000019",
+        "update": {
+          "sessionUpdate": "usage_update",
+          "used": 12466,
+          "size": 1048576,
+          "_meta": {
+            "antigravity": {
+              "turnUsage": {
+                "inputTokens": 14480,
+                "outputTokens": 206,
+                "cachedReadTokens": 10015,
+                "cachedWriteTokens": 0,
+                "thoughtTokens": 147,
+                "totalTokens": 24701
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  {
+    "dir": "in",
+    "t": 8732,
+    "frame": {
+      "jsonrpc": "2.0",
+      "result": {
+        "stopReason": "end_turn",
+        "usage": {
+          "inputTokens": 14480,
+          "outputTokens": 206,
+          "cachedReadTokens": 10015,
+          "cachedWriteTokens": 0,
+          "thoughtTokens": 147,
+          "totalTokens": 24701
+        }
+      },
+      "id": "command/c1/0"
+    }
+  },
+  {
+    "dir": "in",
+    "t": 26336,
+    "frame": {
+      "jsonrpc": "2.0",
+      "method": "session/update",
+      "params": {
+        "sessionId": "00000000-0000-4000-8000-000000000019",
+        "update": {
+          "sessionUpdate": "tool_call_update",
+          "toolCallId": "call_fixture_00000000020",
+          "name": "run_command",
+          "args": {
+            "CommandLine": "sleep 20; echo done",
+            "IsDaemon": true,
+            "WaitMsBeforeAsync": 0,
+            "toolSummary": "Daemon sleep command"
+          },
+          "status": "completed",
+          "kind": "execute",
+          "title": "sleep 20; echo done",
+          "rawInput": {
+            "CommandLine": "sleep 20; echo done",
+            "IsDaemon": true,
+            "WaitMsBeforeAsync": 0,
+            "toolSummary": "Daemon sleep command"
+          },
+          "rawOutput": {
+            "output": "Duration: 20s\nCommand exited with code 0.\n\nCommand output:\ndone\r\n",
+            "exit_code": 0
+          },
+          "content": [
+            {
+              "type": "content",
+              "content": {
+                "type": "text",
+                "text": "Duration: 20s\nCommand exited with code 0.\n\nCommand output:\ndone\r\n"
+              }
+            }
+          ]
+        }
+      }
+    }
+  },
+  {
+    "dir": "in",
+    "t": 27949,
+    "frame": {
+      "jsonrpc": "2.0",
+      "method": "session/update",
+      "params": {
+        "sessionId": "00000000-0000-4000-8000-000000000019",
+        "update": {
+          "sessionUpdate": "agent_message_chunk",
+          "content": { "type": "text", "text": "\n\nfinished" },
+          "messageId": "step-5"
+        }
+      }
+    }
+  },
+  {
+    "dir": "in",
+    "t": 28118,
+    "frame": {
+      "jsonrpc": "2.0",
+      "method": "session/update",
+      "params": {
+        "sessionId": "00000000-0000-4000-8000-000000000019",
+        "update": {
+          "sessionUpdate": "usage_update",
+          "used": 12737,
+          "size": 1048576
+        }
+      }
+    }
+  }
+]

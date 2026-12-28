@@ -1,0 +1,77 @@
+import { createHash } from 'node:crypto'
+import { resolve } from 'node:path'
+import type { StoreMigrationProgress } from '../host/store-migrations/stores.js'
+import { localSocketRoot } from '../platform/host.js'
+import { loginShellEnvironment } from '../platform/login-shell-environment.js'
+import type { AnyProvider as Provider } from '../providers/contract.js'
+import { createSessionManagerForKeeper } from './index.js'
+import { keeperBinaryFor, nodeBinaryFor } from './runtime-pieces.js'
+import type { HostTool, HostTools } from './tools.js'
+
+export type { HostToolCall, HostToolCallOf, HostTools } from './tools.js'
+
+export type Diagnostic = {
+  message: string
+  sessionId?: string
+  provider?: string
+  error?: unknown
+}
+
+export type SessionManagerOptions<Tools extends readonly HostTool[]> = {
+  dataDirectory: string
+  providers: readonly Provider[]
+  report?: (diagnostic: Diagnostic) => void
+  loginShellEnvironment?: boolean
+  /**
+   * The app's own tools. Each follows the harness's permissions unless its
+   * declaration says `permission: 'allow'`; see `HostTool.permission`.
+   */
+  hostTools?: HostTools<Tools>
+  /** The Keeper executable. Default: the one in @on-mission/hyperdrive-keeper-<platform>-<arch>; throws not-installed when that is not installed. */
+  keeperBinary?: string
+  /** The Node that runs workers and relays. Default: this process's executable when it is Node; throws under Electron, Bun or Deno. */
+  nodeBinary?: string
+  /**
+   * Called while the session stores this build must bring up to date are
+   * migrated at open: first `{ done: 0, total }`, then after each store.
+   */
+  onStoreMigration?: (progress: StoreMigrationProgress) => void
+}
+
+export const createSessionManager = async <
+  const Tools extends readonly HostTool[]
+>(
+  options: SessionManagerOptions<Tools>
+) => {
+  const providers = [...options.providers]
+  const directory = resolve(options.dataDirectory)
+  const socketNamespace = createHash('sha256')
+    .update(directory)
+    .digest('hex')
+    .slice(0, 16)
+  const report = (diagnostic: Diagnostic): void => {
+    if (options.report === undefined)
+      process.stderr.write(`${diagnostic.message}\n`)
+    else options.report(diagnostic)
+  }
+  return createSessionManagerForKeeper({
+    dataDirectory: directory,
+    keeperBinary: keeperBinaryFor(options.keeperBinary),
+    nodeBinary: nodeBinaryFor(options.nodeBinary),
+    socketRoot: localSocketRoot(socketNamespace),
+    providers,
+    ...(options.loginShellEnvironment === true
+      ? {
+          holdShell: () =>
+            loginShellEnvironment.hold(message => report({ message }))
+        }
+      : {}),
+    ...(options.hostTools === undefined
+      ? {}
+      : { hostTools: options.hostTools }),
+    ...(options.onStoreMigration === undefined
+      ? {}
+      : { onStoreMigration: options.onStoreMigration }),
+    report
+  })
+}

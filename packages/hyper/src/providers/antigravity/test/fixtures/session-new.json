@@ -1,0 +1,152 @@
+{
+  "models": {
+    "availableModels": [
+      {
+        "modelId": "gemini-4-carbon-medium",
+        "name": "Gemini 4 Carbon (Medium)",
+        "description": "Gemini 4 Carbon"
+      },
+      {
+        "modelId": "gemini-4-carbon-high",
+        "name": "Gemini 4 Carbon (High)",
+        "description": "Gemini 4 Carbon"
+      },
+      {
+        "modelId": "gemini-4-carbon-low",
+        "name": "Gemini 4 Carbon (Low)",
+        "description": "Gemini 4 Carbon"
+      },
+      {
+        "modelId": "gemini-4-neon-high",
+        "name": "Gemini 4 Neon (High)",
+        "description": "Gemini 4 Neon"
+      },
+      {
+        "modelId": "gemini-4-neon-xhigh",
+        "name": "Gemini 4 Neon (Extra High)",
+        "description": "Gemini 4 Neon"
+      },
+      {
+        "modelId": "gemini-4-neon-medium",
+        "name": "Gemini 4 Neon (Medium)",
+        "description": "Gemini 4 Neon"
+      },
+      {
+        "modelId": "gemini-4-neon-low",
+        "name": "Gemini 4 Neon (Low)",
+        "description": "Gemini 4 Neon"
+      },
+      {
+        "modelId": "gemini-4-hydrogen-high",
+        "name": "Gemini 4 Hydrogen (High)",
+        "description": "Gemini 4 Hydrogen"
+      },
+      {
+        "modelId": "gemini-4-hydrogen-medium",
+        "name": "Gemini 4 Hydrogen (Medium)",
+        "description": "Gemini 4 Hydrogen"
+      },
+      {
+        "modelId": "gemini-4-hydrogen-low",
+        "name": "Gemini 4 Hydrogen (Low)",
+        "description": "Gemini 4 Hydrogen"
+      },
+      {
+        "modelId": "gemini-4-argon-medium",
+        "name": "Gemini 4 Argon (Medium)",
+        "description": "Gemini 4 Argon"
+      },
+      {
+        "modelId": "gemini-4-argon-high",
+        "name": "Gemini 4 Argon (High)",
+        "description": "Gemini 4 Argon"
+      },
+      {
+        "modelId": "gemini-4-argon-low",
+        "name": "Gemini 4 Argon (Low)",
+        "description": "Gemini 4 Argon"
+      },
+      {
+        "modelId": "gemini-3.8-flash-medium",
+        "name": "Gemini 3.8 Flash (Medium)",
+        "description": "Gemini 3.8 Flash"
+      },
+      {
+        "modelId": "gemini-3.8-flash-high",
+        "name": "Gemini 3.8 Flash (High)",
+        "description": "Gemini 3.8 Flash"
+      },
+      {
+        "modelId": "gemini-3.8-flash-low",
+        "name": "Gemini 3.8 Flash (Low)",
+        "description": "Gemini 3.8 Flash"
+      },
+      {
+        "modelId": "gemini-3.7-flash-medium",
+        "name": "Gemini 3.7 Flash (Medium)",
+        "description": "Gemini 3.7 Flash"
+      },
+      {
+        "modelId": "gemini-3.7-flash-high",
+        "name": "Gemini 3.7 Flash (High)",
+        "description": "Gemini 3.7 Flash"
+      },
+      {
+        "modelId": "gemini-3.7-flash-low",
+        "name": "Gemini 3.7 Flash (Low)",
+        "description": "Gemini 3.7 Flash"
+      },
+      {
+        "modelId": "gemini-3.6-flash-medium",
+        "name": "Gemini 3.6 Flash (Medium)",
+        "description": "Gemini 3.6 Flash"
+      },
+      {
+        "modelId": "gemini-3.6-flash-high",
+        "name": "Gemini 3.6 Flash (High)",
+        "description": "Gemini 3.6 Flash"
+      },
+      {
+        "modelId": "gemini-3.6-flash-low",
+        "name": "Gemini 3.6 Flash (Low)",
+        "description": "Gemini 3.6 Flash"
+      },
+      {
+        "modelId": "gemini-3.1-pro-low",
+        "name": "Gemini 3.1 Pro (Low)",
+        "description": "Gemini 3.1 Pro Preview"
+      },
+      {
+        "modelId": "gemini-3.1-pro-high",
+        "name": "Gemini 3.1 Pro (High)",
+        "description": "Gemini 3.1 Pro Preview"
+      },
+      {
+        "modelId": "gemini-pro-orchestrator",
+        "name": "Orchestrator",
+        "description": "Gemini 4 Neon"
+      }
+    ],
+    "currentModelId": "gemini-4-carbon-medium"
+  },
+  "modes": {
+    "currentModeId": "default",
+    "availableModes": [
+      {
+        "id": "default",
+        "name": "Default",
+        "description": "Ask before edits and commands, per your permission settings."
+      },
+      {
+        "id": "accept-edits",
+        "name": "Accept edits",
+        "description": "Approve file edits in the workspace without asking."
+      },
+      {
+        "id": "plan",
+        "name": "Plan",
+        "description": "Plan carefully before executing a task."
+      }
+    ]
+  }
+}

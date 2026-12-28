@@ -1,0 +1,332 @@
+{
+  "note": "Trimmed from a live Claude Code 2.1.352 session: a ScheduleWakeup fired 21 ms after a turn ended, and Hyper wrote its queued prompt 72 ms later. Ids, frame types, fields and order are as recorded; texts are replaced and the prompt hook's frames are added where Claude reports them. The queued prompt's own frames after its start are made in the same shape.",
+  "running": "00000000-0000-4000-8000-000000000036",
+  "wake": "00000000-0000-4000-8000-000000000037",
+  "queued": "event-ed91b8a915494fd14a331bb6a5bcf986678da0a8c560f9953daaa2f0d6f8ca14",
+  "frames": [
+    {
+      "dir": "in",
+      "frame": {
+        "kind": "message",
+        "message": {
+          "type": "result",
+          "subtype": "success",
+          "is_error": false,
+          "num_turns": 78,
+          "session_id": "00000000-0000-4000-8000-000000000038",
+          "uuid": "00000000-0000-4000-8000-000000000039",
+          "user_message_uuids": ["00000000-0000-4000-8000-000000000036"],
+          "user_message_uuid": "00000000-0000-4000-8000-000000000036",
+          "origin": {
+            "kind": "human"
+          },
+          "stop_reason": "end_turn",
+          "result": "Step 3 is done."
+        }
+      }
+    },
+    {
+      "dir": "in",
+      "frame": {
+        "kind": "message",
+        "message": {
+          "type": "command_lifecycle",
+          "command_uuid": "00000000-0000-4000-8000-000000000036",
+          "state": "completed",
+          "uuid": "00000000-0000-4000-8000-000000000040",
+          "session_id": "00000000-0000-4000-8000-000000000038"
+        }
+      }
+    },
+    {
+      "dir": "in",
+      "frame": {
+        "kind": "message",
+        "message": {
+          "type": "command_lifecycle",
+          "command_uuid": "00000000-0000-4000-8000-000000000037",
+          "state": "started",
+          "wakeup_source": "loop_wakeup",
+          "scheduled_for": 1798325580000,
+          "uuid": "00000000-0000-4000-8000-000000000041",
+          "session_id": "00000000-0000-4000-8000-000000000038"
+        }
+      }
+    },
+    {
+      "dir": "in",
+      "frame": {
+        "kind": "prompt-submit",
+        "value": {
+          "hook_event_name": "UserPromptSubmit",
+          "session_id": "00000000-0000-4000-8000-000000000038",
+          "prompt": "Continue the task: step 2."
+        }
+      }
+    },
+    {
+      "dir": "in",
+      "frame": {
+        "kind": "message",
+        "message": {
+          "type": "system",
+          "subtype": "init",
+          "session_id": "00000000-0000-4000-8000-000000000038",
+          "model": "claude-opus-5-5",
+          "permissionMode": "bypassPermissions",
+          "uuid": "00000000-0000-4000-8000-000000000042"
+        }
+      }
+    },
+    {
+      "dir": "out",
+      "frame": {
+        "kind": "input",
+        "route": "prompt",
+        "message": {
+          "type": "user",
+          "uuid": "event-ed91b8a915494fd14a331bb6a5bcf986678da0a8c560f9953daaa2f0d6f8ca14",
+          "session_id": "00000000-0000-4000-8000-000000000038",
+          "message": {
+            "role": "user",
+            "content": [
+              {
+                "type": "text",
+                "text": "First queued message."
+              },
+              {
+                "type": "text",
+                "text": "Second queued message."
+              }
+            ]
+          },
+          "parent_tool_use_id": null,
+          "origin": {
+            "kind": "human"
+          }
+        }
+      }
+    },
+    {
+      "dir": "in",
+      "frame": {
+        "kind": "message",
+        "message": {
+          "type": "command_lifecycle",
+          "command_uuid": "event-ed91b8a915494fd14a331bb6a5bcf986678da0a8c560f9953daaa2f0d6f8ca14",
+          "state": "queued",
+          "uuid": "00000000-0000-4000-8000-000000000043",
+          "session_id": "00000000-0000-4000-8000-000000000038"
+        }
+      }
+    },
+    {
+      "dir": "in",
+      "frame": {
+        "kind": "message",
+        "message": {
+          "type": "stream_event",
+          "event": {
+            "type": "message_start",
+            "message": {
+              "id": "msg_fixture_0000000000000044",
+              "model": "claude-opus-5-5"
+            }
+          },
+          "parent_tool_use_id": null,
+          "session_id": "00000000-0000-4000-8000-000000000038",
+          "uuid": "00000000-0000-4000-8000-000000000045"
+        }
+      }
+    },
+    {
+      "dir": "in",
+      "frame": {
+        "kind": "message",
+        "message": {
+          "type": "assistant",
+          "message": {
+            "id": "msg_fixture_0000000000000044",
+            "model": "claude-opus-5-5",
+            "role": "assistant",
+            "type": "message",
+            "content": [
+              {
+                "type": "thinking",
+                "thinking": "The wakeup fired late; the step is already done.",
+                "signature": ""
+              }
+            ]
+          },
+          "parent_tool_use_id": null,
+          "session_id": "00000000-0000-4000-8000-000000000038",
+          "uuid": "00000000-0000-4000-8000-000000000046"
+        }
+      }
+    },
+    {
+      "dir": "in",
+      "frame": {
+        "kind": "message",
+        "message": {
+          "type": "assistant",
+          "message": {
+            "id": "msg_fixture_0000000000000044",
+            "model": "claude-opus-5-5",
+            "role": "assistant",
+            "type": "message",
+            "content": [
+              {
+                "type": "text",
+                "text": "Nothing more to do on step 2."
+              }
+            ]
+          },
+          "parent_tool_use_id": null,
+          "session_id": "00000000-0000-4000-8000-000000000038",
+          "uuid": "00000000-0000-4000-8000-000000000047"
+        }
+      }
+    },
+    {
+      "dir": "in",
+      "frame": {
+        "kind": "message",
+        "message": {
+          "type": "result",
+          "subtype": "success",
+          "is_error": false,
+          "num_turns": 1,
+          "session_id": "00000000-0000-4000-8000-000000000038",
+          "uuid": "00000000-0000-4000-8000-000000000048",
+          "stop_reason": "end_turn",
+          "result": "Nothing more to do on step 2."
+        }
+      }
+    },
+    {
+      "dir": "in",
+      "frame": {
+        "kind": "message",
+        "message": {
+          "type": "command_lifecycle",
+          "command_uuid": "00000000-0000-4000-8000-000000000037",
+          "state": "completed",
+          "uuid": "00000000-0000-4000-8000-000000000049",
+          "session_id": "00000000-0000-4000-8000-000000000038"
+        }
+      }
+    },
+    {
+      "dir": "in",
+      "frame": {
+        "kind": "message",
+        "message": {
+          "type": "command_lifecycle",
+          "command_uuid": "event-ed91b8a915494fd14a331bb6a5bcf986678da0a8c560f9953daaa2f0d6f8ca14",
+          "state": "started",
+          "uuid": "00000000-0000-4000-8000-000000000050",
+          "session_id": "00000000-0000-4000-8000-000000000038"
+        }
+      }
+    },
+    {
+      "dir": "in",
+      "frame": {
+        "kind": "prompt-submit",
+        "value": {
+          "hook_event_name": "UserPromptSubmit",
+          "session_id": "00000000-0000-4000-8000-000000000038",
+          "prompt": "First queued message.\nSecond queued message."
+        }
+      }
+    },
+    {
+      "dir": "in",
+      "frame": {
+        "kind": "message",
+        "message": {
+          "type": "system",
+          "subtype": "init",
+          "session_id": "00000000-0000-4000-8000-000000000038",
+          "model": "claude-opus-5-5",
+          "permissionMode": "bypassPermissions",
+          "uuid": "00000000-0000-4000-8000-000000000051"
+        }
+      }
+    },
+    {
+      "dir": "in",
+      "frame": {
+        "kind": "message",
+        "message": {
+          "type": "stream_event",
+          "event": {
+            "type": "message_start",
+            "message": {
+              "id": "msg_queued_reply",
+              "model": "claude-opus-5-5"
+            }
+          },
+          "parent_tool_use_id": null,
+          "session_id": "00000000-0000-4000-8000-000000000038"
+        }
+      }
+    },
+    {
+      "dir": "in",
+      "frame": {
+        "kind": "message",
+        "message": {
+          "type": "assistant",
+          "message": {
+            "id": "msg_queued_reply",
+            "model": "claude-opus-5-5",
+            "role": "assistant",
+            "type": "message",
+            "content": [
+              {
+                "type": "text",
+                "text": "Switching the parser."
+              }
+            ]
+          },
+          "parent_tool_use_id": null,
+          "session_id": "00000000-0000-4000-8000-000000000038"
+        }
+      }
+    },
+    {
+      "dir": "in",
+      "frame": {
+        "kind": "message",
+        "message": {
+          "type": "result",
+          "subtype": "success",
+          "is_error": false,
+          "num_turns": 1,
+          "session_id": "00000000-0000-4000-8000-000000000038",
+          "user_message_uuids": [
+            "event-ed91b8a915494fd14a331bb6a5bcf986678da0a8c560f9953daaa2f0d6f8ca14"
+          ],
+          "origin": {
+            "kind": "human"
+          },
+          "result": "Switching the parser."
+        }
+      }
+    },
+    {
+      "dir": "in",
+      "frame": {
+        "kind": "message",
+        "message": {
+          "type": "command_lifecycle",
+          "command_uuid": "event-ed91b8a915494fd14a331bb6a5bcf986678da0a8c560f9953daaa2f0d6f8ca14",
+          "state": "completed",
+          "session_id": "00000000-0000-4000-8000-000000000038"
+        }
+      }
+    }
+  ]
+}

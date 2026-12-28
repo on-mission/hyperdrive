@@ -1,0 +1,672 @@
+# Hyper’s public interface
+
+The [Hyper manifesto](../../packages/hyper/MANIFESTO.md) describes the purpose of the library. This page describes what callers can expect.
+
+## What Hyper is
+
+Hyper is a library for controlling agent harnesses. It does this, and only this:
+- starts agents, controls them, and manages their processes
+- passes along whatever the consumer gives them
+- passes every piece of their data to the consumer **word for word**, in one common structure
+
+**It doesn't govern harnesses, secure them, or manage their tools.** Work on any of those is out of scope, however useful it sounds.
+
+## The test for everything in Hyper
+
+**Is this something a consumer would want to do with the library, is it reasonable, and is it absolutely required?** If not, it doesn't go in, and if it's already in, it comes out.
+
+- No limits. We don't know yet where any belong. That includes a model's context size: pass everything on, and let the harness say it's too long.
+- No timeouts, safety checks or labels unless normal use breaks without them.
+- Between two designs that work, pick the one with fewer states and fewer ways to fail.
+- Protection that can fail a working agent is a bug, not a feature.
+- Anyone proposing a new option, limit, state or check says which consumer need fails without it. Reviewers ask for removals, not only additions.
+
+## 1. Who this is for
+
+Hyper is a library. Its promises are written for any consumer, never for one app. A question about Hyper is asked as "what does this call promise?", not "what will one app show?".
+
+Hyper offers mechanisms and reports facts. The consumer decides policy.
+
+## 2. Stopping and letting go
+
+The manager offers three ways to stop or let go of agents.
+
+| Call | Agents | Data folder |
+|---|---|---|
+| `stopEverything()` | all stopped | still held by this manager |
+| `close()` | all stopped | let go |
+| `detach()` | **keep running** | let go |
+
+**Stopping an agent can wait on the agent.** Before Hyper stops a running agent, its provider may first ask the agent to end what it is running (Cursor does: its shell commands would otherwise outlive it). Hyper waits for the agent's answer or exit and sets no time limit of its own: an agent that is alive and never answers makes the stop wait. The consumer decides how long. `close()`, `stopEverything()`, `deleteSession()`, `restartAgent()` and `switchSession()` take an optional `signal` (`close({ signal })`, `stopEverything({ signal })`, and a `signal` field beside the others' existing fields). When it aborts, the wait ends for every agent the call is stopping; an already aborted signal skips the wait and the request is not sent. The call is not cancelled: the agent is stopped as usual and the call returns as it would have. Without a signal the wait lasts until the agent answers or exits, which can be forever. The Keeper stop always follows the wait, however the wait ends. A call that joins a `close()`, `stopEverything()` or `restartAgent()` already under way brings its signal to it, and any caller's abort ends the wait. Whatever the agent had not ended when the wait was cut short keeps running if it lives outside the agent's own process group.
+
+On the served manager the same four calls (`close()` is local only) take the same `signal`. An abort does not travel as a message: it closes the request, and the daemon ends the wait when it sees the request close. The client's call then rejects with `cancelled` while the daemon carries the stop through, so the client does not receive the call's result. A client that disconnects for any other reason ends the wait the same way.
+
+`stop({ sessionId, commandId })` is separate: it interrupts one session's current turn. It resolves after that turn has ended and work already sent before Stop has been decided. A queued steer normally must be cancelled or start and end. If the harness may accept a message without reporting it again, Stop waits only for the interrupted turn. If the message starts later, it appears as an active turn that a new Stop ends. An unknown delivery is decided without sending it again. A `send()` with `queue: false` that has not become a turn yet is not left to run: if its message has not been written, it is not sent, and that `send()` rejects with `cancelled` ("The message was stopped before it was sent."); if it has been written, Stop waits for its turn to start and stops it. `stopped` means there was work to stop, including such a message, and `idle` means there was no turn left to interrupt. A message the harness rejects while Stop waits for its turn starts none, so Stop answers `idle` and the `send()` carries the rejection. If Hyper cannot determine the outcome of a previously submitted prompt or Stop, it reports the outcome as unknown. Stop has no time limit: if the harness never ends, `close()` ends the agent and settles the wait. `detach()` leaves the agent running and ends the wait with the released-folder error. A later retry with the same command ID does not interrupt a new turn.
+
+Sending a message with `queue: false` during a running turn tries to steer that turn, including turns the agent started itself. If the steer is missed, the message can start a turn once the running turn ends. Its `message.user` then opens that turn and keeps `steer: true`, which says how it was sent. A message sent with the default `queue` does not steer: it waits for the running turn to end. Sending a message never interrupts the running turn. `message.resolved` with outcome `delivered` means Hyper has evidence that the message was handed over; it does not mean the agent used it.
+
+| `send()` route | What is known |
+| --- | --- |
+| `queued` | The message is waiting to be written. |
+| `handed-over` | The prompt was written, but the harness has not confirmed its turn started. |
+| `started` | The harness has shown that the prompt's turn began. |
+| `steered` | The message was accepted as a steer. |
+| `answered` | The message answered an open question that takes a typed answer. |
+
+`turn.confirmed` identifies the turn, command and harness frame that showed it began; `turn.started` retains its existing meaning.
+
+`send()` takes `{ sessionId, text, images?, commandId?, metadata?, kind?, queue? }`. The text reaches the harness exactly as given; Hyper adds no label, prefix or sender. One harness takes a turn as a single text: on Cursor, a new conversation's first message has the session's `appendSystemPrompt` in front of it, and a message that carries a pending handoff has the handoff in front of it, each followed by a blank line. Cursor's SDK has a system prompt option, but it fails with "Custom system prompt is not enabled for this account" unless Cursor turned it on for that account; a consumer whose account has it can pass it through `harnessOptions`.
+
+- **Any send releases a Stop hold.** After `stop`, or after a reopen that parked waiting messages, the next `send()` releases the hold, whatever `queue` is. A queued send then starts a turn at once. Repeating a send that was already accepted (the same `commandId`) returns its first result and releases the hold the same way, so a consumer that is unsure whether its queued message got through can ask again.
+- **`queue`** defaults to `true`. A queued message is recorded as `message.queued` and `send()` returns `queued`, even when the session is idle. If no turn is running, or the session was held by Stop, it starts a turn at once. If a turn is running, it waits for that turn to end and then starts a new turn; a queued message never steers. With `queue: false`, `send()` acts now: it answers the open question, steers the running turn, or starts a turn.
+- When queued messages are ready, Hyper submits the waiting messages in arrival order. Claude, Codex, Grok, and Antigravity send the messages as ordered content blocks in one turn-start request. Cursor and providers without a batch format send one message per turn. Each message keeps its own history and delivery outcome.
+- **A command is never batched.** A provider states its harness's rule for a message that runs one of the harness's own commands or skills (`startsCommand(text)`; Claude and Grok: the text begins with `/`; Antigravity: a `/word` standing alone anywhere in the text, since agy runs a command written mid-text, and only from a request's first text block). Such a queued message is sent as a turn of its own, in queue order: the messages waiting before it go first, in their own turn, and the ones after it follow. Its text is not changed. A provider without the rule batches as above. `support.commandsFromText` says whether the harness runs commands from a message's text at all: true for Claude, Grok and Antigravity; false for Codex and Cursor, where `/name` reaches the model as words.
+- **Questions.** While a question is open, a message sent with `queue: false` answers it only when the ask holds one question that `allowsText`: the message is its text answer. Any other open ask refuses it with `invalid-request`; answer it with `answerQuestion()` (see *Questions are passed on, not judged*).
+- **`metadata`** is a JSON object that Hyper records and returns as given, in `message.queued`, `message.user`, conversation items (`readConversation()`) and replay. A send or `answerQuestion()` that answers an open question puts its `metadata` on the answer: `question.answered` and the conversation's `decision` item. Hyper does not read or check it beyond its being a JSON object.
+- **`kind`** is the message's role: `user` (the default), `system` or `assistant`. Each provider declares the roles it takes in `support.messageKinds`; the built-in providers take `user`, and Codex also takes `system` (as a developer message for the next turn; it can't steer a running one). A role the provider does not take is refused with `unsupported-by-provider` and `capability: 'messageKinds'`, before anything is recorded or queued, also when a question is open. A role other than `user` is also refused with `invalid-request` while a question is open and the send would answer it (`queue: false`), since only a user message answers a question. `startSession()` takes the same `kind` and `metadata` for its first message. `kind` never changes how a message is routed.
+- **`commandId`** is optional, also with `queue: true`. Pass your own to correlate the outcome; a queued message's `message.resolved` is keyed by its message id.
+- **A message this Hyper did not send.** When the harness reports a user message that came from somewhere else, such as a message another client queued for the same conversation, Hyper records it as a `message.user` in the turn the harness started for it, with `sentBy: { kind: 'vendor', clientId? }`; `clientId` is the harness's id for the message, as given. It has no `messageId`, since no `send()` made it. The conversation's `message` item carries the same `sentBy`, and the message is that vendor turn's `you` in `readTurns()` and `readConversation()`. Codex reports these. Claude reports the prompt of a turn it starts by itself, such as a scheduled prompt, a wakeup it set, or a background task's notice, word for word and without a `clientId`. A message the harness doesn't report stays unseen.
+
+`send()` and `startSession()` accept `images`, each `{ path, mediaType? }` or `{ data, mediaType }` with base64 data; the text may be empty. Hyper sends them in the harness's own form and passes on its errors. A path keeps image bytes out of the conversation history and caches. `support.images` says whether a provider takes images, `steer` whether it takes them during a running turn, and `kinds`, when present, the only roles whose messages may carry them (Codex: `user`; a system message with images is refused before anything is recorded); if not, the message waits for the next turn. An image sent while a question is open is refused, since an answer is text. Keeper has a 64 MiB limit per encoded message.
+
+### Images in tool results
+
+A picture a tool gives (a read of an image file, an MCP tool's image, a generated image) is on that call's `tool.completed`, in `images`, beside `output`:
+
+```ts
+{ type: 'tool.completed', toolCallId, output: string, images?: ImageRef[], structured?: JsonValue, … }
+
+type ImageRef = {     // at least one of path, url, data
+  path?: string       // a file the harness names
+  url?: string        // a link the harness gave
+  data?: string       // base64 bytes, as the harness gave them
+  mediaType?: string  // the harness's word; absent when it gives none
+  prompt?: string     // a generated image's revised prompt
+}
+```
+
+- **One image, one entry,** in the harness's order, with everything the harness gave for it. Where an image sat among the text is in `raw` only.
+- **`data` is the harness's bytes:** never resized, re-encoded or cut.
+- **A path stays a path.** When the harness names a file and sends no bytes, the entry is `{ path }`; Hyper does not read the file. When it sends both, the entry has both.
+- **`output` is the result's text.** For an MCP tool it is the result's text blocks joined, on every provider; an image the harness sent as a block is never left in it as text.
+- **`structured`** is an MCP result's `structuredContent`, as the harness passed it. Claude and Codex pass it; the Cursor SDK does not. Claude then gives the model, and `output`, that content as JSON text in place of the result's own text blocks.
+- **`support.toolImages`** is `false` when a provider never puts an image on a tool result, or `{ hostTools }`: whether the harness passes an image a host tool returns to the model as an image. True on Claude, Codex, Cursor and Antigravity; false on Grok, whose harness gives its model the image as text. Whether a given model can see an image is not Hyper's fact. It is a fact for consumers, not a check.
+- **Grok** reports an MCP tool's image as a `data:image/…;base64,` line inside the result's text. A line that is exactly one such URL is also an entry in `images`; `output` stays as Grok gave it.
+- **Where only a path comes:** Codex's image view; generated images on Grok and Cursor. Codex's generated image has its path and its bytes. A read of an image file on Cursor or Antigravity carries no image. Antigravity's image blocks are read as its protocol defines them and have not been seen live.
+
+### Pages tools declare
+
+An MCP server can declare a page for one of its tools (an MCP App): the tool's `_meta.ui.resourceUri` names a `ui://` resource of type `text/html;profile=mcp-app`. A harness can also declare a page of its own. Either way, the call's `tool.completed` says so:
+
+```ts
+{ type: 'tool.completed', toolCallId, output, structured?: JsonValue, resultMeta?: JsonValue, page?: ToolPage, … }
+
+type ToolPage =
+  | {
+      kind: 'resource'        // a page to read with readResource() and render (an MCP App)
+      server: string          // the MCP server's name, as the harness names it
+      tool: string            // the tool's name on that server
+      uri: string             // the page's address, as declared
+      display?: 'inline' | 'fullscreen'  // when the harness says which display the tool prefers
+      declaration?: JsonValue // the tool's own `_meta`, unchanged, when the harness passes it
+    }
+  | {
+      kind: 'link'            // a page that already lives at a web address
+      url: string
+      title?: string
+    }
+```
+
+- **`page` is present only when something declared one:** the tool's MCP server, or the harness for a page tool of its own. Hyper never infers a page from a file name, a MIME type, a URL in the text or a tool's name. An HTML file the agent writes or a server it starts is reported as the file change or the command it is; a consumer that wants the agent to say "show this" gives it a host tool for that.
+- **`resultMeta`** is an MCP result's `_meta`, as the harness passed it; `structured` its `structuredContent` (see *Images in tool results*). A page is handed both, with the tool's input and `output`.
+- **`server` and `tool` are spelled out,** so a consumer never parses a harness's tool name to find them.
+- **`link`:** Claude Code's own `claude-artifacts` server publishes a page to the person's account; its result's typed `url` and `title` are the page. Nothing else makes a `link`.
+
+Two calls let a consumer show a `resource` page. Each is the harness's own call, passed through the session's running agent, so it reaches servers from the person's own setup too.
+
+```ts
+readResource({ sessionId, server, uri, signal? }): Promise<{
+  contents: { uri: string; mediaType?: string; text?: string; blob?: string; meta?: JsonValue }[]
+  raw: JsonValue              // the harness's answer, unchanged
+}>
+
+callTool({ sessionId, server, tool, arguments?, signal? }): Promise<{
+  content: JsonValue[]        // the result's content blocks, as the harness gave them
+  structured?: JsonValue
+  isError?: boolean
+  meta?: JsonValue
+  raw: JsonValue
+}>
+```
+
+- **Neither starts a turn, the model sees neither, and neither is recorded.** They are a page talking to its server, not something the agent did; a consumer that wants a record keeps its own.
+- **The harness decides whether a page's call may run.** Claude is asked for its own permission checks, so a call that would need approval from the model needs it from a page too, and arrives as an ordinary approval with no turn. Hyper adds no rule of its own.
+- **They need the session's agent to be running.** Hyper starts none for them: a session whose agent is not running refuses with `invalid-request`. A call the provider has no way to make throws `unsupported-by-provider` with `capability: 'toolUi'`. The harness's own refusal (an unknown server, an address it does not take) comes back as its error.
+- **Hyper does not fetch, render, clean or keep a page.** The HTML is passed exactly as the server sent it, with the server's frame rules in `meta`. Showing it safely is the consumer's job. A consumer that wants an old conversation to still show its page saves the HTML it read; the server may be gone later.
+- **Hyper does not tell MCP servers that the client shows pages.** The harness is the MCP client and says what it says: Grok tells them, Claude and Codex do not, and a server that hides its page from such clients hides it here too.
+- **A page's "say this in the conversation"** is the consumer calling `send()`.
+- **`support.toolUi`** is `false` when a provider never carries a page (Cursor, whose SDK passes MCP results as text and images only; Antigravity), or `{ readResource, callTool }`: true on Claude, Codex and Grok. Grok's `callTool` answers with text only: no `structured` or `meta`, and an embedded resource arrives as JSON text. Codex passes the page's address, not the tool's declaration, so `declaration` is absent there.
+- A session saved before `page` existed kept Codex's page address in `resources`; store step 9 moves it to `page`.
+
+Before detaching for an update, compare the manager’s `versionsInUse()` with the new release’s `takeoverCompatibility()` to check that it can read the store and take over the running agents.
+
+Session stores at version 3 contain V8 values. The portable reader also
+opens version 4, which can contain both portable JSON and older V8 values.
+The first release with this reader still writes V8. Once a later release
+writes version 4, a build that reads only version 3 refuses the store. A
+rollback after those writes needs a build that can read version 4.
+
+If an old replaced store is missing, Hyper reports it; when no trace of a command ID survives, it cannot distinguish a retry from a new command.
+
+A legacy value still needs a runtime that understands its V8 wire version.
+Electron 45.6.1 writes V8 wire version 16, which Node 24.14.1 cannot read.
+An unreadable history value retains its original bytes and position in the
+decode issue. If the saved binding itself cannot be decoded, opening that
+session fails with an error naming the wire version. Portable values do
+not depend on either runtime's V8 version.
+
+### `detach()`
+
+```ts
+detach(): Promise<void>
+```
+
+- **It puts the agents in the background.** They keep running and doing whatever they were doing, including using their own tools. Everything they say is recorded.
+- It takes no options and can't be refused. Hyper stops nothing and cuts nothing off.
+- The detached manager releases the data folder. Open another manager to make session calls.
+- **To take the agents back**, call `createSessionManager` on the same data folder, in this process or a new one, with any version of Hyper that can read it.
+- A consumer can give agents its own functions as tools. Those run in the consumer's process, not in Hyper or the agent, and Hyper leaves them alone. If that process is replaced while one is running, its answer is gone, and the agent would wait for it forever. So on reattach Hyper replies to that one call with an error saying no answer came. Hyper never runs it again. What to do next is the agent's decision.
+- Within one manager, a tool call already running finishes with its original handler even if the selected tools change. If a replacement manager has a different schema, a call recovered before dispatch is checked against that new schema because the new handler will run it; a mismatch is returned as an error.
+- While nobody is attached, an agent that needs an answer or one of the consumer's tools has to wait, and its vendor may give up first.
+
+`detach()` exists only on the local manager. It is not part of the served session API. When using `connectSessionManager()` with `serveSessionManager()`, use the same Hyper version for the client and daemon.
+
+**There is no time limit.** An agent nobody is attached to runs until a consumer stops it, it exits, or the machine restarts. Opening the data folder finds every agent still running there, so it can always be taken back or stopped.
+
+## 3. Opening never starts work
+
+**Creating a manager, or reattaching to running agents, never makes an agent do work.** It starts no turn and launches no agent process. This holds after `close()`, after `detach()` and after a crash.
+
+What does continue:
+- An agent that was **already working** keeps working. Hyper catches up on what it missed.
+- Hyper serves the work that agent is already doing: its tool calls, its open approvals, and protocol replies.
+- An answer or an interrupt that Hyper had already accepted for that work is still delivered, once.
+
+What waits:
+- **Every message that had not reached the agent**, including one that was accepted but not yet written when the last manager went away.
+- A handoff waiting to be delivered to a new provider.
+- An answer that could only be delivered by starting a new turn. Codex can ask a question and end its turn.
+
+The same hold applies while Hyper is open when a turn ends `failed` with `failure.kind: 'limit-reached'`: the messages waiting then are not sent into the same limit (see *A turn that ended at a usage limit*).
+
+Waiting messages stay on hold, in order, until the consumer does one of four things:
+- calls `releaseQueue({ sessionId, commandId })`
+- sends a new message to that session
+- repeats a send that was already accepted, with the same `commandId`
+- calls `continueTurn()` and the harness takes it (see *Continuing a cut-off turn*); the waiting messages then follow the continued turn
+
+For a readable session, `getSession` and `listSessions` report `queueHold` as `stopped` when Stop or a missing conversation holds waiting messages, or `opened` when opening, another delivery failure or a usage limit holds them. A `stopped` hold takes precedence, and `queueHold` is `null` when no waiting messages are held.
+
+The hold stays even if the agent was busy at reattach and finishes its turn later. **A turn finishing does not release the hold.** A hold that was released before the last manager went away is applied again on open.
+
+Nothing accepted is lost, and nothing is delivered twice. A message the agent already received is never sent again.
+
+An agent may start a turn on its own, for example when its background task finishes. That is the agent's work, and Hyper only records it.
+
+### You can always continue a conversation
+
+Stopping the process leaves its saved conversation available when the harness supports resume.
+
+- Any call that needs the agent starts it again if it isn't running, on the same conversation. The consumer doesn't have to do anything first. Opening Hyper still starts nothing.
+- A turn the agent was in the middle of when it stopped is ended, with `cutOffAt`. The conversation stays usable.
+- Messages that were waiting are still waiting, and go out once, in order, when they're released.
+- If starting or resuming the agent fails, the call reports the harness’s error. A later call attempts the requested operation again.
+
+### If the agent is still running, its state is still open
+
+| On reattach | The same agent is still running | The agent stopped |
+|---|---|---|
+| Open approval | can still be answered | closed as `disconnected` |
+| Answer sent, result not known | settled from the record, or stays pending | closed as `unknown` |
+| Waiting message handed over, no answer yet | settled when the agent answers | waiting again if the harness confirms every message it takes; otherwise `unknown` |
+| Turn in progress | still in progress | ended, with `cutOffAt` |
+| `leftAtOpen()` | session not listed | lists when the turn was cut off |
+
+## 4. Providers
+
+### A provider is anything that fits the interface
+
+```ts
+createSessionManager({
+  dataDirectory,
+  providers: [codex(), claude(), myOwnHarness()]
+})
+```
+
+A provider is a plain object that meets one public interface. It can be a module, a plugin or an inline object, for a harness Hyper has never heard of. **Built-in providers get nothing an outside provider can't have.**
+
+- Pass the provider object directly to the manager.
+- Keep harness-specific behavior with its provider. The built-in roster names the providers available to consumers.
+- Everything needed to write one is exported from Hyper's public entry points, and can be written without type casts.
+- One object covers everything a provider does. Authors never see an internal split between running agents and account services.
+
+```ts
+type Provider = {
+  id: string
+  displayName: string
+  company: string
+  /** What this provider says it can do. Information for the consumer. */
+  support: ProviderSupport
+
+  /** Runs agents: launch, fold, driver and turn-end codec.  */
+  agent: ProviderAgent
+
+  /** The harness's own rule: this text, sent alone, runs one of its commands. Absent: no rule. */
+  startsCommand?(text: string): boolean
+
+  account: ...       // required account evidence and explicitly nullable operations
+  // The remaining services are optional. Calling a missing one throws.
+  setup?: ...        // install, cancelInstall
+  models?: ...       // listCatalogue, model names
+  commands?: ...     // the harness's commands and skills, for a folder
+  usageHistory?: ...
+}
+```
+
+### Approvals are passed on, not judged
+
+When a harness asks for approval, Hyper passes the question to the consumer and passes the answer back.
+
+- **Every request is shown,** including one Hyper has no special form for. Hyper never answers or declines for the user.
+- **Every choice the harness offers can be picked,** including ones that save a rule, add a folder or change the permission level. It goes back exactly as the harness gave it.
+- A plan waiting for approval is passed on the same way. So is a request to use one of the consumer's own tools: if the consumer wants those approved automatically, it answers them itself.
+- Every `approval.requested` event carries `request`, the harness's original request, unchanged, next to the readable summary.
+- **A decline can carry a note to the model**, such as "don't delete it, rename it". `answerApproval({ sessionId, approvalId, commandId, choiceId, note? })` puts `note` into the harness's own field for it, exactly as given; Hyper adds no label or sentence around it. A choice that can carry one says so with `takesNote: true`. A note with any other choice, an empty note, or a note beside `response` is refused with `invalid-request` before anything is sent. The note is recorded on the `approval.resolved` event (`outcome: 'declined'`) and in the conversation's `decision` item.
+- The note reaches the model the way the harness delivers it, on Claude and Cursor as the refused tool's result. A model may read a bare note as tool output and not as the person's instruction: Claude Haiku did, on macOS and on Windows. Hyper sends the note as given, so any framing ("The user declined this and said: …") is the consumer's to write into the note.
+- **`support.approvalNotes`** says whether a provider's harness has such a field. Claude does (the denial's `message`) and so does Cursor (the rejection's `reason`); both give it to the model as the refused tool's result. Grok takes one with its one-time reject (`_meta.followup_message` on the permission reply, undocumented, seen in Grok 1.0.116): the model gets the note, the tool result only says to see the user's message, and the turn goes on, where a reject without a note ends the turn. Codex and Antigravity have none on their approval answers, so their choices never take a note, and Hyper never sends a message of its own in its place: a consumer that wants to say more sends a message. It is a fact for consumers, not a check: the choice's `takesNote` is the truth for one request.
+- A Cursor tool approval offers two choices, `approve` and `reject`. For an MCP tool, Cursor puts its own prefix in front of the reason ("User rejected MCP: <server>-<tool> - <note>"), where a shell rejection passes the note alone.
+- **An approval the harness doesn't wait on** carries `blocking: false`. It belongs to the session (no `turnId`), the session doesn't read `waiting` for it, queued messages don't wait for it, and a turn starting or ending doesn't close it; it closes when answered or when the agent ends. `getSession()` lists it in `openNonBlockingApprovalIds`, not in `openApprovalIds`. Every other approval leaves `blocking` out and keeps the meaning above.
+- **Grok asks whether to trust a folder** it holds back, as `approval.requested` with `blocking: false` and `subject: { kind: 'folder-trust', folder, gates }`, where `gates` are Grok's own names for what it holds back, as given, with Grok's request attached. It arrives while the session opens, before any turn, so a first message sent with `startSession()` runs untrusted whatever the answer; a consumer that wants the answer first starts with an empty message. Its two choices are the answers Grok's protocol takes: `trust` (`scope: 'saved'`: Grok writes it to the person's own trust store, for every later Grok session in that folder's repository, the person's terminal included) and `decline` (`once`: it holds until that Grok process ends, and the next process asks again). Hyper never answers it. A yes takes effect in the next Grok process: in the running session Grok reloads the project's servers, but its project commands were not listed.
+
+### Questions are passed on, not judged
+
+A harness can ask the person several questions in one go. Hyper shows them as one `question` event and takes one answer for all of them.
+
+```ts
+type QuestionAsked = {
+  type: 'question'
+  questionId: string            // the ask: what answerQuestion() names
+  turnId?: string
+  questions: AskedQuestion[]    // 1 or more, in the harness's order
+  request: JsonValue            // the harness's original request, unchanged
+}
+
+type AskedQuestion = {
+  id: string                    // the harness's id, or the position ("1", "2", …) when it has none
+  text: string
+  header?: string               // a short label, when the harness gives one
+  options: QuestionOption[]     // empty: answer with text only
+  multiSelect: boolean          // more than one option may be picked
+  allowsText: boolean           // a typed answer is accepted
+  secret?: true                 // the harness asks for the answer to be hidden
+}
+
+type QuestionOption = { label: string; description?: string; preview?: string }
+```
+
+- **One ask, one event, one answer,** the way the harness asked. A field is absent when the harness didn't give it; Hyper never invents headings or descriptions. Question ids are stable for the ask, so a consumer answers by id even when the harness keys its answers by text.
+- **`answerQuestion({ sessionId, questionId, answers, metadata?, commandId? })`** answers the ask. `answers` is keyed by question id, each `{ options?, text? }` with at least one of them; a question left out is unanswered (every built-in harness takes a partial answer). `options` are labels from that question's options, more than one only when it is `multiSelect`; `text` is allowed only when it `allowsText` and is not empty. Anything else, an empty `answers`, or an id the ask doesn't have, is refused with `invalid-request`. The only provider refusal is a provider whose `support.questions` is `false`: `unsupported-by-provider` with `capability: 'questions'`. `multiSelect` and `allowsText` are true only where the provider can carry them to the harness, so an answer that fits the ask is never refused later and Hyper never sends something else instead. It resolves with `{ outcome: 'answered' }` once the answer reaches the harness. A repeat with the same `commandId` and input returns the first result and never sends twice.
+- **`declineQuestion({ sessionId, questionId, metadata?, commandId? })`** says no answer is coming. The provider sends the harness's own refusal: Claude's question tool is denied, Codex gets a response with no answers, Grok gets its cancelled outcome. A harness answered by a message gets nothing; the ask is closed in Hyper. It records `question.answered` with `outcome: 'declined'`, `answers: {}` and `text: ''`, and resolves with `{ outcome: 'declined' }` once the ask has closed, so a message sent next is delivered as a message. An ask takes one response: while an answer or a decline is being sent, and after one was delivered, the other is refused with `invalid-request`. It is recorded and repeated by `commandId` like `answerQuestion()`.
+- **The provider sends the harness's own answer,** exactly in the harness's shape: Claude's answers keyed by question text, Codex's by id, Grok's as arrays, and one prompt listing each question with its answer for harnesses that are answered by a message.
+- **`question.answered`** carries the same `answers`, keyed by question id, and `text`, the answers as one readable text derived by Hyper. The conversation's `decision` item carries both as `submitted`.
+- **`support.questions`** is `false` when the harness never asks, or `{ multiple, multiSelect, descriptions, text }`: whether one ask can hold several questions, a question can take several options, options can carry descriptions, and a question can take a typed answer. These are facts for consumers, not checks: the event itself is the truth.
+
+### A turn's diff is the harness's own
+
+Some harnesses send one diff of everything a turn changed. Hyper passes it on as `turn.diff { turnId, diff }`.
+
+- **`diff` is the harness's text, unchanged,** in git's unified diff format: one `diff --git a/<path> b/<path>` section per file. Hyper does not parse it, shorten it or rewrite its paths.
+- **Each `turn.diff` holds the whole turn so far.** A later one for the same `turnId` replaces the earlier one and is never added to it. The last one is the turn's diff. It is an ordinary saved event: `read()` and `subscribe()` deliver it in order with the rest of the turn.
+- **It is what the harness reported, not proof of what changed on disk.** A turn with no `turn.diff` may still have changed files.
+- **`support.turnDiff`** says whether a provider's harness sends one. Hyper never builds a turn diff itself, from edits or from the folder. Where it is `false`, no `turn.diff` is written; each edit's own diff is on `tool.completed.changes` on every provider.
+- **Codex** (`true`) sends it after each edit made by its patch tool, and once more as the turn ends. Seen live on 0.177.4:
+  - Paths are relative to the root of the git repository holding the working folder, and to the working folder when it is in no repository.
+  - A file's section runs from the file as it was when the patch tool first touched it in the turn, to the file as the patch tool last left it. A change a shell command made is never shown as a change: made before the patch tool's first edit of that file it appears as unchanged lines, made after the last it is absent, and a file only shell commands changed has no section.
+  - A turn in which the patch tool changed nothing sends none, and Codex cannot be asked for a turn's diff afterwards.
+- A session saved before this event existed keeps Codex's diffs as raw frames: `read({ raw: true })` entries with `label: 'turn/diff/updated'`, the text in `frame.params.diff`, the turn in `frame.params.turnId`.
+
+### Commands and skills are listed, not managed
+
+A harness has slash commands and skills the person runs by name. `listCommands()` returns what the harness itself lists, so a consumer can show a picker.
+
+```ts
+listCommands({ sessionId, signal? }): Promise<CommandList>
+listCommands({ providerId, folder, signal? }): Promise<CommandList>
+
+type CommandList = {
+  commands: CommandEntry[]      // one per harness row, in the harness's order, none left out
+  raw: JsonValue                // the harness's original answer or frame, unchanged
+}
+
+type CommandEntry = {
+  name: string                  // as the harness lists it, no leading slash
+  description?: string
+  argumentHint?: string         // what to type after it, when the harness says
+  source?: 'built-in' | 'user' | 'project' | 'plugin' | 'admin'
+  plugin?: string               // the plugin's name or id, when the harness names it
+  path?: string                 // the file that defines it, when the harness gives one
+  disabled?: true               // listed, but the harness will not run it
+  invoke?: string               // the text that runs it in an ordinary message: "/review", "$review"
+}
+```
+
+- **One list.** The harnesses list commands and skills together and run them the same way, so there is no kind. A field is absent when the harness didn't give it. `source` is the one field a provider translates (Codex's `repo` and Grok's `local` are both `project`); a word the provider doesn't know leaves it absent, and the harness's own word is in `raw`.
+- **Running one is sending a message.** `send()` a message whose text is `invoke`, then any arguments. Claude Code and Grok run `/name` only at the start of a message; Codex runs `$name` anywhere in it. An entry without `invoke` can't be run from message text: a Codex skill whose name is listed twice, or a disabled one.
+- **It asks the harness each time.** Hyper keeps no copy and sends no event when the list changes: read it when it's needed.
+- **With `sessionId`** it is the harness's list for that session.
+  - **Grok:** the session's agent is asked. **Antigravity** can't be asked: the call answers with the last list the session's agent announced. For both, the agent is started if it isn't running, as every call that needs the agent does. No turn starts. If a running Antigravity agent's announcement isn't known (it was made before this Hyper took the agent over), the call refuses at once with `restart-required`: it never waits for one that isn't coming.
+  - **Claude Code:** a running agent is asked, so the list has what that session alone knows (plugins and MCP servers it was given, a skill it found since it started). When the agent isn't running the call does not start it: Claude Code is asked in a short-lived process started with the session's own harness options, setting sources and MCP servers. That answer can lack a skill the session found while it ran. The same happens if the agent exits as it is asked. An agent started by a Hyper from before this call existed refuses with `restart-required`; Hyper never returns a different list in its place.
+  - **Codex** lists by folder: it is asked for the session's folder in a short-lived process, and the session's agent is neither needed nor started.
+  - Asking a running agent is a read: nothing is saved with the session.
+- **With `providerId` and `folder`** it is a folder's list with no session, for a picker before a conversation's first message. It is offered only where the harness can be asked without creating a conversation in its own session list: Claude Code, Codex and Grok. Hyper opens no hidden session to get a list. Claude Code's process reads the person's user settings and the folder's project and local settings, with hooks off; for a stopped session it reads the session's `settingSources` instead when the session set them. Grok's answer without a session leaves out the commands of its own that need one (`hooks-*`, `plugins`, `reload-plugins`, `feedback`, `loop`); Hyper does not add them.
+- **The harness decides what a folder shows.** Grok leaves a project's skills and commands out of a folder the person hasn't trusted.
+- **Nothing is filtered.** The list includes entries that act on the conversation itself, such as Claude Code's `/clear`. What to offer is the consumer's choice.
+- **`support.commands`** is `false` when the harness lists nothing (Cursor), or `{ withoutSession }` (false for Antigravity). A provider that lists nothing throws `unsupported-by-provider` with `capability: 'commands'`; the folder form on a provider whose `withoutSession` is false throws it with `capability: 'commands.withoutSession'`. A harness with an empty list returns `commands: []`.
+
+### Hyper does not validate providers
+
+- **Opening a manager never judges a provider.** It doesn't inspect one, start one, or refuse to open because of one.
+- **A call that can't be done throws.** If a call needs a provider that is missing, broken, or lacks that capability, *that call* throws a clear error that names the provider and what went wrong.
+- **One bad provider affects only its own sessions.** Other providers, and other sessions, carry on.
+- `support` is never used as a promise to verify. If a provider claims something it can't do, the call that needs it throws.
+
+| Situation | What happens |
+|---|---|
+| A call names a provider that wasn't given | throws `provider-not-registered` |
+| The provider has no code for this call | throws `not-available` |
+| The provider's code throws, or returns something unusable | that call throws, with the provider's own error as the cause |
+| Two providers were given the same id | throws `invalid-request` when that id is used, not on open |
+| A stored session's provider wasn't given | the session is still listed, its history can be read, and it can be deleted. Calls that need the provider throw. If its agent is running, it is left running. |
+| A provider breaks while catching up on a running agent | that session is reported as failed and can be retried. Its agent is left running. |
+
+### Account queries
+
+`status({ providerId })` asks the harness for its current account status and returns the answer. Hyper stores no account status, polls no provider, and uses no remembered status to decide whether to run a command. Installation and sign-in remain explicit operations.
+
+A served client older than the host does not recognize `needs-update` and rejects that status.
+
+| Answer | Meaning | What is possible next |
+| --- | --- | --- |
+| `not-installed` | Hyper cannot find the provider or its required Hyper component, such as Claude's SDK. | `setup()` describes installation; `install()` is available if offered, and `status()` can be called again. |
+| `not-signed-in`, `signed-out` | The provider reports no signed-in account. | `setup()` describes sign-in, and `startSignIn()` is available if offered. |
+| `not-signed-in`, `unsupported-sign-in` | The provider names a sign-in method Hyper does not support; `method` is its name. | `setup()` describes supported sign-in methods. |
+| `needs-update` | The provider is signed in and works, but its version lacks a feature Hyper uses. Its nonempty `issues` list identifies the component, feature, required version and current version. | The consumer decides whether to update or continue. |
+| `ready` | The provider reports a signed-in account; its method may be unknown. This does not mean quota remains. | Work can start; `planLimits()` reports available limit information. |
+
+`checkForUpdate({ providerId })` explicitly checks for updates and installs nothing. It returns `current`, `latest` and `available`, or null when the provider cannot say. For Cursor, `latest` is the SDK Hyper can install, not necessarily Cursor's newest release. A failed check throws with the original error; it never means signed out. `current: null` means the installed version is unknown.
+
+If a harness cannot run a command, that call or turn reports the harness's error. The next call tries again. `planLimits()` asks for current limits, and conversation events carry any limits the harness reports during a session. A limits entry can report a provider stop with a status and no percentage; consumers that read only percentages will miss it. Model lists may be reused until a caller requests a refresh or sign-in completes.
+
+| Answer or error | Meaning | What is possible next |
+| --- | --- | --- |
+| `planLimits()` returns null | The provider has no plan limits to report. | Nothing is available to read for this provider or account. |
+| `planLimits()` returns limits | A report was understood. | `windows` lists what Hyper understood; an empty list does not prove there are none, and `raw` carries the provider's full answer where available. |
+| `planLimits()` throws | The provider is signed out or not installed, or the read failed or could not be understood. | Setup and sign-in information remain available, and the read can be retried. |
+| `refusal: command-id-conflict` | That command id was already used with different input. | A different request can use a new command id. |
+| `delivery: unknown` | Hyper can't say whether the message arrived. | Repeating with the same command id never delivers it twice. |
+| `hyper-unavailable` on `send()` | The manager let go before the outcome was known. | Reopening and repeating with the same command id delivers it once or reports that its arrival is unknown. |
+| `version-too-old` | The harness reports its version is too old. | `checkForUpdate()` reports whether a newer version exists. |
+
+A consumer can recover a send after an update by passing its own `commandId`.
+
+### `validateProvider`
+
+A consumer will be able to call `validateProvider` to ask whether a provider can be used right now. It will run on request, retain no result, and never run automatically. Until it is available, use `status()` for current account information.
+
+### Providers explain their harness's errors
+
+The harness knows its own limits and rules, so Hyper doesn't keep a copy of them. It passes everything on, and **each provider reads its harness's errors and says what they mean** in Hyper's common terms, such as signed out, limit reached, model unavailable or context too long.
+
+The catalogue lists models and settings to choose from. Hyper passes unlisted model IDs and setting values to the harness; if a provider has no field for a requested setting, Hyper refuses it by name.
+
+- The harness's original error is always attached, complete and unchanged.
+- An error the provider doesn't recognize is passed on as `other`, with the original.
+- Hyper never refuses something because it predicts that the harness would.
+- **The permission level can be changed at any time,** with or without changing the model. `changeSelection` passes the new level to the harness. If the harness can't do it, its error comes back, and the agent stays on the level it had.
+- Every choice a harness offers is passed on, including Claude's `auto` permission level and plan mode.
+
+### A turn that ended at a usage limit
+
+Every harness ends the turn when the person's plan runs out, and the conversation stays usable. The failure carries the facts, and nothing else changes: Hyper keeps no timer and no picture of provider status, and never continues by itself. Continuing is the consumer's act.
+
+- **`failure.kind: 'limit-reached'`** on the failed `turn.completed`, on `error` events and on thrown failures, with the harness's words in `message` and the original in `raw`.
+- **`resetsAt`** (epoch ms) is when the harness says this limit resets, and null when it did not say. A time is taken only from what the harness said about this refusal, never worked out from percentages.
+- **`limit`** is the harness's own name for the limit that refused the turn: the same string as that window's `name` in `limits` events and `planLimits()`, so a consumer looks up the window there. Absent when the harness named none.
+- **`model`** is set when the limit is that model's alone.
+- **`support.limitReset`** says where `resetsAt` comes from: `exact` (the harness gives the instant), `derived` (read from the harness's own words: a clock time or a duration), or `none` (in the forms seen, the harness never says; `planLimits()` may know). With `none`, a time the harness does give is still passed on. It is a fact for consumers, not a check.
+
+| Provider | `limitReset` | `resetsAt` | `limit` |
+|---|---|---|---|
+| Claude | `exact` | the reset of the blocking window; with several, the latest, since the turn can go on only when all have reset; null if one has no reset. A window paid past by overage in use is no block. | that window's `rateLimitType` |
+| Codex | `derived` | from Codex's sentence "Try again at 3:37 PM." or "…try again at Nov 11th, 2026 3:37 PM.", in the machine's local time, to the start of the next minute (Codex drops the seconds). When the message holds more than one, the last. No such sentence: null. | absent: Codex names no window for the limit (its `rateLimitReachedType` is a stop word, kept in `raw` and in `limits`) |
+| Cursor | `none` | null: the sentence gives a date with no time; a `RateLimitError` that carries a numeric reset is passed on | absent; `model` for a per-model limit |
+| Grok | `none` | null: the error carries no time | absent |
+| Antigravity | `derived` | arrival time plus the duration in its quota line | absent |
+
+**Waiting messages are held.** When a turn ends `limit-reached`, the session's waiting messages are put on hold (`queueHold: 'opened'`), so they are not spent on a turn the same limit would refuse. The usual ways release the hold: `releaseQueue()`, a new `send()`, or repeating an accepted send. So at the reset a consumer calls `releaseQueue()` when messages are waiting, and `send()` otherwise.
+
+**Claude can wait inside the turn.** Started with `CLAUDE_CODE_RETRY_WATCHDOG=1` in the environment of the process that runs Hyper, Claude Code waits for the reset and carries on in the same turn. Hyper sets no switch for it. While it waits, its retry notices arrive as `error` events with `retrying: true` and the same failure: `limit-reached`, `resetsAt` and `limit`. The turn stays open, and Stop ends it like any turn.
+
+`readConversation().items` contains messages, answers, questions, approvals, decisions and compactions; a summary stands where the turns it replaced stood, and `read()` still provides the original entries. A decision whose request is missing has `of: null`; in `readTurns()` its `request` is also null.
+`readTurns()` excludes helper summaries, which remain available through `read()`. `readTurns()` yields turns, summaries and items without a visible turn; `above` excludes the named message’s turn, `below` includes it, and `after` yields newer items with partial turns marked `continued`. `above` and `below` are read from the turn index, as `fromTurn` and `toTurn` are. `original: true` shows turns replaced by a summary. `fromTurn` and `toTurn` limit it to the parts from one turn through another, as in `readConversation()`: with `original: true` they name turns a summary replaced, otherwise a summary is named by its first turn; neither goes with `above`, `below` or `after`. `after` takes an id returned by `readTurns` or `readConversation`. Pass the `throughEntryId` of the last part of a finished read to `after` to get everything saved since. If you stop a read early while turns overlap, items of turns not yet yielded may be skipped; read to the end, or read again without `after`. Abort its signal or stop iterating to end a read; `readConversation().items` and `read()` retain exact order across turns.
+To join parts to entries: a turn part's `id` (`T1`, `T2`, ...) is a display id that no entry carries as its `turnId`; its `vendorTurnId` is the `turnId` its saved entries carry (null when the vendor gave none), and every message, answer and item `id` is its entry's `id`.
+Reading a turn range returns the items belonging to those turns; each item belongs to exactly one turn's range.
+
+**`compact()` asks the harness to compact its own context.** `compact({ sessionId, instructions?, commandId? })` uses the harness's own trigger: the same conversation, the harness's own summary. `summarize()` is different: Hyper writes the summary with a summarizer agent and continues on a new conversation, the same way on every provider.
+
+- **It is a turn with no message.** The log shows `turn.started`, `compaction.started`, `compaction.finished`, `turn.completed` under one turn. No `message.queued` or `message.user` is recorded, also where the harness's trigger is a typed command. The one exception is `whileTurnRuns: 'joins'` during a running turn (below): the compaction then has no turn of its own.
+- **It resolves when the compaction and its turn have ended** (with `joins` during a turn: when the compaction ends), with `{ outcome, attemptId, turnId, message }`: the outcome and the harness's words on a failure, as `compaction.finished` has them. `attemptId` is null when the turn ended and the harness started no compaction; the outcome is then `failed`. There is no time limit. If the agent ends first the outcome is `interrupted`. A `commandId` compacts at most once. A request already handed to the harness is never sent again: a repeat with the same `commandId` returns its result, whether it compacted, ended without compacting, or is still running (the repeat then waits for it). A refusal depends on who refused. When the provider refuses before sending (Codex while a turn runs, Grok while its previous request is unanswered), nothing was sent, so a repeat is a new attempt: refused again while the turn runs, or compacting once it has ended. When the harness itself refuses (Cursor), the refusal is recorded, and a repeat returns it. The same `commandId` with different instructions is refused with `invalid-request` and `refusal: 'command-id-conflict'`.
+- **`support.compaction`** is `false`, or `{ instructions, whileTurnRuns }`. A provider with `false` refuses the call with `unsupported-by-provider` and `capability: 'compaction'`. `instructions` given where `instructions` is `false` are refused the same way and nothing is sent; an empty string is `invalid-request`.
+- **While a turn runs, the harness decides,** and `whileTurnRuns` says what happens:
+
+| Provider | Trigger | Instructions | `whileTurnRuns` | What happens during a turn |
+|---|---|---|---|---|
+| Claude | the command `/compact [instructions]` | yes | `waits` | Sent. Claude Code holds it and compacts right after the turn ends; `compact()` resolves then. |
+| Codex | `thread/compact/start` | no | `refused` | Not sent: Codex ends the running turn as interrupted when it takes the call, tool running or not. Refused with `invalid-request` and `refusal: 'turn-running'`. |
+| Grok | `_x.ai/compact_conversation` (undocumented; Grok 1.0.116) | yes | `joins` | Sent. Grok compacts at once, inside the running turn, and the turn goes on. The compaction's events go on that turn, and `compact()` resolves when the compaction ends, with `turnId` the running turn; no turn of its own is recorded. Compacting mid-turn changes the model's context under the running turn; that is Grok's behaviour, passed on. Idle, it is a turn of its own as above. A second `compact()` while one is still unanswered is refused with `invalid-request` and `refusal: 'turn-running'`, and nothing is sent. |
+| Cursor | the SDK's `summarize()` | no | `refused` | Tried: the SDK itself throws `AgentBusyError` while a run is active, and that becomes the same refusal, with the SDK's message. The log then holds a `compaction.started` and a failed `compaction.finished` with `refusal: 'turn-running'` and no turn. |
+| Antigravity | — | — | (`compaction: false`) | A `/compact` prompt compacts (agy 1.6.4), with no compaction event; Hyper does not send it. |
+
+  `joins`: the harness compacts at once, inside the running turn. `compaction.started` and `compaction.finished` carry that turn's `turnId` and the call's `commandId`, and `compact()` resolves with the compaction's end, before that turn ends. Idle, the call is a turn of its own, as for the other values.
+
+  Codex has a gap of a few milliseconds: the provider checks its own state right before it writes, and a turn Codex starts by itself in that instant would be interrupted. It cannot be closed from outside Codex.
+- **`compaction.started` and `compaction.finished` say what the harness said.** Each of these is absent when the harness did not give it: `commandId` (the `compact()` call the attempt answers), `trigger` (`manual` when the harness says so or the attempt answers `compact()`; `auto` only when the harness says so), and on the finish `tokensBefore`, `tokensAfter`, `durationMs`, `summary` (the whole summary the harness wrote, unchanged), `fallback: true` (the harness says the model could not write a summary and it kept a trimmed copy of the conversation instead) and `refusal: 'turn-running'` (the harness itself refused the request because a turn was running; nothing started). `by: 'stop'` on the finish means Hyper ended the attempt because the consumer stopped the session before the harness started the compaction; the harness reported nothing, and the outcome is `cancelled`. It is absent on every end the harness reported. Only Codex sets it, for a compaction Codex accepted and never started a turn for. Claude gives all of them; Grok gives the token counts; Cursor gives the summary of a requested compaction and `fallback`; Codex gives none. Claude's summary used to be a `notice` of kind `conversation-summary`; it is now `compaction.finished.summary`, and `readTurns()` still returns it as a `harness-summary` part. A helper's compaction summary, which has no compaction event, stays a notice. Grok sends no start for a requested compaction, so its start and finish come from one frame and carry the same time; when Grok refuses the request, both come from its error reply, with Grok's words as the `message`.
+
+**The consumer chooses the handoff.** `handoff()` returns Hyper's default text without starting an agent; `summary: true` asks a temporary agent for a summary, and reports a failure without blocking the handoff. `summarizeRange()` asks for the whole conversation or the turns above or below a message; it returns the agent's complete text or a reason and failure. It refuses while a turn is running and leaves a stopped source stopped. Its optional `prompt` replaces the request text, and `fallback: false` prevents starting a fresh summarizer if a fork is unavailable. `formatHandoff()` formats `readTurns()` parts with configurable limits; pass `original: true` to `readTurns()` to format turns replaced by saved summaries. The default carries visible summaries in place of their replaced turns, the newest harness summary, incoming messages and final answers, with the first 5, last 40 and 15 evenly spaced middle turns when there are more than 60. Summary text is passed through whole; `words` is a request to the agent, not a cut. A formatted message names image paths or URLs and counts images that have only data. The retired `template` option is refused; consumers can format their own text instead. `restoreTo()` accepts optional `handoff` text, saved exactly even with a native prefix; `switchSession()` saves exactly the text it is given; its optional `fullHandoff` is used if a missing destination conversation requires a fresh switch. A pending handoff accompanies the next prompt until a carrying turn succeeds. With the built-in providers it goes to the harness as an item of its own in front of the message (a separate content block or input item), never inside the message's text, so a command sent right after a switch still runs on Claude. A provider takes it that way by declaring `handoffAsItem` on its driver; for one that does not, Hyper puts the handoff in front of the message's text with a blank line between, so it is never dropped. Grok and Antigravity run a command only from the first block, so there a command that carries a handoff reaches the model as words; Cursor takes one text (see `send()`). `summarize()` fails without replacing the conversation if it cannot generate its summary; it keeps its recorded fields and puts its optional transcript line before the final end marker. `includeUserMessages: true` adds collapsed turns after the summary; for caller-supplied text or a summarizer function the default is to leave them out, saving the supplied text exactly.
+
+`summarizeRange()` accepts a cancellation signal. A fork command already sent may still create a copy in the harness after cancellation. A temporary summarizer that asks a question or requests permission cannot continue; the normal fallback applies.
+
+`setHostTools()` changes tools in the same saved conversation. A changed result says whether they apply `now` or from the `next-message`; an unchanged result may say `skippedBusy` when requested. `now` is an immediate change that the provider's own mechanism has dispatched or acknowledged. It does not promise that every tool server behind it is running. Providers that cannot change tools live restart an idle agent, or refuse a busy one. Hyper does not queue a restart or start a turn. Tool, model and settings changes apply in order to what has been written to the agent; a message still waiting is sent with the latest choices when it runs. For a session with no saved handle or messages, the call prepares the tools for the first conversation. If tools are fixed, the provider does not support them, or resume is refused, the call throws and keeps the current conversation and tool configuration. To use a new conversation, call `startSession()` with a new session ID and the tools it should have. `handoff()` can build history text without switching or starting a conversation. The consumer can send that text itself. A session with a saved user message and no saved conversation handle cannot be continued. A session without any messages can start normally.
+
+
+### Goals are the harness's own
+
+A goal is a standing objective a harness keeps working toward until it judges it met. Hyper sets, pauses, resumes and clears one in the harness's own way, and reports what the harness reports. It never changes or refuses the consumer's goal and keeps no goal state of its own.
+
+```ts
+setGoal({ sessionId, objective, tokenBudget?, commandId? }): Promise<GoalResult>
+pauseGoal({ sessionId, commandId? }): Promise<GoalResult>
+resumeGoal({ sessionId, commandId? }): Promise<GoalResult>
+clearGoal({ sessionId, commandId? }): Promise<GoalResult>
+
+type GoalResult = { goal: Goal | null; turnId: string | null }
+
+type Goal = {
+  objective: string
+  status: 'active' | 'paused' | 'halted' | 'complete'
+  vendorStatus: string     // the harness's own word
+  tokenBudget?: number
+  tokensUsed?: number
+  secondsUsed?: number
+  raw: JsonValue           // the harness's goal, unchanged
+}
+
+{ type: 'goal.updated', turnId: string | null, goal: Goal }
+{ type: 'goal.cleared' }
+```
+
+- **`setGoal()` and `resumeGoal()` start work.** That is what they are for. The turns the harness then starts are the agent's own work, recorded as `turn.started` with `startedBy: { kind: 'vendor' }`. No message is recorded for any goal call, also where the harness takes it as a typed command.
+- **They resolve once the harness has taken the request,** not when the goal ends. `goal` is what the harness answered with: null after a clear, and null where the request is a typed command (the goal then arrives as events). `turnId` is the turn the request ran as, where it is one.
+- `objective` is passed as given; empty is `invalid-request`. A goal that already exists is the harness's to replace or refuse. A repeat with the same `commandId` returns the first result and sends nothing twice.
+- **`status`:** `active` the harness pursues it; `paused` someone asked it not to; `halted` the harness stopped by itself (a budget, a usage limit, a block); `complete` the harness judges it met. `vendorStatus` and `raw` always carry the original. A field the harness did not give is absent.
+- **One event per harness report,** none invented and none merged. Codex reports after most items, so the counters move in many events. `turnId` is the turn the report belongs to.
+- **`getSession().goal`** (and each `listSessions()` entry's) is the goal of the last `goal.updated`, read back from the log: null after `goal.cleared` or when none was reported, and absent for a provider that reports no goal state. Hyper does not ask the harness: on Codex asking would start the agent, which restarts its goal. A summarize, restore or switch starts a conversation with no goal; a relaunch of the same conversation keeps it. A fork has none.
+- **While a turn runs:** `setGoal()` is refused with `invalid-request` and `refusal: 'turn-running'` on every provider, and with `invalid-request` while a question is open. Where the harness takes a goal call as a plain call (Codex), `pauseGoal()`, `resumeGoal()` and `clearGoal()` are taken at any time and a running turn finishes. Where it takes them as typed commands, `clearGoal()` is a turn and is refused while one runs: stop the turn, then clear.
+- **Stop stops the turn and leaves the goal.** Nothing starts until the next message, and the next message resumes the goal. To end it, pause or clear it.
+- **Starting a stopped agent can restart its goal.** On a harness that pursues a goal across turns, any call that starts the stopped agent (`send()`, `restartAgent()`, a relaunch for tools or settings) resumes the conversation, and the harness picks an active goal up again at once. `getSession().goal` shows it before the call; pause or clear it first to keep the agent still. Where the provider takes a pause or clear before it resumes (Codex), `pauseGoal()` and `clearGoal()` on a stopped agent start it with that call, so they start no goal work; elsewhere they start the agent first. Opening a manager still starts nothing.
+- **None of the goal calls releases a Stop hold;** only a send does.
+- **`support.goals`** is `false`, or `{ setStartsTurn, acrossTurns, state, pause, tokenBudget }`. A provider with `false` refuses every goal call with `unsupported-by-provider` and `capability: 'goals'`; `pauseGoal()` and `resumeGoal()` where `pause` is false with `capability: 'goalPause'`; a `tokenBudget` where `tokenBudget` is false with `capability: 'goalTokenBudget'`. Nothing is sent.
+
+| Provider | Set | Pause, resume | Clear | `setStartsTurn` | `acrossTurns` | `state` |
+|---|---|---|---|---|---|---|
+| Codex | `thread/goal/set` | `thread/goal/set` with `status` | `thread/goal/clear` | false | true | true |
+| Claude | the command `/goal <objective>`, a turn in which the work happens | refused | `/goal clear`, a turn | true | false | false |
+| Grok | the prompt `/goal <objective>`, a turn in which the work happens | refused | `/goal clear`, a turn | true | false | true |
+| Cursor, Antigravity | refused | refused | refused | (`goals: false`) | | |
+
+- **Codex** (0.177.4): setting an active goal on an idle thread starts a turn within milliseconds, then a new turn after each one ends, until the model marks the goal complete, the token budget is passed (`halted`, `vendorStatus: 'budgetLimited'`) or the goal is paused or cleared. A pause or clear lets the running turn finish. A message sent while goal turns follow each other may be put into the goal turn that has just started; its `turn.confirmed` then names that turn. Codex takes a pause or clear for a thread it has not loaded, so for a stopped agent the provider sends it after Codex's `initialize` and resumes the thread after Codex has answered: no goal turn starts (seen live, 30 s watched after each). If Codex refuses the pause or clear, the thread still resumes and the call fails with that refusal, so an active goal may run.
+- **Claude** reports no goal state, so `getSession().goal` is absent and no goal event is written. Between rounds its goal checker says why the condition is not met yet; that text is a `notice` of kind `goal-not-met`, word for word. A goal stays set after Stop, and the next message's turn is held to it.
+- **Grok** reports its goal as `goal_updated` (undocumented, seen in 1.0.116); a reported `cleared` is `goal.cleared`. Its goal runs a planner, workers and a checker inside the one prompt, at a cost of a few hundred thousand input tokens for a one-word goal. `/goal pause`, `/goal resume` and `--budget` exist in its binary and are not offered until they have been run.
+
+### Work the harness is holding
+
+Harnesses can hold work outside the turn being watched: a command left running in the background, a monitor, a helper agent, a recurring or one-off schedule, a message waiting in the harness's own queue. Hyper reports it and offers the harness's own controls for it. Hyper never creates such work, runs no timer of its own and fires nothing.
+
+- **`HeldWork`** is one item: `workId` (the harness's id), `kind` (`task` running now, `schedule` that will start work later, `queued` message the harness will start by itself), `state`, and only the facts the harness gave: the creating turn and tool call, a title, a task's command, exit code and output path, a schedule's `when` (`once` with `at` or `afterMs`, `every`, `cron`) and run times, a queued message's text and position. `raw` is the harness's own data. An absent field means the harness did not say; Hyper computes none from another.
+- **`work.changed { work }`** reports a new or changed item; **`work.ended { workId, state, raw }`** ends one: `done` when it finished or expired, `failed`, or `cancelled` when a cancel ended it. Either can arrive with no turn open.
+- **`listWork({ sessionId })`** returns each item with `from`: `harness` when the running harness answered for that kind, `record` when it comes from what the harness announced earlier (for kinds the harness cannot list, and for every kind when the agent is not running). A `record` item stays until the harness reports its end.
+- **Controls** call only the harness's own mechanism: `cancelWork`, `cancelAllWork` (where the harness can only cancel everything; on Antigravity it is agy's own cancel, so it also stops a running turn, which ends `interrupted`, not `stopped`), `readWorkOutput`, and for queued messages `reorderWork`, `editWork` and `startWork`. They need a running agent and never start one, and they carry no `commandId`. `support.work` lists, per kind, what a provider can report, list and cancel, whether it reads output, which queued controls it has, what survives a restart, and `resumesOnReopen`: reopening the session can start held work by itself. A call the provider cannot make is refused with `unsupported-by-provider` and `capability: 'work'`.
+- **Why a turn the harness started began**: `turn.started.startedBy.cause`, and the same `cause` on `turn.completed` when the harness says it only at the end: `{ what, workId? }` with `what` one of `schedule`, `task-done`, `monitor`, `queued`, `helper-done`, `goal`, `other`. It comes from the harness's own facts; where a provider infers it, its GAPS says so (Codex's `goal`).
+- **Stop** ends the turn as before. What happens to held work is the harness's own behaviour, and Hyper reports each item's end as the harness gives it.
+
+### File changes made by a shell command
+
+`tool.completed.changes` lists the files a tool changed, when the harness says so. For a shell command most harnesses say nothing, and Hyper never works the changes out itself.
+
+**Claude reports them when the person's own Claude has `bashEditDiffEnabled` on** (it is off by default; Hyper does not turn it on). Each file the command changed is then one entry: its path, `add`, `delete` or `update`, and Claude's hunks as the `diff`. This is what turning it on costs, measured on Claude Code 2.1.352:
+
+- **Only in a git repository.** Elsewhere Claude sends nothing.
+- **Time.** About half a second once per session, before the first command that can change files, and about a tenth of a second after each such command. A repository with 50,000 files was no slower. The model's next step waits for it.
+- **Processes.** Claude runs git around each such command (8 processes for the first, 4 to 7 for each one after), in a git folder of its own; the repository's `.git` is not written to.
+- **The model sees the same thing either way:** the same tool result and the same token counts.
+- **Claude can answer `unavailable` for a command,** and then there are no changes on the event. What causes it is not known.
+- A command that only reads gets no entry and costs nothing extra.
+- **Claude may give hunks for only some of the files.** A file it names without hunks is an entry with its path and kind and no `diff`. Claude can also name fewer files than it counts as changed, and then the entries are not the whole list.
+
+## 5. Hyper passes on the real thing
+
+**Whatever an agent, a vendor or a tool gave Hyper, the consumer gets, unchanged.** Hyper is in the middle, so it can only be trusted if it never tampers with what passes through.
+
+Hyper never:
+- redacts, masks, or replaces a value with a placeholder
+- removes, rewrites, blocks or flags content because it looks secret, unsafe or unwanted, including links such as `javascript:`
+- drops or shortens content because it is large
+
+That covers provider output, conversation content, links, images, diffs, tool results, errors, reports, logs, diagnostics, install output, session views and settings. **There is no code that looks for secrets or judges safety.** What to show, shorten, open or block is the consumer's choice.
+
+Turning a vendor's messages into Hyper's events is not tampering, as long as every value is carried over as given. The vendor's original messages stay available as `raw`.
+
+- A failed install reports the full error, including the installer's own output, exit code and duration.
+- If something truly can't be carried, such as a single message over the keeper's 64 MiB limit, Hyper reports an error. It never leaves it out silently.
+
+**What a consumer gives Hyper for a session is saved with the session, as given,** including MCP server keys. Restarting the agent uses it, and `getSession` returns it. The machine's own environment is read fresh at each launch, so an agent uses the current login. **Each provider removes the variables that would point its harness at a different account or backend,** such as API keys and base URLs, Without that, nothing about the harness can be relied on. It's a deliberate exception to passing everything on. That is for correctness: there is no special handling of secrets anywhere.
+
+### Continuing a cut-off turn
+
+A turn can end before the agent finished: someone stopped it, it failed, or the harness process went away. `send()` always works as the way on. Some harnesses can also carry on with no new message, and `continueTurn({ sessionId, commandId? })` asks for that. The consumer calls it. Hyper never does, not on open, not after a failure and not when a limit resets.
+
+- **What it does.** The harness's own continue: Codex starts a turn with no input, the Cursor SDK resumes the turn from its last saved step. Hyper adds no text and no message.
+- **How the work appears.** As a new turn with no `message.user`. Its `turn.started` carries `startedBy: { kind: 'continue', turnId }`, where `turnId` is the cut-off turn. That turn stays as recorded.
+- **What it resolves with.** `handed-over` or `started`, as a send that starts a turn does. The outcome of the work arrives as the new turn's events.
+- **What carries on.** What the harness kept. Seen live: Codex and Cursor do not run a finished step again, and both write text that was cut off again from its start.
+- **`commandId`** is optional. A repeat with the same id returns the first outcome and never continues twice.
+- **Stop holds.** A continue that the harness takes releases a Stop hold once its turn has begun, so waiting messages follow that turn. A refused continue leaves the hold, and so does one that is handed over until its turn's start is seen.
+- **While the manager is letting go.** A `send()` made then is saved and goes out from the next manager, as `queued`. A continue has no such result and is never saved for later: it is refused with `hyper-unavailable`, and the consumer can call it again on the next manager.
+
+It is refused, with nothing changed (no turn, no event):
+
+| Case | Failure |
+| --- | --- |
+| The provider has no continue | `unsupported-by-provider`, `capability: 'continueTurn'` |
+| A turn is running, a question or approval is open, or the session has no turn | `invalid-request` |
+| The harness has nothing to continue | `invalid-request`, with the harness's own code in `vendorCode` and its sentence as the message |
+
+The last row is the provider's, by its harness's rule. Cursor refuses by itself (`resume_not_interrupted` after a finished turn, `resume_nothing_saved` when the turn was cut before its first step was saved, `resume_missing_last_run`). Codex takes an empty turn start after any turn and would answer a completed turn's prompt again, so the Codex provider refuses after a completed turn.
+
+`support.continueTurn` is `false`, or `{ afterStop, afterFailure, afterProcessLoss }`: whether the harness has a continue for a turn that ended each way. True means the path exists, not that every such turn can be continued. Codex and Cursor declare all three. Claude, Grok and Antigravity declare `false`.
+
+## 6. Interface decisions
+
+- One public manager is exported by `@on-mission/hyperdrive`. The served manager has the same session operations except local `detach()`. A local `in-browser` sign-in returns an optional initial URL, a promise for the first later link or null, and a completion promise. A lane that runs a vendor command can also return `output`, a promise for everything the vendor printed, as-is, once the sign-in ends; on Antigravity's code lanes it holds agy's "Signed in as … (plan …)" line. The served client receives only the initial result, with neither completion, output nor a later link; use `status()` to check the account.
+- Approval requests reach the consumer. Approval outcomes can include `responded`.
+- A background helper can use a consumer tool after the main turn ends. The call can have `turnId: null`.
+- `handoff()` and `switchSession()` take the destination and the handoff fields declared in their public types. Shared settings carry over when the target model offers them; the consumer can pass settings to control the target selection. A failed attempt to open the destination leaves the source selection in place. `switchSession()` and `summarize()` refuse while a tool or helper is unfinished or a message is already handed to the agent. Queued messages that are only waiting stay queued through either, with the same ids, order and hold; they are not part of the handoff or summary, and they are delivered by the usual queue rules (after a switch, to the new provider).
+- `status()` and `planLimits()` run on request. The consumer picks the provider and each operation attempts that provider directly.
+- If the harness reports that a saved conversation is missing, Hyper returns the harness’s error and keeps the conversation. This applies even if the first message failed. Hyper never starts another conversation or resends the message on its own. The consumer decides what to do next.
+- One manager at a time controls a data folder. Keeper ownership, the ordered record, and durable message dispositions let a later manager replay work without repeating it.
+
+Ray’s account-status decision is “I don't want Hyper to try and keep some stateful understanding of a provider because it just will never be accurate or in sync.”
+
+## Verification
+
+The standard suite exercises public sessions across providers. Offline fixture tests replay recorded frames and assert that the expected events survive the public projection. The test suite also covers queue release, detach and reattach, process loss, caller attribution and independent provider failures.
+
+An entry ID is unique within a conversation. If damaged history contains a duplicate ID, resuming after that ID starts after its last occurrence.
+
+**Hyper brings its own saved data up to date when it opens a folder.** Each session store keeps its shape version; opening the folder (after taking it over from any earlier Hyper, before any agent is attached) migrates every older store, each in one transaction, without touching what running agents' Keepers rely on, so an update never needs agents stopped for a data change. `storesToMigrate(dataDirectory)` lists the store files that will be migrated, from their version numbers alone, so the consumer can back them up first and show progress; the `onStoreMigration({ done, total, doneBytes, totalBytes })` option reports it while it runs: stores done of the total, and their file bytes, since one large store takes as long as many small ones. Nothing is reported inside a single store. A store that cannot be migrated is left as it was and only its session fails, with `store-migration-failed`; a store newer than the build, or older than the oldest migration it still carries, is refused with a message saying so.
+
+Store steps 9 and 11 can record a deferred repair. First use repairs the affected saved history in batches and clears derived caches only when the repair changed saved data. A version-12 build that ran these steps eagerly cannot recognize a pending repair from a newer build. Before rolling back to such a build, open affected sessions with the newer build and let their first reads finish, or restore the backup taken before upgrading the stores.
+
+Hyper is the sole writer of session stores while the session manager holds the folder lock. It caches views of frozen past incarnations by file identity. Close the session manager before making external in-place edits to a frozen store, then reopen it to refresh the cached view. A store with a WAL file is read fresh while that file exists.
+
+`getSession().failure` (and each `listSessions()` entry's) is null while the session's agent can be driven. Otherwise it gives the code, the message, and what the consumer may do: `restart-agent` means `restartAgent({ sessionId })` stops the old agent and its Keeper and starts a fresh harness on the same vendor conversation, never a new one, sending no message. When the store cannot be opened, both reads return only the directory's session ID, `state: 'failed'`, and a `store-migration-failed` failure with empty options. An agent on a Keeper protocol this build doesn't speak is reported as `incompatible-keeper` with `restart-agent`. A restart without a saved resume target is refused before stopping the Keeper. A session without a failure returns `{ restarted: true }` immediately. Concurrent calls share the in-flight restart. Hyper restarts only when the consumer requests it.
+
+`getSession().lastTurn` is the `turn.completed` entry of the last turn that ended, as `read()` shows it, or null. `leftAtOpen()` describes what the manager found when it opened; a fork has no last turn until it ends a turn of its own, and `lastTurn` may report a completion that `read()` still holds behind an open approval. It is also null if the saved data for that turn cannot be read.
+
+A read without `raw` does not promise to report damage to raw frames. A full read reports damage to displayed entries; a part does not report damage outside the rows it reads.
+
+`read({ messages: N })` returns the last N messages and their surrounding entries; a message is `message.user` or `text.completed`, and `before` or `after` selects a part around a message entry id. A part ends right after a message. A read that reaches the end of the conversation also includes what follows the last message. It returns `{ older, newer }`; `after: null` starts from the beginning, so reading before a message and then after the last message returned (or after null) includes that message.
+
+Store step 12 creates an empty message index. The first message read on an older store prepares it in pages and yields to other host work between commits. Reads wait for their snapshot, and preparation resumes from saved progress after a restart. Later windows seek by projected message position and replay from the preceding checkpoint. The index is independent of the recent-message and reader caches.
+
+`read({ types })` delivers only entries of those types, in the same order and with the same ids as the full read filtered to that list. The snapshot, `after`, `before`, `historyVersion`, `older` and `newer` are that read's. Hyper does not fold, summarize, or pick a latest: a consumer whose fold reads a type it did not ask for gets the wrong answer. `messages` still counts delivered messages, the messages the type list kept. `subscribe({ types })` uses the same list for its replay and its live entries.
+
+An unbounded read whose `types` includes `raw` scans the whole log and filters the result. Set `raw: true` to include vendor frames as well as diagnostic raw entries. A store written before the type index existed gains an empty type table during migration. The first indexed read fills it through the read's snapshot in chunks, yielding to the host between transactions. An unbounded read that cannot use the table scans the whole log and filters.
+
+`historyVersion` is an opaque token for a session's history. `getSession()` returns the current one; `read()`, `readConversation()` and the return value of `readTurns()` return the one taken when the read began. It changes with every change to what a read of the session returns: appended entries, rows rewritten in place (a fork's seed, a store migration), and summarize, restore or a switch replacing the conversation. It also changes when a Hyper update changes what reads return for the same history, so a cache does not outlive the reader that made it. Compare two tokens for equality only. A whole read (`read()`, `readConversation()`, or `readTurns()` with no range) is cacheable by this token: keep the result with the token the read returned, and reuse it while `getSession().historyVersion` still equals that token. The token never runs ahead of the read that returned it, so a change during a read shows as a new token on the next check. Through an endpoint whose server predates it, the field is absent: such a read is not cacheable. Store step 8, which adds the counter behind it, changes no saved content.
+
+`getSession().lastEntryId` is the id of a recent entry; `read` and `subscribe` with `after` deliver everything after it. To start at the exact current end without acting on older entries twice, take that id, call `read({ after: id, raw: true })`, and keep the last id returned (or the original id if none are returned); then `subscribe({ after: id })`. If the initial id is null, read from the beginning and use the last id returned, or subscribe with null if the history is empty. A late helper may require a read to go back to an earlier turn; a chain of helpers can make it go back further.
+
+Work still open at `session.forked` stays with the original conversation.
+
+`vendorTools.memory: 'off'` asks the harness to turn off its own memory while keeping ordinary file tools and instruction files such as `CLAUDE.md` and `AGENTS.md` available.
+
+Older Hyper versions cannot read a session saved with `vendorTools.memory: 'off'`, or a list containing that session.
+
+A session's context was summarized or compacted when `session.compacted` arrives (Hyper replaced turns with a summary) or `compaction.finished` with outcome `completed` (the harness compacted, by itself or because `compact()` asked). A switch or restore isn't a compaction and has its own event. After `interrupted`, the harness's real outcome can still follow with the same `attemptId`. Hyper reports what the harness says: Antigravity sends no compaction event, and the Cursor SDK seems not to pass on a compaction it starts by itself.
+
+## Host-tool variants
+
+A host tool must settle promptly when the `signal` passed to its handler aborts. Stop can wait for the turn while a host tool is still running; Hyper does not answer for the tool on Stop. When a pending call’s signal aborts during Stop, the manager reports it and how long it took to settle after the abort.
+
+A new host tool-set name takes effect when the agent restarts. This requires an idle agent; a busy agent is refused, or skipped when `ifBusy: 'skip'` is set.
+
+A host tool returns `{ text, images? }` or `{ error }`. `images` are what `send()` takes, each `{ path, mediaType? }` or `{ data, mediaType }`; a path is read when the tool returns, and a file that cannot be read fails the call with the read error. Hyper hands the harness the text and then each image as an image, in order, on every provider, whatever `support.toolImages.hostTools` says, and passes on the harness's error. The call's `tool.completed` carries the same images.
+
+A host tool may say `permission: 'allow'`: its harness then runs it without asking, at every permission level, through the harness's own allow configuration. Hyper never answers an approval for it. Without it, or with `'harness'`, the tool follows the harness's own permissions like any other tool; on Codex this means host tools ask under stricter levels, where they were approved before. A person's own deny or ask rules still apply as their harness ranks them. Changing which tools are `'allow'` restarts an idle agent and is refused for a busy one. Where a harness can't honour a value, its GAPS says so.
+
+A consumer may give a host tool an `id`; when omitted, its ID is its `name`. IDs must be unique across the consumer's declarations. Different IDs may have the same model-facing name, but a session may select at most one tool with that name. `startSession().hostTools`, `setHostTools().hostTools`, `getSession().hostTools`, and `toolTimeoutsMs` use IDs. The harness sees the name and selected schema; the consumer's handler receives the selected ID in `tool`, with the matching validated input. A provider can carry the selected ID in its tool-call fact so the call keeps that variant across a change. If it omits the ID, Hyper uses the session’s selected tool with that name; during a live swap this may be the newer variant. An older Hyper taking over a session that uses IDs may not preserve its selected variant. A call to a tool the session wasn't given is answered with "No such tool", also when a custom provider reports it.
+
+A session accepts `harnessOptions` as a map from provider ID to that harness's native options object. Hyper saves the complete map, sends only the active provider's entry, and carries the map across provider switches. `changeSelection` replaces the map when given; omission keeps it. An active entry change relaunches an idle agent and is refused while busy. A provider protects only the option paths Hyper writes itself, such as the folder, the model and the session's MCP servers, and refuses those by name; everything else reaches the harness as given. A path can lie inside an object: Claude's `settings` is the consumer's, apart from `settings.fastMode` and `settings.permissions.ask`, which Hyper writes over it. Given as a settings file path, it passes unchanged, and a start where Hyper has to write one of its two paths is refused as `invalid-request`. Claude's `settingSources` is the consumer's too: given, it replaces what Claude loads of the person's user, project and local settings, and an empty list loads none. A provider with no carrier refuses its entry and names the keys. The harness decides whether to accept the options; Codex may ignore unknown config keys. An older Hyper can read these sessions, but does not apply or retain options recorded in newer selection events and may lose them on a later replacement.
+
+Without options, a provider starts its harness as the person's own install of it runs: with their user and project settings, such as skills, rules, instruction files, hooks, plugins and MCP servers. Hooks and MCP servers from those settings start with the agent. Cursor's `local.settingSources` in `harnessOptions` replaces what Cursor loads, and an empty list loads none. Exceptions: Grok holds back a folder's own setup until the person has trusted the folder in Grok: its commands, skills, MCP servers and instruction files (seen), and per Grok's documentation its hooks, LSP servers, permission rules, `[env]`, plugins and workflows, and the person's own hooks too. Grok asks through an `approval.requested` with `subject.kind: 'folder-trust'` (see *Approvals are passed on, not judged*); the session runs without that setup until the answer is yes, and a yes is saved by Grok for every later Grok session in that repository. A person who wants no gate sets Grok's own `GROK_FOLDER_TRUST=0`, which Hyper passes through, and Grok then asks nothing. Antigravity has no folder trust: it applies a new folder's rules and skills at once. It starts without environment variables that begin with `GEMINI_`, `GOOGLE_`, `CLOUDSDK_`, `GCLOUD_`, `AGY_` or `ANTIGRAVITY_`, so a setting the person gives it that way is not applied.

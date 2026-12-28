@@ -1,0 +1,3701 @@
+import { existsSync } from 'node:fs'
+import { readdir, stat } from 'node:fs/promises'
+import { join, resolve } from 'node:path'
+import { isDeepStrictEqual } from 'node:util'
+import { compact } from '../conversation/compact.js'
+import { Handoff } from '../conversation/handoff.js'
+import {
+  createHistoryProjection,
+  interruptCompaction,
+  projectHistory,
+  savedApprovalFact,
+  stopOpenTool,
+  withSessionSelection
+} from '../conversation/history.js'
+import { assertIdentifier, createId, identifierSchema } from '../events/id.js'
+import { jsonValueSchema } from '../events/json.js'
+import type { NamedModel } from '../events/model-name.js'
+import { resolveModelName } from '../events/model-name.js'
+import type {
+  ApprovalRequested,
+  ApprovalResolved,
+  Subscription
+} from '../events/projection.js'
+import {
+  createSharedProjection,
+  eventId,
+  makeEntry,
+  projectionVersion,
+  subscribeEntries
+} from '../events/projection.js'
+import { recentEntryId } from '../events/read-from.js'
+import { recentPart } from '../events/recent.js'
+import type {
+  GoalAction,
+  GoalResult,
+  LogEntry,
+  MessageKind
+} from '../events/schema.js'
+import { logEntrySchema } from '../events/schema.js'
+import {
+  sessionViewSchema,
+  unreadableSessionSchema,
+  vendorToolsSchema
+} from '../events/session-types.js'
+import { deliversEntry, walkTypes } from '../events/typed-read.js'
+import type {
+  DeclaredToolSet,
+  Failure,
+  JsonValue,
+  ProviderId,
+  SessionId,
+  SessionSettings
+} from '../events/values.js'
+import {
+  failureDataSchema,
+  failureFields,
+  HyperFailure,
+  operationFailure,
+  savedFailureCause,
+  unsupportedByProvider
+} from '../failure.js'
+import { changeDiagnostic } from '../host/change/diagnostic.js'
+import {
+  appendDeletedBindings,
+  sweepDeletedSessions
+} from '../host/deleted-sessions.js'
+import { pageRows } from '../host/files/session-history.js'
+import type { SavedSnapshotTiming } from '../host/files/session-snapshot.js'
+import type { KeeperHostOptions } from '../host/host.js'
+import { createKeeperHost } from '../host/host.js'
+import { createLeftAtOpen } from '../host/left-at-open.js'
+import {
+  initialObservedQueue,
+  observeQueueEntry
+} from '../host/message-queue.js'
+import { UnreadableMessageTail } from '../host/message-tail-store.js'
+import type { SendResult } from '../host/send/types.js'
+import type { StoreMigrationProgress } from '../host/store-migrations/stores.js'
+import { storeOpenFailure } from '../host/store-migrations/stores.js'
+import { timeSlice } from '../host/time-slice.js'
+import type { RequestId } from '../keeper/record.js'
+import { dataFolder } from '../platform/data-folder.js'
+import { isErrno } from '../platform/index.js'
+import { processView } from '../platform/keeper-process.js'
+import { Catalogue, settingsSchema } from '../providers/catalogue.js'
+import {
+  findProvider,
+  type OpenRequest,
+  type WorkRequest
+} from '../providers/contract.js'
+import type { ProviderSupport } from '../providers/index.js'
+import { conversationMethods } from './conversation.js'
+import { checkHarnessOptions } from './harness-options.js'
+import { requireMessageKind } from './message-kind.js'
+import { createMessageTail } from './message-tail.js'
+import { createProviderServices } from './provider-services.js'
+import type { Diagnostic } from './public.js'
+import { readRecent } from './recent.js'
+import { checkCommandKind, createRouting } from './routing.js'
+import { sessionSettings } from './session-settings.js'
+import type { AnyHostTools } from './tools.js'
+import { configureTools, selectTools } from './tools.js'
+import type { SessionManager, StopWait } from './types.js'
+
+export {
+  createSessionManager,
+  type Diagnostic,
+  type SessionManagerOptions
+} from './public.js'
+
+export type { SessionManager } from './types.js'
+
+export type KeeperInterfaceOptions = {
+  dataDirectory: string
+  keeperBinary: string
+  nodeBinary: string
+  socketRoot: string
+  providers: KeeperHostOptions['providers']
+  lockTimeoutMs?: number
+  hostTools?: AnyHostTools
+  nameModel?: (provider: string, model: string) => NamedModel
+  report?: (diagnostic: Diagnostic) => void
+  holdShell?: () => { firstRead(): Promise<void>; release(): void }
+  /** Progress while older session stores are brought up to date at open. */
+  onStoreMigration?: (progress: StoreMigrationProgress) => void
+}
+
+type PendingRequest = { id: RequestId; what: OpenRequest }
+
+const publicQuestionId = ({ id, what }: PendingRequest): string => {
+  if (
+    what.kind === 'question' &&
+    what.question !== null &&
+    typeof what.question === 'object' &&
+    !Array.isArray(what.question) &&
+    typeof what.question['questionId'] === 'string' &&
+    what.question['questionId'].length > 0
+  )
+    return what.question['questionId']
+  return id
+}
+type ApprovalAttempt = {
+  commandId: string
+  sessionId: string
+  choice?: ApprovalRequested['choices'][number]
+  note?: string
+  response: boolean
+  failure?: HyperFailure
+  result: ReturnType<typeof Promise.withResolvers<ApprovalResolved['outcome']>>
+}
+type KeeperHost = ReturnType<typeof createKeeperHost>
+
+const asId = (id: string): SessionId => {
+  const parsed = identifierSchema.safeParse(id)
+  if (!parsed.success)
+    throw new HyperFailure('invalid-request', 'The session id is not valid.')
+  return parsed.data as SessionId
+}
+const closedApproval = (sessionId: string) =>
+  new HyperFailure('invalid-request', 'That approval is no longer open.', {
+    sessionId
+  })
+const releasedFolder = () =>
+  new HyperFailure(
+    'hyper-unavailable',
+    'The session manager has released this folder.'
+  )
+const isRefusal = (value: object): value is { readonly refused: Failure } =>
+  'refused' in value
+
+const reject = (failure: Failure, sessionId: string): never => {
+  throw operationFailure(failure, { sessionId })
+}
+
+export const createSessionManagerForKeeper = async (
+  options: KeeperInterfaceOptions
+): Promise<SessionManager> => {
+  const nodeBinary = resolve(options.nodeBinary)
+  for (const provider of options.providers) provider.configure?.({ nodeBinary })
+  const dataDirectory = resolve(options.dataDirectory)
+  const hasSession = (id: SessionId) =>
+    existsSync(join(dataDirectory, 'sessions', id, 'session.sqlite'))
+  /**
+   * The session a `readResource()` or `callTool()` reaches through: refused
+   * when its provider declares no such call, and when its agent is not
+   * running, since Hyper starts no agent to serve one.
+   */
+  const toolUiSession = (
+    id: string,
+    call: 'readResource' | 'callTool'
+  ): SessionId => {
+    const sessionId = asId(id)
+    if (!hasSession(sessionId)) history(id)
+    const snapshot = host.sessionSnapshot({ sessionId })
+    const providerId = snapshot.definition.providerId
+    const support = services.metadata(providerId)?.support.toolUi
+    if (support === undefined || support === false || !support[call])
+      throw unsupportedByProvider(
+        providerId,
+        'toolUi',
+        `${providerId} has no ${call === 'readResource' ? 'resource read' : 'tool call'} for a page.`,
+        sessionId
+      )
+    if (snapshot.agentGone)
+      throw new HyperFailure(
+        'invalid-request',
+        "The session's agent is not running. It reaches the MCP server through the agent; Hyper does not start one for this call.",
+        { sessionId, provider: providerId }
+      )
+    return sessionId
+  }
+  const toolUiAnswer = <T extends object>(
+    answer: T | { readonly refused: Failure } | null,
+    sessionId: SessionId
+  ): T => {
+    if (answer === null)
+      throw new HyperFailure(
+        'provider-unavailable',
+        'The agent ended before it answered.',
+        { sessionId }
+      )
+    if (isRefusal(answer)) return reject(answer.refused, sessionId)
+    return answer
+  }
+  const subscriptions = new Map<string, Set<Subscription>>()
+  /** Subscriptions still replaying, before they join `subscriptions`. */
+  const replaying = new Map<string, Set<Subscription>>()
+  const liveReads = new Map<
+    string,
+    {
+      tail: ReturnType<KeeperHost['readLiveHistory']>['tail']
+      project: ReturnType<typeof createSharedProjection>
+      anchor: import('../events/schema.js').SharedEntry | undefined
+    }
+  >()
+  /** A paged catch-up of a session's shared live state while it runs; commits made meanwhile wait for it. */
+  const liveCatchUps = new Map<string, Promise<void>>()
+  const savedReaderTails = new Map<
+    string,
+    ReturnType<KeeperHost['readLiveHistory']>['tail']
+  >()
+  const pending = new Map<string, Map<RequestId, PendingRequest>>()
+  const approvals = new Map<RequestId, ApprovalAttempt>()
+  /** Restarts the consumer asked for, by session, while they run. */
+  const restarting = new Map<SessionId, Promise<{ restarted: true }>>()
+  /** Why each failed session's agent can't be driven, and what the consumer may do. */
+  const failed = new Map<
+    SessionId,
+    { failure: Failure; options: readonly 'restart-agent'[] }
+  >()
+  /** Sessions whose history can be published. One being created waits. */
+  const known = new Set<string>()
+  const pendingCommits = new Set<string>()
+  let broadcasting = false
+  const stops = new Map<string, Promise<'idle' | 'stopped'>>()
+  const tools =
+    options.hostTools === undefined
+      ? undefined
+      : configureTools(options.hostTools, options.report, sessionId =>
+          [...stops.keys()].some(key => key.startsWith(`${sessionId}/`))
+        )
+  const declarations = tools?.declarations ?? { hash: 'empty', tools: [] }
+  const toolRunner = tools?.run
+  let phase: 'open' | 'releasing' | 'detached' | 'closed' = 'open'
+  let opening = true
+  let releasing: Promise<void> | undefined
+  let closing: Promise<void> | undefined
+  let stoppingAll: Promise<void> | undefined
+
+  const admitRead = (): void => {
+    if (phase !== 'open') throw releasedFolder()
+  }
+  const unreadableHistory = new WeakSet<HyperFailure>()
+  /** The session's provider and its held-work facts; throws when it has none. */
+  const workSupport = (sessionId: string) => {
+    const id = asId(sessionId)
+    if (!hasSession(id)) history(sessionId)
+    const providerId = host.sessionSnapshot({ sessionId: id }).definition
+      .providerId
+    const work = findProvider(options.providers, providerId)?.support.work
+    if (work === undefined || work === false)
+      throw unsupportedByProvider(
+        providerId,
+        'work',
+        `${providerId} reports no held work.`,
+        id
+      )
+    return { id, provider: providerId, work }
+  }
+  /**
+   * Sends one held-work request to the session's running agent. The agent
+   * isn't started for it: starting it can start held work.
+   */
+  const workControl = async (
+    sessionId: string,
+    request: WorkRequest,
+    offered: (work: Exclude<ProviderSupport['work'], false>) => boolean,
+    signal?: AbortSignal
+  ) => {
+    admitRead()
+    const { id, provider, work } = workSupport(sessionId)
+    if (!offered(work))
+      throw unsupportedByProvider(
+        provider,
+        'work',
+        `${provider} does not offer this control for its held work.`,
+        id
+      )
+    const result = await host.askWork(id, request, signal)
+    if (result === null)
+      throw new HyperFailure(
+        'invalid-request',
+        "The session's agent is not running. Hyper does not start it for held work, since starting it can start held work.",
+        { provider, sessionId: id }
+      )
+    if ('refused' in result) return reject(result.refused, id)
+    return result
+  }
+  const history = (sessionId: string, raw = false) => {
+    const id = asId(sessionId)
+    if (!hasSession(id))
+      throw new HyperFailure(
+        'session-not-found',
+        'No session exists with that id.',
+        { sessionId: id }
+      )
+    try {
+      return host.readHistory({ sessionId: id, raw })
+    } catch (cause) {
+      const error = new HyperFailure(
+        'other',
+        'The session log could not be read.',
+        { cause, sessionId: id }
+      )
+      unreadableHistory.add(error)
+      throw error
+    }
+  }
+  const report = (
+    message: string,
+    context: Omit<Diagnostic, 'message'> = {}
+  ): void => {
+    try {
+      options.report?.({ message, ...context })
+    } catch {
+      // Reporting is an observer.
+    }
+  }
+  const indexedEntries = (
+    sessionId: SessionId,
+    values: readonly JsonValue[],
+    background = false
+  ): LogEntry[] =>
+    values.flatMap(value => {
+      const event = logEntrySchema.safeParse(value)
+      if (event.success) return [event.data]
+      const message = 'A saved session entry could not be read.'
+      if (background) {
+        report(`${sessionId}: ${message} ${event.error.message}`)
+        return []
+      }
+      if (
+        value !== null &&
+        typeof value === 'object' &&
+        !Array.isArray(value) &&
+        value['type'] === 'command' &&
+        value['state'] === 'settled' &&
+        value['outcome'] === 'failed'
+      ) {
+        const failure = value['failure']
+        if (
+          failure !== null &&
+          typeof failure === 'object' &&
+          !Array.isArray(failure)
+        ) {
+          const known = failureDataSchema
+            .pick({ kind: true, message: true })
+            .safeParse(failure)
+          if (
+            known.success &&
+            logEntrySchema.safeParse({ ...value, failure: known.data }).success
+          )
+            throw new HyperFailure(known.data.kind, known.data.message, {
+              sessionId,
+              cause: event.error,
+              raw: value
+            })
+        }
+      }
+      throw new HyperFailure('other', message, {
+        sessionId,
+        cause: event.error,
+        raw: value
+      })
+    })
+  const commandLog = (sessionId: string, commandId: string): LogEntry[] => {
+    const id = asId(sessionId)
+    if (!hasSession(id)) history(sessionId)
+    return indexedEntries(id, host.commandEvents(id, commandId))
+  }
+  const nameModel = (provider: string, model: string): NamedModel =>
+    options.nameModel?.(provider, model) ??
+    resolveModelName(model, services.metadata(provider)?.parseModelId)
+  const reportedRejections = new Set<string>()
+  const reportRejectedEvent = (message: string, entryId: string): void => {
+    if (options.report === undefined || reportedRejections.has(entryId)) return
+    reportedRejections.add(entryId)
+    options.report({ message })
+  }
+  const saveReader = (
+    sessionId: string,
+    tail: ReturnType<KeeperHost['readLiveHistory']>['tail'],
+    project: ReturnType<typeof createSharedProjection>,
+    anchor: import('../events/schema.js').SharedEntry | undefined,
+    replaceInvalid = false
+  ): void => {
+    if (anchor === undefined) return
+    const previous = savedReaderTails.get(sessionId)
+    if (
+      !replaceInvalid &&
+      previous !== undefined &&
+      previous.incarnation === tail.incarnation &&
+      previous.position === tail.position &&
+      previous.entry === tail.entry
+    )
+      return
+    try {
+      host.writeReaderCache(
+        asId(sessionId),
+        {
+          version: projectionVersion,
+          sessionId,
+          tail,
+          anchor,
+          projection: project.checkpoint()
+        },
+        replaceInvalid
+      )
+      savedReaderTails.set(sessionId, tail)
+    } catch (error) {
+      try {
+        options.report?.({
+          message: `Could not save reader cache: ${String(error)}`
+        })
+      } catch {}
+    }
+  }
+  const rememberReaderTail = (
+    sessionId: string,
+    saved: ReturnType<KeeperHost['readLiveHistory']>['tail'],
+    current: ReturnType<KeeperHost['readLiveHistory']>['tail']
+  ): boolean => {
+    if (
+      saved.incarnation !== current.incarnation ||
+      saved.position > current.position ||
+      saved.entry > current.entry ||
+      saved.entry - saved.position !== current.entry - current.position
+    )
+      return false
+    savedReaderTails.set(sessionId, saved)
+    return true
+  }
+  /**
+   * Plays the session's log through the projection a page at a time, handing
+   * each page's entries after `after` to `onEntries` and the event loop back
+   * between pages. With `live`, it reads everything saved; otherwise only what
+   * the session's snapshot expects, and a reader cache suffix serves `after`
+   * when it can. `found` is false when `after` is not in the log.
+   */
+  type Entry = import('../events/schema.js').SharedEntry
+  type Tail = ReturnType<KeeperHost['readLiveHistory']>['tail']
+  const unreadable = (sessionId: string, cause: unknown) =>
+    cause instanceof HyperFailure && cause.kind === 'session-not-found'
+      ? cause
+      : new HyperFailure('other', 'The session log could not be read.', {
+          sessionId,
+          cause
+        })
+  /**
+   * Projects a snapshot's history a page at a time with `project`, from just
+   * after `from` when given, handing each page's entries on and the event
+   * loop back between pages. Returns the last entry projected.
+   */
+  const projectPages = async (
+    sessionId: string,
+    view: ReturnType<KeeperHost['historySnapshot']>,
+    project: ReturnType<typeof createSharedProjection>,
+    from: number | undefined,
+    onEntries: (entries: Entry[]) => void | Promise<void>,
+    observe?: (entries: readonly LogEntry[]) => void,
+    types?: readonly Entry['type'][] | undefined,
+    indexed?: { value: boolean } | undefined
+  ): Promise<Entry | undefined> => {
+    // A typed walk is only a whole read. A suffix continues a projection that
+    // already saw every row, and an `after` anchor may be a type nobody asked
+    // for, so both still read the whole log and filter afterwards.
+    const typed =
+      types !== undefined && from === undefined
+        ? await host.historyPagesTyped(view, walkTypes(types))
+        : undefined
+    if (typed !== undefined && indexed !== undefined) indexed.value = true
+    const pages =
+      typed ??
+      host.historyPages(view, {
+        raw: true,
+        ...(from === undefined
+          ? {}
+          : { after: { entry: from, eventIndex: null } })
+      })
+    const slice = timeSlice()
+    let last: Entry | undefined
+    try {
+      for (;;) {
+        let entries: Entry[]
+        try {
+          const page = pages.next()
+          if (page.done) break
+          entries = project(
+            {
+              entries: page.value,
+              historyRevision: view.historyRevision,
+              definition: view.definition,
+              resume: view.resume
+            },
+            true,
+            observe
+          )
+        } catch (cause) {
+          throw unreadable(sessionId, cause)
+        }
+        last = entries.at(-1) ?? last
+        if (entries.length > 0) await onEntries(entries)
+        await slice()
+      }
+    } finally {
+      // Ends the walk early too, which closes the store it holds open.
+      pages.return(undefined)
+    }
+    return last
+  }
+  /** Hands on only the entries after `after`; `found` turns true once it has passed. */
+  const afterAnchor = (
+    after: string | null,
+    onEntries: (entries: Entry[]) => void | Promise<void>
+  ) => {
+    const state = { found: after === null }
+    const handle = (entries: Entry[]) => {
+      if (!state.found) {
+        const anchor = entries.findIndex(entry => entry.id === after)
+        if (anchor < 0) return
+        state.found = true
+        entries = entries.slice(anchor + 1)
+      }
+      if (entries.length > 0) return onEntries(entries)
+    }
+    return { state, handle }
+  }
+  /**
+   * Plays the session's log through the projection a page at a time, handing
+   * each page's entries after `after` to `onEntries`. With `live`, it reads
+   * everything saved; otherwise only what the session's snapshot expects, and
+   * a reader cache suffix serves `after` when it can. `found` is false when
+   * `after` is not in the log.
+   */
+  const replay = async (
+    sessionId: string,
+    input: {
+      after: string | null
+      live?: boolean
+      types?: readonly Entry['type'][]
+    },
+    onEntries: (entries: Entry[]) => void | Promise<void>
+  ): Promise<{
+    project: ReturnType<typeof createSharedProjection>
+    tail: Tail
+    found: boolean
+    last: Entry | undefined
+  }> => {
+    const id = asId(sessionId)
+    if (!hasSession(id)) history(sessionId)
+    const { after } = input
+    let snapshot: ReturnType<KeeperHost['sessionSnapshot']> | undefined
+    let savedCache: ReturnType<KeeperHost['readReaderCache']>
+    let view: ReturnType<KeeperHost['historySnapshot']>
+    try {
+      savedCache = host.readReaderCache(id)
+      if (input.live) view = host.historySnapshot(id)
+      else {
+        snapshot = host.sessionSnapshot({ sessionId: id })
+        const current = snapshot.historyTail
+        const expected = snapshot.expected.historyRevision
+        if (savedCache !== undefined)
+          rememberReaderTail(sessionId, savedCache.tail, current)
+        view = host.historySnapshot(id, expected)
+        if (view.tail.incarnation !== current.incarnation)
+          return replay(sessionId, input, onEntries)
+      }
+    } catch (cause) {
+      throw unreadable(sessionId, cause)
+    }
+    const saved = savedCache
+    const current = snapshot?.historyTail
+    // A reader cache whose anchor or suffix holds `after`: only the suffix is
+    // read, in pages, from the cache's projection.
+    if (
+      after !== null &&
+      saved !== undefined &&
+      current !== undefined &&
+      saved.tail.incarnation === current.incarnation &&
+      snapshot !== undefined &&
+      saved.tail.entry <= snapshot.expected.historyRevision &&
+      saved.tail.position <= current.position &&
+      saved.tail.entry - saved.tail.position ===
+        current.entry - current.position
+    ) {
+      let delivered = false
+      const cached = afterAnchor(after, entries => {
+        delivered = true
+        return onEntries(entries)
+      })
+      if (saved.anchor.id === after) cached.state.found = true
+      let usable = true
+      let project: ReturnType<typeof createSharedProjection> | undefined
+      let last: Entry | undefined
+      try {
+        project = createSharedProjection(
+          sessionId,
+          nameModel,
+          reportRejectedEvent,
+          undefined,
+          saved.projection
+        )
+        last = await projectPages(
+          sessionId,
+          view,
+          project,
+          saved.tail.entry,
+          cached.handle
+        )
+      } catch (error) {
+        // An unusable cache is never authoritative; once entries went out, the error stands.
+        if (delivered) throw error
+        if (error instanceof HyperFailure && error.kind === 'session-not-found')
+          throw error
+        usable = false
+      }
+      if (usable && cached.state.found && project !== undefined)
+        return {
+          project,
+          tail: current,
+          found: true,
+          last: last ?? saved.anchor
+        }
+    }
+    const project = createSharedProjection(
+      sessionId,
+      nameModel,
+      reportRejectedEvent
+    )
+    const anchored = afterAnchor(after, onEntries)
+    // A live replay is shared with every subscriber and may be saved. It has
+    // to be the whole log; each subscriber filters what it is handed. A
+    // one-shot typed walk has not seen the rows it skipped, so that
+    // projection must not be saved for a later whole read.
+    const indexed = { value: false }
+    const last = await projectPages(
+      sessionId,
+      view,
+      project,
+      undefined,
+      anchored.handle,
+      undefined,
+      input.live === true || input.after !== null ? undefined : input.types,
+      indexed
+    )
+    const tail = current ?? view.tail
+    if (input.live && savedCache !== undefined)
+      rememberReaderTail(sessionId, savedCache.tail, tail)
+    if (!indexed.value)
+      saveReader(sessionId, tail, project, last, savedCache === undefined)
+    return { project, tail, found: anchored.state.found, last }
+  }
+  /**
+   * Brings a private replay up to what is saved now, a page at a time. After
+   * a replacement it replays the new log with a fresh projection and hands on
+   * what follows `last`; undefined when `last` is gone from the new log.
+   */
+  const catchUp = async (
+    sessionId: string,
+    from: {
+      tail: Tail
+      last: Entry | undefined
+      project: ReturnType<typeof createSharedProjection>
+    },
+    onEntries: (entries: Entry[]) => void | Promise<void>
+  ): Promise<typeof from | undefined> => {
+    let view: ReturnType<KeeperHost['historySnapshot']>
+    try {
+      view = host.historySnapshot(asId(sessionId))
+    } catch (cause) {
+      throw unreadable(sessionId, cause)
+    }
+    if (view.tail.incarnation === from.tail.incarnation) {
+      if (view.tail.entry <= from.tail.entry) return from
+      const last = await projectPages(
+        sessionId,
+        view,
+        from.project,
+        from.tail.entry,
+        onEntries
+      )
+      return { tail: view.tail, last: last ?? from.last, project: from.project }
+    }
+    const project = createSharedProjection(
+      sessionId,
+      nameModel,
+      reportRejectedEvent
+    )
+    const resumed = afterAnchor(from.last?.id ?? null, onEntries)
+    const last = await projectPages(
+      sessionId,
+      view,
+      project,
+      undefined,
+      resumed.handle
+    )
+    return resumed.state.found
+      ? { tail: view.tail, last: last ?? from.last, project }
+      : undefined
+  }
+  /**
+   * Brings the shared live state up to what is saved now a page at a time:
+   * after a replacement with a fresh projection, handing listeners only what
+   * follows their anchor; otherwise from its tail. The queue state of a new
+   * incarnation is folded aside and swapped in whole at the end, so routing
+   * never sees part of it. Commits made meanwhile are published after. A
+   * catch-up that fails once it has projected a page drops the shared state
+   * and its listeners, never retrying from the old tail, so nothing is fed
+   * or delivered twice.
+   */
+  const catchUpLive = (
+    sessionId: string,
+    state: NonNullable<ReturnType<typeof liveReads.get>>
+  ): void => {
+    const listenersOf = () => subscriptions.get(sessionId) ?? new Set()
+    let projected = false
+    const dropListeners = () => {
+      for (const listener of [...listenersOf()]) {
+        try {
+          listener.protocolError()
+        } catch (error) {
+          try {
+            options.report?.({
+              message: error instanceof Error ? error.message : String(error)
+            })
+          } catch {}
+        }
+      }
+    }
+    const run = (async () => {
+      const view = host.historySnapshot(asId(sessionId))
+      const reset = view.tail.incarnation !== state.tail.incarnation
+      const project = reset
+        ? createSharedProjection(sessionId, nameModel, reportRejectedEvent)
+        : state.project
+      const queue = reset ? initialObservedQueue() : undefined
+      let completed = false
+      const anchored = afterAnchor(
+        reset ? (state.anchor?.id ?? null) : null,
+        entries => {
+          if (entries.some(entry => entry.type === 'turn.completed'))
+            completed = true
+          for (const listener of listenersOf()) listener.push(entries)
+        }
+      )
+      const last = await projectPages(
+        sessionId,
+        view,
+        project,
+        reset ? undefined : state.tail.entry,
+        entries => {
+          if (phase === 'detached' || phase === 'closed')
+            throw new HyperFailure('cancelled', 'The data folder was released.')
+          return anchored.handle(entries)
+        },
+        entries => {
+          projected = true
+          if (queue === undefined) routing.observe(sessionId, entries)
+          else for (const entry of entries) observeQueueEntry(queue, entry)
+        }
+      )
+      if (!anchored.state.found) {
+        liveReads.delete(sessionId)
+        dropListeners()
+        return
+      }
+      if (queue !== undefined) routing.restoreObserved(sessionId, queue)
+      const anchor = last ?? (reset ? undefined : state.anchor)
+      liveReads.set(sessionId, { tail: view.tail, project, anchor })
+      if (completed && phase === 'open')
+        saveReader(sessionId, view.tail, project, anchor)
+    })()
+    const done = run.then(
+      () => {
+        if (liveCatchUps.get(sessionId) === done) liveCatchUps.delete(sessionId)
+        if (phase === 'open' && known.has(sessionId)) publish(sessionId)
+      },
+      error => {
+        if (liveCatchUps.get(sessionId) === done) liveCatchUps.delete(sessionId)
+        if (error instanceof HyperFailure && error.kind === 'cancelled') return
+        try {
+          options.report?.({
+            message: error instanceof Error ? error.message : String(error),
+            sessionId
+          })
+        } catch {}
+        // Before any page, nothing changed: the next commit tries again.
+        if (!projected) return
+        // After one, the projection, routing and listeners are partway: the
+        // shared state goes, routing takes the store's own queue, and the
+        // listeners end (as when their anchor is gone) rather than get pages
+        // twice.
+        liveReads.delete(sessionId)
+        try {
+          routing.restoreObserved(
+            sessionId,
+            host.sessionSnapshot({ sessionId: asId(sessionId) }).summary
+              .observedQueue
+          )
+        } catch {}
+        dropListeners()
+      }
+    )
+    liveCatchUps.set(sessionId, done)
+  }
+  const advanceHistory = (sessionId: string, through?: number): boolean => {
+    const listeners = subscriptions.get(sessionId)
+    if (listeners === undefined || listeners.size === 0) {
+      routing.restoreObserved(
+        sessionId,
+        host.sessionSnapshot({ sessionId: asId(sessionId) }).summary
+          .observedQueue
+      )
+      liveReads.delete(sessionId)
+      return true
+    }
+    // A paged catch-up is running: it advances again when it is done.
+    if (liveCatchUps.has(sessionId)) return through === undefined
+    const state = liveReads.get(sessionId)
+    const raw = true
+    // At most a page on the same incarnation is read here; a replacement or a
+    // longer backlog is caught up a page at a time, never in one call.
+    const near =
+      state === undefined
+        ? host.readLiveHistory(asId(sessionId), undefined, raw)
+        : host.readLiveHistoryNear(asId(sessionId), state.tail, pageRows, raw)
+    if (near === undefined) {
+      if (state !== undefined) catchUpLive(sessionId, state)
+      return through === undefined
+    }
+    const read = near
+    const entries =
+      through === undefined
+        ? read.entries
+        : read.entries.filter(row => row.cursor.entry <= through)
+    const omitted = read.entries.length - entries.length
+    const update =
+      omitted === 0
+        ? read
+        : {
+            ...read,
+            entries,
+            historyRevision: read.historyRevision - omitted,
+            tail: {
+              ...read.tail,
+              entry: read.tail.entry - omitted,
+              position: read.tail.position - omitted
+            }
+          }
+    const project =
+      state === undefined || update.reset
+        ? createSharedProjection(sessionId, nameModel, reportRejectedEvent)
+        : state.project
+    const replay = project(update, raw, entries =>
+      routing.observe(sessionId, entries, update.reset)
+    )
+    const previous =
+      update.reset && state?.anchor !== undefined
+        ? replay.findLastIndex(entry => entry.id === state.anchor?.id)
+        : -1
+    if (update.reset && state?.anchor !== undefined && previous < 0) {
+      liveReads.delete(sessionId)
+      for (const listener of [...listeners]) {
+        try {
+          listener.protocolError()
+        } catch (error) {
+          try {
+            options.report?.({
+              message: error instanceof Error ? error.message : String(error)
+            })
+          } catch {}
+        }
+      }
+      return true
+    }
+    const projected = previous < 0 ? replay : replay.slice(previous + 1)
+    const anchor = replay.at(-1) ?? (update.reset ? undefined : state?.anchor)
+    liveReads.set(sessionId, { tail: update.tail, project, anchor })
+    for (const listener of listeners ?? []) listener.push(projected)
+    if (projected.some(entry => entry.type === 'turn.completed'))
+      setImmediate(() => {
+        if (phase !== 'open') return
+        const current = liveReads.get(sessionId)
+        if (current !== undefined)
+          saveReader(sessionId, current.tail, current.project, current.anchor)
+      })
+    return true
+  }
+  const publish = (sessionId: string): void => {
+    advanceHistory(sessionId)
+    routing.wake(sessionId)
+    if (!opening && phase === 'open') messageTail.committed(asId(sessionId))
+  }
+  const publishLater = (sessionId: string): void => {
+    pendingCommits.add(sessionId)
+    if (broadcasting) return
+    broadcasting = true
+    queueMicrotask(() => {
+      broadcasting = false
+      for (const id of pendingCommits) {
+        if (!known.has(id)) continue
+        pendingCommits.delete(id)
+        try {
+          publish(id)
+        } catch (error) {
+          options.report?.({
+            message: error instanceof Error ? error.message : String(error)
+          })
+        }
+      }
+    })
+  }
+  const save = (sessionId: string, entry: LogEntry): void => {
+    host.appendHistory({
+      sessionId: asId(sessionId),
+      operationId: entry.id,
+      entries: [entry as JsonValue]
+    })
+  }
+  const append = (sessionId: string, entry: LogEntry): void => {
+    save(sessionId, entry)
+    if (!opening) publish(sessionId)
+  }
+  const closeApproval = (
+    sessionId: string,
+    id: RequestId,
+    how:
+      | Parameters<NonNullable<KeeperHostOptions['onRequestClosed']>>[2]
+      | 'disconnect'
+      | 'not-delivered'
+      | 'stop'
+  ): void => {
+    const attempt = approvals.get(id)
+    const saved = host.approvalEvents(asId(sessionId), id)
+    const entries = indexedEntries(asId(sessionId), saved, true)
+    const unreadableClose = saved.find(
+      value =>
+        savedApprovalFact(value)?.type === 'approval.resolved' &&
+        !logEntrySchema.safeParse(value).success
+    )
+    if (unreadableClose !== undefined) {
+      attempt?.result.reject(
+        new HyperFailure(
+          'other',
+          'The saved approval resolution could not be read.',
+          { sessionId, raw: unreadableClose }
+        )
+      )
+      return
+    }
+    const requested = entries.find(
+      entry => entry.type === 'approval.requested' && entry.approvalId === id
+    )
+    if (requested?.type !== 'approval.requested') return
+    if (
+      requested.turnId === undefined &&
+      (how === 'turn-ended' || how === 'stop')
+    )
+      return
+    const intent = entries.findLast(
+      entry =>
+        entry.type === 'command' &&
+        entry.command === 'approve' &&
+        entry.state === 'intent' &&
+        entry.approvalId === id
+    )
+    const restoredChoice =
+      intent?.type === 'command' &&
+      intent.command === 'approve' &&
+      intent.state === 'intent'
+        ? requested.choices.find(choice => choice.id === intent.choiceId)
+        : undefined
+    const choice = attempt?.choice ?? restoredChoice
+    const note =
+      attempt?.note ??
+      (intent?.type === 'command' &&
+      intent.command === 'approve' &&
+      intent.state === 'intent'
+        ? intent.note
+        : undefined)
+    const response =
+      attempt?.response ??
+      (intent?.type === 'command' &&
+        intent.command === 'approve' &&
+        intent.state === 'intent' &&
+        intent.response !== undefined)
+    const previous = entries.findLast(
+      entry => entry.type === 'approval.resolved' && entry.approvalId === id
+    )
+    if (previous?.type === 'approval.resolved') {
+      attempt?.result.resolve(previous.outcome)
+      return
+    }
+    const fields =
+      how === 'answered' && response
+        ? { outcome: 'responded' }
+        : how === 'answered' && choice !== undefined
+          ? choice.effect === 'cancel'
+            ? { outcome: 'cancelled', by: 'choice', choiceId: choice.id }
+            : choice.effect === 'decline'
+              ? {
+                  outcome: 'declined',
+                  choiceId: choice.id,
+                  ...(note === undefined ? {} : { note })
+                }
+              : { outcome: 'approved', choiceId: choice.id }
+          : how === 'turn-ended' || how === 'stop'
+            ? { outcome: 'cancelled', by: how === 'stop' ? 'stop' : 'turn-end' }
+            : how === 'not-delivered'
+              ? { outcome: 'disconnected' }
+              : choice !== undefined
+                ? { outcome: 'unknown', choiceId: choice.id }
+                : response
+                  ? { outcome: 'unknown', responseGiven: true }
+                  : how === 'disconnect'
+                    ? { outcome: 'disconnected' }
+                    : { outcome: 'withdrawn' }
+    const entry = makeEntry(
+      sessionId,
+      {
+        type: 'approval.resolved',
+        approvalId: id,
+        ...(requested.turnId === undefined ? {} : { turnId: requested.turnId }),
+        ...(requested.helperId === undefined
+          ? {}
+          : { helperId: requested.helperId }),
+        ...fields
+      },
+      eventId(`approval/resolved/${id}`)
+    )
+    append(sessionId, entry)
+    if (entry.type === 'approval.resolved')
+      attempt?.result.resolve(entry.outcome)
+  }
+  const atOpen = createLeftAtOpen()
+  const rememberLastTurn = (sessionId: SessionId) => {
+    atOpen.remember(
+      sessionId,
+      host.sessionSnapshot({ sessionId }).summary.leftAtOpen
+    )
+  }
+  type HistorySummary = ReturnType<KeeperHost['sessionSnapshot']>['summary']
+  /** Open approvals the harness waits on, and those it doesn't (`blocking: false`). */
+  const approvalLists = (approvals: HistorySummary['openApprovals']) => {
+    const all = [...(approvals ?? [])]
+    return {
+      openApprovalIds: all.flatMap(([id, open]) =>
+        open.blocking === false ? [] : [id]
+      ),
+      openNonBlockingApprovalIds: all.flatMap(([id, open]) =>
+        open.blocking === false ? [id] : []
+      )
+    }
+  }
+  const openedSummaries = new Map<SessionId, HistorySummary>()
+  const recoverApprovals = async (
+    id: SessionId,
+    gone = false,
+    summary = host.sessionSnapshot({ sessionId: id }).summary
+  ) => {
+    const approvals = summary.openApprovals
+    for (const [approvalId, { turnEnded }] of approvals ?? []) {
+      if (!gone && pending.get(id)?.has(approvalId as RequestId)) continue
+      const entries = indexedEntries(
+        id,
+        host.approvalEvents(id, approvalId),
+        true
+      )
+      const entry = entries.find(item => item.type === 'approval.requested')
+      if (entry?.type !== 'approval.requested') continue
+      const answer = entries.findLast(
+        item =>
+          item.type === 'command' &&
+          item.command === 'approve' &&
+          item.state === 'intent' &&
+          item.approvalId === entry.approvalId
+      )
+      const receipt =
+        answer?.type === 'command'
+          ? await host.answerReceipt(id, answer.commandId)
+          : null
+      closeApproval(
+        id,
+        entry.approvalId as RequestId,
+        gone
+          ? answer?.type === 'command' &&
+            (await host.wasNotSubmitted(id, answer.commandId))
+            ? 'not-delivered'
+            : 'disconnect'
+          : receipt?.disposition === 'accepted'
+            ? 'answered'
+            : turnEnded
+              ? 'turn-ended'
+              : 'disconnect'
+      )
+    }
+  }
+  const recordFailure: NonNullable<
+    Parameters<typeof createKeeperHost>[0]['onFailure']
+  > = (sessionId, failure, context) => {
+    failed.set(sessionId, { failure, options: context.options })
+    options.report?.({
+      message: failure.message,
+      sessionId,
+      ...(context.provider === undefined ? {} : { provider: context.provider }),
+      error: 'error' in context ? context.error : failure
+    })
+  }
+  const host: KeeperHost = createKeeperHost({
+    directory: dataDirectory,
+    socketRoot: options.socketRoot,
+    keeperBinary: options.keeperBinary,
+    nodeBinary,
+    providers: options.providers,
+    ...(options.report === undefined ? {} : { report: options.report }),
+    ...(toolRunner === undefined ? {} : { runTool: toolRunner }),
+    onLive(sessionId) {
+      failed.delete(sessionId)
+      if (!opening) {
+        known.add(sessionId)
+        publishLater(sessionId)
+      }
+    },
+    onStoppedSession(sessionId, summary) {
+      openedSummaries.set(sessionId, summary)
+    },
+    onSteer: publishLater,
+    onCommit(sessionId, batch, harnessAdvanced) {
+      if (
+        harnessAdvanced ||
+        batch.ends.length > 0 ||
+        batch.display.some(({ event }) => event.type === 'turn.completed')
+      )
+        routing.foldAdvanced(sessionId)
+      publishLater(sessionId)
+    },
+    onRequest(sessionId, id, what, approval) {
+      const requests =
+        pending.get(sessionId) ?? new Map<RequestId, PendingRequest>()
+      pending.set(sessionId, requests)
+      requests.set(id, { id, what })
+      if (what.kind !== 'approval' && what.kind !== 'question') return
+      const stableId = eventId(`request/${id}`)
+      const questionId = publicQuestionId({ id, what })
+      try {
+        if (
+          host.hasHistoryEvent(asId(sessionId), stableId) ||
+          (what.kind === 'question' &&
+            host.hasQuestion(asId(sessionId), questionId))
+        )
+          return
+      } catch (error) {
+        report(`${sessionId}: ${String(error)}`, { sessionId, error })
+        return
+      }
+      const value = what.kind === 'approval' ? what.subject : what.question
+      const fields =
+        value !== null && typeof value === 'object' && !Array.isArray(value)
+          ? value
+          : {}
+      const entry = logEntrySchema.safeParse({
+        ...fields,
+        type: what.kind === 'approval' ? 'approval.requested' : 'question',
+        ...(what.kind === 'approval' ? { approvalId: id } : { questionId }),
+        ...(what.origin.turnId === null ? {} : { turnId: what.origin.turnId }),
+        ...(!('helperId' in fields) && what.origin.helperId !== null
+          ? { helperId: what.origin.helperId }
+          : {}),
+        sessionId,
+        id: stableId,
+        formatVersion: 1,
+        at: approval?.at ?? Date.now()
+      })
+      if (entry.success) append(sessionId, entry.data)
+    },
+    onAnswerFailure(sessionId, commandId, failure) {
+      const attempt = [...approvals.values()].find(
+        current =>
+          current.sessionId === sessionId && current.commandId === commandId
+      )
+      if (attempt === undefined) return
+      attempt.failure = operationFailure(failure, {
+        sessionId,
+        cause: failure.detail ?? failure
+      })
+      attempt.result.reject(attempt.failure)
+    },
+    onRequestClosed(sessionId, id, how) {
+      const request = pending.get(sessionId)?.get(id)
+      pending.get(sessionId)?.delete(id)
+      if (request?.what.kind === 'approval') {
+        closeApproval(sessionId, id, how)
+        routing.requestClosed(sessionId)
+      } else if (request?.what.kind === 'question') {
+        publishLater(sessionId)
+        routing.requestClosed(sessionId)
+      }
+    },
+    onFailure: recordFailure,
+    async onAgentGone(sessionId, turnId, failure, summary, incarnation) {
+      if (turnId !== null) routing.foldAdvanced(sessionId)
+      await recoverApprovals(sessionId, true, summary)
+      pending.delete(sessionId)
+      if (failed.get(sessionId)?.failure.code !== 'store-migration-failed')
+        failed.delete(sessionId)
+      if (
+        (summary.openTools?.size ?? 0) > 0 ||
+        (summary.openCompactions?.size ?? 0) > 0
+      ) {
+        const projection = createHistoryProjection()
+        projectHistory(sessionId, history(sessionId), projection)
+        for (const tool of projection.tools.values())
+          save(sessionId, stopOpenTool(tool, Date.now()))
+        for (const attempt of projection.compactions.values())
+          save(sessionId, interruptCompaction(attempt, Date.now()))
+      }
+      for (const [helperId, helperTurn] of summary.openHelpers ?? [])
+        append(
+          sessionId,
+          makeEntry(sessionId, {
+            type: 'helper.completed',
+            helperId,
+            outcome: 'stopped',
+            ...(helperTurn === undefined ? {} : { turnId: helperTurn })
+          })
+        )
+      if (turnId !== null && !host.hasCompletedTurn(sessionId, turnId)) {
+        host.appendHistory({
+          sessionId,
+          operationId: eventId(`quit/${incarnation}/${turnId}`),
+          entries: [{ kind: 'quit-turn', turnId }]
+        })
+        append(
+          sessionId,
+          makeEntry(sessionId, {
+            type: 'turn.completed',
+            turnId,
+            ...(failure === undefined
+              ? { outcome: 'stopped' }
+              : {
+                  outcome: 'failed',
+                  error: failure.message,
+                  failure: { ...failure, kind: 'provider-unavailable', turnId }
+                })
+          })
+        )
+        if (!opening) rememberLastTurn(sessionId)
+      }
+      publishLater(sessionId)
+    }
+  })
+  const messageTail = createMessageTail(
+    host,
+    nameModel,
+    reportRejectedEvent,
+    admitRead,
+    (message, sessionId) => report(message, { sessionId })
+  )
+  const savedSettings = (sessionId: string, value: unknown) => {
+    if (value === undefined) return {}
+    const parsed = settingsSchema.safeParse(value)
+    if (parsed.success) return parsed.data
+    reportRejectedEvent(
+      `${sessionId}: Saved settings could not be read. ${parsed.error.message}`,
+      `${sessionId}/settings`
+    )
+    return {}
+  }
+
+  const ids = async (): Promise<SessionId[]> => {
+    const directory = join(dataDirectory, 'sessions')
+    const entries = await readdir(directory, { withFileTypes: true })
+    const sessions = await Promise.all(
+      entries
+        .filter(
+          entry =>
+            entry.isDirectory() && !dataFolder.isDeletedSession(entry.name)
+        )
+        .map(async entry => {
+          if (unmigrated(entry.name as SessionId) !== undefined)
+            return asId(entry.name)
+          const session = identifierSchema.safeParse(entry.name).success
+            ? { sessionId: entry.name }
+            : {}
+          const file = await stat(
+            join(directory, entry.name, 'session.sqlite')
+          ).catch(error => {
+            if (!isErrno(error, 'ENOENT'))
+              report(
+                `${entry.name}: The session file could not be read. ${String(error)}`,
+                { ...session, error }
+              )
+            return null
+          })
+          if (file !== null && !file.isFile())
+            report(`${entry.name}: The session store is not a file.`, session)
+          return file?.isFile() ? asId(entry.name) : null
+        })
+    )
+    return sessions.filter(session => session !== null).sort()
+  }
+  /** Read every session, leaving out one deleted since the folder was listed. */
+  const everySession = async <T>(
+    read: (sessionId: SessionId) => T
+  ): Promise<T[]> =>
+    (await ids()).flatMap(id => {
+      try {
+        return [read(id)]
+      } catch (error) {
+        if (!hasSession(id)) return []
+        throw error
+      }
+    })
+  /** The failure of a session whose store is still at an older version, if it is one. */
+  const unmigrated = (sessionId: SessionId) => {
+    const current = failed.get(sessionId)
+    return current?.failure.code === 'store-migration-failed'
+      ? current.failure
+      : undefined
+  }
+
+  const unreadableView = (sessionId: SessionId) => {
+    const failure = unmigrated(sessionId)
+    if (failure === undefined) return undefined
+    return unreadableSessionSchema.parse({
+      sessionId,
+      state: 'failed',
+      failure: { code: failure.code, message: failure.message, options: [] }
+    })
+  }
+
+  const bindingsFor = (sessionId: string) => {
+    const saved = host.savedBindings(asId(sessionId))
+    const bindings = new Map<
+      string,
+      {
+        provider: string
+        vendorIds: string[]
+        settings: ReturnType<typeof settingsSchema.parse>
+      }
+    >()
+    for (const { definition, resume } of saved) {
+      if (resume === undefined) continue
+      const { settings } = definition.settings
+      bindings.set(`${definition.providerId}/${resume.vendorSessionId}`, {
+        provider: definition.providerId,
+        vendorIds: [resume.vendorSessionId],
+        settings: savedSettings(sessionId, settings)
+      })
+    }
+    return [...bindings.values()]
+  }
+
+  const shell = options.holdShell?.()
+  const shellReady = shell?.firstRead()
+  const shutdown = new AbortController()
+  const releaseShell = (): void => {
+    if (shutdown.signal.aborted) return
+    shutdown.abort()
+    shell?.release()
+  }
+  const services = createProviderServices({
+    directory: dataDirectory,
+    providers: options.providers,
+    ...(shellReady === undefined
+      ? {}
+      : { readiness: { ready: shellReady, signal: shutdown.signal } }),
+    ...(options.report === undefined ? {} : { report: options.report }),
+    assertOpen() {
+      if (phase === 'detached' || phase === 'closed') throw releasedFolder()
+      if (phase !== 'open')
+        throw new HyperFailure(
+          'hyper-unavailable',
+          'The session manager is shutting down.'
+        )
+    },
+    async bindings() {
+      return (
+        await everySession(id =>
+          unmigrated(id) === undefined ? bindingsFor(id) : []
+        )
+      ).flat()
+    }
+  })
+
+  type ViewTiming = SavedSnapshotTiming & { parse: number }
+  const newViewTiming = (): ViewTiming => ({
+    openActive: 0,
+    state: 0,
+    snapshotState: 0,
+    historySummary: 0,
+    pastIncarnations: 0,
+    pastStoresOpened: 0,
+    savedBindings: 0,
+    heldDeferred: 0,
+    close: 0,
+    parse: 0
+  })
+  const viewMs = (value: number) => `${value.toFixed(1)}ms`
+  const formatViewTiming = (timing: ViewTiming) =>
+    [
+      `openActive=${viewMs(timing.openActive)}`,
+      `state=${viewMs(timing.state)}`,
+      `snapshotState=${viewMs(timing.snapshotState)}`,
+      `historySummary=${viewMs(timing.historySummary)}`,
+      `pastIncarnations=${viewMs(timing.pastIncarnations)}`,
+      `pastStoresOpened=${timing.pastStoresOpened}`,
+      `savedBindings=${viewMs(timing.savedBindings)}`,
+      `heldDeferred=${viewMs(timing.heldDeferred)}`,
+      `close=${viewMs(timing.close)}`,
+      `sessionViewSchema.parse=${viewMs(timing.parse)}`
+    ].join(' ')
+
+  const readView = (sessionId: string, timing?: ViewTiming) => {
+    const old = unmigrated(asId(sessionId))
+    if (old !== undefined)
+      throw new HyperFailure('hyper-unavailable', old.message, { sessionId })
+    const id = asId(sessionId)
+    if (!hasSession(id)) history(sessionId)
+    let snapshot: ReturnType<KeeperHost['sessionViewSnapshot']>
+    try {
+      snapshot = host.sessionViewSnapshot(id, timing)
+    } catch (cause) {
+      throw new HyperFailure('other', 'The session log could not be read.', {
+        cause,
+        sessionId: id
+      })
+    }
+    const {
+      model: configuredModel,
+      settings,
+      folder,
+      appendSystemPrompt,
+      publicMcpServers,
+      vendorTools,
+      harnessOptions
+    } = snapshot.definition.settings
+    const { start } = snapshot
+    const model =
+      typeof configuredModel === 'string'
+        ? configuredModel
+        : (start?.model ?? 'unknown')
+    const provider = snapshot.definition.providerId
+    const requests = [...(pending.get(sessionId)?.values() ?? [])]
+    const question = requests.find(request => request.what.kind === 'question')
+    const { openApprovalIds, openNonBlockingApprovalIds } = approvalLists(
+      snapshot.summary.openApprovals
+    )
+    if (snapshot.summary.selectionIssue !== undefined)
+      reportRejectedEvent(
+        `${sessionId}: Saved selection could not be read. ${snapshot.summary.selectionIssue}`,
+        `${sessionId}/selection/${snapshot.summary.selectionIssue}`
+      )
+    const servers = sessionViewSchema.shape.mcpServers.safeParse(
+      publicMcpServers === undefined ? [] : publicMcpServers
+    )
+    if (!servers.success)
+      reportRejectedEvent(
+        `${sessionId}: Saved MCP servers could not be read. ${servers.error.message}`,
+        `${sessionId}/mcp-servers`
+      )
+    if (
+      vendorTools !== null &&
+      typeof vendorTools === 'object' &&
+      !Array.isArray(vendorTools) &&
+      typeof Reflect.get(vendorTools, 'helpers') === 'object'
+    )
+      throw new HyperFailure(
+        'invalid-request',
+        'This session uses the removed foregroundOnly helper setting.',
+        { sessionId }
+      )
+    // Read back from the log (the history summary), only where the
+    // provider reports goal state.
+    const goals = services.metadata(provider)?.support.goals
+    const goal =
+      goals !== undefined && goals !== false && goals.state
+        ? (snapshot.summary.goal ?? null)
+        : undefined
+    const view = {
+      sessionId,
+      provider,
+      model,
+      modelName: nameModel(provider, model),
+      ...(goal === undefined ? {} : { goal }),
+      settings: savedSettings(sessionId, settings),
+      ...(harnessOptions === undefined ? {} : { harnessOptions }),
+      folder: folder ?? start?.folder ?? dataDirectory,
+      appendSystemPrompt: appendSystemPrompt ?? null,
+      mcpServers: servers.success ? servers.data : [],
+      hostTools: snapshot.definition.declaredTools.tools.map(
+        tool => tool.id ?? tool.name
+      ),
+      vendorTools: vendorTools ?? {},
+      ...(snapshot.forkedFrom === undefined
+        ? {}
+        : { forkedFrom: snapshot.forkedFrom }),
+      activeTurnId: snapshot.activeTurnId,
+      pendingQuestionId:
+        question === undefined ? null : publicQuestionId(question),
+      openApprovalIds,
+      openNonBlockingApprovalIds,
+      queueHold: snapshot.queueHold,
+      state: failed.has(asId(sessionId))
+        ? 'failed'
+        : question !== undefined || openApprovalIds.length > 0
+          ? 'waiting'
+          : snapshot.activeTurnId === null
+            ? 'idle'
+            : 'working',
+      since: snapshot.since ?? start?.at ?? 0,
+      vendorSessionId: snapshot.resume?.vendorSessionId ?? null,
+      pastVendorSessionIds: snapshot.pastVendorSessionIds,
+      process: processView(snapshot.child),
+      providerState: null,
+      failure: failureView(asId(sessionId))
+    }
+    if (timing === undefined) return sessionViewSchema.parse(view)
+    const started = performance.now()
+    try {
+      return sessionViewSchema.parse(view)
+    } finally {
+      timing.parse = performance.now() - started
+    }
+  }
+
+  const viewOf = (sessionId: string, timing?: ViewTiming) => {
+    if (options.report === undefined) return readView(sessionId)
+    const started = performance.now()
+    const phases = timing ?? newViewTiming()
+    try {
+      return readView(sessionId, phases)
+    } finally {
+      const total = performance.now() - started
+      if (total >= 100)
+        report(
+          `Slow session view: total=${viewMs(total)} ${formatViewTiming(phases)}`,
+          { sessionId }
+        )
+    }
+  }
+  const failureView = (sessionId: SessionId) => {
+    const current = failed.get(sessionId)
+    return current === undefined
+      ? null
+      : {
+          code: current.failure.code,
+          message: current.failure.message,
+          options: [...current.options]
+        }
+  }
+
+  const getSession = async ({ sessionId }: { sessionId: string }) =>
+    viewOf(sessionId)
+
+  const routing = createRouting({
+    host,
+    queuedPromptFormat: sessionId => {
+      const { definition } = host.sessionSnapshot({ sessionId })
+      return services.metadata(definition.providerId)?.queuedPromptFormat
+    },
+    startsCommand: (sessionId, text) => {
+      const { definition } = host.sessionSnapshot({ sessionId })
+      // A rule that throws says nothing: the message is delivered as any other.
+      try {
+        return (
+          services.metadata(definition.providerId)?.startsCommand?.(text) ===
+          true
+        )
+      } catch {
+        return false
+      }
+    },
+    imageSteer: sessionId => {
+      const provider = host.sessionSnapshot({ sessionId }).definition.providerId
+      return services.metadata(provider)?.support.images?.steer === true
+    },
+    commandLog,
+    hasHistoryEvent: (sessionId, id) =>
+      host.hasHistoryEvent(asId(sessionId), id),
+    append(sessionId, entry) {
+      append(sessionId, entry)
+      if (opening) routing.observe(sessionId, [entry])
+    },
+    appendBatch(sessionId, operationId, entries) {
+      host.appendHistory({
+        sessionId,
+        operationId,
+        entries: entries.map(entry => jsonValueSchema.parse(entry))
+      })
+      // Recovery must see the atomically settled selection even before publishing starts.
+      if (opening) routing.observe(sessionId, entries)
+      else publish(sessionId)
+    },
+    async view({ sessionId }) {
+      const id = asId(sessionId)
+      const { activeTurnId, summary } = host.sessionSnapshot({ sessionId: id })
+      const requests = [...(pending.get(sessionId)?.values() ?? [])]
+      const question = requests.find(
+        request => request.what.kind === 'question'
+      )
+      const pendingQuestionId =
+        question === undefined ? null : publicQuestionId(question)
+      const { openApprovalIds } = approvalLists(summary.openApprovals)
+      const state = failed.has(id)
+        ? 'failed'
+        : pendingQuestionId !== null || openApprovalIds.length > 0
+          ? 'waiting'
+          : activeTurnId === null
+            ? 'idle'
+            : 'working'
+      return { activeTurnId, pendingQuestionId, openApprovalIds, state }
+    },
+    phase: () => (stoppingAll === undefined ? phase : 'closed'),
+    question: sessionId => {
+      const question = [...(pending.get(sessionId)?.values() ?? [])].find(
+        item => item.what.kind === 'question'
+      )
+      if (question !== undefined)
+        host.hasQuestion(sessionId, publicQuestionId(question))
+      // The pump knows a question before a subscriber can see its entry.
+      return (
+        question?.id ??
+        [...host.knownRequests(sessionId)].find(
+          ([, what]) => what.kind === 'question'
+        )?.[0]
+      )
+    },
+    ask: (sessionId, questionId) => {
+      const open = [
+        ...[...(pending.get(sessionId)?.values() ?? [])].map(item => ({
+          id: item.id,
+          what: item.what
+        })),
+        ...[...host.knownRequests(sessionId)].map(([id, what]) => ({
+          id,
+          what
+        }))
+      ].flatMap(item =>
+        item.what.kind === 'question'
+          ? [{ request: item, questionId: publicQuestionId(item) }]
+          : []
+      )
+      const found =
+        questionId === undefined
+          ? open[0]
+          : open.find(item => item.questionId === questionId)
+      if (found === undefined || found.request.what.kind !== 'question')
+        return undefined
+      return {
+        request: found.request.id,
+        questionId: found.questionId,
+        questions: found.request.what.question.questions
+      }
+    },
+    ...(options.report === undefined ? {} : { report: options.report })
+  })
+  const opened = await host.attach({
+    lockTimeoutMs: options.lockTimeoutMs ?? 5_000,
+    ...(options.onStoreMigration === undefined
+      ? {}
+      : { onStoreMigration: options.onStoreMigration })
+  })
+  if (opened.lockHeldBy !== undefined) {
+    releaseShell()
+    await services.close({ providers: false })
+    throw new HyperFailure(
+      'already-running',
+      'A session manager is already running for this data folder.'
+    )
+  }
+  await sweepDeletedSessions(dataDirectory, (name, error) => {
+    try {
+      options.report?.({
+        message: `Could not remove deleted session folder ${name}: ${error.message}`,
+        error
+      })
+    } catch {
+      // A report observer cannot prevent opening the folder.
+    }
+  })
+  for (const id of opened.attached) {
+    known.add(id)
+    await recoverApprovals(id)
+    publishLater(id)
+  }
+  for (const detail of opened.failed)
+    recordFailure(detail.sessionId, detail.failure, detail)
+
+  opening = false
+  const requireImages = (
+    provider: string,
+    sessionId: string,
+    kind: MessageKind
+  ) => {
+    const images = services.metadata(provider)?.support.images
+    if (images === undefined)
+      throw unsupportedByProvider(
+        provider,
+        'images',
+        `${provider} does not support images.`,
+        sessionId
+      )
+    if (images.kinds !== undefined && !images.kinds.includes(kind))
+      throw unsupportedByProvider(
+        provider,
+        'images',
+        `${provider} does not take images with a ${kind} message.`,
+        sessionId
+      )
+  }
+  const send = async (
+    input: Parameters<SessionManager['send']>[0],
+    generation?: number
+  ) => {
+    const providerId = host.sessionSnapshot({
+      sessionId: asId(input.sessionId)
+    }).definition.providerId
+    if (input.images?.length)
+      requireImages(providerId, input.sessionId, input.kind ?? 'user')
+    const provider = findProvider(options.providers, providerId)
+    if (provider !== undefined)
+      requireMessageKind({
+        provider,
+        kind: input.kind ?? 'user',
+        sessionId: input.sessionId
+      })
+    const attaching = host.reattachDeferred(asId(input.sessionId))
+    if (attaching !== undefined) await attaching
+    return host.duringWork(() => routing.send(input, generation))
+  }
+  for (const sessionId of await ids()) {
+    if (unmigrated(sessionId) !== undefined) {
+      atOpen.discard(sessionId)
+      continue
+    }
+    try {
+      const saved = openedSummaries.get(sessionId)
+      let summary: HistorySummary
+      try {
+        summary = saved ?? host.sessionSnapshot({ sessionId }).summary
+      } catch (error) {
+        const detail = storeOpenFailure(error)
+        failed.set(sessionId, {
+          failure: detail.failure,
+          options: detail.options
+        })
+        atOpen.discard(sessionId)
+        options.report?.({ message: detail.failure.message, sessionId, error })
+        continue
+      }
+      routing.restoreObserved(sessionId, summary.observedQueue)
+      await routing.reopen(sessionId)
+      atOpen.remember(sessionId, summary.leftAtOpen)
+      // A stopped session can be replaced without its own agent going live.
+      known.add(sessionId)
+      routing.wake(sessionId)
+    } catch (error) {
+      if (!(error instanceof HyperFailure) || !unreadableHistory.has(error))
+        throw error
+      atOpen.discard(sessionId)
+      options.report?.({ message: error.message })
+    }
+  }
+  openedSummaries.clear()
+  const conversation = conversationMethods({
+    host,
+    reportRejectedEvent,
+    directory: dataDirectory,
+    catalogue: services.selectionCatalogue,
+    checkSettings: services.checkSettings,
+    checkHarnessOptions: (providerId, harnessOptions, sessionId) => {
+      const provider = findProvider(options.providers, providerId)
+      if (provider !== undefined)
+        checkHarnessOptions({
+          provider,
+          options: harnessOptions,
+          ...(sessionId === undefined ? {} : { sessionId })
+        })
+    },
+    nameModel: (provider, model) =>
+      options.nameModel?.(provider, model) ??
+      resolveModelName(model, services.metadata(provider)?.parseModelId),
+    canDeliverHandoff: provider =>
+      services.metadata(provider)?.support?.handoff.deliver ?? true,
+    canDisableMemory: provider =>
+      services
+        .metadata(provider)
+        ?.support.vendorTools.memory?.includes('off') ?? false,
+    ...(options.report === undefined ? {} : { report: options.report }),
+    validate(sessionId) {
+      if (!hasSession(asId(sessionId))) history(sessionId)
+    },
+    serialize(sessionId, action) {
+      if (phase !== 'open') throw releasedFolder()
+      return routing.serializeSession(sessionId, action)
+    },
+    changed(sessionId) {
+      known.add(sessionId)
+      publishLater(sessionId)
+    }
+  })
+
+  const stopEverything = ({ signal }: StopWait = {}): Promise<void> => {
+    if (phase === 'detached' || phase === 'closed')
+      return Promise.reject(releasedFolder())
+    // A call that joins a stop under way brings its own signal to it.
+    return host.whileStopping(null, signal, startStopEverything)
+  }
+  const startStopEverything = (): Promise<void> => {
+    if (stoppingAll !== undefined) return stoppingAll
+    if (phase !== 'open')
+      return Promise.reject(
+        new HyperFailure(
+          'hyper-unavailable',
+          'The session manager is shutting down.'
+        )
+      )
+    stoppingAll = host.stopAll().finally(() => {
+      stoppingAll = undefined
+    })
+    return stoppingAll
+  }
+
+  const detach: SessionManager['detach'] = async () => {
+    if (phase === 'detached' || phase === 'closed') throw releasedFolder()
+    if (releasing !== undefined) return releasing
+    phase = 'releasing'
+    routing.clearQueueRetries()
+    services.cancel()
+    releaseShell()
+    const task = (async () => {
+      for (const [sessionId, live] of liveReads) {
+        try {
+          advanceHistory(sessionId)
+          await liveCatchUps.get(sessionId)
+        } catch (error) {
+          try {
+            options.report?.({
+              message: `Could not advance reader cache: ${String(error)}`
+            })
+          } catch {}
+        }
+        const current = liveReads.get(sessionId) ?? live
+        saveReader(sessionId, current.tail, current.project, current.anchor)
+      }
+      await host.release()
+      phase = 'detached'
+      for (const attempt of approvals.values())
+        attempt.result.reject(releasedFolder())
+      releaseShell()
+      await services.close()
+    })()
+    releasing = task
+    try {
+      return await task
+    } finally {
+      releasing = undefined
+    }
+  }
+
+  const requireChangeableHostTools = (
+    sessionId: string,
+    provider: string
+  ): void => {
+    if (services.metadata(provider)?.support.hostTools !== 'changeable')
+      throw unsupportedByProvider(
+        provider,
+        'hostTools',
+        "The tools for this provider can't be updated live.",
+        sessionId
+      )
+  }
+
+  /** One goal call, after the provider's support says it can take it. */
+  const goalCall = async (
+    input: { sessionId: string; commandId?: string },
+    goal: GoalAction
+  ): Promise<GoalResult> => {
+    if (phase !== 'open') throw releasedFolder()
+    if (input.commandId !== undefined)
+      assertIdentifier(input.commandId, 'The command id is not valid.')
+    const sessionId = asId(input.sessionId)
+    const providerId = host.sessionSnapshot({ sessionId }).definition.providerId
+    const support = services.metadata(providerId)?.support.goals
+    if (support === undefined || support === false)
+      throw unsupportedByProvider(
+        providerId,
+        'goals',
+        `${providerId} has no goal Hyper can set.`,
+        sessionId
+      )
+    if ((goal.action === 'pause' || goal.action === 'resume') && !support.pause)
+      throw unsupportedByProvider(
+        providerId,
+        'goalPause',
+        `${providerId} cannot pause or resume a goal.`,
+        sessionId
+      )
+    if (goal.action === 'set' && goal.objective.length === 0)
+      throw new HyperFailure('invalid-request', 'A goal needs an objective.', {
+        sessionId
+      })
+    if (
+      goal.action === 'set' &&
+      goal.tokenBudget !== undefined &&
+      !support.tokenBudget
+    )
+      throw unsupportedByProvider(
+        providerId,
+        'goalTokenBudget',
+        `${providerId} takes no token budget for a goal.`,
+        sessionId
+      )
+    // A typed command is a turn of its own: refused while a turn runs.
+    const idle =
+      goal.action === 'set' ||
+      (goal.action === 'clear' && support.setStartsTurn)
+    return host.duringWork(() =>
+      routing.goal(
+        { sessionId, commandId: input.commandId ?? createId(), goal },
+        idle
+      )
+    )
+  }
+
+  const manager: SessionManager = {
+    dataDirectory,
+    ...services.methods,
+    ...conversation,
+    async startSession(input) {
+      if (phase === 'detached' || phase === 'closed') throw releasedFolder()
+      const id = asId(input.sessionId ?? createId())
+      const generation = routing.generationForSend(id)
+      assertIdentifier(input.provider, 'The provider id is not valid.')
+      if (findProvider(options.providers, input.provider) === undefined)
+        throw new HyperFailure(
+          'invalid-request',
+          'No provider is registered with that id.',
+          { provider: input.provider }
+        )
+      const selectedProvider = findProvider(options.providers, input.provider)
+      if (selectedProvider !== undefined)
+        checkHarnessOptions({
+          provider: selectedProvider,
+          options: input.harnessOptions,
+          sessionId: id
+        })
+      if (input.images?.length)
+        requireImages(input.provider, id, input.kind ?? 'user')
+      if (selectedProvider !== undefined)
+        requireMessageKind({
+          provider: selectedProvider,
+          kind: input.kind ?? 'user',
+          sessionId: id
+        })
+      if (input.folder.length === 0 || input.model.length === 0)
+        throw new HyperFailure(
+          'invalid-request',
+          'The session needs a folder and a model.'
+        )
+      services.checkSettings(input.provider, {
+        model: input.model,
+        settings: input.settings ?? {}
+      })
+      let changeTools = false
+      const start = async (signal: AbortSignal) => {
+        await shellReady
+        signal.throwIfAborted()
+        if (shutdown.signal.aborted)
+          throw new HyperFailure(
+            'hyper-unavailable',
+            'The session manager is stopping.'
+          )
+        if (phase !== 'open') throw releasedFolder()
+        const declared = selectTools(declarations, input.hostTools ?? [])
+        const mcp = input.mcpServers ?? []
+        if (
+          options.hostTools !== undefined &&
+          declared.tools.length > 0 &&
+          mcp.some(server => server.name === options.hostTools?.name)
+        )
+          throw new HyperFailure(
+            'invalid-request',
+            `An MCP server can't have the host tools' name, ${options.hostTools.name}.`
+          )
+        const { memory, ...choices } = vendorToolsSchema.parse(
+          input.vendorTools ?? {}
+        )
+        const vendorTools = {
+          ...choices,
+          ...(memory === 'off' ? { memory } : {})
+        }
+        if (hasSession(id)) {
+          const stored = await getSession({ sessionId: id })
+          changeTools =
+            input.hostTools !== undefined &&
+            !isDeepStrictEqual(
+              [...stored.hostTools].sort(),
+              [...input.hostTools].sort()
+            )
+          if (
+            input.harnessOptions !== undefined &&
+            !isDeepStrictEqual(stored.harnessOptions, input.harnessOptions)
+          )
+            throw new HyperFailure(
+              'invalid-request',
+              'Use changeSelection to change harness options.',
+              { sessionId: id }
+            )
+          if (stored.provider !== input.provider)
+            throw new HyperFailure(
+              'invalid-request',
+              'That session uses a different provider.',
+              { sessionId: id, provider: input.provider }
+            )
+          if (
+            stored.model !== input.model ||
+            Object.keys(input.settings ?? {}).some(
+              key =>
+                input.settings?.[key] !== undefined &&
+                !isDeepStrictEqual(stored.settings[key], input.settings?.[key])
+            )
+          )
+            throw new HyperFailure(
+              'invalid-request',
+              "Changing a conversation's model or settings isn't supported yet.",
+              { sessionId: id }
+            )
+          if (
+            input.vendorTools?.memory !== undefined &&
+            (memory ?? 'leave') !== (stored.vendorTools.memory ?? 'leave')
+          )
+            throw unsupportedByProvider(
+              input.provider,
+              'vendorTools',
+              "Changing memory on an existing session isn't supported.",
+              id
+            )
+          if (
+            input.vendorTools?.memory === undefined &&
+            stored.vendorTools.memory === 'off'
+          )
+            vendorTools.memory = 'off'
+          if (changeTools) requireChangeableHostTools(id, stored.provider)
+          if (
+            input.vendorTools !== undefined &&
+            !isDeepStrictEqual(stored.vendorTools, vendorTools)
+          ) {
+            const snapshot = host.sessionSnapshot({ sessionId: id })
+            const result = await host.replaceConversation({
+              sessionId: id,
+              operationId: createId(),
+              expected: snapshot.expected,
+              target: {
+                ...snapshot.definition,
+                settings: { ...snapshot.definition.settings, vendorTools }
+              },
+              mode: { kind: 'relaunch' },
+              historyChange: { kind: 'vendor-tools-changed' }
+            })
+            if ('refused' in result) reject(result.refused, id)
+            return id
+          }
+          if (
+            input.text.length === 0 &&
+            !input.images?.length &&
+            host.sessionSnapshot({ sessionId: id }).agentGone
+          ) {
+            const result = await host.ensureAgent(id)
+            if ('refused' in result) reject(result.refused, id)
+          }
+          return id
+        }
+        if (
+          memory === 'off' &&
+          !services
+            .metadata(input.provider)
+            ?.support.vendorTools.memory?.includes('off')
+        )
+          throw unsupportedByProvider(
+            input.provider,
+            'vendorTools',
+            `${input.provider} does not support turning memory off.`,
+            id
+          )
+        const selection = await services.resolveStart(input.provider, {
+          model: input.model,
+          ...(input.settings === undefined ? {} : { settings: input.settings })
+        })
+        signal.throwIfAborted()
+        const sessionId = await host.createSession({
+          sessionId: id,
+          providerId: input.provider as ProviderId,
+          settings: sessionSettings({
+            selection,
+            hyper: {
+              ...(input.harnessOptions === undefined
+                ? {}
+                : { harnessOptions: input.harnessOptions }),
+              folder: input.folder,
+              appendSystemPrompt: input.appendSystemPrompt,
+              publicMcpServers: mcp,
+              mcpServers: Object.fromEntries(
+                mcp.map(({ name, env, ...server }) => [
+                  name,
+                  {
+                    ...server,
+                    ...(env === null ? {} : { env })
+                  }
+                ])
+              ),
+              vendorTools
+            }
+          }),
+          declaredTools: declared
+        })
+        messageTail.created(sessionId)
+        known.add(sessionId)
+        publishLater(sessionId)
+        append(
+          sessionId,
+          makeEntry(sessionId, {
+            type: 'session.started',
+            provider: input.provider,
+            model: selection.model,
+            modelName:
+              options.nameModel?.(input.provider, selection.model) ??
+              resolveModelName(
+                selection.model,
+                services.metadata(input.provider)?.parseModelId
+              ),
+            folder: input.folder,
+            settings: selection.settings
+          })
+        )
+        return sessionId
+      }
+      return host.duringWork(async signal => {
+        const sessionId = await routing.serializeSession(id, () =>
+          start(signal)
+        )
+        signal.throwIfAborted()
+        if (changeTools && input.hostTools !== undefined)
+          await manager.setHostTools({ sessionId, hostTools: input.hostTools })
+        if (input.text.length > 0 || input.images?.length)
+          await send(
+            {
+              sessionId,
+              text: input.text,
+              queue: false,
+              ...(input.images === undefined ? {} : { images: input.images }),
+              ...(input.commandId === undefined
+                ? {}
+                : { commandId: input.commandId }),
+              ...(input.metadata === undefined
+                ? {}
+                : { metadata: input.metadata }),
+              ...(input.kind === undefined ? {} : { kind: input.kind })
+            },
+            generation
+          )
+        return { sessionId }
+      })
+    },
+    send,
+    releaseQueue: input => host.duringWork(() => routing.releaseQueue(input)),
+    async continueTurn(input) {
+      // A continue is never saved for the next host: it is refused while
+      // this one is letting go.
+      if (phase !== 'open') throw releasedFolder()
+      const sessionId = asId(input.sessionId)
+      const attaching = host.reattachDeferred(sessionId)
+      if (attaching !== undefined) await attaching
+      const snapshot = host.sessionSnapshot({ sessionId })
+      const providerId = snapshot.definition.providerId
+      if (services.metadata(providerId)?.support.continueTurn === false)
+        throw unsupportedByProvider(
+          providerId,
+          'continueTurn',
+          `${providerId} cannot continue a turn without a message.`,
+          input.sessionId
+        )
+      const last = snapshot.summary.lastCompletedTurn
+      const ended = last === undefined ? null : host.lastTurn(sessionId, last)
+      return host.duringWork(() =>
+        routing.continueTurn(
+          {
+            sessionId: input.sessionId,
+            commandId: input.commandId ?? createId()
+          },
+          last === undefined || ended == null
+            ? null
+            : { turnId: last, outcome: ended.outcome }
+        )
+      )
+    },
+    setGoal: input =>
+      goalCall(input, {
+        action: 'set',
+        objective: input.objective,
+        ...(input.tokenBudget === undefined
+          ? {}
+          : { tokenBudget: input.tokenBudget })
+      }),
+    pauseGoal: input => goalCall(input, { action: 'pause' }),
+    resumeGoal: input => goalCall(input, { action: 'resume' }),
+    clearGoal: input => goalCall(input, { action: 'clear' }),
+    async restartAgent(input) {
+      if (phase !== 'open') throw releasedFolder()
+      const sessionId = asId(input.sessionId)
+      if (!hasSession(sessionId)) history(input.sessionId)
+      const already = restarting.get(sessionId)
+      if (already !== undefined)
+        return host.whileStopping(sessionId, input.signal, () => already)
+      const current = failed.get(sessionId)
+      if (current === undefined) return { restarted: true }
+      if (!current.options.includes('restart-agent'))
+        throw new HyperFailure(
+          'invalid-request',
+          "The session's agent is not waiting for a restart.",
+          { sessionId }
+        )
+      // The agent can't be driven, so a turn it was in can never finish here:
+      // the restart doesn't wait for one.
+      const run = (async () => {
+        const result = await host.duringWork(() =>
+          host.restartAgent({ sessionId, force: true, requireResume: true })
+        )
+        if ('refused' in result) reject(result.refused, sessionId)
+        failed.delete(sessionId)
+        known.add(sessionId)
+        publishLater(sessionId)
+        return { restarted: true as const }
+      })()
+      restarting.set(sessionId, run)
+      try {
+        return await host.whileStopping(sessionId, input.signal, () => run)
+      } finally {
+        restarting.delete(sessionId)
+      }
+    },
+    async leftAtOpen() {
+      admitRead()
+      return atOpen.list()
+    },
+    async listCommands(input) {
+      admitRead()
+      if (input.sessionId === undefined)
+        return services.listFolderCommands({
+          providerId: input.providerId,
+          folder: input.folder,
+          ...(input.signal === undefined ? {} : { signal: input.signal })
+        })
+      const id = asId(input.sessionId)
+      if (!hasSession(id)) history(input.sessionId)
+      const { definition } = host.sessionSnapshot({ sessionId: id })
+      const provider = definition.providerId
+      const how = services.sessionCommands(provider, id)
+      // Asked of a process of the provider's own, started as this session's
+      // agent is: the session's agent is not needed and not started.
+      const attaching = host.reattachDeferred(id)
+      if (attaching !== undefined) await attaching
+      if (
+        how === 'folder' ||
+        (how === 'when-running' &&
+          host.sessionSnapshot({ sessionId: id }).agentGone)
+      )
+        return services.listFolderCommands({
+          providerId: provider,
+          folder: String(definition.settings['folder']),
+          sessionId: id,
+          settings: definition.settings,
+          ...(input.signal === undefined ? {} : { signal: input.signal })
+        })
+      // The session's own agent answers, or has announced its list.
+      if (how !== 'when-running') {
+        const ready = await host.ensureAgent(id)
+        if ('refused' in ready) reject(ready.refused, id)
+      }
+      const list =
+        how === 'announced'
+          ? await host.announcedCommands(id, input.signal)
+          : await host.askCommands(id, input.signal)
+      if (list === 'unannounced')
+        return reject(
+          {
+            code: 'restart-required',
+            message:
+              'The agent announced no commands since it started. Restart it to list them.'
+          },
+          id
+        )
+      // The agent ended as it was asked: answer as for a stopped session.
+      if (list === null && how === 'when-running')
+        return services.listFolderCommands({
+          providerId: provider,
+          folder: String(definition.settings['folder']),
+          sessionId: id,
+          settings: definition.settings,
+          ...(input.signal === undefined ? {} : { signal: input.signal })
+        })
+      if (list === null)
+        throw new HyperFailure(
+          'provider-unavailable',
+          'The agent ended before it gave its commands.',
+          { provider, sessionId: id }
+        )
+      if ('refused' in list) return reject(list.refused, id)
+      return list
+    },
+    async readResource(input) {
+      admitRead()
+      const attaching = host.reattachDeferred(asId(input.sessionId))
+      if (attaching !== undefined) await attaching
+      const sessionId = toolUiSession(input.sessionId, 'readResource')
+      const answer = await host.readResource(
+        sessionId,
+        { type: 'read-resource', server: input.server, uri: input.uri },
+        input.signal
+      )
+      return toolUiAnswer(answer, sessionId)
+    },
+    async callTool(input) {
+      admitRead()
+      const attaching = host.reattachDeferred(asId(input.sessionId))
+      if (attaching !== undefined) await attaching
+      const sessionId = toolUiSession(input.sessionId, 'callTool')
+      const answer = await host.callTool(
+        sessionId,
+        {
+          type: 'call-tool',
+          server: input.server,
+          tool: input.tool,
+          ...(input.arguments === undefined
+            ? {}
+            : { arguments: input.arguments })
+        },
+        input.signal
+      )
+      return toolUiAnswer(answer, sessionId)
+    },
+    async listWork(input) {
+      admitRead()
+      const { id, work } = workSupport(input.sessionId)
+      const attaching = host.reattachDeferred(id)
+      if (attaching !== undefined) await attaching
+      // Reattachment may have replayed changes to the record's open work.
+      const recorded = [
+        ...(host
+          .sessionSnapshot({ sessionId: id })
+          .summary.openWork?.values() ?? [])
+      ]
+      const asked =
+        work.list.length > 0
+          ? await host.askWork(id, { op: 'list' }, input.signal)
+          : null
+      if (asked !== null && 'refused' in asked) return reject(asked.refused, id)
+      if (asked === null || asked.op !== 'list')
+        return {
+          work: recorded.map(item => ({ work: item, from: 'record' as const }))
+        }
+      // The harness answers for the kinds it lists; the record for the rest.
+      const listed = new Set<string>(work.list)
+      return {
+        work: [
+          ...asked.work.map(item => ({ work: item, from: 'harness' as const })),
+          ...recorded
+            .filter(item => !listed.has(item.kind))
+            .map(item => ({ work: item, from: 'record' as const }))
+        ]
+      }
+    },
+    async cancelWork(input) {
+      const result = await workControl(
+        input.sessionId,
+        { op: 'cancel', workId: input.workId },
+        work => work.cancel.length > 0,
+        input.signal
+      )
+      return { raw: 'raw' in result ? result.raw : null }
+    },
+    async cancelAllWork(input) {
+      const result = await workControl(
+        input.sessionId,
+        { op: 'cancel-all' },
+        work => work.cancelAll,
+        input.signal
+      )
+      return { raw: 'raw' in result ? result.raw : null }
+    },
+    async readWorkOutput(input) {
+      const result = await workControl(
+        input.sessionId,
+        { op: 'read-output', workId: input.workId },
+        work => work.readOutput,
+        input.signal
+      )
+      if (!('output' in result))
+        throw new HyperFailure(
+          'provider-unavailable',
+          'The provider answered without the output.',
+          { sessionId: input.sessionId }
+        )
+      return result.output
+    },
+    async reorderWork(input) {
+      const result = await workControl(
+        input.sessionId,
+        { op: 'reorder', workIds: [...input.workIds] },
+        work => work.queuedControls.includes('reorder'),
+        input.signal
+      )
+      return { raw: 'raw' in result ? result.raw : null }
+    },
+    async editWork(input) {
+      const result = await workControl(
+        input.sessionId,
+        { op: 'edit', workId: input.workId, text: input.text },
+        work => work.queuedControls.includes('edit'),
+        input.signal
+      )
+      return { raw: 'raw' in result ? result.raw : null }
+    },
+    async startWork(input) {
+      const result = await workControl(
+        input.sessionId,
+        { op: 'start', workId: input.workId },
+        work => work.queuedControls.includes('start'),
+        input.signal
+      )
+      return { raw: 'raw' in result ? result.raw : null }
+    },
+    async deleteSession({ signal, ...input }) {
+      const { sessionId } = input
+      asId(sessionId)
+      if (phase !== 'open') throw releasedFolder()
+      const diagnostic = changeDiagnostic(
+        options.report,
+        'deleteSession',
+        sessionId
+      )
+      const admitted = diagnostic('serialization')
+      return routing.serializeSession(sessionId, async () => {
+        admitted()
+        const view = await getSession(input)
+        if (view.activeTurnId !== null)
+          throw new HyperFailure(
+            'invalid-request',
+            'A running session cannot be deleted.'
+          )
+        await appendDeletedBindings(dataDirectory, bindingsFor(sessionId))
+        const result = await host.whileStopping(asId(sessionId), signal, () =>
+          host.deleteSession({ sessionId: asId(sessionId) })
+        )
+        if ('refused' in result) reject(result.refused, sessionId)
+        for (const subscription of [
+          ...(subscriptions.get(sessionId) ?? []),
+          ...(replaying.get(sessionId) ?? [])
+        ])
+          subscription.close()
+        routing.forget(sessionId)
+        liveReads.delete(sessionId)
+        savedReaderTails.delete(sessionId)
+        messageTail.forget(asId(sessionId))
+        known.delete(sessionId)
+        pending.delete(sessionId)
+        failed.delete(asId(sessionId))
+      })
+    },
+    async changeSelection(input) {
+      if (phase !== 'open') throw releasedFolder()
+      const { sessionId } = input
+      const change = async (signal: AbortSignal) => {
+        const attaching = host.reattachDeferred(asId(sessionId))
+        if (attaching !== undefined) await attaching
+        const view = await getSession(input)
+        const provider = services.metadata(view.provider)
+        const selectedProvider = findProvider(options.providers, view.provider)
+        const harnessOptions = input.harnessOptions ?? view.harnessOptions
+        if (selectedProvider !== undefined)
+          checkHarnessOptions({
+            provider: selectedProvider,
+            options: harnessOptions,
+            sessionId
+          })
+        const changedOptions = !isDeepStrictEqual(
+          view.harnessOptions?.[view.provider],
+          harnessOptions?.[view.provider]
+        )
+        services.checkSettings(view.provider, {
+          model: input.model,
+          settings: input.settings ?? {}
+        })
+        const catalogue = await services.selectionCatalogue(view.provider)
+        signal.throwIfAborted()
+        const selection = Catalogue.storedSelection({
+          model: input.model,
+          settings: Catalogue.carryOver(catalogue, {
+            model: input.model,
+            stored: view.settings,
+            given: input.settings ?? {}
+          })
+        })
+        const id = asId(sessionId)
+        const next = { model: selection.model, settings: selection.settings }
+        const reportedSelection = (reported: SessionSettings) => {
+          const settings = settingsSchema.safeParse(reported['settings']).data
+          if (typeof reported['model'] !== 'string' || settings === undefined)
+            throw new HyperFailure(
+              'other',
+              'The provider reported invalid settings.',
+              { sessionId }
+            )
+          return { model: reported['model'], settings }
+        }
+        const apply = async () => {
+          if (
+            input.harnessOptions !== undefined &&
+            !changedOptions &&
+            input.model === view.model &&
+            isDeepStrictEqual(selection.settings, view.settings)
+          )
+            return next
+          if (host.sessionSnapshot({ sessionId: id }).agentGone) return next
+          const result: SendResult = changedOptions
+            ? {
+                delivery: 'not-written',
+                refused: {
+                  code: 'restart-required',
+                  message: 'Harness options require a restart.'
+                }
+              }
+            : await host.send({
+                sessionId: id,
+                id: createId(),
+                // This change belongs to the conversation, not the active turn.
+                owningTurnId: null,
+                command: { type: 'set-model', settings: next }
+              })
+          if (result.refused?.code === 'agent-unavailable') return next
+          if (result.refused?.code === 'restart-required') {
+            const snapshot = host.sessionSnapshot({ sessionId: id })
+            if (snapshot.agentGone) return next
+            if (!snapshot.idle)
+              throw new HyperFailure(
+                'invalid-request',
+                'These settings require an agent restart. Try again when the session is idle.',
+                { sessionId }
+              )
+            const replaced = await host.replaceConversation({
+              sessionId: id,
+              operationId: createId(),
+              expected: snapshot.expected,
+              target: {
+                ...snapshot.definition,
+                settings: {
+                  ...withSessionSelection(snapshot.definition.settings, next),
+                  ...(harnessOptions === undefined ? {} : { harnessOptions })
+                }
+              },
+              mode: { kind: 'relaunch' },
+              historyChange: { kind: 'launch-settings-changed' }
+            })
+            if ('refused' in replaced) reject(replaced.refused, sessionId)
+            return reportedSelection(
+              host.sessionSnapshot({ sessionId: id }).definition.settings
+            )
+          }
+          if (result.refused !== undefined) reject(result.refused, sessionId)
+          if (result.settings?.kind === 'refused') {
+            const { error, failure } = result.settings
+            if (failure !== undefined)
+              throw operationFailure(failure, { sessionId, cause: error })
+            throw new HyperFailure(
+              'invalid-request',
+              typeof error === 'string'
+                ? error
+                : 'The provider refused the settings.',
+              { sessionId, cause: error }
+            )
+          }
+          if (result.settings?.kind === 'applied')
+            return reportedSelection(result.settings.reported)
+          throw new HyperFailure(
+            'provider-unavailable',
+            'The provider did not report that it applied the settings.',
+            { sessionId, provider: view.provider }
+          )
+        }
+        const applied = await apply()
+        signal.throwIfAborted()
+        const model = catalogue?.models.find(item => item.id === applied.model)
+        const window =
+          model?.options
+            .map(option =>
+              option.kind === 'select'
+                ? option.choices.find(
+                    choice => choice.id === applied.settings[option.id]
+                  )?.contextWindow
+                : undefined
+            )
+            .find(value => value !== undefined) ??
+          model?.contextWindow ??
+          null
+        const previousContext = host.previousContext(
+          asId(sessionId),
+          host.sessionSnapshot({ sessionId: asId(sessionId) }).summary
+            .lastCompletedTurn
+        )
+        save(
+          sessionId,
+          makeEntry(sessionId, {
+            type: 'session.selection',
+            ...(harnessOptions === undefined ? {} : { harnessOptions }),
+            model: applied.model,
+            settings: applied.settings,
+            modelName:
+              options.nameModel?.(view.provider, applied.model) ??
+              resolveModelName(applied.model, provider?.parseModelId),
+            contextWindow: window,
+            previousContext
+          })
+        )
+        publishLater(sessionId)
+        return Catalogue.storedSelection(applied)
+      }
+      return host.duringWork(() =>
+        routing.serializeSession(sessionId, () => host.duringWork(change))
+      )
+    },
+    async setHostTools(input) {
+      if (phase !== 'open') throw releasedFolder()
+      return routing.serializeSession(input.sessionId, async () => {
+        const sessionId = asId(input.sessionId)
+        const attaching = host.reattachDeferred(sessionId)
+        if (attaching !== undefined) await attaching
+        await host.waitForHostTools(sessionId)
+        const snapshot = host.sessionSnapshot({ sessionId })
+        const view = await getSession(input)
+        if (new Set(input.hostTools).size !== input.hostTools.length)
+          throw new HyperFailure(
+            'invalid-request',
+            'A host tool was asked for twice.',
+            { sessionId }
+          )
+        const target = selectTools(declarations, input.hostTools)
+        if (
+          options.hostTools !== undefined &&
+          target.tools.length > 0 &&
+          view.mcpServers.some(
+            server => server.name === options.hostTools?.name
+          )
+        )
+          throw new HyperFailure(
+            'invalid-request',
+            `An MCP server can't have the host tools' name, ${options.hostTools.name}.`
+          )
+        if (isDeepStrictEqual(snapshot.definition.declaredTools, target))
+          return { changed: false }
+        requireChangeableHostTools(sessionId, view.provider)
+        // Every harness reads a tool's allow setting when it starts, so a
+        // change to which tools are 'allow' restarts, whatever the provider
+        // could change live.
+        const allowed = (tools: DeclaredToolSet) =>
+          tools.tools
+            .filter(tool => tool.permission === 'allow')
+            .map(tool => tool.name)
+            .sort()
+        const mode =
+          snapshot.definition.declaredTools.name === target.name &&
+          isDeepStrictEqual(
+            allowed(snapshot.definition.declaredTools),
+            allowed(target)
+          )
+            ? host.hostToolsChangeMode(sessionId)
+            : 'restart'
+        if (mode !== 'restart') {
+          const result = await host.send({
+            sessionId,
+            id: createId(),
+            owningTurnId: null,
+            command: { type: 'set-host-tools', tools: target }
+          })
+          if (result.refused !== undefined) reject(result.refused, sessionId)
+          if (result.hostTools?.kind === 'failed')
+            reject(result.hostTools.failure, sessionId)
+          if (result.hostTools?.kind !== 'applied')
+            throw new HyperFailure(
+              'provider-unavailable',
+              'The provider did not report the tool change.',
+              { sessionId }
+            )
+          publishLater(sessionId)
+          return {
+            changed: true,
+            applies:
+              mode === 'live-now' ? ('now' as const) : ('next-message' as const)
+          }
+        }
+        const { summary } = snapshot
+        // `idle` ignores a non-blocking approval. `openRequests` counts it.
+        const active = !snapshot.idle
+        if (
+          active ||
+          (summary.openTools?.size ?? 0) > 0 ||
+          (summary.openHelpers?.size ?? 0) > 0 ||
+          (summary.observedQueue?.queue.queued.length ?? 0) > 0
+        ) {
+          if (input.ifBusy === 'skip')
+            return { changed: false, skippedBusy: true }
+          throw new HyperFailure(
+            'invalid-request',
+            'Changing these tools requires an idle agent.',
+            { sessionId }
+          )
+        }
+        const result = await host.replaceConversation({
+          sessionId,
+          operationId: createId(),
+          expected: snapshot.expected,
+          target: {
+            providerId: snapshot.definition.providerId,
+            settings: snapshot.definition.settings,
+            declaredTools: target
+          },
+          mode: { kind: 'relaunch' },
+          historyChange: { kind: 'host-tools-changed' }
+        })
+        if ('refused' in result) {
+          if (result.refused.code === 'source-changed')
+            throw new HyperFailure('invalid-request', Handoff.staleMessage, {
+              sessionId
+            })
+          reject(result.refused, sessionId)
+        }
+        publishLater(sessionId)
+        return { changed: true, applies: 'now' as const }
+      })
+    },
+    async getSession(input) {
+      admitRead()
+      const id = asId(input.sessionId)
+      if (unmigrated(id) === undefined && hasSession(id))
+        await host.prepareHistory(id)
+      const unreadable = unreadableView(id)
+      if (unreadable !== undefined) return unreadable
+      const view = await getSession(input)
+      const historyVersion = host.historyVersion(id)
+      const snapshot = host.sessionSnapshot({ sessionId: id })
+      let turn: ReturnType<KeeperHost['lastTurn']>
+      if (snapshot.summary.lastCompletedTurn !== undefined) {
+        try {
+          turn = host.lastTurn(id, snapshot.summary.lastCompletedTurn)
+        } catch (error) {
+          report(`Could not read the last turn: ${String(error)}`)
+        }
+      }
+      let lastEntryId: string | null = null
+      try {
+        const cached = host.readReaderCache(id)
+        if (
+          cached !== undefined &&
+          cached.tail.incarnation === snapshot.historyTail.incarnation &&
+          cached.tail.entry <= snapshot.expected.historyRevision &&
+          cached.tail.position <= snapshot.historyTail.position &&
+          cached.tail.entry - cached.tail.position ===
+            snapshot.historyTail.entry - snapshot.historyTail.position
+        ) {
+          savedReaderTails.set(input.sessionId, cached.tail)
+          lastEntryId = cached.anchor.id
+        } else if (
+          snapshot.summary.projection === undefined ||
+          snapshot.summary.projection.order.pending.length > 0
+        ) {
+          lastEntryId =
+            (await replay(input.sessionId, { after: null }, () => {})).last
+              ?.id ?? null
+        } else {
+          const revision = snapshot.expected.historyRevision
+          for (let size = 1; size < revision * 2; size *= 2) {
+            const from = Math.max(0, revision - size)
+            const history = host.readHistory({
+              sessionId: id,
+              raw: true,
+              after: { entry: from, eventIndex: null }
+            })
+            lastEntryId = recentEntryId(id, {
+              ...history,
+              entries: history.entries.filter(
+                row => row.cursor.entry <= revision
+              )
+            })
+            if (lastEntryId !== null || from === 0) break
+          }
+          if (lastEntryId === null && revision > 0)
+            lastEntryId =
+              (await replay(input.sessionId, { after: null }, () => {})).last
+                ?.id ?? null
+        }
+      } catch (error) {
+        report(`Could not read the last entry: ${String(error)}`)
+      }
+      return {
+        ...view,
+        historyVersion,
+        lastEntryId,
+        lastTurn: turn ?? null
+      }
+    },
+    async versionsInUse() {
+      admitRead()
+      try {
+        return await host.versionsInUse()
+      } catch (cause) {
+        if (cause instanceof HyperFailure) throw cause
+        throw new HyperFailure(
+          'hyper-unavailable',
+          'The running agents’ versions could not be read.',
+          { cause }
+        )
+      }
+    },
+
+    async listSessions() {
+      admitRead()
+      const read = (id: SessionId, timing?: ViewTiming) =>
+        unreadableView(id) ?? viewOf(id, timing)
+      if (options.report === undefined) return everySession(read)
+      const started = performance.now()
+      const timings: { id: SessionId; ms: number; phases: ViewTiming }[] = []
+      const sessions = await everySession(id => {
+        const viewStarted = performance.now()
+        const phases = newViewTiming()
+        const view = read(id, phases)
+        timings.push({ id, ms: performance.now() - viewStarted, phases })
+        return view
+      })
+      const total = performance.now() - started
+      if (total >= 300) {
+        const slowest = timings
+          .sort((a, b) => b.ms - a.ms)
+          .slice(0, 3)
+          .map(
+            ({ id, ms, phases }) =>
+              `${id}=${viewMs(ms)} (${formatViewTiming(phases)})`
+          )
+        report(
+          `Slow session list: total=${total.toFixed(1)}ms sessions=${sessions.length} slowest=${slowest.join(' ')}`
+        )
+      }
+      return sessions
+    },
+    async read(input, onEntry) {
+      admitRead()
+      if (
+        (input.before !== undefined &&
+          (input.after !== undefined || input.messages === undefined)) ||
+        (input.messages !== undefined &&
+          (!Number.isSafeInteger(input.messages) || input.messages <= 0))
+      )
+        throw new HyperFailure(
+          'invalid-request',
+          'Use a positive message count with before or after, not both.',
+          { sessionId: input.sessionId }
+        )
+      const id = asId(input.sessionId)
+      if (!hasSession(id)) history(input.sessionId)
+      await host.prepareHistory(id)
+      const view = host.historySnapshot(id)
+      const historyVersion = view.version
+      if (input.messages !== undefined) {
+        let part: ReturnType<typeof recentPart> | null
+        try {
+          part = await messageTail.readPrepared(view, input.messages, input)
+        } catch (error) {
+          if (!(error instanceof UnreadableMessageTail)) throw error
+          part = null
+        }
+        if (part === null) {
+          messageTail.rebuild(id)
+          // Keep using the untyped recent cache while the tail index catches up.
+          part =
+            input.raw || input.types !== undefined
+              ? undefined
+              : await readRecent(
+                  host,
+                  view,
+                  input.messages,
+                  input,
+                  nameModel,
+                  reportRejectedEvent,
+                  report
+                )
+          if (part === undefined) {
+            const entries: Entry[] = []
+            await projectPages(
+              id,
+              view,
+              createSharedProjection(id, nameModel, reportRejectedEvent),
+              undefined,
+              page => {
+                for (const entry of page)
+                  if (deliversEntry(entry, input)) entries.push(entry)
+              },
+              undefined,
+              input.types
+            )
+            part = recentPart(entries, input.messages, input)
+          }
+        }
+        if (part === undefined)
+          throw new HyperFailure(
+            'invalid-request',
+            'That message id is not in this session.',
+            { sessionId: input.sessionId }
+          )
+        for (const entry of part.entries) await onEntry(entry)
+        return { older: part.older, newer: part.newer, historyVersion }
+      }
+      const after = input.after ?? null
+      const { found } = await replay(
+        input.sessionId,
+        {
+          after,
+          ...(input.types === undefined ? {} : { types: input.types })
+        },
+        async page => {
+          for (const entry of page)
+            if (deliversEntry(entry, input)) await onEntry(entry)
+        }
+      )
+      if (!found)
+        throw new HyperFailure(
+          'invalid-request',
+          'That event id is not in this session.',
+          { sessionId: input.sessionId }
+        )
+      return { older: after !== null, newer: false, historyVersion }
+    },
+    async subscribe(input, listener) {
+      admitRead()
+      const id = asId(input.sessionId)
+      if (!hasSession(id)) history(input.sessionId)
+      await host.prepareHistory(id)
+      const raw = input.raw ?? false
+      // The set it joins is taken in the join tick, never earlier: another
+      // subscription may create or replace it while this one replays.
+      let joined: Set<Subscription> | undefined
+      let removed = false
+      let subscription: Subscription | undefined
+      subscription = subscribeEntries({
+        raw,
+        ...(input.types === undefined ? {} : { types: input.types }),
+        after: input.after,
+        listener,
+        initial: [],
+        more: true,
+        ...(input.onDrop === undefined ? {} : { onDrop: input.onDrop }),
+        onError(error) {
+          options.report?.({
+            message: error instanceof Error ? error.message : String(error),
+            sessionId: input.sessionId,
+            error
+          })
+        },
+        remove() {
+          removed = true
+          replaying.get(input.sessionId)?.delete(sub)
+          if (joined === undefined || subscription === undefined) return
+          joined.delete(subscription)
+          if (
+            joined.size === 0 &&
+            subscriptions.get(input.sessionId) === joined
+          )
+            subscriptions.delete(input.sessionId)
+        }
+      })
+      const sub = subscription
+      // Until it joins, deleting the session closes it from here.
+      const waiting = replaying.get(input.sessionId) ?? new Set<Subscription>()
+      replaying.set(input.sessionId, waiting)
+      waiting.add(sub)
+      const deliver = async (entries: Entry[]) => {
+        if (removed)
+          throw new HyperFailure('cancelled', 'The subscription ended.', {
+            sessionId: input.sessionId
+          })
+        sub.appendInitial(entries)
+        await sub.caughtUp()
+      }
+      try {
+        // The replay goes to this subscription alone, a page at a time; live
+        // entries reach it only once it has caught up and joined below.
+        const replayed = await replay(
+          input.sessionId,
+          {
+            after: input.after,
+            live: input.after === null,
+            ...(input.types === undefined ? {} : { types: input.types })
+          },
+          deliver
+        )
+        if (!replayed.found)
+          throw new HyperFailure(
+            'invalid-request',
+            'That event id is not in this session.',
+            { sessionId: input.sessionId }
+          )
+        let state: Awaited<ReturnType<typeof catchUp>> = replayed
+        for (;;) {
+          // Page through what was saved meanwhile, a replacement included.
+          state = await catchUp(input.sessionId, state, deliver)
+          if (state === undefined) {
+            sub.protocolError()
+            return sub.close
+          }
+          if (removed || phase !== 'open') {
+            // Leaving the replaying set closes it too, so a later sweep has
+            // nothing to miss and its listener gets nothing more.
+            sub.close()
+            return sub.close
+          }
+          // In one tick from here: the remainder since the last page, the
+          // shared live state brought to the same tail, then the join. Rows
+          // are read here only when at most a page remains on the same
+          // incarnation; anything more goes back to the paged catch-up.
+          const running = liveCatchUps.get(input.sessionId)
+          if (running !== undefined) {
+            await running
+            continue
+          }
+          let more: ReturnType<KeeperHost['readLiveHistory']> | undefined
+          try {
+            more = host.readLiveHistoryNear(id, state.tail, pageRows, true)
+          } catch (cause) {
+            throw unreadable(input.sessionId, cause)
+          }
+          if (more === undefined) continue
+          const entries = state.project(more, true)
+          sub.appendInitial(entries)
+          state = {
+            tail: more.tail,
+            last: entries.at(-1) ?? state.last,
+            project: state.project
+          }
+          const shared = liveReads.get(input.sessionId)
+          if (shared !== undefined) {
+            // The shared state catches up through publishing, never with a
+            // whole-log read here: on another incarnation or more than a page
+            // behind, publish, hand the loop back, and try the join again.
+            if (
+              shared.tail.incarnation !== state.tail.incarnation ||
+              shared.tail.entry > state.tail.entry ||
+              state.tail.entry - shared.tail.entry > pageRows
+            ) {
+              publishLater(input.sessionId)
+              await new Promise<void>(resolve => setImmediate(resolve))
+              continue
+            }
+            if (shared.tail.entry < state.tail.entry)
+              advanceHistory(input.sessionId, state.tail.entry)
+            const advanced = liveReads.get(input.sessionId)
+            if (
+              advanced !== undefined &&
+              (advanced.tail.incarnation !== state.tail.incarnation ||
+                advanced.tail.entry !== state.tail.entry)
+            )
+              continue
+            if (advanced === undefined)
+              liveReads.set(input.sessionId, {
+                tail: state.tail,
+                project: state.project,
+                anchor: state.last
+              })
+          } else
+            liveReads.set(input.sessionId, {
+              tail: state.tail,
+              project: state.project,
+              anchor: state.last
+            })
+          break
+        }
+      } catch (error) {
+        // Ended meanwhile (its listener failed, or the session was deleted):
+        // it already closed, so it ends quietly as a joined one would.
+        const ended = removed
+        sub.close()
+        if (ended) return sub.close
+        throw error
+      } finally {
+        waiting.delete(sub)
+        if (waiting.size === 0 && replaying.get(input.sessionId) === waiting)
+          replaying.delete(input.sessionId)
+      }
+      sub.finishInitial()
+      if (phase !== 'open') sub.close()
+      if (!removed) {
+        joined = subscriptions.get(input.sessionId) ?? new Set<Subscription>()
+        subscriptions.set(input.sessionId, joined)
+        joined.add(sub)
+        // Drain anything committed after the catch-up, including a replacement.
+        publishLater(input.sessionId)
+      }
+      return subscription.close
+    },
+    async answerQuestion(input) {
+      if (phase !== 'open') throw releasedFolder()
+      const sessionId = asId(input.sessionId)
+      const providerId = host.sessionSnapshot({ sessionId }).definition
+        .providerId
+      if (services.metadata(providerId)?.support.questions === false)
+        throw unsupportedByProvider(
+          providerId,
+          'questions',
+          `${providerId} does not ask questions.`,
+          sessionId
+        )
+      const attaching = host.reattachDeferred(sessionId)
+      if (attaching !== undefined) await attaching
+      return host.duringWork(() => routing.answer(input))
+    },
+    async declineQuestion(input) {
+      if (phase !== 'open') throw releasedFolder()
+      const sessionId = asId(input.sessionId)
+      const providerId = host.sessionSnapshot({ sessionId }).definition
+        .providerId
+      if (services.metadata(providerId)?.support.questions === false)
+        throw unsupportedByProvider(
+          providerId,
+          'questions',
+          `${providerId} does not ask questions.`,
+          sessionId
+        )
+      const attaching = host.reattachDeferred(sessionId)
+      if (attaching !== undefined) await attaching
+      return host.duringWork(() => routing.decline(input))
+    },
+    async compact(input) {
+      if (phase !== 'open') throw releasedFolder()
+      if (input.commandId !== undefined)
+        assertIdentifier(input.commandId, 'The command id is not valid.')
+      const sessionId = asId(input.sessionId)
+      const providerId = host.sessionSnapshot({ sessionId }).definition
+        .providerId
+      const support = services.metadata(providerId)?.support.compaction
+      if (support === undefined || support === false)
+        throw unsupportedByProvider(
+          providerId,
+          'compaction',
+          `${providerId} has no compaction to ask for.`,
+          sessionId
+        )
+      if (input.instructions === '')
+        throw new HyperFailure(
+          'invalid-request',
+          'Compaction instructions cannot be empty.',
+          { sessionId }
+        )
+      if (input.instructions !== undefined && !support.instructions)
+        throw unsupportedByProvider(
+          providerId,
+          'compaction',
+          `${providerId} takes no compaction instructions.`,
+          sessionId
+        )
+      return compact(
+        host,
+        {
+          sessionId,
+          id: input.commandId ?? createId(),
+          ...(input.instructions === undefined
+            ? {}
+            : { instructions: input.instructions })
+        },
+        () => phase !== 'open'
+      )
+    },
+    async answerApproval(input) {
+      if (phase !== 'open') throw releasedFolder()
+      assertIdentifier(input.commandId, 'The command id is not valid.')
+      const sessionId = asId(input.sessionId)
+      const response = input.response !== undefined
+      if (response === (input.choiceId !== undefined))
+        throw new HyperFailure(
+          'invalid-request',
+          'Give one approval choice or JSON response.',
+          { sessionId }
+        )
+      if (input.note !== undefined && (response || input.note.length === 0))
+        throw new HyperFailure(
+          'invalid-request',
+          response
+            ? 'A note goes with a choice, not with a JSON response.'
+            : 'A note cannot be empty.',
+          { sessionId }
+        )
+      const attaching = host.reattachDeferred(sessionId)
+      if (attaching !== undefined) await attaching
+      const id = input.approvalId as RequestId
+      // A subscriber can see an approval before the pump has opened it.
+      await host.requestExposed(sessionId, id)
+      const entries = commandLog(sessionId, input.commandId)
+      const approvalEntries = indexedEntries(
+        sessionId,
+        host.approvalEvents(sessionId, input.approvalId)
+      )
+      checkCommandKind(entries, input.commandId, 'approve', sessionId)
+      const intent = entries.find(
+        entry =>
+          entry.type === 'command' &&
+          entry.command === 'approve' &&
+          entry.state === 'intent' &&
+          entry.commandId === input.commandId
+      )
+      if (
+        intent?.type === 'command' &&
+        intent.command === 'approve' &&
+        intent.state === 'intent' &&
+        (intent.approvalId !== input.approvalId ||
+          intent.choiceId !== input.choiceId ||
+          intent.note !== input.note ||
+          !isDeepStrictEqual(intent.response, input.response))
+      )
+        throw new HyperFailure(
+          'invalid-request',
+          'That command id was already used for a different request.',
+          { sessionId, refusal: 'command-id-conflict' }
+        )
+      const prior = approvalEntries.findLast(
+        entry =>
+          entry.type === 'approval.resolved' &&
+          entry.approvalId === input.approvalId
+      )
+      const cached = entries.findLast(
+        entry =>
+          entry.type === 'command' &&
+          entry.command === 'approve' &&
+          entry.state === 'settled' &&
+          entry.commandId === input.commandId
+      )
+      if (
+        cached?.type === 'command' &&
+        cached.state === 'settled' &&
+        cached.outcome === 'failed' &&
+        cached.failure !== undefined
+      )
+        throw new HyperFailure(cached.failure.kind, cached.failure.message, {
+          sessionId,
+          ...cached.failure
+        })
+      if (approvals.has(id)) throw closedApproval(sessionId)
+      if (prior?.type === 'approval.resolved') {
+        if (intent !== undefined) {
+          const receipt = await host.answerReceipt(sessionId, input.commandId)
+          if (
+            receipt?.disposition === 'rejected' &&
+            receipt.refused !== undefined
+          )
+            throw operationFailure(receipt.refused, {
+              sessionId,
+              cause: receipt.refused.detail ?? receipt.refused
+            })
+          return { outcome: prior.outcome }
+        }
+        throw closedApproval(sessionId)
+      }
+      const request = approvalEntries.find(
+        entry =>
+          entry.type === 'approval.requested' &&
+          entry.approvalId === input.approvalId
+      )
+      if (
+        request?.type !== 'approval.requested' ||
+        !pending.get(sessionId)?.has(id)
+      )
+        throw closedApproval(sessionId)
+      const choice = request.choices.find(item => item.id === input.choiceId)
+      if (!response && choice === undefined)
+        throw new HyperFailure(
+          'invalid-request',
+          "That isn't one of this request's choices.",
+          { sessionId }
+        )
+      if (choice?.unavailable !== undefined)
+        throw new HyperFailure('invalid-request', choice.unavailable.reason, {
+          sessionId
+        })
+      if (
+        input.note !== undefined &&
+        !(choice?.effect === 'decline' && choice.takesNote === true)
+      )
+        throw new HyperFailure(
+          'invalid-request',
+          'That choice does not take a note.',
+          { sessionId }
+        )
+      const attempt: ApprovalAttempt = {
+        commandId: input.commandId,
+        sessionId,
+        ...(choice === undefined ? {} : { choice }),
+        ...(input.note === undefined ? {} : { note: input.note }),
+        response,
+        result: Promise.withResolvers()
+      }
+      void attempt.result.promise.catch(() => undefined)
+      approvals.set(id, attempt)
+      try {
+        if (intent === undefined)
+          append(
+            sessionId,
+            makeEntry(
+              sessionId,
+              {
+                type: 'command',
+                command: 'approve',
+                state: 'intent',
+                commandId: input.commandId,
+                approvalId: id,
+                ...(input.response === undefined
+                  ? {
+                      choiceId: input.choiceId,
+                      ...(input.note === undefined ? {} : { note: input.note })
+                    }
+                  : { response: input.response })
+              },
+              eventId(`approval/intent/${sessionId}/${input.commandId}`)
+            )
+          )
+        const sent = await host.send({
+          sessionId,
+          id: input.commandId,
+          command: {
+            type: 'answer',
+            request: id,
+            answer:
+              input.response !== undefined
+                ? { response: input.response }
+                : input.note === undefined
+                  ? input.choiceId
+                  : { choiceId: input.choiceId, note: input.note }
+          }
+        })
+        if (
+          sent.refused !== undefined &&
+          (sent.disposition === 'rejected' ||
+            (response &&
+              sent.delivery === 'not-written' &&
+              !['turn-ended', 'request-closed', 'connection-closed'].includes(
+                sent.refused.code
+              )))
+        ) {
+          attempt.failure = operationFailure(sent.refused, {
+            sessionId,
+            cause: sent.refused.detail ?? sent.refused
+          })
+          throw attempt.failure
+        }
+        if (sent.delivery === 'not-written') {
+          const ended = sent.refused?.code === 'turn-ended'
+          closeApproval(sessionId, id, ended ? 'turn-ended' : 'not-delivered')
+          pending.get(sessionId)?.delete(id)
+        } else if (sent.delivery === 'unknown' || sent.delivery === 'partial') {
+          closeApproval(sessionId, id, 'disconnect')
+          pending.get(sessionId)?.delete(id)
+        } else if (sent.refused !== undefined) reject(sent.refused, sessionId)
+        const result = { outcome: await attempt.result.promise }
+        append(
+          sessionId,
+          makeEntry(
+            sessionId,
+            {
+              type: 'command',
+              command: 'approve',
+              state: 'settled',
+              commandId: input.commandId,
+              result: {
+                ...result,
+                result:
+                  result.outcome === 'approved' ||
+                  result.outcome === 'declined' ||
+                  result.outcome === 'responded'
+                    ? 'answered'
+                    : result.outcome
+              }
+            },
+            eventId(`approval/result/${sessionId}/${input.commandId}`)
+          )
+        )
+        return result
+      } catch (error) {
+        if (attempt.failure !== undefined)
+          append(
+            sessionId,
+            makeEntry(
+              sessionId,
+              {
+                type: 'command',
+                command: 'approve',
+                state: 'settled',
+                commandId: input.commandId,
+                outcome: 'failed',
+                failure: {
+                  ...failureFields(attempt.failure),
+                  cause: savedFailureCause(attempt.failure.cause)
+                }
+              },
+              eventId(`approval/result/${sessionId}/${input.commandId}`)
+            )
+          )
+        throw error
+      } finally {
+        approvals.delete(id)
+      }
+    },
+
+    async stop(input) {
+      if (phase === 'detached' || phase === 'closed') throw releasedFolder()
+      const { sessionId, commandId } = input
+      assertIdentifier(commandId, 'The command id is not valid.')
+      const entries = commandLog(sessionId, commandId)
+      checkCommandKind(entries, commandId, 'stop', sessionId)
+      const previous = entries.findLast(
+        entry =>
+          entry.type === 'command' &&
+          entry.state === 'settled' &&
+          entry.command === 'stop' &&
+          entry.commandId === commandId
+      )
+      if (
+        previous?.type === 'command' &&
+        previous.state === 'settled' &&
+        previous.command === 'stop' &&
+        'result' in previous &&
+        previous.result !== undefined
+      )
+        return previous.result
+      const attaching = host.reattachDeferred(asId(sessionId))
+      if (attaching !== undefined) await attaching
+      const key = `${sessionId}/${commandId}`
+      const existing = stops.get(key)
+      if (existing !== undefined) return existing
+      const session = asId(sessionId)
+      const priorIntent = entries.some(
+        entry =>
+          entry.type === 'command' &&
+          entry.command === 'stop' &&
+          entry.state === 'intent' &&
+          entry.commandId === commandId
+      )
+      const waitForStoppedWork = host.stopBarrier(session, commandId)
+      const queuedAtStop = host.hasPendingSteer(session)
+      const wasOpen =
+        host.sessionSnapshot({ sessionId: session }).activeTurnId !== null
+      const settle = (outcome: 'idle' | 'stopped'): void => {
+        append(
+          sessionId,
+          makeEntry(
+            sessionId,
+            {
+              type: 'command',
+              state: 'settled',
+              command: 'stop',
+              commandId,
+              result: outcome
+            },
+            eventId(`stop/${sessionId}/${commandId}`)
+          )
+        )
+      }
+      const noteStopIntent = (): void => {
+        // A Stop repeated after an earlier attempt failed has it already.
+        if (
+          host.hasHistoryEvent(
+            session,
+            eventId(`stop/intent/${sessionId}/${commandId}`)
+          )
+        )
+          return
+        append(
+          sessionId,
+          makeEntry(
+            sessionId,
+            {
+              type: 'command',
+              command: 'stop',
+              state: 'intent',
+              commandId
+            },
+            eventId(`stop/intent/${sessionId}/${commandId}`)
+          )
+        )
+      }
+      // An earlier attempt with this id that saved no interrupt
+      // interrupted no turn: this one decides afresh.
+      const { entry: earlier } = priorIntent
+        ? await host.readCommand(session, commandId)
+        : { entry: null }
+      if (priorIntent && earlier !== null) {
+        const entry = earlier
+        if (
+          entry.command.type !== 'interrupt' ||
+          entry.result?.delivery !== 'written' ||
+          entry.result.refused !== undefined
+        )
+          throw new HyperFailure(
+            'other',
+            'The earlier Stop delivery outcome is unknown.',
+            { sessionId }
+          )
+        await waitForStoppedWork(entry.owningTurnId)
+        if (phase !== 'open') throw releasedFolder()
+        settle('stopped')
+        return 'stopped'
+      }
+      // A send the host has not seen as a turn yet. The queue is held first,
+      // so the pump refuses that prompt if it has not encoded it; a prompt
+      // it has written is stopped once its turn opens, below.
+      const inFlight =
+        wasOpen || queuedAtStop ? [] : routing.sendsInFlight(sessionId)
+      const sendInFlight = inFlight.length > 0
+      // Whether this Stop holds the queue; an idle Stop lets go again.
+      let held = false
+      if (sendInFlight) {
+        noteStopIntent()
+        routing.hold(sessionId, commandId)
+        held = true
+      }
+      if (
+        !wasOpen &&
+        !queuedAtStop &&
+        host.cancelWaitingPrompt(session, commandId)
+      ) {
+        routing.cancelWaitingSends(session)
+        if (!sendInFlight) {
+          noteStopIntent()
+          routing.hold(sessionId, commandId)
+        }
+        settle('stopped')
+        return 'stopped'
+      }
+      // An act-now send can be waiting inside the routing lock for this same
+      // turn. Cancel that wait before taking the lock to interrupt the turn.
+      const interruptedOpening = sendInFlight || host.hasPendingPrompt(session)
+      if (interruptedOpening) routing.cancelWaitingSends(sessionId)
+      const interrupt = async () => {
+        if (phase === 'detached' || phase === 'closed') throw releasedFolder()
+        let snapshot = host.sessionSnapshot({ sessionId: session })
+        // The send that held the lock may have written its prompt: wait for
+        // its turn, which the commit opens, and stop that. A prompt the
+        // harness rejects opens none.
+        if (
+          snapshot.activeTurnId === null &&
+          !wasOpen &&
+          !queuedAtStop &&
+          host.hasPendingPrompt(session)
+        ) {
+          await host.waitForPendingPrompt(session)
+          snapshot = host.sessionSnapshot({ sessionId: session })
+        }
+        // With no turn to stop, the Stop still stopped something if it kept
+        // one of those sends from being written.
+        // A send still running here has not got the lock yet, and its next
+        // check finds the Stop and cancels it.
+        const cancelledSend =
+          snapshot.activeTurnId === null &&
+          inFlight.some(send => send.ended !== 'other')
+        const outcome: 'idle' | 'stopped' =
+          snapshot.activeTurnId === null &&
+          !wasOpen &&
+          !queuedAtStop &&
+          !cancelledSend
+            ? 'idle'
+            : 'stopped'
+        if (sendInFlight) {
+          if (snapshot.activeTurnId !== null)
+            routing.stopping(sessionId, snapshot.activeTurnId)
+        } else if (outcome === 'stopped' || interruptedOpening) {
+          if (!interruptedOpening) routing.cancelWaitingSends(sessionId)
+          noteStopIntent()
+          routing.hold(sessionId, commandId, snapshot.activeTurnId ?? undefined)
+          held = true
+        }
+        if (snapshot.activeTurnId !== null || queuedAtStop) {
+          const requests = pending.get(sessionId)
+          for (const request of requests?.values() ?? []) {
+            if (
+              request.what.kind !== 'approval' ||
+              request.what.origin.turnId === null ||
+              (request.what.origin.owningTurnId ??
+                request.what.origin.turnId) !== snapshot.activeTurnId
+            )
+              continue
+            closeApproval(sessionId, request.id, 'stop')
+            requests?.delete(request.id)
+          }
+          const result = await host.send({
+            sessionId: session,
+            id: commandId,
+            command: { type: 'interrupt', reason: 'stop' },
+            owningTurnId: snapshot.activeTurnId
+          })
+          if (
+            result.refused !== undefined &&
+            result.refused.code !== 'turn-ended'
+          )
+            reject(result.refused, sessionId)
+        }
+        return { outcome, turnId: snapshot.activeTurnId }
+      }
+      const operation = (async () => {
+        if (interruptedOpening) await host.waitForPendingPrompt(session)
+        const { outcome, turnId } = await (wasOpen || queuedAtStop
+          ? interrupt()
+          : routing.serializeSession(sessionId, interrupt))
+        if (turnId !== null || queuedAtStop) await waitForStoppedWork(turnId)
+        if (phase !== 'open') throw releasedFolder()
+        // Nothing was stopped, so nothing stays held, as after any idle Stop.
+        // An earlier attempt with this id may have held it too.
+        if (outcome === 'idle' && (held || priorIntent))
+          await routing.releaseStop(sessionId, commandId)
+        settle(outcome)
+        return outcome
+      })()
+      stops.set(key, operation)
+      try {
+        return await operation
+      } finally {
+        stops.delete(key)
+      }
+    },
+    stopEverything,
+    detach,
+    async close({ signal }: StopWait = {}) {
+      if (phase === 'closed') return
+      if (closing !== undefined)
+        return host.whileStopping(
+          null,
+          signal,
+          () => closing ?? Promise.resolve()
+        )
+      routing.clearQueueRetries()
+      services.cancel()
+      releaseShell()
+      const task = (async () => {
+        await releasing
+        if (phase === 'open') {
+          try {
+            await startStopEverything()
+          } finally {
+            await detach()
+          }
+        }
+        phase = 'closed'
+        for (const listeners of [
+          ...subscriptions.values(),
+          ...replaying.values()
+        ]) {
+          for (const listener of [...listeners]) listener.close()
+        }
+      })()
+      closing = task
+      try {
+        await host.whileStopping(null, signal, () => task)
+      } finally {
+        closing = undefined
+      }
+    }
+  }
+  return manager
+}

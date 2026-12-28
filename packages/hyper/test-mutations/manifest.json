@@ -1,0 +1,22 @@
+{
+  "mutations": [
+    {
+      "patch": "control-comment-only.patch",
+      "test": "src/platform/test/linux-process.test.ts",
+      "env": {},
+      "expect": 1
+    },
+    {
+      "patch": "linux-stat-start-field-21.patch",
+      "test": "src/platform/test/linux-process.test.ts",
+      "env": {},
+      "expect": 0
+    },
+    {
+      "patch": "linux-start-writes-state-folder.patch",
+      "test": "src/platform/test/linux-process.test.ts",
+      "env": {},
+      "expect": 0
+    }
+  ]
+}

@@ -1,0 +1,14 @@
+diff --git a/packages/hyper/src/platform/linux-process.ts b/packages/hyper/src/platform/linux-process.ts
+index bb7ce00e..98716532 100644
+--- a/packages/hyper/src/platform/linux-process.ts
++++ b/packages/hyper/src/platform/linux-process.ts
+@@ -32,7 +32,8 @@ export const parseProcStat = (text: string): ProcStat | null => {
+     .trim()
+     .split(/\s+/u)
+   const parent = wholeNumber(fields[1])
+-  const startTicks = wholeNumber(fields[19])
++  // MUTATION: start ticks from field 21 (itrealvalue), not field 22.
++  const startTicks = wholeNumber(fields[18])
+   if (parent === null || startTicks === null) return null
+   return { parent, startTicks }
+ }

@@ -1,0 +1,93 @@
+import { expect, test } from 'vitest'
+import {
+  lateDecision,
+  lateSteerBoundary,
+  overlappingSteerBoundary,
+  reassignedLateSteer
+} from '../../conversation/test/history-fixture.js'
+import { sourceKey } from '../../keeper/record.js'
+import { incarnation, sessionId, stdio } from '../../test/fake-keeper.js'
+import { fixtureDefinition } from '../../test/fake-provider.js'
+import { createSharedProjection } from '../projection.js'
+import type { LogEntry } from '../schema.js'
+import type { JsonValue } from '../values.js'
+
+const definition = fixtureDefinition(
+  sessionId,
+  incarnation,
+  {},
+  { hash: 'empty', tools: [] }
+)
+const key = (seq: number, byteOffset: number, kind: string) =>
+  sourceKey({
+    anchor: { incarnation, connection: stdio, dir: 'in', seq, byteOffset },
+    kind
+  })
+// Saved changes, with a batch of display events and raw frames after every third.
+const rows = (log: LogEntry[]) =>
+  log
+    .flatMap((change, index) => {
+      const row = { incarnation, definition, resume: undefined }
+      const saved = {
+        ...row,
+        type: 'change' as const,
+        change: change as unknown as JsonValue
+      }
+      if (index % 3 !== 2) return [saved]
+      const batch = {
+        ...row,
+        type: 'batch' as const,
+        batch: {
+          savedSeq: index,
+          activeTurnId: null,
+          ends: [],
+          resume: undefined,
+          display: [
+            {
+              type: 'event' as const,
+              key: key(index, 0, 'notice'),
+              event: { type: 'notice', message: `n${index}`, at: index }
+            }
+          ],
+          raw: [
+            {
+              type: 'raw' as const,
+              key: key(index, 0, 'raw'),
+              frame: `f${index}`,
+              at: index
+            }
+          ]
+        }
+      }
+      return [saved, batch]
+    })
+    .map((row, index) => ({
+      ...row,
+      cursor: { entry: index + 1, eventIndex: null }
+    }))
+
+test.each([
+  ['a late decision', lateDecision],
+  ['a late steer', lateSteerBoundary],
+  ['an overlapping steer', overlappingSteerBoundary],
+  ['a reassigned steer', reassignedLateSteer]
+])('a log projected a row at a time reads the same as all at once: %s', (_name, log) => {
+  const entries = rows(log())
+  const meta = {
+    definition,
+    resume: undefined,
+    historyRevision: entries.length
+  }
+  for (const raw of [true, false]) {
+    const whole = createSharedProjection('session-1')({ ...meta, entries }, raw)
+    const project = createSharedProjection('session-1')
+    const paged = entries.flatMap(row =>
+      project({ ...meta, entries: [row] }, raw)
+    )
+    expect(paged).toEqual(whole)
+    const types = new Set(whole.map(entry => entry.type))
+    expect(types).toContain('turn.started')
+    expect(types).toContain('notice')
+    if (raw) expect(types).toContain('raw')
+  }
+})

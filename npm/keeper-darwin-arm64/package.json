@@ -1,0 +1,29 @@
+{
+  "name": "@on-mission/hyperdrive-keeper-darwin-arm64",
+  "version": "0.1.0",
+  "description": "The Keeper executable for @on-mission/hyperdrive on macOS arm64.",
+  "homepage": "https://github.com/on-mission/hyperdrive#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/on-mission/hyperdrive.git",
+    "directory": "npm/keeper-darwin-arm64"
+  },
+  "bugs": {
+    "url": "https://github.com/on-mission/hyperdrive/issues"
+  },
+  "license": "MIT",
+  "os": [
+    "darwin"
+  ],
+  "cpu": [
+    "arm64"
+  ],
+  "files": [
+    "bin",
+    "THIRD-PARTY-NOTICES.md"
+  ],
+  "preferUnplugged": true,
+  "publishConfig": {
+    "access": "public"
+  }
+}

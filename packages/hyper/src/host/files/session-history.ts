@@ -1,0 +1,549 @@
+import { createHash } from 'node:crypto'
+import { existsSync } from 'node:fs'
+import { join } from 'node:path'
+import { TURN_INDEX_LOGIC } from '../../conversation/turn-index-cache.js'
+import { projectionVersion } from '../../events/projection.js'
+import type {
+  HistoryVersion,
+  JsonValue,
+  SessionId
+} from '../../events/values.js'
+import { HyperFailure } from '../../failure.js'
+import type { Incarnation } from '../../keeper/record.js'
+import type { ResumeHandle } from '../../providers/contract.js'
+import type {
+  DurableSessionStore,
+  HistoryCursor,
+  HistoryEntry,
+  HistoryTail,
+  SessionDefinition
+} from '../session-store.js'
+import type { SessionFiles } from './session-files.js'
+
+/** Rows read from the store at once, and the most a page gathers; fixed internal sizes. */
+const chunkRows = 64
+export const pageRows = 64
+/** A page is handed on once it holds this many display events and raw frames. */
+const pageEvents = 128
+const eventsIn = (entry: HistoryEntry<JsonValue>): number =>
+  entry.type === 'batch'
+    ? entry.batch.display.length + entry.batch.raw.length
+    : 1
+
+type HistorySegment = {
+  /** Undefined for the root store. */
+  incarnation: Incarnation | undefined
+  /** The history entry number just before this store's first row. */
+  base: number
+  /** This store's last position when the snapshot was taken. */
+  last: number
+  /** The replacement row that opens this store, at entry `base`. */
+  change?: HistoryEntry<JsonValue>
+  /** The store's bindings as the snapshot found them, so later pages decode with the same ones. */
+  bindings: ReturnType<DurableSessionStore<JsonValue>['savedBindings']>
+  /** Fork seed rows' resume as the snapshot found it; that row value is rewritten in place. */
+  seeds: ReadonlyMap<number, ResumeHandle | undefined>
+}
+
+export type HistorySnapshot = {
+  sessionId: SessionId
+  segments: readonly HistorySegment[]
+  historyRevision: number
+  /** Entries after this one are left out. */
+  through: number | undefined
+  definition: SessionDefinition
+  resume: import('../../providers/contract.js').ResumeHandle | undefined
+  tail: HistoryTail & { entry: number }
+  /** The history version of what this view reads. */
+  version: HistoryVersion
+  /** Per-store versions for extending a write-side snapshot on the same active store. */
+  counters?: readonly string[]
+}
+
+const historyVersion = (
+  counters: readonly string[],
+  revision: number,
+  incarnation: Incarnation
+): HistoryVersion =>
+  createHash('sha256')
+    .update(
+      JSON.stringify([
+        projectionVersion,
+        TURN_INDEX_LOGIC,
+        counters,
+        revision,
+        incarnation
+      ])
+    )
+    .digest('hex')
+    .slice(0, 32) as HistoryVersion
+
+export const createSessionHistory = (files: SessionFiles) => {
+  /** What the active store saved after `from`, on the same incarnation. */
+  const since = (
+    store: ReturnType<SessionFiles['openActive']>['store'],
+    tail: HistoryTail,
+    from: HistoryTail & { entry: number },
+    raw: boolean
+  ) => {
+    const entries = store.historySince(from, raw).map((row, index) => ({
+      ...row,
+      cursor: { entry: from.entry + index + 1, eventIndex: null }
+    }))
+    const historyRevision = from.entry + entries.length
+    return {
+      entries,
+      historyRevision,
+      definition: store.definition,
+      resume: store.state().resume,
+      tail: { ...tail, entry: historyRevision },
+      reset: false
+    }
+  }
+  const readLive = (
+    sessionId: SessionId,
+    from?: HistoryTail & { entry: number },
+    raw = true
+  ): {
+    entries: HistoryEntry<JsonValue>[]
+    historyRevision: number
+    definition: SessionDefinition
+    resume: import('../../providers/contract.js').ResumeHandle | undefined
+    tail: HistoryTail & { entry: number }
+    reset: boolean
+  } => {
+    const { store, close } = files.openActive(sessionId)
+    try {
+      const tail = store.historyTail()
+      if (from === undefined || from.incarnation !== tail.incarnation) {
+        const full = read({ sessionId, raw })
+        return {
+          ...full,
+          tail: { ...tail, entry: full.historyRevision },
+          reset: true
+        }
+      }
+      return since(store, tail, from, raw)
+    } finally {
+      close()
+    }
+  }
+
+  /**
+   * A fixed view of the session's history: the stores to read in order with
+   * each one's last position, taken at once. Rows are append-only and old
+   * incarnation stores are kept, so reading the view later returns the same
+   * rows; anything appended after it is left out.
+   */
+  const snapshot = (
+    sessionId: SessionId,
+    through?: number
+  ): HistorySnapshot => {
+    const first = files.open(sessionId)
+    try {
+      const counters: string[] = [first.historyVersion()]
+      const segments: HistorySegment[] = [
+        {
+          incarnation: undefined,
+          base: 0,
+          last: first.historyRevision(),
+          bindings: first.savedBindings(),
+          seeds: first.seedResumes()
+        }
+      ]
+      let revision = first.historyRevision()
+      const promotion = first.promotion()
+      for (const plan of first.replacements()) {
+        if (plan.step !== 'committed') continue
+        if (
+          plan.result.to !== promotion?.incarnation &&
+          !files.has(sessionId, plan.result.to)
+        )
+          continue
+        const store = files.open(sessionId, plan.result.to)
+        try {
+          counters.push(plan.result.to, store.historyVersion())
+          revision++
+          segments.push({
+            incarnation: plan.result.to,
+            base: revision,
+            last: store.historyRevision(),
+            bindings: store.savedBindings(),
+            seeds: store.seedResumes(),
+            change: {
+              type: 'change',
+              cursor: { entry: revision, eventIndex: null },
+              incarnation: plan.result.to,
+              definition: plan.definition,
+              resume: plan.resume,
+              change: plan.input.historyChange
+            }
+          })
+          revision += store.historyRevision()
+        } finally {
+          store.close()
+        }
+      }
+      const active =
+        promotion === undefined
+          ? first
+          : files.open(sessionId, promotion.incarnation)
+      try {
+        const tail = { ...active.historyTail(), entry: revision }
+        return {
+          sessionId,
+          segments,
+          historyRevision: revision,
+          through,
+          definition: active.definition,
+          resume: active.state().resume,
+          tail,
+          counters,
+          // Every store's counter, the segments they form and the active
+          // store: a replacement, a promotion or any write changes it. The
+          // reader's logic versions are mixed in, so a Hyper whose reads
+          // return something else gives another token.
+          version: historyVersion(counters, revision, tail.incarnation)
+        }
+      } finally {
+        if (active !== first) active.close()
+      }
+    } finally {
+      first.close()
+    }
+  }
+
+  /** Extend the indexer's view without reopening its immutable predecessors. */
+  const extendSnapshot = (
+    previous: HistorySnapshot
+  ): HistorySnapshot | undefined => {
+    const last = previous.segments.at(-1)
+    if (last === undefined || previous.counters === undefined) return undefined
+    const { index, store, close } = files.openActive(previous.sessionId)
+    try {
+      if (
+        index.promotion()?.incarnation !== last.incarnation ||
+        store.definition.incarnation !== previous.tail.incarnation
+      )
+        return undefined
+      const root = index.historyVersion()
+      if (store !== index && root !== previous.counters[0]) return undefined
+      const local = store.historyTail()
+      if (local.position < last.last) return undefined
+      const counters = [...previous.counters]
+      counters[counters.length - 1] =
+        store === index ? root : store.historyVersion()
+      const revision = last.base + local.position
+      const version = historyVersion(counters, revision, local.incarnation)
+      if (version === previous.version) return previous
+      const { resume } = store.snapshotState()
+      return {
+        ...previous,
+        definition: store.definition,
+        resume,
+        historyRevision: revision,
+        tail: { ...local, entry: revision },
+        counters,
+        version,
+        segments: [
+          ...previous.segments.slice(0, -1),
+          {
+            ...last,
+            last: local.position,
+            bindings: last.bindings.map(binding =>
+              binding.definition.incarnation === local.incarnation
+                ? { definition: store.definition, resume }
+                : binding
+            ),
+            seeds: resume === undefined ? last.seeds : new Map()
+          }
+        ]
+      }
+    } finally {
+      close()
+    }
+  }
+
+  /**
+   * The snapshot's rows in log order, a page at a time. Each page is read and
+   * decoded only when it is reached, from a store opened for that page alone.
+   */
+  function* pages(
+    view: HistorySnapshot,
+    options: { raw?: boolean; after?: HistoryCursor } = {}
+  ): Generator<HistoryEntry<JsonValue>[]> {
+    const { after } = options
+    const raw = options.raw ?? true
+    const limit = view.through ?? Infinity
+    const trim = (
+      entry: HistoryEntry<JsonValue>
+    ): HistoryEntry<JsonValue>[] => {
+      if (after === undefined || entry.cursor.entry > after.entry)
+        return [entry]
+      if (
+        entry.cursor.entry !== after.entry ||
+        entry.type !== 'batch' ||
+        after.eventIndex === null
+      )
+        return []
+      const display = entry.batch.display.slice(after.eventIndex + 1)
+      return display.length === 0
+        ? []
+        : [{ ...entry, batch: { ...entry.batch, display } }]
+    }
+    let pending: HistoryEntry<JsonValue>[] = []
+    let events = 0
+    for (const segment of view.segments) {
+      if (
+        segment.change !== undefined &&
+        (after === undefined || segment.base > after.entry) &&
+        segment.base <= limit
+      )
+        pending.push(segment.change)
+      const end = Math.min(segment.last, Math.max(0, limit - segment.base))
+      const start =
+        after === undefined
+          ? 0
+          : Math.max(
+              0,
+              after.entry - segment.base - (after.eventIndex === null ? 0 : 1)
+            )
+      if (start >= end) continue
+      // One store per segment, open while its pages are read.
+      const store =
+        segment.incarnation === undefined
+          ? files.open(view.sessionId)
+          : files.open(view.sessionId, segment.incarnation)
+      try {
+        for (let from = start; from < end; ) {
+          // A deleted session ends the read; its store may still be open here.
+          if (!existsSync(join(files.root(view.sessionId), 'session.sqlite')))
+            throw new HyperFailure(
+              'session-not-found',
+              'No session exists with that id.',
+              { sessionId: view.sessionId }
+            )
+          // One page: chunks of rows until the page holds enough events.
+          let rows = 0
+          while (from < end && rows < pageRows && events < pageEvents) {
+            const to = Math.min(from + chunkRows, end)
+            for (const row of store.historyRange(
+              from,
+              to,
+              raw,
+              segment.bindings
+            )) {
+              // A freshly decoded row: its cursor becomes the entry number.
+              const entry = row as HistoryEntry<JsonValue>
+              if (segment.seeds.has(row.cursor.entry))
+                entry.resume = segment.seeds.get(row.cursor.entry)
+              entry.cursor = {
+                entry: segment.base + row.cursor.entry,
+                eventIndex: null
+              }
+              if (after === undefined) {
+                pending.push(entry)
+                events += eventsIn(entry)
+              } else
+                for (const kept of trim(entry)) {
+                  pending.push(kept)
+                  events += eventsIn(kept)
+                }
+            }
+            rows += to - from
+            from = to
+          }
+          yield pending
+          pending = []
+          events = 0
+        }
+      } finally {
+        store.close()
+      }
+    }
+    if (pending.length > 0) yield pending
+  }
+
+  /**
+   * What was saved after `from`, read in the same store operation that
+   * checks it is near: undefined, without reading any row, when the active
+   * store is another incarnation or more than `maxRows` rows on.
+   */
+  const readLiveNear = (
+    sessionId: SessionId,
+    from: HistoryTail & { entry: number },
+    maxRows: number,
+    raw = true
+  ): ReturnType<typeof readLive> | undefined => {
+    const { store, close } = files.openActive(sessionId)
+    try {
+      const tail = store.historyTail()
+      if (
+        from.incarnation !== tail.incarnation ||
+        tail.position - from.position > maxRows
+      )
+        return undefined
+      return since(store, tail, from, raw)
+    } finally {
+      close()
+    }
+  }
+
+  /**
+   * The snapshot's rows that carry one of `types`, a page at a time. A raw
+   * request or an unavailable index returns undefined for a full scan.
+   * Await each store's index through the snapshot before serving any pages.
+   */
+  const typedPages = async (
+    view: HistorySnapshot,
+    types: readonly string[]
+  ): Promise<Generator<HistoryEntry<JsonValue>[]> | undefined> => {
+    if (types.includes('raw')) return undefined
+    const limit = view.through ?? Infinity
+    const endOf = (segment: HistorySegment): number =>
+      Math.min(segment.last, Math.max(0, limit - segment.base))
+    for (const segment of view.segments) {
+      try {
+        const store =
+          segment.incarnation === undefined
+            ? files.open(view.sessionId)
+            : files.open(view.sessionId, segment.incarnation)
+        try {
+          if (!(await store.ensureHistoryTypes(endOf(segment))))
+            return undefined
+        } finally {
+          store.close()
+        }
+      } catch {
+        return undefined
+      }
+    }
+    return walkTyped(view, types, endOf)
+  }
+
+  function* walkTyped(
+    view: HistorySnapshot,
+    types: readonly string[],
+    endOf: (segment: HistorySegment) => number
+  ): Generator<HistoryEntry<JsonValue>[]> {
+    const limit = view.through ?? Infinity
+    let pending: HistoryEntry<JsonValue>[] = []
+    const yieldPending = function* (): Generator<HistoryEntry<JsonValue>[]> {
+      if (pending.length === 0) return
+      yield pending
+      pending = []
+    }
+    for (const segment of view.segments) {
+      if (
+        segment.change !== undefined &&
+        segment.base <= limit &&
+        segment.base > 0
+      )
+        pending.push(segment.change)
+      const end = endOf(segment)
+      if (end <= 0) {
+        yield* yieldPending()
+        continue
+      }
+      if (!existsSync(join(files.root(view.sessionId), 'session.sqlite')))
+        throw new HyperFailure(
+          'session-not-found',
+          'No session exists with that id.',
+          { sessionId: view.sessionId }
+        )
+      const store =
+        segment.incarnation === undefined
+          ? files.open(view.sessionId)
+          : files.open(view.sessionId, segment.incarnation)
+      try {
+        const positions = store.historyTypePositions(types, 0, end)
+        for (let index = 0; index < positions.length; ) {
+          const slice = positions.slice(index, index + pageRows)
+          index += slice.length
+          for (const row of store.historyAt(slice, true, segment.bindings)) {
+            const entry = row as HistoryEntry<JsonValue>
+            if (segment.seeds.has(row.cursor.entry))
+              entry.resume = segment.seeds.get(row.cursor.entry)
+            entry.cursor = {
+              entry: segment.base + row.cursor.entry,
+              eventIndex: null
+            }
+            pending.push(entry)
+          }
+          yield* yieldPending()
+        }
+      } finally {
+        store.close()
+      }
+      yield* yieldPending()
+    }
+  }
+
+  const read = (input: {
+    sessionId: SessionId
+    after?: HistoryCursor
+    raw?: boolean
+    through?: number
+  }) => {
+    const view = snapshot(input.sessionId, input.through)
+    const entries: HistoryEntry<JsonValue>[] = []
+    for (const page of pages(view, {
+      raw: input.raw ?? true,
+      ...(input.after === undefined ? {} : { after: input.after })
+    }))
+      for (const entry of page) entries.push(entry)
+    return {
+      entries,
+      historyRevision: view.historyRevision,
+      definition: view.definition,
+      resume: view.resume
+    }
+  }
+
+  const append = (input: {
+    sessionId: SessionId
+    operationId: string
+    entries: readonly JsonValue[]
+  }) =>
+    files.withActive(input.sessionId, (store, index) => {
+      const promotion = index.promotion()
+      store.appendHistory(input.operationId, input.entries)
+      return {
+        historyRevision: (promotion?.historyBase ?? 0) + store.historyRevision()
+      }
+    })
+  const confirmedMessage = (
+    sessionId: SessionId,
+    incarnation: Incarnation,
+    id: string
+  ) => {
+    const root = files.open(sessionId)
+    if (root.definition.incarnation === incarnation) {
+      try {
+        return root.confirmedMessage(id)
+      } finally {
+        root.close()
+      }
+    }
+    root.close()
+    const store = files.open(sessionId, incarnation)
+    try {
+      return store.confirmedMessage(id)
+    } finally {
+      store.close()
+    }
+  }
+  return {
+    read,
+    readLive,
+    readLiveNear,
+    snapshot,
+    extendSnapshot,
+    pages,
+    typedPages,
+    append,
+    confirmedMessage
+  }
+}
+
+export type SessionHistory = ReturnType<typeof createSessionHistory>

@@ -1,0 +1,390 @@
+import type { GoalResult } from '../../events/schema.js'
+import type { Failure, JsonValue, SessionId } from '../../events/values.js'
+import type { KeeperClient } from '../../keeper/client.js'
+import type {
+  Incarnation,
+  RecordEntry,
+  RequestId,
+  Seq
+} from '../../keeper/record.js'
+import type { Diagnostic } from '../../manager/public.js'
+import type { KeeperIdentity } from '../../platform/keeper-process.js'
+import type {
+  CommandsResult,
+  ForkResult,
+  ForkSupport,
+  HostToolResult,
+  HostToolsResult,
+  OpenRequest,
+  AnyProvider as Provider,
+  SettingsResult,
+  WorkResult
+} from '../../providers/contract.js'
+import { CommandInbox } from '../commands.js'
+import { type Failed, failure } from '../failed.js'
+import {
+  handoffDelivered,
+  loadLegacyHandoff
+} from '../files/pending-handoff.js'
+import type { SessionFiles } from '../files/session-files.js'
+import type { Gates } from '../gates.js'
+import type { Lifecycle } from '../lifecycle.js'
+import type { McpOutput, PumpEffects } from '../pump.js'
+import type { Roster, Slot } from '../roster.js'
+import type {
+  DurableSessionStore,
+  HistoryBatch,
+  HistorySummary
+} from '../session-store.js'
+import { createAppTools } from './app-tools.js'
+
+/** A provider's answer to a goal command: the result, or the harness's refusal. */
+export type GoalReply = GoalResult | { readonly refused: Failure }
+
+/**
+ * Callers waiting for a goal command's answer, by `goalReplyKey`. Shared by
+ * the host's agents: an agent started with a goal call answers it before
+ * the call has an agent to wait on.
+ */
+export type GoalReplies = Map<string, (result: GoalReply) => void>
+
+export const goalReplyKey = (sessionId: string, commandId: string): string =>
+  `${sessionId}/${commandId}`
+
+import { drive } from './drive.js'
+import { createEffects } from './effects.js'
+import { createOpenPrompts } from './open-prompts.js'
+import { createOpenSteers } from './open-steers.js'
+import type { KeeperProcesses } from './process.js'
+import { forkSupportFor } from './start-input.js'
+
+type Tool = Extract<OpenRequest, { kind: 'tool-call' }>
+type Exit = Extract<RecordEntry, { kind: 'exit' }>
+export type HostHooks = {
+  onAgentGone?(
+    sessionId: SessionId,
+    turnId: string | null,
+    failure: Failure | undefined,
+    summary: HistorySummary,
+    incarnation: Incarnation
+  ): Promise<void>
+  onStoppedSession?(sessionId: SessionId, summary: HistorySummary): void
+  onExited?(sessionId: SessionId, exit: Exit): void
+  /** A steer outcome or agent exit may settle a queued handover. */
+  onSteer?(sessionId: SessionId): void
+  onLive?(sessionId: SessionId, foldedDurableSeq: Seq | null): void
+  onCommit?(
+    sessionId: SessionId,
+    batch: HistoryBatch<JsonValue>,
+    harnessAdvanced?: boolean
+  ): void
+  onRequest?(
+    sessionId: SessionId,
+    id: RequestId,
+    what: OpenRequest,
+    approval?: { approvalId: RequestId; at: number }
+  ): void
+  onAnswerFailure?(
+    sessionId: SessionId,
+    commandId: string,
+    failure: Failure
+  ): void
+  onRequestClosed?(
+    sessionId: SessionId,
+    id: RequestId,
+    how: Parameters<PumpEffects<JsonValue>['closeRequest']>[1]
+  ): void
+  onFailure?(
+    sessionId: SessionId,
+    failure: Failure,
+    context: {
+      provider?: string
+      error?: unknown
+      /** What the consumer may do about it. */
+      options: readonly 'restart-agent'[]
+    }
+  ): void
+  report?(diagnostic: Diagnostic): void
+  runTool?(
+    sessionId: SessionId,
+    id: RequestId,
+    what: Tool,
+    signal: AbortSignal
+  ): Promise<HostToolResult>
+}
+
+export type LiveAgent = {
+  readonly store: DurableSessionStore<JsonValue>
+  readonly keeper: KeeperClient
+  readonly commands: CommandInbox
+  readonly queueHeld: () => boolean
+  readonly promptBlocked: () => 'held' | 'hidden' | null
+  readonly controller: AbortController
+  readonly tools: ReturnType<typeof createAppTools>
+  readonly requests: Map<RequestId, OpenRequest>
+  /** Requests the fold has opened and not closed, before the pump exposes them. */
+  readonly known: Map<RequestId, OpenRequest>
+  /** Callers waiting for a known request to be exposed or closed. */
+  readonly exposureWaiters: Map<RequestId, Set<() => void>>
+  /** Callers waiting for a known request to close. */
+  readonly closeWaiters: Map<RequestId, Set<() => void>>
+  readonly forkSupport: ForkSupport | undefined
+  readonly prompts: ReturnType<typeof createOpenPrompts>
+  readonly steers: ReturnType<typeof createOpenSteers>
+  readonly stopWaiters: Set<() => void>
+  readonly settingsReplies: Map<string, (result: SettingsResult) => void>
+  readonly hostToolsReplies: Map<string, (result: HostToolsResult) => void>
+  readonly hostToolsWaiters: Set<() => void>
+  readonly forkReplies: Map<string, (result: ForkResult) => void>
+  readonly commandsReplies: Map<string, (result: CommandsResult) => void>
+  readonly goalReplies: GoalReplies
+  readonly mcpReplies: Map<string, (output: McpOutput) => void>
+  readonly workReplies: Map<string, (result: WorkResult) => void>
+  /** Callers waiting for the fold state to move on. */
+  readonly stateWaiters: Set<() => void>
+  foldState?: unknown
+  visible: boolean
+  ready: boolean
+  child: KeeperIdentity['child']
+  failure?: Failure
+  result: Promise<Failed | null>
+}
+
+/** Runs one agent until it ends. */
+export const createAgentRunner = ({
+  hooks,
+  files,
+  roster,
+  gates,
+  lifecycle,
+  processes,
+  socketRoot,
+  nodeBinary,
+  goalReplies
+}: {
+  hooks: HostHooks
+  files: SessionFiles
+  roster: Roster<LiveAgent>
+  gates: Gates
+  lifecycle: Lifecycle
+  processes: KeeperProcesses
+  socketRoot: string
+  nodeBinary: string
+  goalReplies: GoalReplies
+}) => {
+  const run = async (
+    store: DurableSessionStore<JsonValue>,
+    keeper: KeeperClient,
+    provider: Provider,
+    publish = true,
+    attachSignal: AbortSignal = lifecycle.signal()
+  ): Promise<Failed | null> => {
+    const { sessionId } = store.definition
+    if (publish) loadLegacyHandoff(files, store)
+    const outstanding = store.submittedPromptsAwaitingStart()
+    const live: LiveAgent = {
+      store,
+      keeper,
+      commands: new CommandInbox(),
+      queueHeld: () => !live.visible || gates.isHeld(sessionId),
+      promptBlocked: () =>
+        !live.visible ? 'hidden' : gates.isStopped(sessionId) ? 'held' : null,
+      controller: new AbortController(),
+      tools: createAppTools({
+        // A call only gets here when the app gave a runTool.
+        run: (id, call, signal) => hooks.runTool!(sessionId, id, call, signal),
+        declaredTool: name =>
+          store.definition.declaredTools.tools.find(tool => tool.name === name),
+        finish: (id, result) => store.ledger.finishTool(id, result),
+        reply: (id, result) =>
+          live.commands.send(id, { type: 'tool-result', request: id, result }),
+        failed: error =>
+          hooks.onFailure?.(
+            sessionId,
+            failure('tool-reply-failed', String(error)).failure,
+            { provider: provider.id, error, options: ['restart-agent'] }
+          )
+      }),
+      requests: new Map(),
+      known: new Map(),
+      exposureWaiters: new Map(),
+      closeWaiters: new Map(),
+      forkSupport: forkSupportFor(provider),
+      prompts: createOpenPrompts(outstanding.pending),
+      steers: createOpenSteers({
+        hasCompletedTurn: id => store.hasCompletedTurn(id),
+        mayStaySilent: provider.agent.steerMayStaySilent === true
+      }),
+      stopWaiters: new Set(),
+      settingsReplies: new Map(),
+      hostToolsReplies: new Map(),
+      hostToolsWaiters: new Set(),
+      forkReplies: new Map(),
+      commandsReplies: new Map(),
+      goalReplies,
+      mcpReplies: new Map(),
+      workReplies: new Map(),
+      stateWaiters: new Set(),
+      visible: publish,
+      child: null,
+      ready: false,
+      result: Promise.resolve(null)
+    }
+    const notifyStopWaiters = () => {
+      for (const wake of live.stopWaiters) wake()
+    }
+    for (const id of outstanding.unreadable) {
+      hooks.report?.({
+        message: `${sessionId}: The saved prompt ${id} could not be read or its delivery is unknown.`,
+        sessionId,
+        provider: provider.id
+      })
+    }
+    const ready = Promise.withResolvers<'ready'>()
+    let exitFailure: Failure | undefined
+    let pumpError: { error: unknown } | undefined
+    live.result = drive(provider, {
+      socketRoot,
+      nodeBinary,
+      live,
+      epoch: lifecycle.epoch(),
+      onReady: (foldedDurableSeq, child) => {
+        live.child = child
+        live.ready = true
+        if (publish) hooks.onLive?.(sessionId, foldedDurableSeq)
+        ready.resolve('ready')
+      },
+      async onExited(exit, lease, evidence) {
+        if (!evidence.stopped) {
+          const { code: status, signal } = exit
+          const { stderr } = evidence
+          const description = `The agent exited (code ${status ?? 'none'}, signal ${signal ?? 'none'}).`
+          exitFailure = {
+            code: 'keeper-exited',
+            kind: 'provider-unavailable',
+            message:
+              stderr.length === 0 ? description : `${description}\n${stderr}`,
+            provider: provider.id,
+            sessionId,
+            raw: { status, signal, stderr }
+          }
+        }
+        live.child = null
+        live.ready = false
+        // The pump has persisted the final record. Keep the stop flag so a
+        // later host can finish this cleanup if we die before the stop.
+        if (live.visible) await gone(store, exitFailure)
+        else store.markExited()
+        try {
+          await keeper.stop(lease, 0)
+        } catch {
+          // An explicit stop can close the control connection concurrently.
+        }
+        try {
+          hooks.onExited?.(sessionId, exit)
+        } catch {
+          // An observer cannot change the pump result.
+        }
+        return exitFailure
+      },
+      onHandoffDelivered: handoff =>
+        handoffDelivered(files, sessionId, handoff),
+      canDispatchTool: () =>
+        lifecycle.phase() !== 'releasing' && !gates.isChanging(sessionId),
+      effects: createEffects({ live, hooks, notifyStopWaiters })
+    })
+      .catch(error => {
+        pumpError = { error }
+        return failure('pump-failed', String(error))
+      })
+      .then(async result => {
+        if (publish && result?.failure.code === 'watch-closed') {
+          const identity = await keeper.identify().catch(() => null)
+          if (identity !== null && identity.child === null) {
+            await gone(store)
+            await processes.stop(keeper).catch(() => undefined)
+            result = null
+          }
+        }
+        live.ready = false
+        live.child = null
+        // Requests the pump knew but never opened can no longer open.
+        live.known.clear()
+        for (const waiters of live.exposureWaiters.values())
+          for (const release of waiters) release()
+        live.exposureWaiters.clear()
+        for (const waiters of live.closeWaiters.values())
+          for (const release of waiters) release()
+        live.closeWaiters.clear()
+        live.steers.clear()
+        notifyStopWaiters()
+        live.commands.close()
+        live.prompts.settleAll()
+        notifyStopWaiters()
+        if (result !== null) {
+          live.failure = result.failure
+          try {
+            if (live.visible)
+              hooks.onFailure?.(sessionId, result.failure, {
+                provider: provider.id,
+                options: result.options,
+                ...pumpError
+              })
+          } catch {
+            /* Observer only. */
+          }
+        }
+        return (
+          result ??
+          (exitFailure === undefined
+            ? null
+            : { failure: exitFailure, options: ['restart-agent'] as const })
+        )
+      })
+    const slot: Slot = publish ? 'active' : 'candidate'
+    roster.set(sessionId, live, slot)
+    const signal = attachSignal ?? lifecycle.attachSignal()
+    const cancel = () => {
+      if (live.ready) return
+      live.controller.abort()
+      keeper.close()
+    }
+    signal?.addEventListener('abort', cancel, { once: true })
+    if (signal?.aborted) cancel()
+    const result = await Promise.race([ready.promise, live.result])
+    signal?.removeEventListener('abort', cancel)
+    if (result === 'ready') return null
+    roster.remove(sessionId, slot)
+    keeper.close()
+    store.close()
+    return (
+      result ??
+      failure(
+        'keeper-exited',
+        'The agent exited before the session reached live.',
+        { kind: 'provider-unavailable', provider: provider.id, sessionId }
+      )
+    )
+  }
+
+  const gone = async (
+    store: DurableSessionStore<JsonValue>,
+    failure?: Failure
+  ) => {
+    const { sessionId, incarnation } = store.definition
+    const { activeTurnId, stopped } = store.state()
+    await hooks.onAgentGone?.(
+      sessionId,
+      activeTurnId,
+      failure,
+      store.historySummary(),
+      incarnation
+    )
+    if (!stopped || activeTurnId !== null) store.markExited()
+    hooks.onSteer?.(sessionId)
+  }
+
+  return { run, gone }
+}
+
+export type AgentRunner = ReturnType<typeof createAgentRunner>

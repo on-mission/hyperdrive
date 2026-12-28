@@ -1,0 +1,88 @@
+{
+  "$schema": "https://biomejs.dev/schemas/2.3.14/schema.json",
+  "vcs": {
+    "enabled": true,
+    "clientKind": "git",
+    "useIgnoreFile": true
+  },
+  "files": {
+    "ignoreUnknown": true,
+    "includes": [
+      "apps/**",
+      "packages/**",
+      "!packages/hyper/src/keeper/protocol.gen.ts",
+      "!**/dist",
+      "!**/out",
+      "!**/node_modules"
+    ]
+  },
+  "formatter": {
+    "enabled": true,
+    "indentStyle": "space",
+    "indentWidth": 2,
+    "lineWidth": 80
+  },
+  "javascript": {
+    "formatter": {
+      "quoteStyle": "single",
+      "semicolons": "asNeeded",
+      "trailingCommas": "none",
+      "bracketSpacing": true,
+      "bracketSameLine": false,
+      "arrowParentheses": "asNeeded",
+      "attributePosition": "multiline"
+    }
+  },
+  "css": {
+    "parser": {
+      "tailwindDirectives": true
+    }
+  },
+  "linter": {
+    "enabled": true,
+    "rules": {
+      "recommended": true,
+      "style": {
+        "useExportType": "error"
+      }
+    }
+  },
+  "overrides": [
+    {
+      "includes": [
+        "packages/**/*.test.ts",
+        "packages/**/*.test.tsx",
+        "apps/**/*.test.ts",
+        "apps/**/*.test.tsx"
+      ],
+      "linter": {
+        "rules": {
+          "suspicious": {
+            "noExplicitAny": {
+              "level": "error",
+              "options": {}
+            }
+          },
+          "style": {
+            "noRestrictedImports": {
+              "level": "error",
+              "options": {
+                "paths": {
+                  "chromatic": "Snapshot-test ban: visual regression / screenshot-diff tooling is banned repo-wide.",
+                  "@chromaui/core": "Snapshot-test ban: visual regression / screenshot-diff tooling is banned repo-wide.",
+                  "@percy/core": "Snapshot-test ban: visual regression / screenshot-diff tooling is banned repo-wide."
+                },
+                "patterns": [
+                  {
+                    "group": ["chromatic/**", "@chromaui/**", "@percy/**"],
+                    "message": "Snapshot-test ban: visual regression / screenshot-diff tooling is banned repo-wide."
+                  }
+                ]
+              }
+            }
+          }
+        }
+      }
+    }
+  ]
+}

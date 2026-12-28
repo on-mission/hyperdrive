@@ -1,0 +1,18 @@
+diff --git a/packages/hyper/src/platform/index.ts b/packages/hyper/src/platform/index.ts
+index f3af70f4..da9df22a 100644
+--- a/packages/hyper/src/platform/index.ts
++++ b/packages/hyper/src/platform/index.ts
+@@ -312,6 +312,13 @@ const readLinuxStart = async (pid: number): Promise<ProcessStartRead> => {
+   if (!startTicks.ok) {
+     return { status: 'unreadable', detail: startTicks.detail }
+   }
++  // MUTATION: the Linux start read writes a per-boot anchor under
++  // XDG_STATE_HOME, as an earlier design did.
++  const stateHome = process.env['XDG_STATE_HOME']
++  if (stateHome !== undefined) {
++    await mkdir(join(stateHome, 'hyper'), { recursive: true })
++    await writeFile(join(stateHome, 'hyper', `boot-${bootId.value}`), '')
++  }
+   return {
+     status: 'running',
+     start: { bootId: bootId.value, startTicks: startTicks.value }

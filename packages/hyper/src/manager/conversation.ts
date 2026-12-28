@@ -1,0 +1,376 @@
+import { join } from 'node:path'
+import { rejectRetiredTemplate } from '../conversation/handoff.js'
+import {
+  ask,
+  forkSession,
+  handoff,
+  planSwitch,
+  readConversation,
+  restoreTo,
+  summarize,
+  summarizeRange,
+  switchSession
+} from '../conversation/index.js'
+import { failedSummary } from '../conversation/summarize.js'
+import { readTurns } from '../conversation/turns.js'
+import { type HarnessOptions, harnessOptionsSchema } from '../events/json.js'
+import type { NamedModel } from '../events/model-name.js'
+import type { ProviderId, SessionId } from '../events/values.js'
+import { HyperFailure, operationFailure } from '../failure.js'
+import type { createKeeperHost } from '../host/host.js'
+import type { ConversationTarget } from '../host/session-store.js'
+import type { Catalogue, ResolvedSelection } from '../providers/catalogue.js'
+import { Catalogue as Selection } from '../providers/catalogue.js'
+import { sessionSettings } from './session-settings.js'
+import type { SessionManager } from './types.js'
+
+export type ConversationMethods = Pick<
+  SessionManager,
+  | 'ask'
+  | 'forkSession'
+  | 'handoff'
+  | 'planSwitch'
+  | 'readConversation'
+  | 'readTurns'
+  | 'restoreTo'
+  | 'summarize'
+  | 'summarizeRange'
+  | 'switchSession'
+>
+
+export const conversationMethods = (options: {
+  host: ReturnType<typeof createKeeperHost>
+  directory: string
+  catalogue(providerId: string): Promise<Catalogue | undefined>
+  checkSettings(
+    providerId: string,
+    input: {
+      model: string
+      settings: Readonly<Record<string, string | boolean | null>>
+    }
+  ): void
+  checkHarnessOptions(
+    provider: string,
+    options: HarnessOptions | undefined,
+    sessionId?: string
+  ): void
+  nameModel(provider: string, model: string): NamedModel
+  canDeliverHandoff(provider: string): boolean
+  canDisableMemory(provider: string): boolean
+  validate(sessionId: string): void
+  serialize<T>(sessionId: string, action: () => Promise<T>): Promise<T>
+  changed(sessionId: string): void
+  report?: (diagnostic: import('./public.js').Diagnostic) => void
+  reportRejectedEvent(message: string, entryId: string): void
+}): ConversationMethods => {
+  const { host } = options
+  const operations = {
+    catalogue: options.catalogue,
+    nameModel: options.nameModel,
+    canDeliverHandoff: options.canDeliverHandoff,
+    async target(input: {
+      source: ConversationTarget
+      provider: string
+      sessionId?: string | undefined
+      harnessOptions?: HarnessOptions | undefined
+      selection: ResolvedSelection
+    }): Promise<ConversationTarget> {
+      const { source, provider, selection } = input
+      const sameProvider = provider === source.providerId
+      const {
+        folder,
+        appendSystemPrompt,
+        systemPrompt,
+        publicMcpServers,
+        mcpServers,
+        vendorTools
+      } = source.settings
+      const harnessOptions =
+        input.harnessOptions ?? source.settings['harnessOptions']
+      const parsedOptions = harnessOptionsSchema.parse(harnessOptions ?? {})
+      options.checkHarnessOptions(
+        provider,
+        harnessOptions === undefined ? undefined : parsedOptions,
+        input.sessionId
+      )
+      const tools =
+        vendorTools !== null &&
+        typeof vendorTools === 'object' &&
+        !Array.isArray(vendorTools)
+          ? { ...vendorTools }
+          : vendorTools
+      if (
+        !sameProvider &&
+        !options.canDisableMemory(provider) &&
+        tools !== null &&
+        typeof tools === 'object' &&
+        !Array.isArray(tools)
+      )
+        Reflect.deleteProperty(tools, 'memory')
+      if (typeof folder !== 'string')
+        throw new HyperFailure(
+          'invalid-request',
+          'The session has no working folder.'
+        )
+      return {
+        providerId: provider as ProviderId,
+        settings: {
+          ...(sameProvider ? source.settings : {}),
+          ...sessionSettings({
+            selection,
+            hyper: {
+              ...(harnessOptions === undefined
+                ? {}
+                : { harnessOptions: parsedOptions }),
+              folder,
+              appendSystemPrompt,
+              systemPrompt,
+              publicMcpServers,
+              mcpServers,
+              vendorTools: tools
+            }
+          })
+        },
+        declaredTools: source.declaredTools
+      }
+    }
+  }
+  const mutating = <T>(
+    sessionId: string,
+    action: (signal: AbortSignal) => Promise<T>,
+    callerSignal?: AbortSignal
+  ): Promise<T> => {
+    if (callerSignal === undefined) {
+      options.validate(sessionId)
+      return host.duringWork(signal =>
+        options.serialize(sessionId, async () => {
+          signal.throwIfAborted()
+          try {
+            await host.prepareHistory(sessionId as SessionId)
+            return await host.duringWork(action)
+          } finally {
+            options.changed(sessionId)
+          }
+        })
+      )
+    }
+    return (async () => {
+      try {
+        return await host.duringWork(async signal => {
+          const combined = AbortSignal.any([signal, callerSignal])
+          const cancelled = Promise.withResolvers<never>()
+          const abort = () => cancelled.reject(combined.reason)
+          combined.throwIfAborted()
+          combined.addEventListener('abort', abort, { once: true })
+          try {
+            options.validate(sessionId)
+            const run = options.serialize(sessionId, async () => {
+              combined.removeEventListener('abort', abort)
+              combined.throwIfAborted()
+              try {
+                await host.prepareHistory(sessionId as SessionId)
+                return await host.cleanupWork(() => action(combined), combined)
+              } finally {
+                options.changed(sessionId)
+              }
+            })
+            return await Promise.race([run, cancelled.promise])
+          } finally {
+            combined.removeEventListener('abort', abort)
+          }
+        })
+      } catch (error) {
+        if (callerSignal?.aborted)
+          throw new HyperFailure('cancelled', 'The command was cancelled.', {
+            cause: error
+          })
+        throw error
+      }
+    })()
+  }
+
+  const ensureAgent = async (sessionId: string) => {
+    const available = await host.ensureAgent(sessionId as SessionId)
+    if ('refused' in available)
+      throw operationFailure(available.refused, {
+        sessionId,
+        cause: available.refused
+      })
+  }
+  return {
+    ask: input => mutating(input.sessionId, () => ask(host, input)),
+    forkSession: input =>
+      mutating(input.sessionId, async () => {
+        await ensureAgent(input.sessionId)
+        const child = await forkSession(host, input)
+        options.changed(child.sessionId)
+        return child
+      }),
+    handoff: async input => {
+      options.validate(input.sessionId)
+      rejectRetiredTemplate(input)
+      const summaryOption = input.summary
+      if (summaryOption === undefined) {
+        await host.prepareHistory(input.sessionId as SessionId)
+        return handoff(host, input, operations)
+      }
+      return mutating(input.sessionId, async signal => {
+        const plan = await planSwitch(host, input, operations)
+        const summary =
+          plan.mode === 'delta' && plan.fromTurn === null
+            ? failedSummary(
+                new HyperFailure('other', 'There is nothing new to summarize.')
+              )
+            : await summarizeRange(
+                host,
+                {
+                  sessionId: input.sessionId,
+                  ...(summaryOption !== true &&
+                  summaryOption.words !== undefined
+                    ? { words: summaryOption.words }
+                    : {})
+                },
+                summaryOptions(signal),
+                plan.mode === 'delta' ? (plan.fromTurn ?? undefined) : undefined
+              ).catch(error => {
+                signal.throwIfAborted()
+                return failedSummary(error)
+              })
+        return handoff(host, input, operations, summary)
+      })
+    },
+    planSwitch: async input => {
+      options.validate(input.sessionId)
+      await host.prepareHistory(input.sessionId as SessionId)
+      return planSwitch(host, input, operations)
+    },
+    readTurns: input => {
+      options.validate(input.sessionId)
+      return (async function* () {
+        await host.prepareHistory(input.sessionId as SessionId)
+        const historyVersion = host.historyVersion(input.sessionId as SessionId)
+        yield* readTurns(
+          host,
+          input,
+          options.nameModel,
+          options.reportRejectedEvent,
+          options.report
+        )
+        return { historyVersion }
+      })()
+    },
+    readConversation: input => {
+      options.validate(input.sessionId)
+      return (async () => {
+        await host.prepareHistory(input.sessionId as SessionId)
+        const historyVersion = host.historyVersion(input.sessionId as SessionId)
+        return {
+          ...(await readConversation(
+            host,
+            input,
+            options.nameModel,
+            options.reportRejectedEvent,
+            options.report
+          )),
+          historyVersion
+        }
+      })()
+    },
+    restoreTo: input =>
+      mutating(input.sessionId, () => restoreTo(host, input, operations)),
+    summarize: input =>
+      mutating(input.sessionId, signal =>
+        summarize(host, input, summaryOptions(signal))
+      ),
+    summarizeRange: input =>
+      mutating(
+        input.sessionId,
+        signal => summarizeRange(host, input, summaryOptions(signal)),
+        input.signal
+      ),
+    switchSession: ({ signal, ...input }) =>
+      host.whileStopping(input.sessionId as SessionId, signal, () =>
+        mutating(input.sessionId, () => {
+          options.checkSettings(input.provider, {
+            model: input.model,
+            settings: input.settings ?? {}
+          })
+          return switchSession(host, input, operations)
+        })
+      )
+  }
+
+  function summaryOptions(
+    signal: AbortSignal
+  ): Parameters<typeof summarize>[2] {
+    return {
+      signal,
+      sessionDirectory: sessionId =>
+        join(options.directory, 'sessions', sessionId),
+      canDeliverHandoff: options.canDeliverHandoff,
+      ...(options.report === undefined ? {} : { report: options.report }),
+      async scratchTarget(source, override) {
+        const provider = override?.provider ?? source.providerId
+        const { model: sourceModel, settings: stored } = source.settings
+        const currentModel =
+          typeof sourceModel === 'string' ? sourceModel : undefined
+        const useStoredSelection =
+          provider === source.providerId &&
+          override?.model === undefined &&
+          override?.settings === undefined
+        const catalogue = useStoredSelection
+          ? undefined
+          : await options.catalogue(provider)
+        const model =
+          override?.model ??
+          (provider === source.providerId
+            ? currentModel
+            : (catalogue?.defaultModelId ?? catalogue?.models[0]?.id))
+        if (model === undefined)
+          throw new HyperFailure(
+            'invalid-request',
+            'The summarizer has no model.'
+          )
+        const selection = useStoredSelection
+          ? Selection.storedSelection({
+              model,
+              settings:
+                stored !== null && typeof stored === 'object'
+                  ? (stored as ResolvedSelection['settings'])
+                  : {}
+            })
+          : Selection.resolve(catalogue, {
+              model,
+              ...(override?.settings === undefined
+                ? {}
+                : { settings: override.settings })
+            })
+        const target = await operations.target({
+          source,
+          provider,
+          selection
+        })
+        return {
+          ...target,
+          settings: {
+            ...target.settings,
+            mcpServers: {},
+            publicMcpServers: [],
+            vendorTools: {
+              helpers: 'off',
+              questions: 'off',
+              ...(target.settings['vendorTools'] !== null &&
+              typeof target.settings['vendorTools'] === 'object' &&
+              !Array.isArray(target.settings['vendorTools']) &&
+              Reflect.get(target.settings['vendorTools'], 'memory') === 'off' &&
+              options.canDisableMemory(provider)
+                ? { memory: 'off' }
+                : {})
+            }
+          },
+          declaredTools: { tools: [], hash: 'empty' }
+        }
+      }
+    }
+  }
+}

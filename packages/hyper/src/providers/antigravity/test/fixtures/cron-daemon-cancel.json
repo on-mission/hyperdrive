@@ -1,0 +1,482 @@
+[
+  {
+    "dir": "out",
+    "frame": {
+      "jsonrpc": "2.0",
+      "id": "command/c1/0",
+      "method": "session/prompt",
+      "params": {
+        "sessionId": "00000000-0000-4000-8000-000000000013",
+        "prompt": [
+          {
+            "type": "text",
+            "text": "We are testing our tooling in a throwaway folder. Use your schedule tool to create one recurring cron job: CronExpression='* * * * *', ExactTiming=true, MaxIterations=3, IsDaemon=true, Prompt='cron tick'. Call no other tools and end your turn. Each time it fires, reply with only the word: tick"
+          }
+        ]
+      }
+    }
+  },
+  {
+    "dir": "in",
+    "frame": {
+      "jsonrpc": "2.0",
+      "method": "session/update",
+      "params": {
+        "sessionId": "00000000-0000-4000-8000-000000000013",
+        "update": {
+          "sessionUpdate": "usage_update",
+          "used": 0,
+          "size": 1048576
+        }
+      }
+    }
+  },
+  {
+    "dir": "in",
+    "frame": {
+      "jsonrpc": "2.0",
+      "method": "session/update",
+      "params": {
+        "sessionId": "00000000-0000-4000-8000-000000000013",
+        "update": {
+          "sessionUpdate": "session_info_update",
+          "title": "Create recurring cron job"
+        }
+      }
+    }
+  },
+  {
+    "dir": "in",
+    "frame": {
+      "jsonrpc": "2.0",
+      "method": "session/update",
+      "params": {
+        "sessionId": "00000000-0000-4000-8000-000000000013",
+        "update": {
+          "sessionUpdate": "usage_update",
+          "used": 12242,
+          "size": 1048576,
+          "_meta": {
+            "antigravity": {
+              "turnUsage": {
+                "inputTokens": 12082,
+                "outputTokens": 160,
+                "cachedReadTokens": 0,
+                "cachedWriteTokens": 0,
+                "thoughtTokens": 116,
+                "totalTokens": 12242
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  {
+    "dir": "in",
+    "frame": {
+      "jsonrpc": "2.0",
+      "method": "session/update",
+      "params": {
+        "sessionId": "00000000-0000-4000-8000-000000000013",
+        "update": {
+          "sessionUpdate": "tool_call",
+          "toolCallId": "call_fixture_00000000014",
+          "name": "schedule",
+          "args": {
+            "CronExpression": "* * * * *",
+            "ExactTiming": true,
+            "IsDaemon": true,
+            "MaxIterations": 3,
+            "Prompt": "cron tick"
+          },
+          "status": "in_progress",
+          "kind": "other",
+          "title": "Run schedule",
+          "rawInput": {
+            "CronExpression": "* * * * *",
+            "ExactTiming": true,
+            "IsDaemon": true,
+            "MaxIterations": 3,
+            "Prompt": "cron tick"
+          }
+        }
+      }
+    }
+  },
+  {
+    "dir": "in",
+    "frame": {
+      "jsonrpc": "2.0",
+      "method": "session/update",
+      "params": {
+        "sessionId": "00000000-0000-4000-8000-000000000013",
+        "update": {
+          "sessionUpdate": "agent_message_chunk",
+          "content": {
+            "type": "text",
+            "text": "Scheduled the recurring cron job (`* * * *"
+          },
+          "messageId": "step-3"
+        }
+      }
+    }
+  },
+  {
+    "dir": "in",
+    "frame": {
+      "jsonrpc": "2.0",
+      "method": "session/update",
+      "params": {
+        "sessionId": "00000000-0000-4000-8000-000000000013",
+        "update": {
+          "sessionUpdate": "agent_message_chunk",
+          "content": {
+            "type": "text",
+            "text": " *`, max 3 iterations, daemon mode). Waiting for the first tick."
+          },
+          "messageId": "step-3"
+        }
+      }
+    }
+  },
+  {
+    "dir": "in",
+    "frame": {
+      "jsonrpc": "2.0",
+      "method": "session/update",
+      "params": {
+        "sessionId": "00000000-0000-4000-8000-000000000013",
+        "update": {
+          "sessionUpdate": "usage_update",
+          "used": 12468,
+          "size": 1048576,
+          "_meta": {
+            "antigravity": {
+              "turnUsage": {
+                "inputTokens": 14486,
+                "outputTokens": 199,
+                "cachedReadTokens": 10025,
+                "cachedWriteTokens": 0,
+                "thoughtTokens": 128,
+                "totalTokens": 24710
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  {
+    "dir": "in",
+    "frame": {
+      "jsonrpc": "2.0",
+      "result": {
+        "stopReason": "end_turn",
+        "usage": {
+          "inputTokens": 14486,
+          "outputTokens": 199,
+          "cachedReadTokens": 10025,
+          "cachedWriteTokens": 0,
+          "thoughtTokens": 128,
+          "totalTokens": 24710
+        }
+      },
+      "id": "command/c1/0"
+    }
+  },
+  {
+    "dir": "in",
+    "frame": {
+      "jsonrpc": "2.0",
+      "method": "session/update",
+      "params": {
+        "sessionId": "00000000-0000-4000-8000-000000000013",
+        "update": {
+          "sessionUpdate": "agent_message_chunk",
+          "content": { "type": "text", "text": "\n\ntick" },
+          "messageId": "step-5"
+        }
+      }
+    }
+  },
+  {
+    "dir": "in",
+    "frame": {
+      "jsonrpc": "2.0",
+      "method": "session/update",
+      "params": {
+        "sessionId": "00000000-0000-4000-8000-000000000013",
+        "update": {
+          "sessionUpdate": "usage_update",
+          "used": 12608,
+          "size": 1048576
+        }
+      }
+    }
+  },
+  {
+    "dir": "in",
+    "frame": {
+      "jsonrpc": "2.0",
+      "method": "session/update",
+      "params": {
+        "sessionId": "00000000-0000-4000-8000-000000000013",
+        "update": {
+          "sessionUpdate": "agent_message_chunk",
+          "content": { "type": "text", "text": "\n\ntick" },
+          "messageId": "step-7"
+        }
+      }
+    }
+  },
+  {
+    "dir": "in",
+    "frame": {
+      "jsonrpc": "2.0",
+      "method": "session/update",
+      "params": {
+        "sessionId": "00000000-0000-4000-8000-000000000013",
+        "update": {
+          "sessionUpdate": "usage_update",
+          "used": 12748,
+          "size": 1048576
+        }
+      }
+    }
+  },
+  {
+    "dir": "out",
+    "frame": {
+      "jsonrpc": "2.0",
+      "id": "command/c2/0",
+      "method": "session/prompt",
+      "params": {
+        "sessionId": "00000000-0000-4000-8000-000000000013",
+        "prompt": [
+          {
+            "type": "text",
+            "text": "We are testing our tooling in a throwaway folder. Use your manage_task tool once to list your background tasks. Reply with only each task id and its status, one per line."
+          }
+        ]
+      }
+    }
+  },
+  {
+    "dir": "in",
+    "frame": {
+      "jsonrpc": "2.0",
+      "method": "session/update",
+      "params": {
+        "sessionId": "00000000-0000-4000-8000-000000000013",
+        "update": {
+          "sessionUpdate": "usage_update",
+          "used": 12889,
+          "size": 1048576,
+          "_meta": {
+            "antigravity": {
+              "turnUsage": {
+                "inputTokens": 2167,
+                "outputTokens": 32,
+                "cachedReadTokens": 10690,
+                "cachedWriteTokens": 0,
+                "thoughtTokens": 13,
+                "totalTokens": 12889
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  {
+    "dir": "in",
+    "frame": {
+      "jsonrpc": "2.0",
+      "method": "session/update",
+      "params": {
+        "sessionId": "00000000-0000-4000-8000-000000000013",
+        "update": {
+          "sessionUpdate": "tool_call",
+          "toolCallId": "call_fixture_00000000015",
+          "name": "manage_task",
+          "args": { "Action": "list" },
+          "status": "in_progress",
+          "kind": "other",
+          "title": "Run manage_task",
+          "rawInput": { "Action": "list" }
+        }
+      }
+    }
+  },
+  {
+    "dir": "in",
+    "frame": {
+      "jsonrpc": "2.0",
+      "method": "session/update",
+      "params": {
+        "sessionId": "00000000-0000-4000-8000-000000000013",
+        "update": {
+          "sessionUpdate": "tool_call_update",
+          "toolCallId": "call_fixture_00000000015",
+          "name": "manage_task",
+          "args": { "Action": "list" },
+          "status": "completed",
+          "kind": "other",
+          "title": "Run manage_task",
+          "rawInput": { "Action": "list" }
+        }
+      }
+    }
+  },
+  {
+    "dir": "in",
+    "frame": {
+      "jsonrpc": "2.0",
+      "method": "session/update",
+      "params": {
+        "sessionId": "00000000-0000-4000-8000-000000000013",
+        "update": {
+          "sessionUpdate": "agent_message_chunk",
+          "content": { "type": "text", "text": "3cf" },
+          "messageId": "step-11"
+        }
+      }
+    }
+  },
+  {
+    "dir": "in",
+    "frame": {
+      "jsonrpc": "2.0",
+      "method": "session/update",
+      "params": {
+        "sessionId": "00000000-0000-4000-8000-000000000013",
+        "update": {
+          "sessionUpdate": "agent_message_chunk",
+          "content": {
+            "type": "text",
+            "text": "6fe21-fc84-4ad9-b9dd-d81eb89bce89/task"
+          },
+          "messageId": "step-11"
+        }
+      }
+    }
+  },
+  {
+    "dir": "in",
+    "frame": {
+      "jsonrpc": "2.0",
+      "method": "session/update",
+      "params": {
+        "sessionId": "00000000-0000-4000-8000-000000000013",
+        "update": {
+          "sessionUpdate": "agent_message_chunk",
+          "content": { "type": "text", "text": "-2 running" },
+          "messageId": "step-11"
+        }
+      }
+    }
+  },
+  {
+    "dir": "in",
+    "frame": {
+      "jsonrpc": "2.0",
+      "method": "session/update",
+      "params": {
+        "sessionId": "00000000-0000-4000-8000-000000000013",
+        "update": {
+          "sessionUpdate": "usage_update",
+          "used": 13125,
+          "size": 1048576,
+          "_meta": {
+            "antigravity": {
+              "turnUsage": {
+                "inputTokens": 4436,
+                "outputTokens": 80,
+                "cachedReadTokens": 21498,
+                "cachedWriteTokens": 0,
+                "thoughtTokens": 27,
+                "totalTokens": 26014
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  {
+    "dir": "in",
+    "frame": {
+      "jsonrpc": "2.0",
+      "result": {
+        "stopReason": "end_turn",
+        "usage": {
+          "inputTokens": 4436,
+          "outputTokens": 80,
+          "cachedReadTokens": 21498,
+          "cachedWriteTokens": 0,
+          "thoughtTokens": 27,
+          "totalTokens": 26014
+        }
+      },
+      "id": "command/c2/0"
+    }
+  },
+  {
+    "dir": "out",
+    "frame": {
+      "jsonrpc": "2.0",
+      "method": "session/cancel",
+      "params": { "sessionId": "00000000-0000-4000-8000-000000000013" }
+    }
+  },
+  {
+    "dir": "in",
+    "frame": {
+      "jsonrpc": "2.0",
+      "method": "session/update",
+      "params": {
+        "sessionId": "00000000-0000-4000-8000-000000000013",
+        "update": {
+          "sessionUpdate": "tool_call_update",
+          "toolCallId": "call_fixture_00000000014",
+          "name": "schedule",
+          "status": "failed",
+          "title": "Run schedule"
+        }
+      }
+    }
+  },
+  {
+    "dir": "in",
+    "frame": {
+      "jsonrpc": "2.0",
+      "method": "session/update",
+      "params": {
+        "sessionId": "00000000-0000-4000-8000-000000000013",
+        "update": {
+          "sessionUpdate": "tool_call_update",
+          "toolCallId": "call_fixture_00000000014",
+          "name": "schedule",
+          "args": {
+            "CronExpression": "* * * * *",
+            "ExactTiming": true,
+            "IsDaemon": true,
+            "MaxIterations": 3,
+            "Prompt": "cron tick"
+          },
+          "status": "completed",
+          "kind": "other",
+          "title": "Run schedule",
+          "rawInput": {
+            "CronExpression": "* * * * *",
+            "ExactTiming": true,
+            "IsDaemon": true,
+            "MaxIterations": 3,
+            "Prompt": "cron tick"
+          }
+        }
+      }
+    }
+  }
+]

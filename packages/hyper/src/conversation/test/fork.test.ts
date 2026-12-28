@@ -1,0 +1,131 @@
+import { expect, test, vi } from 'vitest'
+import { TurnId } from '../../events/turn-id.js'
+import type { JsonValue, ProviderId, SessionId } from '../../events/values.js'
+import type {
+  CreateSessionInput,
+  HistoryEntry
+} from '../../host/session-store.js'
+import type { Incarnation, SourceKey } from '../../keeper/record.js'
+import { forkSession, planFork } from '../fork.js'
+import { turns } from './history-fixture.js'
+
+const source = {
+  log: turns(['First', 'Second', 'Third']),
+  initialBindingId: 'binding',
+  bindingId: 'binding',
+  vendorSessionId: 'parent',
+  running: false,
+  supportsLatest: true,
+  supportsThroughTurn: true
+}
+const input = { sessionId: 'session-1', throughTurn: TurnId.nth(2) }
+
+test('fork through a turn uses the persisted runtime ID and exact completed event', () => {
+  expect(planFork(input, source)).toEqual({
+    point: { kind: 'through-turn', turnId: 'vendor-2' },
+    throughEventId: 'e13'
+  })
+  expect(planFork({ sessionId: 'session-1' }, source)).toEqual({
+    point: { kind: 'latest' },
+    throughEventId: null
+  })
+})
+
+test('fork refuses running turns and other bindings before vendor work', () => {
+  expect(() => planFork(input, { ...source, running: true })).toThrow(
+    'A running turn cannot be forked.'
+  )
+  expect(() => planFork(input, { ...source, bindingId: 'another' })).toThrow(
+    'That turn belongs to another provider binding.'
+  )
+})
+
+test('forkSession seeds a distinct child through the exact display offset', async () => {
+  const parent = 'parent' as SessionId
+  const incarnation = 'initial' as Incarnation
+  const definition = {
+    sessionId: parent,
+    providerId: 'fake' as ProviderId,
+    incarnation,
+    settings: {},
+    declaredTools: { hash: 'empty', tools: [] },
+
+    bodyVersion: 1
+  }
+  const resume = { vendorSessionId: 'original' }
+  const history: HistoryEntry<JsonValue> = {
+    cursor: { entry: 1, eventIndex: null },
+    incarnation,
+    definition,
+    resume,
+    type: 'batch',
+    batch: {
+      savedSeq: 1,
+      activeTurnId: null,
+      resume,
+      display: source.log.map(event => ({
+        type: 'event',
+        key: event.id as SourceKey,
+        event
+      })),
+      raw: [],
+      ends: []
+    }
+  }
+  const createSession = vi.fn(async ({ sessionId }: CreateSessionInput) => {
+    if (sessionId === undefined) throw new Error('Expected a child session ID.')
+    return sessionId
+  })
+  const result = await forkSession(
+    {
+      sessionSnapshot: () => ({
+        definition,
+        resume,
+        resumeStatus: 'confirmed',
+        expected: { incarnation, historyRevision: 1 },
+        historyTail: { incarnation, position: 1, entry: 1 },
+        idle: true,
+        agentGone: false,
+        activeTurnId: null,
+        openRequests: 0,
+        start: undefined,
+        forkedFrom: undefined,
+        since: undefined,
+        pastVendorSessionIds: [],
+        hasUserMessages: false,
+        summary: {}
+      }),
+      readHistory: () => ({
+        definition,
+        resume,
+        historyRevision: 1,
+        entries: [history]
+      }),
+      createSession
+    },
+    { sessionId: parent, throughTurn: TurnId.nth(2) }
+  )
+  expect(result.sessionId).not.toBe(parent)
+  expect(result.ephemeral).toBe(false)
+  expect(createSession).toHaveBeenCalledWith(
+    expect.objectContaining({
+      sessionId: result.sessionId,
+      start: {
+        kind: 'fork',
+        point: { kind: 'through-turn', turnId: 'vendor-2' },
+        expected: { incarnation, historyRevision: 1 }
+      },
+      seedHistory: expect.objectContaining({
+        sourceSessionId: parent,
+        through: { entry: 1, eventIndex: 7 },
+        marker: expect.objectContaining({
+          event: expect.objectContaining({
+            type: 'session.forked',
+            sessionId: result.sessionId
+          })
+        })
+      })
+    })
+  )
+  expect(history.batch.display).toHaveLength(12)
+})

@@ -1,0 +1,2084 @@
+import { isDeepStrictEqual } from 'node:util'
+import type { Failure, JsonValue } from '../events/values.js'
+import { captureThrownError, operationFailure } from '../failure.js'
+import type { KeeperPort } from '../keeper/port.js'
+import type { WatchItem } from '../keeper/protocol.gen.js'
+import { PROTOCOL_VERSION } from '../keeper/protocol.gen.js'
+import type {
+  ConnectionId,
+  Incarnation,
+  MessageAnchor,
+  OpId,
+  RecordEntry,
+  RequestId,
+  Seq,
+  SourceKey
+} from '../keeper/record.js'
+import { opId, timerNoteId } from '../keeper/record.js'
+import { KeeperRefusal } from '../keeper/refusal.js'
+import type { KeeperIdentity } from '../platform/keeper-process.js'
+import type {
+  Driver,
+  EncodedAction,
+  Fold,
+  FoldOutput,
+  OpenRequest,
+  ReplyDisposition,
+  ResumeHandle,
+  StartInput
+} from '../providers/contract.js'
+import type { ProviderSupport } from '../providers/index.js'
+import type { CommandInbox, DeferredCommand } from './commands.js'
+import {
+  blocksDelivery,
+  carriesMessage,
+  isHeldQueueCommand,
+  isPrompt,
+  requestTurn
+} from './commands.js'
+import type {
+  CommandDelivery,
+  CommandEntry,
+  CommandResult,
+  SessionLedger
+} from './ledger.js'
+import { hasImages, prepareImages } from './prepare-images.js'
+import { providerCommandOf } from './provider-command.js'
+
+type Display<Body extends JsonValue> = Extract<
+  FoldOutput<Body>,
+  { type: 'event' | 'final' }
+> & { readonly event: { readonly at: number } }
+type Raw<Body extends JsonValue> = Extract<
+  FoldOutput<Body>,
+  { type: 'raw' }
+> & { readonly at: number }
+type SettledEnd<Body extends JsonValue> = Extract<
+  FoldOutput<Body>,
+  { type: 'turn-ended'; settled: true }
+>
+type Closed<Body extends JsonValue> = Extract<
+  FoldOutput<Body>,
+  { type: 'request-closed' }
+>
+type Send<Body extends JsonValue> = Extract<FoldOutput<Body>, { type: 'send' }>
+type Delivery = CommandDelivery
+type Position = { readonly seq: Seq; readonly byteOffset: number }
+
+export type PumpStore = {
+  readonly replayFrom: Position
+  readonly previousReplayFrom?: Position
+  readonly savedSeq: Seq | null
+  readonly shownKeys: Pick<ReadonlySet<SourceKey>, 'has'>
+  readonly rawKeys?: Pick<ReadonlySet<SourceKey>, 'has'>
+  readonly finalizedItems: Pick<ReadonlySet<string>, 'has'>
+  readonly confirmedPrompts?: Pick<ReadonlySet<string>, 'has'>
+  readonly indexedKeys?: true
+  readonly activeTurnId?: string | null
+}
+
+type ReportedSettings<Body extends JsonValue> = Extract<
+  FoldOutput<Body>,
+  { type: 'settings-result' }
+>
+type ReportedHostTools<Body extends JsonValue> = Extract<
+  FoldOutput<Body>,
+  { type: 'host-tools-result' }
+>
+
+export type PumpCommit<Body extends JsonValue> = {
+  readonly savedSeq: Seq
+  readonly activeTurnId: string | null
+  readonly display: readonly Display<Body>[]
+  readonly settings?: readonly ReportedSettings<Body>[]
+  readonly hostTools?: readonly ReportedHostTools<Body>[]
+  readonly starts?: readonly { turnId: string; commandId?: string }[]
+  readonly raw: readonly Raw<Body>[]
+  readonly ends: readonly SettledEnd<Body>[]
+  readonly resume: ResumeHandle | undefined
+  readonly promptsNotStarted?: readonly string[]
+  /** The harness's reason for a prompt in `promptsNotStarted`, by command id. */
+  readonly promptRejections?: Readonly<Record<string, Failure>>
+  readonly resumeFailure?: Failure
+  readonly resumeStatus?:
+    | 'pending-first-turn'
+    | 'confirmed'
+    | 'missing'
+    | 'unknown'
+}
+
+export interface PumpEffects<Body extends JsonValue> {
+  /** Atomically save the cursor and display changes before publishing them. A final replaces by vendorItemId. */
+  commit(batch: PumpCommit<Body>, harnessAdvanced?: boolean): Promise<void>
+  /** Admit through the request/effect ledger. Dispatch must not wait for the request's eventual answer. */
+  openRequest(
+    request: RequestId,
+    what: OpenRequest,
+    approval?: { readonly approvalId: RequestId; readonly at: number }
+  ): void
+  recoverTool?(request: RequestId, entry: import('./ledger.js').ToolEntry): void
+  /** The fold opened (or, with undefined, closed) a request: known before its entries are published. */
+  requestKnown?(request: RequestId, what: OpenRequest | undefined): void
+  closeRequest(request: RequestId, how: Closed<Body>['how']): void
+  unknownWrite(id: OpId): void
+  userMessage?(id: string): void
+  promptSubmitted?(id: string): void
+  steerSubmitted?(id: string, turnId: string | null): void
+  steerObserved?(id: string): void
+  stopIntent?(id: string): void
+  unreadableCommand?(id: string, error: unknown): void
+  steerResult?(
+    result: Extract<
+      FoldOutput<Body>,
+      {
+        type:
+          | 'steer-result'
+          | 'steer-delivered'
+          | 'steer-unknown'
+          | 'steer-queued'
+          | 'steer-cancelled'
+      }
+    >
+  ): Promise<void>
+  settingsResult?(output: ReportedSettings<Body>): void
+  hostToolsResult?(output: ReportedHostTools<Body>): void
+  forkResult?(
+    commandId: string,
+    result: import('../providers/contract.js').ForkResult
+  ): void
+  workResult?(
+    commandId: string,
+    result: import('../providers/contract.js').WorkResult
+  ): void
+  commandsResult?(
+    commandId: string,
+    result: import('../providers/contract.js').CommandsResult
+  ): void
+  goalResult?(
+    commandId: string,
+    result: Extract<FoldOutput<Body>, { type: 'goal-result' }>['result']
+  ): void
+  /** The harness's answer to a `read-resource` or `call-tool` read. */
+  mcpResult?(output: McpOutput): void
+  commandUpdated?(id: string, result: CommandResult): void
+}
+
+/** A fold's answer to a `read-resource` or `call-tool` read. */
+export type McpOutput = Extract<
+  FoldOutput<JsonValue>,
+  { type: 'resource-result' | 'tool-call-result' }
+>
+
+type PumpFailure = {
+  readonly failed: Failure
+  readonly options: readonly 'restart-agent'[]
+}
+
+class PumpRefusal extends Error {
+  readonly result: PumpFailure
+
+  constructor(result: PumpFailure) {
+    super(result.failed.message)
+    this.result = result
+  }
+}
+
+const gap = (firstSeq: Seq): PumpRefusal =>
+  new PumpRefusal({
+    failed: {
+      code: 'replay-unavailable',
+      message: 'The Keeper replay range is unavailable.',
+      detail: firstSeq
+    },
+    options: ['restart-agent']
+  })
+
+type ArmedTimer = {
+  readonly id: OpId
+  readonly due: number
+  readonly note: Uint8Array
+}
+
+type Next =
+  | IteratorResult<WatchItem>
+  | { readonly wake: true }
+  | { readonly aborted: true }
+  | { readonly command: true }
+
+const waitFor = async (
+  next: Promise<IteratorResult<WatchItem>>,
+  signal: AbortSignal | undefined,
+  delay: number | undefined,
+  command?: Promise<void>
+): Promise<Next> => {
+  let timer: ReturnType<typeof setTimeout> | undefined
+  let abort: (() => void) | undefined
+  const wake = new Promise<Next>(resolve => {
+    if (delay !== undefined) {
+      timer = setTimeout(
+        () => resolve({ wake: true }),
+        Math.min(delay, 2_147_483_647)
+      )
+    }
+    if (signal !== undefined) {
+      abort = () => resolve({ aborted: true })
+      if (signal.aborted) abort()
+      else signal.addEventListener('abort', abort, { once: true })
+    }
+  })
+  try {
+    return await Promise.race([
+      next,
+      wake,
+      ...(command === undefined
+        ? []
+        : [command.then(() => ({ command: true }) as const)])
+    ])
+  } finally {
+    clearTimeout(timer)
+    if (abort !== undefined) signal?.removeEventListener('abort', abort)
+  }
+}
+
+export const pump = async <
+  State,
+  Body extends JsonValue,
+  Start extends StartInput<Body>
+>(input: {
+  readonly store: PumpStore
+  readonly keeper: KeeperPort
+  readonly epoch: number
+  readonly images?: ProviderSupport['images']
+  readonly agent: {
+    fold: Fold<State, Body, Start>
+    driver: Driver<State, EncodedAction>
+  }
+  readonly start: Start
+  readonly effects: PumpEffects<Body>
+  readonly signal?: AbortSignal
+  readonly ledger?: SessionLedger
+  readonly commands?: CommandInbox
+  readonly deferredCommands?: {
+    next(
+      idle: boolean,
+      seq: Seq,
+      admit: (item: DeferredCommand) => boolean
+    ): DeferredCommand | undefined
+    finish(id: string, result: CommandResult, dispatchedAt: Seq): void
+  }
+  readonly queueHeld?: () => boolean
+  readonly promptBlocked?: () => 'held' | 'hidden' | null
+  readonly onState?: (state: State) => void
+  readonly onReplayedPromptStart?: (
+    commandId: string,
+    turnId: string,
+    seq: Seq
+  ) => void
+  readonly onReady?: (
+    foldedDurableSeq: Seq | null,
+    child: KeeperIdentity['child']
+  ) => void
+  readonly handoff?: () => string | undefined
+  readonly hostOwnsMessages?: boolean
+  readonly canDispatchTool?: () => boolean
+  readonly flushOnAbort?: boolean
+  readonly hasPendingHostOperations?: () => boolean
+  readonly onExited?: (
+    exit: Extract<RecordEntry, { kind: 'exit' }>,
+    lease: Awaited<ReturnType<KeeperPort['acquire']>>,
+    evidence: { stderr: string; stopped: boolean }
+  ) => Failure | undefined | Promise<Failure | undefined>
+}): Promise<{ readonly ok: true } | PumpFailure> => {
+  const { store, keeper, agent, start, effects, signal, ledger, commands } =
+    input
+  if ((commands === undefined) !== (ledger === undefined))
+    throw new Error('Commands and ledger must be supplied together.')
+  const incarnation: Incarnation = start.incarnation
+  const before = await keeper.identify()
+  if (
+    before.protocolVersion !== PROTOCOL_VERSION ||
+    before.incarnation !== incarnation
+  ) {
+    return {
+      failed: {
+        code: 'incompatible-keeper',
+        message: 'The Keeper identity does not match this session.'
+      },
+      options: ['restart-agent']
+    }
+  }
+  let lease: Awaited<ReturnType<KeeperPort['acquire']>>
+  try {
+    lease = await keeper.acquire(input.epoch, before.protocolVersion)
+  } catch (error) {
+    if (error instanceof KeeperRefusal)
+      return {
+        failed: {
+          code: error.refusal.code,
+          message: 'Keeper refused acquisition.'
+        },
+        options: ['restart-agent']
+      }
+    throw error
+  }
+  let watch: AsyncIterator<WatchItem> | undefined
+  let onEof: (() => Promise<void>) | undefined
+  try {
+    const head = await keeper.identify()
+    if (store.replayFrom.seq < head.firstSeq) throw gap(head.firstSeq)
+    if (
+      store.savedSeq !== null &&
+      (head.durableSeq === null || store.savedSeq > head.durableSeq)
+    ) {
+      throw gap(head.firstSeq)
+    }
+    watch = keeper.watch(store.replayFrom.seq)[Symbol.asyncIterator]()
+    const stream = watch
+    let pending: Promise<IteratorResult<WatchItem>> | undefined
+    const next = () => {
+      pending ??= stream.next()
+      return pending
+    }
+    const take = async (
+      delay?: number,
+      commandsReady = false,
+      abortable = true
+    ): Promise<Next> => {
+      const result = await waitFor(
+        next(),
+        abortable ? signal : undefined,
+        delay,
+        commandsReady ? commands?.ready() : undefined
+      )
+      if ('done' in result) pending = undefined
+      return result
+    }
+
+    const fold = <T>(work: () => T): T => {
+      try {
+        return work()
+      } catch (error) {
+        throw new PumpRefusal({
+          failed: {
+            code: 'fold-failed',
+            message:
+              error instanceof Error
+                ? error.message
+                : 'The provider fold failed.',
+            detail: captureThrownError(error)
+          },
+          options: ['restart-agent']
+        })
+      }
+    }
+    const initial = fold(() =>
+      agent.fold.initial({ ...start, activeTurnId: store.activeTurnId ?? null })
+    )
+    let state = initial.state
+    input.onState?.(state)
+    let folded = store.replayFrom.seq - 1
+    let harnessAdvanced = false
+    const savedAtAttach = store.savedSeq
+    let saved = savedAtAttach
+    let latestReplay = store.replayFrom
+    let acknowledgement = store.previousReplayFrom
+    let ackThrough = head.firstSeq - 1
+    let opFloor = 0
+    let durable = head.durableSeq ?? -1
+    let monoNow = head.monoNowMs
+    let ended = false
+    let agentExit: Extract<RecordEntry, { kind: 'exit' }> | undefined
+    const stderr: Uint8Array[] = []
+    let stoppedTurn: string | null = null
+    let resume: ResumeHandle | undefined
+    let resumeStatus: PumpCommit<Body>['resumeStatus']
+    let resumeFailure: Failure | undefined
+    const promptsNotStarted = new Set<string>()
+    const promptRejections = new Map<string, Failure>()
+    const unread: RecordEntry[] = []
+    let readIndex = 0
+    const shown = new Set<SourceKey>()
+    const confirmedPrompts = new Set<string>()
+    const finals = new Set<string>()
+    const display: Display<Body>[] = []
+    const steerResults: Extract<
+      FoldOutput<Body>,
+      {
+        type:
+          | 'steer-result'
+          | 'steer-delivered'
+          | 'steer-unknown'
+          | 'steer-queued'
+          | 'steer-cancelled'
+      }
+    >[] = []
+    const settingsResults: ReportedSettings<Body>[] = []
+    const hostToolsResults: ReportedHostTools<Body>[] = []
+    const forkResults: Extract<FoldOutput<Body>, { type: 'fork-result' }>[] = []
+    const commandsResults: Extract<
+      FoldOutput<Body>,
+      { type: 'commands-result' }
+    >[] = []
+    const goalResults: Extract<FoldOutput<Body>, { type: 'goal-result' }>[] = []
+    const mcpResults: McpOutput[] = []
+    const workResults: Extract<FoldOutput<Body>, { type: 'work-result' }>[] = []
+    const raw: Raw<Body>[] = []
+    const rawKeys = new Set<SourceKey>()
+    const approvalTimes = new Map<RequestId, number>()
+    const ends: SettledEnd<Body>[] = []
+    const starts: { turnId: string; commandId?: string }[] = []
+    const requests = new Map<RequestId, OpenRequest>()
+    // A question's public id, when it is not its request id (Codex's
+    // `async:` questions): the answer's command is found by the request.
+    const questionRequests = new Map<string, RequestId>()
+    const exposed = new Set<RequestId>()
+    const closed = new Map<RequestId, Closed<Body>['how']>()
+    const endedTurns = new Set<string>()
+    const activeTurns = new Set<string>()
+    let activeTurnId = store.activeTurnId ?? null
+    if (
+      activeTurnId !== null &&
+      (savedAtAttach === null || folded >= savedAtAttach)
+    )
+      activeTurns.add(activeTurnId)
+    const dispositions = new Map<
+      string,
+      {
+        request: RequestId
+        commandId?: string
+        status: ReplyDisposition
+        failure?: Failure
+      }
+    >()
+    const dispositionKey = (request: RequestId, commandId?: string) =>
+      JSON.stringify([request, commandId ?? null])
+    const sends = new Map<OpId, Send<Body>>()
+    const unavailableSends = new Set<OpId>()
+    const deliveries = new Map<OpId, { attempt: Seq; state: Delivery }>()
+    const submitted = new Map<OpId, Seq>()
+    const unknown = new Set<OpId>()
+    const notes = new Set<OpId>()
+    const resentToolChanges = new Set<string>()
+    const recoverableToolChanges = new Set(
+      (await ledger?.commands())
+        ?.filter(entry => entry.command.type === 'set-host-tools')
+        .map(entry => entry.id) ?? []
+    )
+    const timers = new Map<string, ArmedTimer>()
+
+    const close = (id: RequestId, how: Closed<Body>['how']): void => {
+      if (!closed.has(id)) closed.set(id, how)
+      requests.delete(id)
+      effects.requestKnown?.(id, undefined)
+      approvalTimes.delete(id)
+    }
+    const anchorAt = (
+      entry: RecordEntry,
+      startByte: number,
+      absoluteByteOffset: number
+    ): MessageAnchor => {
+      const size = 'bytes' in entry ? entry.bytes.length : 0
+      if (
+        !Number.isSafeInteger(absoluteByteOffset) ||
+        absoluteByteOffset < startByte ||
+        absoluteByteOffset > size
+      ) {
+        throw new RangeError('Keeper anchor is outside the entry.')
+      }
+      return {
+        incarnation,
+        connection: ('connection' in entry ? entry.connection : 'note') as
+          | ConnectionId
+          | 'note',
+        dir: entry.kind === 'bytes' ? entry.dir : 'note',
+        seq: entry.stamp.seq,
+        byteOffset: absoluteByteOffset
+      }
+    }
+    const collect = (
+      outputs: readonly FoldOutput<Body>[],
+      entry?: RecordEntry
+    ): void => {
+      // Replay rebuilds the turn sets, while the saved active turn describes
+      // the session until the fold reaches entries beyond that saved state.
+      const updatesActiveTurn =
+        savedAtAttach === null ||
+        (entry !== undefined && entry.stamp.seq > savedAtAttach)
+      for (const output of outputs) {
+        switch (output.type) {
+          case 'host-tools-result':
+            if (
+              entry !== undefined &&
+              (saved === null || entry.stamp.seq > saved)
+            )
+              hostToolsResults.push(output)
+            break
+          case 'settings-result':
+            if (
+              entry !== undefined &&
+              (saved === null || entry.stamp.seq > saved)
+            )
+              settingsResults.push(output)
+            break
+          case 'steer-queued':
+          case 'steer-cancelled':
+            steerResults.push(output)
+            break
+          case 'steer-result':
+            if (entry !== undefined) {
+              if (output.outcome === 'accepted') {
+                try {
+                  effects.steerObserved?.(output.commandId)
+                } catch (error) {
+                  effects.unreadableCommand?.(output.commandId, error)
+                }
+              }
+              steerResults.push(output)
+            }
+            break
+          case 'steer-delivered':
+          case 'steer-unknown':
+            if (entry !== undefined) steerResults.push(output)
+            break
+          case 'fork-result':
+            if (entry !== undefined) forkResults.push(output)
+            break
+          case 'commands-result':
+            if (entry !== undefined) commandsResults.push(output)
+            break
+          case 'goal-result':
+            if (entry !== undefined) goalResults.push(output)
+            break
+          case 'resource-result':
+          case 'tool-call-result':
+            if (entry !== undefined) mcpResults.push(output)
+            break
+          case 'work-result':
+            if (entry !== undefined) workResults.push(output)
+            break
+          case 'event':
+          case 'final':
+            // The host writes the messages it sends; a provider's own
+            // message.user is kept only for one the harness got elsewhere.
+            if (
+              output.event.type === 'message.user' &&
+              input.hostOwnsMessages &&
+              output.event['sentBy'] === undefined
+            )
+              break
+            if (
+              entry !== undefined &&
+              (saved === null || entry.stamp.seq > saved)
+            ) {
+              if (output.event.type === 'turn.confirmed') {
+                const id = output.event['commandId']
+                if (typeof id !== 'string') break
+                if (confirmedPrompts.has(id) || store.confirmedPrompts?.has(id))
+                  break
+                confirmedPrompts.add(id)
+              }
+              display.push({
+                ...output,
+                event: {
+                  ...output.event,
+                  at: output.event.at ?? entry.stamp.wallMs
+                }
+              })
+            }
+            break
+          case 'raw':
+            if (
+              entry !== undefined &&
+              (saved === null || entry.stamp.seq > saved) &&
+              !rawKeys.has(output.key) &&
+              !store.rawKeys?.has(output.key)
+            ) {
+              rawKeys.add(output.key)
+              raw.push({ ...output, at: output.at ?? entry.stamp.wallMs })
+            }
+            break
+          case 'send':
+            sends.set(opId.send(incarnation, output.actionId), output)
+            break
+          case 'request-opened': {
+            const publicId =
+              output.what.kind === 'question'
+                ? Reflect.get(Object(output.what.question), 'questionId')
+                : undefined
+            if (typeof publicId === 'string' && publicId !== output.request)
+              questionRequests.set(publicId, output.request)
+            if (closed.has(output.request)) break
+            if (
+              (output.what.origin.owningTurnId ?? output.what.origin.turnId) !==
+                null &&
+              endedTurns.has(
+                (output.what.origin.owningTurnId ??
+                  output.what.origin.turnId) as string
+              )
+            ) {
+              close(output.request, 'turn-ended')
+            } else {
+              requests.set(output.request, output.what)
+              effects.requestKnown?.(output.request, output.what)
+              if (
+                output.what.kind === 'approval' &&
+                entry !== undefined &&
+                !approvalTimes.has(output.request)
+              ) {
+                approvalTimes.set(output.request, entry.stamp.wallMs)
+              }
+            }
+            break
+          }
+          case 'request-closed':
+            close(output.request, output.how)
+            break
+          case 'arm-timer': {
+            if (entry === undefined)
+              throw new Error('A Keeper timer needs an arming entry.')
+            timers.set(output.timerId, {
+              id: opId.note(
+                incarnation,
+                'timer',
+                timerNoteId(output.timerId, output.armedAt)
+              ),
+              due: entry.stamp.monoMs + output.afterMs,
+              note: output.note
+            })
+            break
+          }
+          case 'cancel-timer':
+            timers.delete(output.timerId)
+            break
+          case 'turn-started': {
+            if (
+              output.attributionOnly === true &&
+              output.commandId !== undefined &&
+              entry !== undefined &&
+              saved !== null &&
+              entry.stamp.seq <= saved
+            )
+              input.onReplayedPromptStart?.(
+                output.commandId,
+                output.turnId,
+                entry.stamp.seq
+              )
+            const first =
+              output.attributionOnly !== true &&
+              !activeTurns.has(output.turnId) &&
+              !endedTurns.has(output.turnId)
+            if (first) activeTurns.add(output.turnId)
+            if (output.helper !== true) {
+              if (first && updatesActiveTurn) activeTurnId = output.turnId
+              if (
+                (first || output.commandId !== undefined) &&
+                entry !== undefined &&
+                (saved === null || entry.stamp.seq > saved)
+              )
+                starts.push({
+                  turnId: output.turnId,
+                  ...(output.commandId === undefined
+                    ? {}
+                    : { commandId: output.commandId })
+                })
+            }
+            break
+          }
+          case 'turn-ended':
+            endedTurns.add(output.turnId)
+            activeTurns.delete(output.turnId)
+            if (updatesActiveTurn && activeTurnId === output.turnId)
+              activeTurnId = null
+            for (const [id, request] of requests) {
+              if (
+                (request.origin.owningTurnId ?? request.origin.turnId) ===
+                output.turnId
+              )
+                close(id, 'turn-ended')
+            }
+            if (output.settled && entry !== undefined) {
+              // An attach starts at the saved boundary. Use that same
+              // stderr window when the boundary is folded live.
+              stderr.length = 0
+              if (saved === null || entry.stamp.seq > saved) ends.push(output)
+            }
+            break
+          case 'vendor-session':
+            resume = output.resume
+            break
+          case 'prompt-rejected':
+            promptsNotStarted.add(output.commandId)
+            if (output.failure !== undefined)
+              promptRejections.set(output.commandId, output.failure)
+            break
+          case 'resume-status':
+            resumeStatus = output.status
+            resumeFailure = output.failure
+            if (
+              output.status === 'missing' &&
+              output.promptNotStarted !== undefined
+            )
+              promptsNotStarted.add(output.promptNotStarted)
+            break
+          case 'reply-disposition':
+            dispositions.set(
+              dispositionKey(output.request, output.commandId),
+              output
+            )
+            if (output.status === 'rejected' && output.failure !== undefined)
+              break
+            close(
+              output.request,
+              output.status === 'accepted' ? 'answered' : 'cancelled'
+            )
+            break
+          case 'problem':
+            throw new PumpRefusal({
+              failed: output.failure,
+              options: output.options
+            })
+        }
+      }
+    }
+    collect(initial.out)
+
+    const foldThrough = async (target: Seq): Promise<void> => {
+      while (readIndex < unread.length) {
+        const entry = unread[readIndex]
+        if (entry === undefined || entry.stamp.seq > target) break
+        const seq = entry.stamp.seq
+        if (seq !== folded + 1) throw gap(seq)
+        if (
+          entry.kind === 'bytes' &&
+          entry.dir === 'out' &&
+          entry.opId !== null
+        ) {
+          const id = entry.opId as OpId
+          const prefix = `command/${encodeURIComponent(incarnation)}/`
+          if (id.startsWith(prefix)) {
+            const parts = id.slice(prefix.length).split('/')
+            if (parts.length === 2) {
+              const commandId = decodeURIComponent(parts[0]!)
+              try {
+                const command = await ledger?.getCommand(commandId)
+                if (command?.command.type === 'steer')
+                  effects.steerSubmitted?.(command.id, command.owningTurnId)
+              } catch (error) {
+                effects.unreadableCommand?.(commandId, error)
+              }
+            }
+          }
+          if ((deliveries.get(id)?.attempt ?? -1) < seq) {
+            deliveries.set(id, { attempt: seq, state: 'queued' })
+          }
+        } else if (entry.kind === 'write-outcome') {
+          const id = entry.opId as OpId
+          if (
+            deliveries.get(id)?.attempt === entry.attemptSeq ||
+            !deliveries.has(id)
+          ) {
+            deliveries.set(id, {
+              attempt: entry.attemptSeq,
+              state: entry.outcome
+            })
+          }
+        } else if (entry.kind === 'note') {
+          notes.add(entry.opId as OpId)
+          try {
+            const note: unknown = JSON.parse(
+              Buffer.from(entry.bytes).toString('utf8')
+            )
+            if (
+              note !== null &&
+              typeof note === 'object' &&
+              Reflect.get(note, 'type') === 'interrupt-intent' &&
+              Reflect.get(note, 'reason') === 'stop' &&
+              typeof Reflect.get(note, 'commandId') === 'string'
+            )
+              effects.stopIntent?.(Reflect.get(note, 'commandId') as string)
+          } catch {
+            /* Unrelated or unreadable notes are handled by the fold. */
+          }
+          if (
+            entry.opId.startsWith(
+              opId.note(incarnation, 'interrupt-intent', '')
+            ) &&
+            Buffer.from(entry.bytes).toString().endsWith(',"reason":"stop"}')
+          )
+            stoppedTurn = activeTurnId
+        } else if (
+          entry.kind === 'bytes' &&
+          entry.connection === 'stderr#0' &&
+          entry.dir === 'in'
+        ) {
+          stderr.push(entry.bytes)
+        } else if (entry.kind === 'exit') {
+          agentExit = entry
+        }
+        const startByte =
+          seq === store.replayFrom.seq ? store.replayFrom.byteOffset : 0
+        anchorAt(entry, 0, startByte)
+        try {
+          const result = fold(() =>
+            agent.fold.apply(state, entry, {
+              incarnation,
+              startByte,
+              anchorAt: offset => anchorAt(entry, startByte, offset)
+            })
+          )
+          state = result.state
+          input.onState?.(state)
+          folded = seq
+          if (
+            (saved === null || seq > saved) &&
+            entry.kind === 'bytes' &&
+            entry.dir === 'in' &&
+            entry.connection !== 'stderr#0'
+          )
+            harnessAdvanced = true
+          collect(result.out, entry)
+        } catch (error) {
+          // The fold can report a terminal problem after emitting valid
+          // output from this entry. Save that output before reporting it.
+          if (error instanceof PumpRefusal) await commit()
+          throw error
+        }
+        if (seq === savedAtAttach && activeTurnId !== null)
+          activeTurns.add(activeTurnId)
+        readIndex += 1
+      }
+      if (readIndex === unread.length || readIndex >= 1024) {
+        unread.splice(0, readIndex)
+        readIndex = 0
+      }
+    }
+
+    const accept = (item: WatchItem): void => {
+      switch (item.type) {
+        case 'entry':
+          unread.push(item.entry)
+          break
+        case 'durable':
+          durable = Math.max(durable, item.seq ?? -1)
+          monoNow = Math.max(monoNow, item.monoNowMs)
+          break
+        case 'gap':
+          throw gap(item.firstSeq)
+      }
+    }
+
+    let catchingUp = true
+    const through = async (target: Seq, abortable = true): Promise<void> => {
+      await foldThrough(target)
+      while (folded < target && !ended) {
+        const item = await take(undefined, false, abortable)
+        if ('aborted' in item) {
+          ended = true
+          return
+        }
+        if ('wake' in item || 'command' in item) continue
+        if (item.done && agentExit !== undefined) return
+        if (item.done)
+          throw new PumpRefusal({
+            failed: {
+              code: 'watch-closed',
+              message: 'Keeper watch closed during catch-up.'
+            },
+            options: ['restart-agent']
+          })
+        accept(item.value)
+        await foldThrough(target)
+      }
+    }
+
+    const refresh = async (abortable = true): Promise<void> => {
+      const current = await keeper.identify()
+      monoNow = Math.max(monoNow, current.monoNowMs)
+      durable = Math.max(durable, current.durableSeq ?? -1)
+      await through(durable, abortable)
+    }
+    const activeTimers = () =>
+      [...timers.values()].filter(timer => !notes.has(timer.id))
+    const fireOverdue = async (): Promise<void> => {
+      for (;;) {
+        const due = activeTimers()
+          .filter(timer => timer.due <= monoNow)
+          .sort((a, b) => a.due - b.due)
+        const timer = due[0]
+        if (timer === undefined || ended || signal?.aborted) return
+        const note = await keeper.note(lease, {
+          opId: timer.id,
+          bytes: timer.note
+        })
+        await through(note.seq)
+        notes.add(timer.id)
+        durable = Math.max(durable, note.seq)
+      }
+    }
+
+    /**
+     * A question's answer is written from the vendor's report, which knows
+     * nothing of the call that made it: the call's answers, their text and
+     * its `metadata` are added here. A fold that read answers from the
+     * vendor keeps its own.
+     */
+    const withAnswerMetadata = async (
+      display: Display<Body>
+    ): Promise<Display<Body>> => {
+      if (
+        ledger === undefined ||
+        display.type !== 'event' ||
+        display.event.type !== 'question.answered' ||
+        typeof display.event['questionId'] !== 'string'
+      )
+        return display
+      const questionId = display.event['questionId']
+      const answers = (
+        await ledger.commandsForRequest(
+          questionRequests.get(questionId) ?? (questionId as RequestId)
+        )
+      ).filter(entry => entry.command.type === 'reply')
+      // A fold that read which answers were taken names them: the command
+      // that sent those answers made this one. Otherwise the latest.
+      const given = display.event['answers']
+      const answer =
+        (given === undefined
+          ? undefined
+          : answers.findLast(
+              entry =>
+                entry.command.type === 'reply' &&
+                !('declined' in entry.command.reply) &&
+                isDeepStrictEqual(entry.command.reply.answers, given)
+            )) ?? answers.at(-1)
+      const command = answer?.command.type === 'reply' ? answer.command : null
+      const reply = command?.reply
+      const metadata = command?.metadata
+      return {
+        ...display,
+        event: {
+          ...(reply !== undefined && !('declined' in reply)
+            ? reply
+            : {
+                answers: {},
+                text: '',
+                ...(reply === undefined ? {} : { outcome: 'declined' })
+              }),
+          ...display.event,
+          ...(metadata === undefined ? {} : { metadata })
+        }
+      }
+    }
+    const commit = async (): Promise<void> => {
+      for (const result of steerResults.splice(0))
+        await effects.steerResult?.(result)
+      // A reply in this batch must be durable before its turn end is visible.
+      await publishDispositions()
+      if (folded < 0 || (saved !== null && folded <= saved)) {
+        for (const fork of forkResults.splice(0))
+          effects.forkResult?.(fork.commandId, fork.result)
+        for (const list of commandsResults.splice(0))
+          effects.commandsResult?.(list.commandId, list.result)
+        for (const goal of goalResults.splice(0))
+          effects.goalResult?.(goal.commandId, goal.result)
+        for (const answer of mcpResults.splice(0)) effects.mcpResult?.(answer)
+        for (const work of workResults.splice(0))
+          effects.workResult?.(work.commandId, work.result)
+        return
+      }
+      const publish: Display<Body>[] = []
+      for (const event of display) {
+        if (event.type === 'final') {
+          if (
+            finals.has(event.vendorItemId) ||
+            store.finalizedItems.has(event.vendorItemId)
+          )
+            continue
+          finals.add(event.vendorItemId)
+        } else {
+          if (shown.has(event.key) || store.shownKeys.has(event.key)) continue
+          if (
+            event.vendorItemId !== undefined &&
+            (finals.has(event.vendorItemId) ||
+              store.finalizedItems.has(event.vendorItemId))
+          )
+            continue
+        }
+        shown.add(event.key)
+        publish.push(await withAnswerMetadata(event))
+      }
+      const settled = ends.splice(0)
+      const settings = settingsResults.splice(0)
+      const hostTools = hostToolsResults.splice(0)
+      await effects.commit(
+        {
+          savedSeq: folded,
+          ...(settings.length === 0 ? {} : { settings }),
+          ...(hostTools.length === 0 ? {} : { hostTools }),
+          activeTurnId,
+          display: publish,
+          raw: raw.splice(0),
+          ...(starts.length === 0 ? {} : { starts: starts.splice(0) }),
+          ends: settled,
+          resume,
+          ...(resumeStatus === undefined ? {} : { resumeStatus }),
+          ...(resumeFailure === undefined ? {} : { resumeFailure }),
+          ...(promptsNotStarted.size === 0
+            ? {}
+            : { promptsNotStarted: [...promptsNotStarted] }),
+          ...(promptRejections.size === 0
+            ? {}
+            : { promptRejections: Object.fromEntries(promptRejections) })
+        },
+        harnessAdvanced
+      )
+      harnessAdvanced = false
+      if (store.indexedKeys) {
+        shown.clear()
+        finals.clear()
+        rawKeys.clear()
+      }
+      saved = folded
+      for (const report of settings) effects.settingsResult?.(report)
+      for (const report of hostTools) effects.hostToolsResult?.(report)
+      for (const end of settled) {
+        acknowledgement = latestReplay
+        latestReplay = end.replayFrom
+      }
+      promptsNotStarted.clear()
+      promptRejections.clear()
+      display.length = 0
+      for (const fork of forkResults.splice(0))
+        effects.forkResult?.(fork.commandId, fork.result)
+      for (const list of commandsResults.splice(0))
+        effects.commandsResult?.(list.commandId, list.result)
+      for (const goal of goalResults.splice(0))
+        effects.goalResult?.(goal.commandId, goal.result)
+      for (const answer of mcpResults.splice(0)) effects.mcpResult?.(answer)
+      for (const work of workResults.splice(0))
+        effects.workResult?.(work.commandId, work.result)
+    }
+    // This fence orders dispatch after everything already recorded by Keeper.
+    // It cannot account for bytes still in the vendor's pipe.
+    const admissionFence = async (id: string): Promise<void> => {
+      if (ended || signal?.aborted) return
+      const note = await keeper.note(lease, {
+        opId: opId.note(incarnation, 'admission', `${id}:${folded}`),
+        bytes: Buffer.from(JSON.stringify({ type: 'admission-fence', id }))
+      })
+      await through(note.seq)
+      durable = Math.max(durable, note.seq)
+    }
+    const reportUnknown = (id: OpId): void => {
+      if (unknown.has(id)) return
+      unknown.add(id)
+      effects.unknownWrite(id)
+    }
+    const rememberReceipt = (
+      id: OpId,
+      receipt: Awaited<ReturnType<KeeperPort['write']>>
+    ): void => {
+      submitted.set(id, receipt.seq)
+      deliveries.set(id, {
+        attempt: receipt.seq,
+        state:
+          receipt.state.type === 'queued' ? 'queued' : receipt.state.outcome
+      })
+    }
+    const requestOf = (
+      command: CommandEntry['command']
+    ): RequestId | undefined =>
+      command.type === 'answer' ||
+      command.type === 'reply' ||
+      command.type === 'tool-result'
+        ? command.request
+        : undefined
+    const actionId = (
+      entry: CommandEntry,
+      index: number,
+      action: EncodedAction
+    ): OpId =>
+      'note' in action
+        ? opId.note(incarnation, 'command', JSON.stringify([entry.id, index]))
+        : opId.command(incarnation, entry.id, index)
+    const deliveryOf = (entry: CommandEntry): CommandDelivery => {
+      const states = entry.writes.flatMap((action, i) => {
+        const id = actionId(entry, i, action)
+        if ('note' in action) return notes.has(id) ? [] : ['not-written']
+        return (
+          deliveries.get(id)?.state ??
+          (entry.result?.delivery === 'queued' ? 'queued' : 'not-written')
+        )
+      })
+      if (states.includes('partial')) return 'partial'
+      if (states.includes('unknown')) return 'unknown'
+      if (states.includes('queued')) return 'queued'
+      if (states.includes('not-written'))
+        return states.includes('written') ? 'partial' : 'not-written'
+      return 'written'
+    }
+    const recordResult = async (
+      entry: CommandEntry,
+      delivery: CommandDelivery,
+      refused?: Failure
+    ): Promise<CommandResult> => {
+      const request = requestOf(entry.command)
+      const disposition =
+        request === undefined
+          ? undefined
+          : (dispositions.get(dispositionKey(request, entry.id))?.status ??
+            dispositions.get(dispositionKey(request))?.status ??
+            entry.result?.disposition)
+      const refusal = refused ?? entry.result?.refused
+      const result: CommandResult = {
+        delivery,
+        ...(disposition === undefined ? {} : { disposition }),
+        ...(refusal === undefined ? {} : { refused: refusal }),
+        ...(entry.result?.promptRejected
+          ? { promptRejected: entry.result.promptRejected }
+          : {}),
+        ...(entry.result?.resumeMissing
+          ? { resumeMissing: entry.result.resumeMissing }
+          : {})
+      }
+      const changed =
+        entry.result?.delivery !== result.delivery ||
+        entry.result?.disposition !== result.disposition ||
+        entry.result?.refused?.code !== result.refused?.code
+      if (changed) await ledger?.recordCommandResult(entry.id, result)
+      if (
+        changed ||
+        (isPrompt(entry.command) &&
+          (delivery === 'not-written' || refusal !== undefined))
+      )
+        effects.commandUpdated?.(entry.id, result)
+      return result
+    }
+    const publishDispositions = async (failuresOnly = false): Promise<void> => {
+      if (ledger === undefined) return
+      for (const [key, reply] of dispositions) {
+        const failure = reply.status === 'rejected' ? reply.failure : undefined
+        if (failuresOnly && failure === undefined) continue
+        const entries = (await ledger.commandsForRequest(reply.request)).filter(
+          entry => reply.commandId === undefined || entry.id === reply.commandId
+        )
+        if (failure !== undefined) {
+          const entry = entries.at(-1)
+          if (entry !== undefined)
+            await recordResult(
+              entry,
+              entry.result?.delivery ?? deliveryOf(entry),
+              failure
+            )
+        } else {
+          for (const entry of entries) {
+            if (
+              entry.result?.disposition === 'rejected' &&
+              entry.result.refused !== undefined
+            )
+              continue
+            await recordResult(
+              entry,
+              entry.result?.delivery ?? deliveryOf(entry)
+            )
+          }
+        }
+        dispositions.delete(key)
+      }
+    }
+    const eligible = (entry: CommandEntry): Failure | undefined => {
+      const turn = entry.owningTurnId
+      const request = requestOf(entry.command)
+      // A batch needs an idle session. A question or a blocking approval
+      // holds it; a non-blocking approval does not.
+      if (
+        entry.command.type === 'prompt-batch' &&
+        (activeTurnId !== null || [...requests.values()].some(blocksDelivery))
+      )
+        return activeTurnId !== null
+          ? { code: 'turn-running', message: 'An idle session is required.' }
+          : {
+              code: 'question-open',
+              message: 'An interactive request is pending.'
+            }
+      if (turn !== null && endedTurns.has(turn)) {
+        return { code: 'turn-ended', message: 'The command’s turn has ended.' }
+      }
+      if (request !== undefined && !requests.has(request)) {
+        return {
+          code: 'request-closed',
+          message: 'The request is no longer pending.'
+        }
+      }
+      if (turn !== null && !activeTurns.has(turn) && request === undefined) {
+        return {
+          code: 'turn-unavailable',
+          message: 'The command’s turn is not active.'
+        }
+      }
+      if (
+        turn === null &&
+        (entry.command.type === 'interrupt' || entry.command.type === 'steer')
+      ) {
+        return {
+          code: 'turn-unavailable',
+          message: 'The command needs an active turn.'
+        }
+      }
+      return undefined
+    }
+    const recordInterruptIntent = async (
+      commandId: string,
+      reason: string
+    ): Promise<void> => {
+      const id = opId.note(incarnation, 'interrupt-intent', commandId)
+      if (notes.has(id)) return
+      const recorded = await keeper.note(lease, {
+        opId: id,
+        bytes: Buffer.from(
+          JSON.stringify({ type: 'interrupt-intent', commandId, reason })
+        )
+      })
+      await through(recorded.seq)
+    }
+    /**
+     * A stop cancelled a prompt that waited for the agent. The record says
+     * so, and the fold reads it before the next command is encoded. Nothing
+     * goes to the harness.
+     */
+    const recordWaitCancelled = async (stopId: string): Promise<void> => {
+      const id = opId.note(incarnation, 'prompt-wait-cancelled', stopId)
+      if (notes.has(id)) return
+      const recorded = await keeper.note(lease, {
+        opId: id,
+        bytes: Buffer.from(
+          JSON.stringify({ type: 'prompt-wait-cancelled', commandId: stopId })
+        )
+      })
+      await through(recorded.seq)
+    }
+    const writeCommand = async (
+      entry: CommandEntry,
+      retry: boolean
+    ): Promise<CommandResult> => {
+      if (
+        retry &&
+        entry.command.type === 'set-host-tools' &&
+        recoverableToolChanges.has(entry.id) &&
+        entry.result?.hostTools === undefined &&
+        entry.result?.refused === undefined &&
+        (entry.result?.delivery === 'written' ||
+          entry.result?.delivery === 'unknown') &&
+        !resentToolChanges.has(entry.id)
+      ) {
+        resentToolChanges.add(entry.id)
+        for (const [index, action] of entry.writes.entries()) {
+          if ('note' in action) continue
+          if (ended || signal?.aborted) throw new Error('Session is closed.')
+          const id = opId.command(
+            incarnation,
+            `${entry.id}/host-tools-retry/${lease.epoch}`,
+            index
+          )
+          try {
+            const receipt = await keeper.write(lease, {
+              opId: id,
+              connection: action.connection,
+              bytes: action.bytes
+            })
+            rememberReceipt(id, receipt)
+            if (
+              receipt.state.type === 'done' &&
+              receipt.state.outcome !== 'written'
+            )
+              return recordResult(entry, receipt.state.outcome)
+          } catch {
+            return recordResult(entry, 'unknown')
+          }
+        }
+        return entry.result
+      }
+      if (retry && entry.command.type === 'prompt-batch') {
+        const receipt = deliveries.get(opId.command(incarnation, entry.id, 0))
+        // Catch-up has read Keeper's write records. The ledger submission
+        // flag is saved before the Keeper call and cannot replace its receipt.
+        return recordResult(
+          entry,
+          receipt?.state ?? entry.result?.delivery ?? 'not-written'
+        )
+      }
+      if (
+        entry.result?.delivery === 'written' ||
+        entry.result?.delivery === 'unknown' ||
+        entry.result?.delivery === 'partial'
+      ) {
+        return entry.result
+      }
+      const needsWrite = (id: OpId): boolean => {
+        if (
+          entry.result?.refused !== undefined ||
+          (retry && entry.command.type === 'fork')
+        )
+          return false
+        const evidence = deliveries.get(id)
+        if (evidence !== undefined && evidence.state !== 'not-written')
+          return false
+        if (!retry && (evidence !== undefined || submitted.has(id)))
+          return false
+        const attempt = submitted.get(id)
+        return (
+          attempt === undefined ||
+          (evidence !== undefined && evidence.attempt >= attempt)
+        )
+      }
+      if (
+        entry.writes.some(
+          (action, i) =>
+            !notes.has(actionId(entry, i, action)) &&
+            needsWrite(actionId(entry, i, action))
+        )
+      ) {
+        const initial = eligible(entry)
+        if (initial !== undefined) {
+          if (
+            entry.command.type === 'interrupt' &&
+            initial.code === 'turn-ended'
+          ) {
+            await recordInterruptIntent(
+              entry.id,
+              entry.command.reason ?? 'stop'
+            )
+          }
+          return recordResult(entry, deliveryOf(entry), initial)
+        }
+        if (
+          entry.command.type === 'prompt-batch' ||
+          entry.owningTurnId !== null ||
+          requestOf(entry.command) !== undefined
+        ) {
+          await admissionFence(entry.id)
+          if (ended || signal?.aborted) throw new Error('Session is closed.')
+          const after =
+            input.queueHeld?.() === true &&
+            entry.command.type === 'prompt-batch'
+              ? {
+                  code: 'cancelled',
+                  message: 'The message was stopped before it was sent.'
+                }
+              : eligible(entry)
+          if (after !== undefined) {
+            if (
+              entry.command.type === 'interrupt' &&
+              after.code === 'turn-ended'
+            ) {
+              await recordInterruptIntent(
+                entry.id,
+                entry.command.reason ?? 'stop'
+              )
+            }
+            return recordResult(entry, deliveryOf(entry), after)
+          }
+        }
+      }
+      if (
+        entry.command.type === 'interrupt' &&
+        entry.writes.some((action, i) => needsWrite(actionId(entry, i, action)))
+      ) {
+        await recordInterruptIntent(entry.id, entry.command.reason ?? 'stop')
+      }
+      for (const [i, write] of entry.writes.entries()) {
+        if (ended || signal?.aborted) throw new Error('Session is closed.')
+        const id = actionId(entry, i, write)
+        if (deliveries.get(id)?.state === 'partial') {
+          reportUnknown(id)
+          break
+        }
+        if (notes.has(id) || !needsWrite(id)) continue
+        if ('note' in write) {
+          const recorded = await keeper.note(lease, {
+            opId: id,
+            bytes: Buffer.from(
+              JSON.stringify({
+                type: 'command-note',
+                commandId: entry.id,
+                note: write.note
+              })
+            )
+          })
+          await through(recorded.seq)
+          notes.add(id)
+          continue
+        }
+        let receipt: Awaited<ReturnType<KeeperPort['write']>>
+        try {
+          await ledger?.markCommandSubmitted(entry.id)
+          if (isPrompt(entry.command)) effects.promptSubmitted?.(entry.id)
+          if (entry.command.type === 'steer')
+            effects.steerSubmitted?.(entry.id, entry.owningTurnId)
+          receipt = await keeper.write(lease, {
+            opId: id,
+            connection: write.connection,
+            bytes: write.bytes
+          })
+        } catch (error) {
+          if (error instanceof KeeperRefusal) {
+            // The fold has read this command's earlier notes and will see
+            // no outcome for a write Keeper never took. It is told here, so
+            // a provider does not go on waiting for the write's effect.
+            try {
+              const recorded = await keeper.note(lease, {
+                opId: opId.note(
+                  incarnation,
+                  'command',
+                  JSON.stringify([entry.id, i, 'write-refused'])
+                ),
+                bytes: Buffer.from(
+                  JSON.stringify({
+                    type: 'command-write-refused',
+                    commandId: entry.id,
+                    action: i,
+                    code: error.refusal.code
+                  })
+                )
+              })
+              await through(recorded.seq)
+            } catch {
+              // Keeper takes no note either; the command's result still
+              // says what happened.
+            }
+            return recordResult(entry, deliveryOf(entry), {
+              code:
+                error.refusal.code === 'no-such-connection'
+                  ? 'connection-closed'
+                  : error.refusal.code,
+              message: 'Keeper refused the command write.'
+            })
+          }
+          reportUnknown(id)
+          if (entry.command.type === 'set-host-tools')
+            recoverableToolChanges.add(entry.id)
+          return recordResult(entry, 'unknown')
+        }
+        rememberReceipt(id, receipt)
+        if (
+          receipt.state.type === 'done' &&
+          receipt.state.outcome === 'partial'
+        ) {
+          reportUnknown(id)
+          break
+        }
+        if (
+          receipt.state.type === 'done' &&
+          receipt.state.outcome === 'not-written'
+        )
+          break
+      }
+      return recordResult(entry, deliveryOf(entry))
+    }
+    onEof = async () => {
+      for (const [id, evidence] of deliveries) {
+        if (evidence.state !== 'queued') continue
+        deliveries.set(id, { ...evidence, state: 'unknown' })
+        reportUnknown(id)
+      }
+      if (ledger === undefined) return
+      for (const entry of await ledger.commands()) {
+        if (
+          entry.result?.delivery === 'queued' ||
+          deliveryOf(entry) === 'unknown'
+        ) {
+          await recordResult(entry, 'unknown')
+        }
+      }
+    }
+
+    const heldByQueue = (command: CommandEntry['command']): boolean =>
+      input.queueHeld?.() === true && isHeldQueueCommand(command, requests)
+
+    const runCommands = async (): Promise<void> => {
+      if (commands === undefined || ledger === undefined) return
+      // Drain saved commands in store order before admitting requests.
+      for (const entry of await ledger.commands()) {
+        if (ended || signal?.aborted) return
+        if (entry.command.type === 'prompt-batch') {
+          await writeCommand(entry, true)
+          continue
+        }
+        if (
+          heldByQueue(entry.command) ||
+          (isPrompt(entry.command) &&
+            entry.owningTurnId === null &&
+            activeTurnId !== null)
+        ) {
+          const delivery = deliveryOf(entry)
+          if (delivery !== 'not-written') await recordResult(entry, delivery)
+          continue
+        }
+        await writeCommand(entry, true)
+      }
+      for (;;) {
+        if (ended || signal?.aborted) return
+        for (const stopId of commands.takeCancelledWaits())
+          await recordWaitCancelled(stopId)
+        const retryingAgentWait = commands.hasAgentWait
+        const deferred = retryingAgentWait
+          ? undefined
+          : input.deferredCommands?.next(
+              activeTurnId === null &&
+                ![...requests.values()].some(
+                  request => request.kind === 'question'
+                ),
+              folded,
+              item => !heldByQueue(item.command)
+            )
+        const dispatchedAt = folded
+        const pendingCommand =
+          deferred === undefined
+            ? commands.take(folded)
+            : {
+                ...deferred,
+                resolve(result: CommandResult) {
+                  input.deferredCommands?.finish(
+                    deferred.id,
+                    result,
+                    dispatchedAt
+                  )
+                },
+                reject(error: Error) {
+                  if (!signal?.aborted)
+                    input.deferredCommands?.finish(
+                      deferred.id,
+                      {
+                        delivery: 'unknown',
+                        refused: {
+                          code: 'command-failed',
+                          message: error.message
+                        }
+                      },
+                      dispatchedAt
+                    )
+                }
+              }
+        if (pendingCommand === undefined) return
+        try {
+          if (
+            pendingCommand.command.type === 'tool-result' &&
+            pendingCommand.id !== pendingCommand.command.request
+          )
+            throw new Error('Tool result command id must equal request id.')
+          const { command } = pendingCommand
+          const prior = await ledger.getCommand(pendingCommand.id)
+          // Nothing may wait between the checks below and encoding.
+          const prepared =
+            prior === null &&
+            (command.type === 'prompt-batch' || hasImages(command))
+              ? await prepareImages(command, input.images)
+              : command
+          if (retryingAgentWait && !commands.hasAgentWait) continue
+          if (ended || signal?.aborted) throw new Error('Session is closed.')
+          const promptBlocked = input.promptBlocked?.() ?? null
+          if (
+            prior === null &&
+            isPrompt(pendingCommand.command) &&
+            promptBlocked !== null &&
+            // A continue is sent under a Stop hold and releases it once
+            // its turn has started.
+            !(
+              pendingCommand.command.type === 'continue' &&
+              promptBlocked === 'held'
+            )
+          ) {
+            pendingCommand.resolve({
+              delivery: 'not-written',
+              refused: {
+                code: promptBlocked === 'held' ? 'cancelled' : 'host-releasing',
+                message:
+                  promptBlocked === 'held'
+                    ? 'The message was stopped before it was sent.'
+                    : 'The host is not ready to send.'
+              }
+            })
+            continue
+          }
+          const request = requestOf(pendingCommand.command)
+          const owningTurnId =
+            pendingCommand.owningTurnId !== undefined
+              ? pendingCommand.owningTurnId
+              : prior !== null
+                ? prior.owningTurnId
+                : request === undefined
+                  ? isPrompt(pendingCommand.command)
+                    ? null
+                    : activeTurnId
+                  : requestTurn(requests.get(request))
+          if (
+            prior === null &&
+            pendingCommand.command.type === 'steer' &&
+            activeTurnId === null
+          ) {
+            pendingCommand.resolve({
+              delivery: 'not-written',
+              refused: {
+                code: 'turn-idle',
+                message: 'There is no open turn to steer.'
+              }
+            })
+            continue
+          }
+          if (
+            prior === null &&
+            isPrompt(pendingCommand.command) &&
+            resumeStatus === 'missing'
+          ) {
+            commands.releaseAgentWait(pendingCommand)
+            pendingCommand.resolve({
+              delivery: 'not-written',
+              resumeMissing: true,
+              refused: {
+                code: 'resume-target-missing',
+                message:
+                  resumeFailure?.message ??
+                  'The vendor could not find the saved conversation.',
+                ...resumeFailure,
+                kind: 'conversation-missing'
+              }
+            })
+            continue
+          }
+          const handoff =
+            prior === null && carriesMessage(command)
+              ? input.handoff?.()
+              : undefined
+          if ('refused' in prepared) {
+            commands.releaseAgentWait(pendingCommand)
+            pendingCommand.resolve({
+              delivery: 'not-written',
+              refused: prepared.refused
+            })
+            continue
+          }
+          const encoded =
+            prior?.writes ??
+            agent.driver.encode(
+              state,
+              providerCommandOf(
+                prepared,
+                handoff,
+                agent.driver.handoffAsItem === true
+              ),
+              pendingCommand.id
+            )
+          if ('wait' in encoded) {
+            commands.waitForAgent(pendingCommand, folded)
+            return
+          }
+          commands.releaseAgentWait(pendingCommand)
+          if ('refused' in encoded) {
+            if (
+              command.type === 'interrupt' &&
+              encoded.refused.code === 'turn-ended'
+            ) {
+              await recordInterruptIntent(
+                pendingCommand.id,
+                command.reason ?? 'stop'
+              )
+            }
+            pendingCommand.resolve({
+              delivery: 'not-written',
+              refused: encoded.refused
+            })
+            continue
+          }
+          if (
+            command.type === 'prompt-batch' &&
+            (encoded.length !== 1 || encoded.some(action => 'note' in action))
+          ) {
+            pendingCommand.resolve({
+              delivery: 'not-written',
+              refused: {
+                code: 'invalid-prompt-batch',
+                message: 'A queued prompt batch requires one provider write.'
+              }
+            })
+            continue
+          }
+          if (
+            command.type === 'list-commands' ||
+            command.type === 'read-resource' ||
+            command.type === 'call-tool'
+          ) {
+            // A read: its bytes go to the agent and nothing is saved.
+            let delivery: CommandDelivery = 'written'
+            for (const [index, write] of encoded.entries()) {
+              if ('note' in write) continue
+              const receipt = await keeper.write(lease, {
+                opId: opId.command(incarnation, pendingCommand.id, index),
+                connection: write.connection,
+                bytes: write.bytes
+              })
+              if (
+                receipt.state.type === 'done' &&
+                receipt.state.outcome !== 'written'
+              ) {
+                delivery = receipt.state.outcome
+                break
+              }
+            }
+            pendingCommand.resolve(
+              delivery === 'written'
+                ? { delivery }
+                : {
+                    delivery,
+                    refused: {
+                      code: 'not-written',
+                      message: 'The request did not reach the agent.'
+                    }
+                  }
+            )
+            continue
+          }
+          const answeredRequest =
+            request === undefined ? undefined : requests.get(request)
+          const entry = await ledger.saveCommand({
+            id: pendingCommand.id,
+            ...(pendingCommand.messageId === undefined
+              ? {}
+              : { messageId: pendingCommand.messageId }),
+            command: pendingCommand.command,
+            owningTurnId,
+            ...(pendingCommand.queued === undefined ? {} : { queued: true }),
+            ...(handoff === undefined ? {} : { carriesHandoff: true }),
+            ...(answeredRequest?.kind === 'question' &&
+            answeredRequest.confirmsAnswers === true
+              ? { confirmsAnswers: true as const }
+              : {}),
+            writes: encoded,
+            unsubmitted: true
+          })
+          if (prior === null && entry.command.type === 'prompt')
+            effects.userMessage?.(entry.id)
+          if (ended || signal?.aborted) throw new Error('Session is closed.')
+          pendingCommand.resolve(await writeCommand(entry, false))
+        } catch (error) {
+          commands.releaseAgentWait(pendingCommand)
+          pendingCommand.reject(
+            error instanceof Error ? error : new Error('Command failed.')
+          )
+          if (error instanceof PumpRefusal) throw error
+        }
+      }
+    }
+    const acknowledgeSettled = async (): Promise<void> => {
+      if (acknowledgement === undefined || signal?.aborted) return
+      // A replay position names the first entry still needed, even when
+      // replay starts partway through it. Keeper's acknowledgement is inclusive.
+      const through = Math.min(acknowledgement.seq - 1, durable, saved ?? -1)
+      if (through < 0 || (through <= ackThrough && through + 1 <= opFloor))
+        return
+      const unresolved =
+        requests.size > 0 ||
+        activeTimers().length > 0 ||
+        input.hasPendingHostOperations?.() === true ||
+        (await ledger?.commands())?.some(
+          entry => entry.result?.refused === undefined
+        ) === true ||
+        [...sends].some(
+          ([id, send]) =>
+            !unavailableSends.has(id) &&
+            (send.request === undefined || !closed.has(send.request)) &&
+            (deliveries.get(id)?.state === undefined ||
+              deliveries.get(id)?.state === 'queued' ||
+              deliveries.get(id)?.state === 'not-written')
+        )
+      // Keep the already-established receipt floor while any owner still
+      // needs receipts. This also covers attempts whose origin is before
+      // the latest replay boundary and is therefore invisible after attach.
+      let floor = unresolved ? opFloor : Math.max(opFloor, through + 1)
+      if (through <= ackThrough && floor <= opFloor) return
+      let cut = through
+      try {
+        await keeper.ack(lease, { through: cut, opIdFloor: floor })
+      } catch (error) {
+        if (
+          !(error instanceof KeeperRefusal) ||
+          error.refusal.code !== 'invalid-op-id-floor'
+        )
+          throw error
+        const { minimum, maximum } = error.refusal
+        opFloor = minimum
+        floor = Math.max(minimum, Math.min(floor, maximum))
+        // A Keeper-side write may still be pending even if its owner has
+        // already recorded a result. Never move the cut across that write.
+        if (maximum < through + 1) cut = maximum - 1
+        if (cut < 0 || (cut <= ackThrough && floor <= opFloor)) return
+        await keeper.ack(lease, { through: cut, opIdFloor: floor })
+      }
+      ackThrough = Math.max(ackThrough, cut)
+      opFloor = floor
+    }
+
+    let actedThrough = folded
+    const act = async (): Promise<void> => {
+      actedThrough = folded
+      if (agentExit !== undefined) {
+        await commit()
+        await publishDispositions()
+        return
+      }
+      await fireOverdue()
+      if (ended || signal?.aborted) return
+      await commit()
+      if (ended || signal?.aborted) return
+      let wrote = false
+      for (const [id, send] of sends) {
+        if (ended || signal?.aborted) return
+        if (unavailableSends.has(id)) continue
+        if (send.request !== undefined && closed.has(send.request)) continue
+        const previous = deliveries.get(id)
+        if (previous?.state === 'partial') {
+          reportUnknown(id)
+          continue
+        }
+        if (previous?.state === 'written' || previous?.state === 'queued')
+          continue
+        const submittedAttempt = submitted.get(id)
+        if (
+          submittedAttempt !== undefined &&
+          (previous === undefined || previous.attempt < submittedAttempt)
+        )
+          continue
+        if (send.request !== undefined) await admissionFence(send.request)
+        if (ended || signal?.aborted) return
+        if (send.request !== undefined && closed.has(send.request)) continue
+        const evidence = deliveries.get(id)
+        if (evidence?.state === 'partial') {
+          reportUnknown(id)
+          continue
+        }
+        if (evidence?.state === 'written' || evidence?.state === 'queued')
+          continue
+        const attempt = submitted.get(id)
+        if (
+          attempt !== undefined &&
+          (evidence === undefined || evidence.attempt < attempt)
+        )
+          continue
+        wrote = true
+        try {
+          const receipt = await keeper.write(lease, {
+            opId: id,
+            connection: send.connection,
+            bytes: send.bytes
+          })
+          rememberReceipt(id, receipt)
+          if (
+            receipt.state.type === 'done' &&
+            receipt.state.outcome === 'partial'
+          )
+            reportUnknown(id)
+        } catch (error) {
+          if (
+            error instanceof KeeperRefusal &&
+            error.refusal.code === 'child-exited'
+          ) {
+            await refresh()
+            await commit()
+            await publishDispositions()
+            return
+          }
+          if (
+            !(error instanceof KeeperRefusal) ||
+            (error.refusal.code !== 'connection-closed' &&
+              error.refusal.code !== 'no-such-connection')
+          )
+            throw error
+          unavailableSends.add(id)
+        }
+      }
+      if (wrote) {
+        // Vendor output may close a request while the send is being accepted.
+        await refresh()
+        await fireOverdue()
+        if (ended || signal?.aborted) return
+        await commit()
+      }
+      if (ended || signal?.aborted) return
+      if ([...requests.keys()].some(id => !exposed.has(id))) await refresh()
+      if (ended || signal?.aborted) return
+      // Report a harness refusal before publishing any closure in the same record.
+      await publishDispositions(true)
+      for (const [id, how] of closed) {
+        if (exposed.delete(id)) effects.closeRequest(id, how)
+      }
+      // Reconcile saved commands before admitting effects, including a saved interrupt.
+      await runCommands()
+      if (ended || signal?.aborted) return
+      for (const [id, request] of requests) {
+        if (ended || signal?.aborted) return
+        if (exposed.has(id)) continue
+        if (request.kind === 'tool-call' && input.canDispatchTool?.() === false)
+          continue
+        if (request.kind === 'tool-call' && ledger === undefined) {
+          throw new PumpRefusal({
+            failed: {
+              code: 'ledger-required',
+              message: 'Tool execution requires a session ledger.'
+            },
+            options: ['restart-agent']
+          })
+        }
+        const existing =
+          request.kind === 'tool-call' ? await ledger?.readTool(id) : undefined
+        const turn = requestTurn(request)
+        if (
+          request.kind === 'tool-call' &&
+          turn !== null &&
+          ledger !== undefined
+        ) {
+          const interrupts = await ledger.interruptsForTurn(turn)
+          if (
+            interrupts.some(
+              ({ result }) =>
+                result === undefined ||
+                (result.refused === undefined &&
+                  (result.delivery === 'queued' ||
+                    result.delivery === 'not-written'))
+            )
+          )
+            continue
+        }
+        await admissionFence(id)
+        if (ended || signal?.aborted || !requests.has(id)) continue
+        if (request.kind === 'tool-call' && input.canDispatchTool?.() === false)
+          continue
+        if (request.kind === 'tool-call' && ledger !== undefined) {
+          if (existing) {
+            const unanswered =
+              existing.state === 'admitted' || existing.state === 'dispatched'
+            if (unanswered) await ledger.markToolUnknown(id)
+            if (ended || signal?.aborted) return
+            effects.recoverTool?.(
+              id,
+              unanswered ? { ...existing, state: 'unknown' } : existing
+            )
+            exposed.add(id)
+            continue
+          }
+          if (
+            !(await ledger.admitTool({
+              request: id,
+              what: request,
+              state: 'admitted'
+            }))
+          )
+            continue
+          if (ended || signal?.aborted) return
+          await ledger.dispatchTool(id)
+          if (ended || signal?.aborted) return
+        }
+        exposed.add(id)
+        const at = approvalTimes.get(id)
+        if (request.kind === 'approval' && at !== undefined) {
+          effects.openRequest(id, request, { approvalId: id, at })
+        } else {
+          effects.openRequest(id, request)
+        }
+      }
+      await runCommands()
+      await publishDispositions()
+      await acknowledgeSettled()
+    }
+
+    // One target sampled after taking the lease. A busy writer cannot keep moving it.
+    await through(durable)
+    catchingUp = false
+    if (!ended && !signal?.aborted) {
+      // Apply one bounded ordered tail sample before offering requests.
+      if (agentExit === undefined) await refresh()
+      await act()
+      if (!ended && agentExit === undefined && !signal?.aborted)
+        input.onReady?.(folded < 0 ? null : folded, head.child)
+    }
+    while (!ended && !signal?.aborted) {
+      // Acting can fold receipts and notes without receiving another watch wake.
+      if (agentExit === undefined && folded > actedThrough) {
+        await act()
+        continue
+      }
+      const delay =
+        agentExit !== undefined
+          ? undefined
+          : activeTimers().reduce<number | undefined>(
+              (first, timer) =>
+                first === undefined ? timer.due : Math.min(first, timer.due),
+              undefined
+            )
+      const item = await take(
+        delay === undefined ? undefined : Math.max(0, delay - monoNow),
+        agentExit === undefined
+      )
+      if ('aborted' in item) break
+      if ('wake' in item || 'command' in item) {
+        await refresh()
+        await act()
+        continue
+      }
+      if (item.done && agentExit !== undefined) {
+        await onEof()
+        const failure = await input.onExited?.(agentExit, lease, {
+          stderr: Buffer.concat(stderr).toString(),
+          stopped: stoppedTurn !== null && stoppedTurn === activeTurnId
+        })
+        commands?.close(
+          failure === undefined
+            ? new Error('The agent exited before taking the command.', {
+                cause: agentExit
+              })
+            : operationFailure(failure, { sessionId: start.sessionId })
+        )
+        break
+      }
+      if (item.done)
+        throw new PumpRefusal({
+          failed: {
+            code: 'watch-closed',
+            message: 'Keeper watch closed unexpectedly.'
+          },
+          options: ['restart-agent']
+        })
+      accept(item.value)
+      if (item.value.type === 'durable') {
+        await through(item.value.seq ?? -1)
+        await act()
+      }
+    }
+    if (signal?.aborted && input.flushOnAbort) {
+      ended = false
+      if (agentExit === undefined) await refresh(false)
+      await commit()
+      await publishDispositions()
+    }
+    return { ok: true }
+  } catch (error) {
+    if (error instanceof PumpRefusal) {
+      if (error.result.failed.code === 'watch-closed') await onEof?.()
+      commands?.close(
+        operationFailure(error.result.failed, {
+          sessionId: start.sessionId,
+          cause: error.result.failed
+        })
+      )
+      return error.result
+    }
+    if (error instanceof Error) commands?.close(error)
+    throw error
+  } finally {
+    commands?.close()
+    try {
+      await keeper.release(lease)
+    } catch {
+      // Cleanup failure must not replace the pump result or original error.
+    } finally {
+      void watch?.return?.().catch(() => undefined)
+    }
+  }
+}

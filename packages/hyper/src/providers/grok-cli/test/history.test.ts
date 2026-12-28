@@ -1,0 +1,129 @@
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { afterEach, beforeEach, expect, test } from 'vitest'
+import type { JsonValue } from '../../../events/json.js'
+import type { HistoryRecordCache } from '../../../usage/history.js'
+import { grokHistory } from '../history.js'
+
+let home: string
+beforeEach(async () => {
+  home = await mkdtemp(join(tmpdir(), 'grok-history-'))
+})
+afterEach(async () => {
+  await rm(home, { recursive: true, force: true })
+})
+
+const turn = (endedAt: string, input: number, extra: object = {}) => ({
+  turnNumber: 1,
+  endedAt,
+  inputTokens: input,
+  outputTokens: 20,
+  cachedReadTokens: 40,
+  cacheCreationTokens: 5,
+  reasoningTokens: 7,
+  primaryModelId: 'grok-4.7-build',
+  ...extra
+})
+
+const session = async (id: string, turns: unknown[], summary: object = {}) => {
+  const folder = join(home, 'sessions', '%2Fwork%2Fdemo', id)
+  await mkdir(folder, { recursive: true })
+  await writeFile(
+    join(folder, 'usage.json'),
+    JSON.stringify({ sessionId: id, turns })
+  )
+  await writeFile(
+    join(folder, 'summary.json'),
+    JSON.stringify({ info: { id }, ...summary })
+  )
+}
+
+const memoryCache = (): HistoryRecordCache => {
+  const kept = new Map<string, { fingerprint: string; value: JsonValue }>()
+  return {
+    get: (path, fingerprint) => {
+      const found = kept.get(path)
+      return found?.fingerprint === fingerprint ? found.value : undefined
+    },
+    set: (path, fingerprint, value) => kept.set(path, { fingerprint, value }),
+    delete: path => kept.delete(path),
+    prune: remove => {
+      for (const path of kept.keys()) if (remove(path)) kept.delete(path)
+    }
+  }
+}
+
+const read = (cache?: HistoryRecordCache) => {
+  const { readRecords } = grokHistory({ home })
+  if (readRecords === undefined) throw new Error('No record reader')
+  return readRecords({
+    signal: new AbortController().signal,
+    ...(cache === undefined ? {} : { cache })
+  })
+}
+
+test('reads a record per turn, keys fork copies alike and skips subagents', async () => {
+  const first = turn('2026-12-20T10:00:00.000Z', 100, {
+    costUsdTicks: 25_000_000
+  })
+  await session('parent', [first])
+  await session(
+    'fork',
+    [
+      first,
+      turn('2026-12-20T11:00:00.000Z', 300, {
+        primaryModelId: 'grok-4.7-build-fast'
+      }),
+      { endedAt: 'never' }
+    ],
+    { session_kind: 'fork', parent_session_id: 'parent' }
+  )
+  await session('helper', [turn('2026-12-20T10:30:00.000Z', 50)], {
+    session_kind: 'subagent'
+  })
+
+  const cache = memoryCache()
+  const { records, sources } = await read(cache)
+
+  expect(records).toHaveLength(3)
+  expect(new Set(records.map(record => record.dedupeKey)).size).toBe(2)
+  expect(records.find(record => record.vendorSessionId === 'parent')).toEqual({
+    timestampMs: Date.parse('2026-12-20T10:00:00.000Z'),
+    model: 'grok-4.7-build',
+    reportedCostUsd: 0.0025,
+    vendorSessionId: 'parent',
+    parentVendorSessionId: null,
+    tokens: {
+      input: 100,
+      cachedRead: 40,
+      cacheCreation: 5,
+      cacheCreationExtended: null,
+      output: 20,
+      reasoning: 7
+    },
+    speed: 'standard',
+    priced: true,
+    dedupeKey: 'grok:2026-12-20T10:00:00.000Z:100:40:5:20:7'
+  })
+  const fast = records.find(record => record.tokens.input === 300)
+  expect(fast).toMatchObject({ speed: 'fast', reportedCostUsd: null })
+  expect(sources[0]).toMatchObject({
+    provider: 'grok-cli',
+    found: true,
+    files: 3,
+    malformed: 1,
+    failedFiles: 0
+  })
+
+  const again = await read(cache)
+  expect(again.records).toEqual(records)
+  expect(again.sources[0]?.filesFromCache).toBe(3)
+})
+
+test('a missing home reads nothing', async () => {
+  await rm(home, { recursive: true })
+  const { records, sources } = await read()
+  expect(records).toEqual([])
+  expect(sources[0]).toMatchObject({ found: false, files: 0 })
+})

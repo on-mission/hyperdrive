@@ -1,0 +1,450 @@
+[
+  {
+    "dir": "out",
+    "t": 927,
+    "frame": {
+      "jsonrpc": "2.0",
+      "id": "command/c1/0",
+      "method": "session/prompt",
+      "params": {
+        "sessionId": "00000000-0000-4000-8000-000000000016",
+        "prompt": [
+          {
+            "type": "text",
+            "text": "We are testing our tooling in a throwaway folder. Use your schedule tool to create one recurring cron job: CronExpression='* * * * *', ExactTiming=true, MaxIterations=1, IsDaemon=true, Prompt='cron tick: run the command echo tick-ran, then reply tick'. Call no other tools and end your turn. When it fires, run exactly this shell command: echo tick-ran. Then reply with only the word: tick"
+          }
+        ]
+      }
+    }
+  },
+  {
+    "dir": "in",
+    "t": 937,
+    "frame": {
+      "jsonrpc": "2.0",
+      "method": "session/update",
+      "params": {
+        "sessionId": "00000000-0000-4000-8000-000000000016",
+        "update": {
+          "sessionUpdate": "usage_update",
+          "used": 0,
+          "size": 1048576
+        }
+      }
+    }
+  },
+  {
+    "dir": "in",
+    "t": 2293,
+    "frame": {
+      "jsonrpc": "2.0",
+      "method": "session/update",
+      "params": {
+        "sessionId": "00000000-0000-4000-8000-000000000016",
+        "update": {
+          "sessionUpdate": "session_info_update",
+          "title": "Create recurring cron job task"
+        }
+      }
+    }
+  },
+  {
+    "dir": "in",
+    "t": 5380,
+    "frame": {
+      "jsonrpc": "2.0",
+      "method": "session/update",
+      "params": {
+        "sessionId": "00000000-0000-4000-8000-000000000016",
+        "update": {
+          "sessionUpdate": "usage_update",
+          "used": 12258,
+          "size": 1048576,
+          "_meta": {
+            "antigravity": {
+              "turnUsage": {
+                "inputTokens": 2138,
+                "outputTokens": 138,
+                "cachedReadTokens": 9982,
+                "cachedWriteTokens": 0,
+                "thoughtTokens": 82,
+                "totalTokens": 12258
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  {
+    "dir": "in",
+    "t": 5381,
+    "frame": {
+      "jsonrpc": "2.0",
+      "method": "session/update",
+      "params": {
+        "sessionId": "00000000-0000-4000-8000-000000000016",
+        "update": {
+          "sessionUpdate": "tool_call",
+          "toolCallId": "call_fixture_0000000017",
+          "name": "schedule",
+          "args": {
+            "CronExpression": "* * * * *",
+            "ExactTiming": true,
+            "IsDaemon": true,
+            "MaxIterations": 1,
+            "Prompt": "cron tick: run the command echo tick-ran, then reply tick"
+          },
+          "status": "in_progress",
+          "kind": "other",
+          "title": "Run schedule",
+          "rawInput": {
+            "CronExpression": "* * * * *",
+            "ExactTiming": true,
+            "IsDaemon": true,
+            "MaxIterations": 1,
+            "Prompt": "cron tick: run the command echo tick-ran, then reply tick"
+          }
+        }
+      }
+    }
+  },
+  {
+    "dir": "in",
+    "t": 6987,
+    "frame": {
+      "jsonrpc": "2.0",
+      "method": "session/update",
+      "params": {
+        "sessionId": "00000000-0000-4000-8000-000000000016",
+        "update": {
+          "sessionUpdate": "agent_message_chunk",
+          "content": {
+            "type": "text",
+            "text": "Scheduled the recurring cron job (`* * * * *`,"
+          },
+          "messageId": "step-3"
+        }
+      }
+    }
+  },
+  {
+    "dir": "in",
+    "t": 7131,
+    "frame": {
+      "jsonrpc": "2.0",
+      "method": "session/update",
+      "params": {
+        "sessionId": "00000000-0000-4000-8000-000000000016",
+        "update": {
+          "sessionUpdate": "agent_message_chunk",
+          "content": {
+            "type": "text",
+            "text": " `ExactTiming=true`, `MaxIterations=1`, `IsDaemon=true`) and waiting for it to fire."
+          },
+          "messageId": "step-3"
+        }
+      }
+    }
+  },
+  {
+    "dir": "in",
+    "t": 7224,
+    "frame": {
+      "jsonrpc": "2.0",
+      "method": "session/update",
+      "params": {
+        "sessionId": "00000000-0000-4000-8000-000000000016",
+        "update": {
+          "sessionUpdate": "usage_update",
+          "used": 12507,
+          "size": 1048576,
+          "_meta": {
+            "antigravity": {
+              "turnUsage": {
+                "inputTokens": 4236,
+                "outputTokens": 185,
+                "cachedReadTokens": 20344,
+                "cachedWriteTokens": 0,
+                "thoughtTokens": 91,
+                "totalTokens": 24765
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  {
+    "dir": "in",
+    "t": 7228,
+    "frame": {
+      "jsonrpc": "2.0",
+      "result": {
+        "stopReason": "end_turn",
+        "usage": {
+          "inputTokens": 4236,
+          "outputTokens": 185,
+          "cachedReadTokens": 20344,
+          "cachedWriteTokens": 0,
+          "thoughtTokens": 91,
+          "totalTokens": 24765
+        }
+      },
+      "id": "command/c1/0"
+    }
+  },
+  {
+    "dir": "in",
+    "t": 40478,
+    "frame": {
+      "jsonrpc": "2.0",
+      "method": "session/update",
+      "params": {
+        "sessionId": "00000000-0000-4000-8000-000000000016",
+        "update": {
+          "sessionUpdate": "tool_call_update",
+          "toolCallId": "call_fixture_0000000017",
+          "name": "schedule",
+          "args": {
+            "CronExpression": "* * * * *",
+            "ExactTiming": true,
+            "IsDaemon": true,
+            "MaxIterations": 1,
+            "Prompt": "cron tick: run the command echo tick-ran, then reply tick"
+          },
+          "status": "completed",
+          "kind": "other",
+          "title": "Run schedule",
+          "rawInput": {
+            "CronExpression": "* * * * *",
+            "ExactTiming": true,
+            "IsDaemon": true,
+            "MaxIterations": 1,
+            "Prompt": "cron tick: run the command echo tick-ran, then reply tick"
+          }
+        }
+      }
+    }
+  },
+  {
+    "dir": "in",
+    "t": 42346,
+    "frame": {
+      "jsonrpc": "2.0",
+      "method": "session/update",
+      "params": {
+        "sessionId": "00000000-0000-4000-8000-000000000016",
+        "update": {
+          "sessionUpdate": "usage_update",
+          "used": 12863,
+          "size": 1048576
+        }
+      }
+    }
+  },
+  {
+    "dir": "in",
+    "t": 42346,
+    "frame": {
+      "jsonrpc": "2.0",
+      "method": "session/update",
+      "params": {
+        "sessionId": "00000000-0000-4000-8000-000000000016",
+        "update": {
+          "sessionUpdate": "tool_call",
+          "toolCallId": "call_fixture_00000000018",
+          "name": "run_command",
+          "args": {
+            "CommandLine": "echo tick-ran",
+            "WaitMsBeforeAsync": 5000,
+            "toolSummary": "Run echo tick-ran"
+          },
+          "status": "in_progress",
+          "kind": "execute",
+          "title": "echo tick-ran",
+          "rawInput": {
+            "CommandLine": "echo tick-ran",
+            "WaitMsBeforeAsync": 5000,
+            "toolSummary": "Run echo tick-ran"
+          }
+        }
+      }
+    }
+  },
+  {
+    "dir": "in",
+    "t": 42346,
+    "frame": {
+      "jsonrpc": "2.0",
+      "method": "session/update",
+      "params": {
+        "sessionId": "00000000-0000-4000-8000-000000000016",
+        "update": {
+          "sessionUpdate": "tool_call_update",
+          "toolCallId": "call_fixture_00000000018",
+          "name": "run_command",
+          "args": {
+            "CommandLine": "echo tick-ran",
+            "WaitMsBeforeAsync": 5000,
+            "toolSummary": "Run echo tick-ran"
+          },
+          "status": "pending",
+          "kind": "execute",
+          "title": "echo tick-ran",
+          "rawInput": {
+            "CommandLine": "echo tick-ran",
+            "WaitMsBeforeAsync": 5000,
+            "toolSummary": "Run echo tick-ran"
+          }
+        }
+      }
+    }
+  },
+  {
+    "dir": "in",
+    "t": 42347,
+    "frame": {
+      "jsonrpc": "2.0",
+      "method": "session/request_permission",
+      "params": {
+        "sessionId": "00000000-0000-4000-8000-000000000016",
+        "toolCall": {
+          "sessionUpdate": "tool_call",
+          "toolCallId": "call_fixture_00000000018",
+          "name": "run_command",
+          "args": {
+            "CommandLine": "echo tick-ran",
+            "WaitMsBeforeAsync": 5000,
+            "toolSummary": "Run echo tick-ran"
+          },
+          "status": "pending",
+          "kind": "execute",
+          "title": "echo tick-ran",
+          "rawInput": {
+            "CommandLine": "echo tick-ran",
+            "WaitMsBeforeAsync": 5000,
+            "toolSummary": "Run echo tick-ran"
+          }
+        },
+        "options": [
+          { "optionId": "allow", "name": "Allow", "kind": "allow_once" },
+          { "optionId": "deny", "name": "Deny", "kind": "reject_once" }
+        ]
+      },
+      "id": "1"
+    }
+  },
+  {
+    "dir": "out",
+    "t": 42347,
+    "frame": {
+      "jsonrpc": "2.0",
+      "id": "1",
+      "result": { "outcome": { "outcome": "selected", "optionId": "allow" } }
+    }
+  },
+  {
+    "dir": "in",
+    "t": 42348,
+    "frame": {
+      "jsonrpc": "2.0",
+      "method": "session/update",
+      "params": {
+        "sessionId": "00000000-0000-4000-8000-000000000016",
+        "update": {
+          "sessionUpdate": "tool_call_update",
+          "toolCallId": "call_fixture_00000000018",
+          "name": "run_command",
+          "args": {
+            "CommandLine": "echo tick-ran",
+            "WaitMsBeforeAsync": 5000,
+            "toolSummary": "Run echo tick-ran"
+          },
+          "status": "in_progress",
+          "kind": "execute",
+          "title": "echo tick-ran",
+          "rawInput": {
+            "CommandLine": "echo tick-ran",
+            "WaitMsBeforeAsync": 5000,
+            "toolSummary": "Run echo tick-ran"
+          }
+        }
+      }
+    }
+  },
+  {
+    "dir": "in",
+    "t": 42364,
+    "frame": {
+      "jsonrpc": "2.0",
+      "method": "session/update",
+      "params": {
+        "sessionId": "00000000-0000-4000-8000-000000000016",
+        "update": {
+          "sessionUpdate": "tool_call_update",
+          "toolCallId": "call_fixture_00000000018",
+          "name": "run_command",
+          "args": {
+            "CommandLine": "echo tick-ran",
+            "WaitMsBeforeAsync": 5000,
+            "toolSummary": "Run echo tick-ran"
+          },
+          "status": "completed",
+          "kind": "execute",
+          "title": "echo tick-ran",
+          "rawInput": {
+            "CommandLine": "echo tick-ran",
+            "WaitMsBeforeAsync": 5000,
+            "toolSummary": "Run echo tick-ran"
+          },
+          "rawOutput": {
+            "output": "Command exited with code 0.\n\nCommand output:\ntick-ran\r\n",
+            "exit_code": 0
+          },
+          "content": [
+            {
+              "type": "content",
+              "content": {
+                "type": "text",
+                "text": "Command exited with code 0.\n\nCommand output:\ntick-ran\r\n"
+              }
+            }
+          ]
+        }
+      }
+    }
+  },
+  {
+    "dir": "in",
+    "t": 44101,
+    "frame": {
+      "jsonrpc": "2.0",
+      "method": "session/update",
+      "params": {
+        "sessionId": "00000000-0000-4000-8000-000000000016",
+        "update": {
+          "sessionUpdate": "agent_message_chunk",
+          "content": { "type": "text", "text": "\n\ntick" },
+          "messageId": "step-8"
+        }
+      }
+    }
+  },
+  {
+    "dir": "in",
+    "t": 44190,
+    "frame": {
+      "jsonrpc": "2.0",
+      "method": "session/update",
+      "params": {
+        "sessionId": "00000000-0000-4000-8000-000000000016",
+        "update": {
+          "sessionUpdate": "usage_update",
+          "used": 12911,
+          "size": 1048576
+        }
+      }
+    }
+  }
+]

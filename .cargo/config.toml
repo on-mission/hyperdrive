@@ -1,0 +1,6 @@
+# Windows: link the C runtime statically, so hyper-keeper.exe needs no VC++
+# Redistributable (a clean Windows exits 0xC0000135, VCRUNTIME140.dll missing).
+# Cargo reads this for any build run from inside this repository, --manifest-path
+# included; an explicit RUSTFLAGS replaces it. Other targets are unaffected.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

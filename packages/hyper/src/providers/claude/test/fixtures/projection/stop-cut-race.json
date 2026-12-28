@@ -1,0 +1,129 @@
+{
+  "provenance": "Worker frames for the Stop handoff, with a synthetic follow-up prompt.",
+  "frames": [
+    {
+      "seq": 4,
+      "direction": "out",
+      "frame": {
+        "kind": "input",
+        "message": {
+          "uuid": "first"
+        }
+      }
+    },
+    {
+      "seq": 17,
+      "direction": "out",
+      "frame": {
+        "kind": "input",
+        "message": {
+          "uuid": "steer-1"
+        }
+      }
+    },
+    {
+      "seq": 19,
+      "direction": "in",
+      "frame": {
+        "kind": "message",
+        "message": {
+          "type": "command_lifecycle",
+          "state": "queued",
+          "command_uuid": "steer-1",
+          "uuid": "00000000-0000-4000-8000-000000000028"
+        }
+      }
+    },
+    {
+      "seq": 21,
+      "direction": "note",
+      "frame": {
+        "type": "interrupt-intent",
+        "commandId": "stop-1",
+        "reason": "stop"
+      }
+    },
+    {
+      "seq": 28,
+      "direction": "in",
+      "frame": {
+        "kind": "message",
+        "message": {
+          "type": "result",
+          "subtype": "error_during_execution",
+          "uuid": "00000000-0000-4000-8000-000000000029",
+          "user_message_uuid": "first",
+          "user_message_uuids": ["first"],
+          "is_error": true
+        }
+      }
+    },
+    {
+      "seq": 30,
+      "direction": "in",
+      "frame": {
+        "kind": "message",
+        "message": {
+          "type": "command_lifecycle",
+          "state": "started",
+          "command_uuid": "steer-1",
+          "uuid": "00000000-0000-4000-8000-000000000030"
+        }
+      }
+    },
+    {
+      "seq": 31,
+      "direction": "in",
+      "frame": {
+        "kind": "message",
+        "message": {
+          "type": "system",
+          "subtype": "init",
+          "uuid": "00000000-0000-4000-8000-000000000031",
+          "user_message_uuids": ["steer-1"]
+        }
+      }
+    },
+    {
+      "seq": 32,
+      "direction": "in",
+      "frame": {
+        "kind": "message",
+        "message": {
+          "type": "system",
+          "subtype": "status",
+          "uuid": "00000000-0000-4000-8000-000000000032",
+          "user_message_uuids": ["steer-1"]
+        }
+      }
+    },
+    {
+      "seq": 37,
+      "direction": "in",
+      "frame": {
+        "kind": "message",
+        "message": {
+          "type": "result",
+          "subtype": "error_during_execution",
+          "uuid": "00000000-0000-4000-8000-000000000033",
+          "user_message_uuid": "steer-1",
+          "user_message_uuids": ["steer-1"],
+          "is_error": true
+        }
+      }
+    },
+    {
+      "seq": 38,
+      "direction": "in",
+      "frame": {
+        "kind": "message",
+        "message": {
+          "type": "command_lifecycle",
+          "state": "cancelled",
+          "command_uuid": "steer-1",
+          "uuid": "00000000-0000-4000-8000-000000000034"
+        }
+      }
+    }
+  ]
+}

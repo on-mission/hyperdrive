@@ -1,0 +1,171 @@
+[
+  {
+    "method": "thread/goal/updated",
+    "params": {
+      "threadId": "thread",
+      "turnId": null,
+      "goal": {
+        "threadId": "thread",
+        "objective": "fixture goal",
+        "status": "active",
+        "tokenBudget": 0,
+        "tokensUsed": 0,
+        "timeUsedSeconds": 0,
+        "createdAt": 0,
+        "updatedAt": 0
+      }
+    }
+  },
+  {
+    "method": "turn/started",
+    "params": {
+      "threadId": "thread",
+      "turn": {
+        "id": "turn-1",
+        "status": "inProgress"
+      }
+    }
+  },
+  {
+    "method": "item/agentMessage/delta",
+    "params": {
+      "threadId": "thread",
+      "turnId": "turn-1",
+      "itemId": "message-1",
+      "delta": "fixture"
+    }
+  },
+  {
+    "method": "item/completed",
+    "params": {
+      "threadId": "thread",
+      "turnId": "turn-1",
+      "item": {
+        "type": "agentMessage",
+        "id": "message-1",
+        "text": "fixture",
+        "phase": "final_answer"
+      }
+    }
+  },
+  {
+    "method": "thread/goal/updated",
+    "params": {
+      "threadId": "thread",
+      "turnId": "turn-1",
+      "goal": {
+        "threadId": "thread",
+        "objective": "fixture goal",
+        "status": "active",
+        "tokenBudget": 0,
+        "tokensUsed": 0,
+        "timeUsedSeconds": 0,
+        "createdAt": 0,
+        "updatedAt": 0
+      }
+    }
+  },
+  {
+    "method": "turn/completed",
+    "params": {
+      "threadId": "thread",
+      "turn": {
+        "id": "turn-1",
+        "status": "completed"
+      }
+    }
+  },
+  {
+    "method": "turn/started",
+    "params": {
+      "threadId": "thread",
+      "turn": {
+        "id": "turn-2",
+        "status": "inProgress"
+      }
+    }
+  },
+  {
+    "method": "thread/goal/updated",
+    "params": {
+      "threadId": "thread",
+      "turnId": "turn-2",
+      "goal": {
+        "threadId": "thread",
+        "objective": "fixture goal",
+        "status": "active",
+        "tokenBudget": 0,
+        "tokensUsed": 0,
+        "timeUsedSeconds": 0,
+        "createdAt": 0,
+        "updatedAt": 0
+      }
+    }
+  },
+  {
+    "method": "thread/goal/updated",
+    "params": {
+      "threadId": "thread",
+      "turnId": "turn-2",
+      "goal": {
+        "threadId": "thread",
+        "objective": "fixture goal",
+        "status": "active",
+        "tokenBudget": 0,
+        "tokensUsed": 0,
+        "timeUsedSeconds": 0,
+        "createdAt": 0,
+        "updatedAt": 0
+      }
+    }
+  },
+  {
+    "method": "thread/goal/updated",
+    "params": {
+      "threadId": "thread",
+      "turnId": "turn-2",
+      "goal": {
+        "threadId": "thread",
+        "objective": "fixture goal",
+        "status": "complete",
+        "tokenBudget": 0,
+        "tokensUsed": 0,
+        "timeUsedSeconds": 0,
+        "createdAt": 0,
+        "updatedAt": 0
+      }
+    }
+  },
+  {
+    "method": "item/agentMessage/delta",
+    "params": {
+      "threadId": "thread",
+      "turnId": "turn-2",
+      "itemId": "message-2",
+      "delta": "fixture"
+    }
+  },
+  {
+    "method": "item/completed",
+    "params": {
+      "threadId": "thread",
+      "turnId": "turn-2",
+      "item": {
+        "type": "agentMessage",
+        "id": "message-2",
+        "text": "fixture",
+        "phase": "final_answer"
+      }
+    }
+  },
+  {
+    "method": "turn/completed",
+    "params": {
+      "threadId": "thread",
+      "turn": {
+        "id": "turn-2",
+        "status": "completed"
+      }
+    }
+  }
+]

@@ -1,0 +1,484 @@
+import { mkdtemp, readFile, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { expect, test, vi } from 'vitest'
+import { unreadModelName } from '../../events/model-name.js'
+import { TurnId } from '../../events/turn-id.js'
+import type { JsonValue, ProviderId, SessionId } from '../../events/values.js'
+import { emptyMessageQueue } from '../../host/message-queue.js'
+import type {
+  HistoryEntry,
+  HistorySummary,
+  ReplacementPlan,
+  SessionDefinition
+} from '../../host/session-store.js'
+import type { Incarnation, SourceKey } from '../../keeper/record.js'
+import { catalogueSchema } from '../../providers/catalogue.js'
+import { projectHistory } from '../history.js'
+import { type RestoreHost, restoreTo } from '../restore.js'
+import { summarize } from '../summarize.js'
+import { handoff, switchSession } from '../switch.js'
+import { TurnIndex } from '../turn-index.js'
+import { turns } from './history-fixture.js'
+
+const sessionId = 'session-1' as SessionId
+const source = 'source' as Incarnation
+const candidate = 'candidate' as Incarnation
+const definition: SessionDefinition = {
+  sessionId,
+  providerId: 'fake' as ProviderId,
+  incarnation: source,
+  settings: {},
+  declaredTools: { hash: 'none', tools: [] },
+
+  bodyVersion: 1
+}
+const input = {
+  sessionId,
+  commandId: 'restore-once',
+  at: { turnId: TurnId.nth(2) }
+}
+
+const fakeHost = (nativeFork: boolean) => {
+  const history: HistoryEntry<JsonValue>[] = [
+    {
+      type: 'batch',
+      cursor: { entry: 1, eventIndex: null },
+      incarnation: source,
+      definition,
+      resume: { vendorSessionId: 'original' },
+      batch: {
+        savedSeq: 1,
+        activeTurnId: null,
+        display: turns(['Keep me', 'Drop me']).map(event => ({
+          type: 'event',
+          key: event.id as SourceKey,
+          event
+        })),
+        raw: [],
+        ends: [],
+        resume: undefined
+      }
+    }
+  ]
+  const saved = new Map<string, ReplacementPlan>()
+  const state = {
+    forks: 0,
+    replacements: 0,
+    continues: 0,
+    failBeforePromotion: false,
+    refuseNativeAfterPlan: false
+  }
+  const promote = (plan: ReplacementPlan) => {
+    const result = { ...plan.result, status: 'confirmed' } as const
+    saved.set(plan.input.operationId, { ...plan, step: 'committed', result })
+    history.push({
+      type: 'change',
+      cursor: { entry: history.length + 1, eventIndex: null },
+      incarnation: candidate,
+      definition: plan.definition,
+      resume: plan.resume,
+      change: plan.input.historyChange
+    })
+    return result
+  }
+  const open = (): RestoreHost => ({
+    readHistory: () => ({
+      entries: [...history],
+      historyRevision: history.length,
+      definition: history.at(-1)?.definition ?? definition,
+      resume: history.at(-1)?.resume
+    }),
+    getConversationReplacement: ({ operationId }) => saved.get(operationId),
+    replaceConversation: async request => {
+      if (request.mode.kind === 'fork') {
+        state.forks++
+        if (!nativeFork)
+          return { refused: { code: 'fork-unsupported', message: 'No fork.' } }
+      }
+      state.replacements++
+      const plan: ReplacementPlan = {
+        input: request,
+        definition: {
+          ...definition,
+          ...request.target,
+          incarnation: candidate
+        },
+        result: { from: source, to: candidate, status: 'pending' },
+        step: 'planned'
+      }
+      saved.set(request.operationId, plan)
+      if (state.failBeforePromotion) throw new Error('Host crashed.')
+      if (state.refuseNativeAfterPlan && request.mode.kind === 'fork') {
+        const refused = {
+          code: 'fork-failed',
+          message: 'Vendor rejected the fork.'
+        }
+        saved.set(request.operationId, {
+          ...plan,
+          step: 'abandoned',
+          refusal: refused
+        })
+        return { refused }
+      }
+      return promote(plan)
+    },
+    continueConversationReplacement: async ({ operationId }) => {
+      state.continues++
+      const operation = saved.get(operationId)
+      if (operation === undefined) throw new Error('Missing operation.')
+      return promote(operation)
+    }
+  })
+  const appendHistory = ({ entries }: { entries: readonly JsonValue[] }) => {
+    const current = history.at(-1)
+    if (current === undefined) throw new Error('Missing history.')
+    for (const change of entries) {
+      history.push({
+        ...current,
+        type: 'change',
+        change,
+        cursor: { entry: history.length + 1, eventIndex: null }
+      })
+    }
+    return { historyRevision: history.length }
+  }
+  return { open, saved, state, appendHistory }
+}
+
+test('restore keeps the session ID, publishes the cut atomically, and stages the handoff', async () => {
+  const fake = fakeHost(false)
+  const host = fake.open()
+  const result = await restoreTo(host, input)
+  const persisted = fake.saved.get(input.commandId)
+  expect(persisted).toMatchObject({
+    step: 'committed',
+    input: {
+      sessionId,
+      mode: { kind: 'fresh' },
+      firstPrompt: {
+        text: expect.stringContaining('Keep me')
+      }
+    }
+  })
+  const restarted = fake.open()
+  const history = restarted.readHistory({ sessionId })
+  const view = projectHistory(sessionId, history)
+  expect(
+    view.entries.some(
+      entry => entry.type === 'message.user' && entry.text === 'Drop me'
+    )
+  ).toBe(true)
+  expect(view.entries).toContainEqual(
+    expect.objectContaining({
+      type: 'notice',
+      message: expect.stringContaining('No fork.')
+    })
+  )
+  expect(TurnIndex.activeItems(view.entries)).toHaveLength(1)
+  expect(result).toMatchObject({
+    pivotTurn: 'T2',
+    nativePrefix: false,
+    restoredMessageText: 'Drop me'
+  })
+  expect(await restoreTo(restarted, input)).toEqual(result)
+  expect(fake.state).toMatchObject({ forks: 1, replacements: 1, continues: 0 })
+  await expect(
+    restoreTo(restarted, { ...input, at: { turnId: TurnId.nth(1) } })
+  ).rejects.toThrow('already used for a different request')
+})
+
+test.each([
+  true,
+  false
+])('restore saves supplied handoff exactly with native prefix: %s', async nativeFork => {
+  const fake = fakeHost(nativeFork)
+  const request = { ...input, handoff: '  App context\n\nExact.  ' }
+  const result = await restoreTo(fake.open(), request)
+  const saved = fake.saved.get(
+    nativeFork ? `prefix/${input.commandId}` : input.commandId
+  )
+  expect(saved?.input.firstPrompt).toEqual({ text: request.handoff })
+  expect(
+    projectHistory(sessionId, fake.open().readHistory({ sessionId })).entries
+  ).toContainEqual(
+    expect.objectContaining({
+      type: 'session.restored',
+      handoff: request.handoff
+    })
+  )
+  expect(await restoreTo(fake.open(), request)).toEqual(result)
+  await expect(
+    restoreTo(fake.open(), { ...request, handoff: 'different' })
+  ).rejects.toMatchObject({
+    kind: 'invalid-request',
+    refusal: 'command-id-conflict'
+  })
+})
+
+test('repeating a restore after a crash continues the recorded fork without replanning', async () => {
+  const fake = fakeHost(true)
+  fake.state.failBeforePromotion = true
+  await expect(restoreTo(fake.open(), input)).rejects.toThrow('Host crashed.')
+  const restarted = fake.open()
+  expect(
+    TurnIndex.activeItems(
+      projectHistory(sessionId, restarted.readHistory({ sessionId })).entries
+    )
+  ).toHaveLength(2)
+  const result = await restoreTo(restarted, input)
+  expect(result.nativePrefix).toBe(true)
+  expect(fake.saved.get(`prefix/${input.commandId}`)?.input).toMatchObject({
+    mode: { kind: 'fork', point: { kind: 'through-turn', turnId: 'vendor-1' } }
+  })
+  expect(
+    fake.saved.get(`prefix/${input.commandId}`)?.input.firstPrompt
+  ).toBeUndefined()
+  expect(fake.state).toMatchObject({ forks: 1, replacements: 1, continues: 1 })
+})
+
+test('summarize publishes the transcript and marker together, and reuses its saved result', async () => {
+  const fake = fakeHost(false)
+  const host = {
+    ...fake.open(),
+    hasPendingPrompt: () => false,
+    hasPendingSteer: () => false,
+    hasPendingDeferredCommands: () => false,
+    sessionSnapshot: () => ({
+      definition,
+      resume: undefined,
+      resumeStatus: undefined,
+      expected: { incarnation: source, historyRevision: 1 },
+      historyTail: { incarnation: source, position: 1, entry: 1 },
+      idle: true,
+      agentGone: false,
+      activeTurnId: null,
+      openRequests: 0,
+      start: undefined,
+      forkedFrom: undefined,
+      since: undefined,
+      pastVendorSessionIds: [],
+      hasUserMessages: false,
+      summary: {}
+    }),
+    send: vi.fn(),
+    interactiveRequest: () => undefined,
+    createSession: vi.fn(),
+    ensureAgent: vi.fn(),
+    deleteSession: vi.fn(),
+    deleteScratch: vi.fn(),
+    cleanupWork: <T>(action: () => Promise<T>) => action()
+  }
+  const directory = await mkdtemp(join(tmpdir(), 'hyper-summary-host-'))
+  try {
+    const options = {
+      sessionDirectory: () => directory,
+      scratchTarget: vi.fn()
+    }
+    const compaction = {
+      ...input,
+      commandId: 'summary-once',
+      direction: 'up' as const,
+      summarizer: vi.fn(async () => 'A summary')
+    }
+    const result = await summarize(host, compaction, options)
+    expect(result).toMatchObject({
+      direction: 'up',
+      collapsedTurnIds: ['T1'],
+      summary: 'A summary'
+    })
+    expect(result.transcriptPath).toBeTruthy()
+    expect(await readFile(result.transcriptPath ?? '', 'utf8')).toContain(
+      'Keep me'
+    )
+    expect(fake.saved.get(compaction.commandId)).toMatchObject({
+      step: 'committed',
+      input: { firstPrompt: { text: expect.stringContaining('A summary') } }
+    })
+    expect(await summarize(host, compaction, options)).toEqual(result)
+    expect(compaction.summarizer).toHaveBeenCalledOnce()
+    expect(options.scratchTarget).not.toHaveBeenCalled()
+    expect(host.ensureAgent).not.toHaveBeenCalled()
+  } finally {
+    await rm(directory, { recursive: true, force: true })
+  }
+})
+
+const switchSetup = (
+  summary: HistorySummary = {},
+  pending?: 'prompt' | 'steer' | 'deferred'
+) => {
+  const fake = fakeHost(false)
+  const base = fake.open()
+  const host = {
+    ...base,
+    appendHistory: fake.appendHistory,
+    hasPendingPrompt: () => pending === 'prompt',
+    hasPendingSteer: () => pending === 'steer',
+    hasPendingDeferredCommands: () => pending === 'deferred',
+    sessionSnapshot: () => ({
+      definition,
+      resume: undefined,
+      resumeStatus: undefined,
+      expected: { incarnation: source, historyRevision: 1 },
+      historyTail: { incarnation: source, position: 1, entry: 1 },
+      idle: true,
+      agentGone: false,
+      activeTurnId: null,
+      openRequests: 0,
+      start: undefined,
+      forkedFrom: undefined,
+      since: undefined,
+      pastVendorSessionIds: [],
+      hasUserMessages: false,
+      summary
+    }),
+    replaceConversation: async (
+      request: Parameters<RestoreHost['replaceConversation']>[0]
+    ) => {
+      const result = await base.replaceConversation(request)
+      if ('refused' in result) return result
+      return { ...result, firstPrompt: 'pending' as const }
+    }
+  }
+  const provider = 'second' as ProviderId
+  const model = 'second-model'
+  const options = {
+    catalogue: async () =>
+      catalogueSchema.parse({
+        provider,
+        plan: null,
+        fetchedAt: 0,
+        models: [
+          {
+            id: model,
+            maker: 'Second',
+            family: null,
+            version: null,
+            displayName: 'Second',
+            recommended: true,
+            contextWindow: null,
+            options: []
+          }
+        ]
+      }),
+    nameModel: (_provider: string, model: string) => unreadModelName(model),
+    canDeliverHandoff: () => true,
+    target: async () => ({
+      providerId: provider,
+      settings: { model },
+      declaredTools: definition.declaredTools
+    })
+  }
+  return { fake, host, options, provider, model }
+}
+
+test('switch publishes the binding and handoff and retains the first public result', async () => {
+  const { fake, host, options, provider, model } = switchSetup()
+  const built = await handoff(host, { sessionId, provider, model }, options)
+  expect(built.text).toContain('Keep me')
+  const request = {
+    sessionId,
+    provider,
+    model,
+    commandId: 'switch-once',
+    handoff: built.text,
+    throughEventId: built.throughEventId,
+    built: {
+      mode: built.mode,
+      turns: built.turns,
+      included: built.included,
+      omitted: built.omitted
+    }
+  }
+  const result = await switchSession(host, request, options)
+  expect(result).toMatchObject({
+    mode: 'full',
+    resumed: false,
+    delivery: { state: 'pending' }
+  })
+  expect(fake.saved.get(request.commandId)).toMatchObject({
+    step: 'committed',
+    input: { firstPrompt: { text: built.text } }
+  })
+  expect(
+    projectHistory(sessionId, host.readHistory({ sessionId })).entries
+  ).toContainEqual(
+    expect.objectContaining({
+      type: 'session.switched',
+      sessionId,
+      to: expect.objectContaining({ provider })
+    })
+  )
+  expect(await switchSession(host, request, options)).toEqual(result)
+  expect(fake.state.replacements).toBe(1)
+  await expect(
+    switchSession(host, { ...request, handoff: 'different' }, options)
+  ).rejects.toThrow('already used for a different request')
+})
+
+const waiting = (state: 'none' | 'handed-over' | 'missed') => ({
+  observedQueue: {
+    queue: {
+      ...emptyMessageQueue,
+      stopped: true,
+      queued: [
+        {
+          messageId: 'waiting',
+          text: 'waiting',
+          handover:
+            state === 'missed'
+              ? { state, turnId: null }
+              : state === 'handed-over'
+                ? { state }
+                : { state }
+        }
+      ]
+    },
+    echoes: new Set<string>()
+  }
+})
+
+test.each([
+  ['a queued message handed to the agent', waiting('handed-over'), undefined],
+  ['a prompt not yet started', {}, 'prompt'],
+  ['a steer not yet settled', {}, 'steer'],
+  ['a send saved for the next host', {}, 'deferred']
+] as const)('switch refuses %s', async (_label, summary, pending) => {
+  const { host, options, provider, model } = switchSetup(summary, pending)
+  const built = await handoff(host, { sessionId, provider, model }, options)
+  await expect(
+    switchSession(
+      host,
+      {
+        sessionId,
+        provider,
+        model,
+        handoff: built.text,
+        throughEventId: built.throughEventId
+      },
+      options
+    )
+  ).rejects.toThrow('A message already handed to the agent prevents switching.')
+})
+
+test.each([
+  'none',
+  'missed'
+] as const)('switch takes a session whose queue is only waiting (%s)', async state => {
+  const { host, options, provider, model } = switchSetup(waiting(state))
+  const built = await handoff(host, { sessionId, provider, model }, options)
+  await expect(
+    switchSession(
+      host,
+      {
+        sessionId,
+        provider,
+        model,
+        handoff: built.text,
+        throughEventId: built.throughEventId
+      },
+      options
+    )
+  ).resolves.toMatchObject({ delivery: { state: 'pending' } })
+})

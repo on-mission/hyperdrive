@@ -1,0 +1,72 @@
+{
+  "provenance": "Minimized from a live Haiku wake after a background task completed. Opaque IDs replaced; paths, session, account and rate-limit details omitted.",
+  "before": [
+    {
+      "type": "system",
+      "subtype": "task_notification",
+      "task_id": "task",
+      "status": "completed"
+    },
+    {
+      "type": "stream_event",
+      "parent_tool_use_id": null,
+      "event": { "type": "message_start", "message": { "id": "wake-message" } }
+    },
+    {
+      "type": "assistant",
+      "parent_tool_use_id": null,
+      "message": {
+        "id": "wake-message",
+        "model": "claude-haiku-5-5",
+        "content": [
+          {
+            "type": "tool_use",
+            "id": "wake-tool",
+            "name": "Bash",
+            "input": {
+              "command": "sleep 8; printf WAKEDONE",
+              "description": "Sleep 8 seconds then print WAKEDONE"
+            },
+            "caller": { "type": "direct" }
+          }
+        ]
+      }
+    }
+  ],
+  "after": [
+    {
+      "type": "user",
+      "message": {
+        "content": [
+          {
+            "type": "tool_result",
+            "tool_use_id": "wake-tool",
+            "content": "WAKEDONE",
+            "is_error": false
+          }
+        ]
+      }
+    },
+    {
+      "type": "stream_event",
+      "parent_tool_use_id": null,
+      "event": { "type": "message_start", "message": { "id": "wake-answer" } }
+    },
+    {
+      "type": "assistant",
+      "parent_tool_use_id": null,
+      "message": {
+        "id": "wake-answer",
+        "model": "claude-haiku-5-5",
+        "content": [{ "type": "text", "text": "WAKEFINISHED" }]
+      }
+    },
+    {
+      "type": "result",
+      "subtype": "success",
+      "is_error": false,
+      "result": "WAKEFINISHED",
+      "usage": { "input_tokens": 6, "output_tokens": 111 }
+    }
+  ]
+}

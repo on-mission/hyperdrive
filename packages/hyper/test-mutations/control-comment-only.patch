@@ -1,0 +1,11 @@
+diff --git a/packages/hyper/src/platform/linux-process.ts b/packages/hyper/src/platform/linux-process.ts
+--- a/packages/hyper/src/platform/linux-process.ts
++++ b/packages/hyper/src/platform/linux-process.ts
+@@ -67,6 +67,7 @@
+ // reading them all together would hold as many file descriptors open.
+ const snapshotParallelism = 8
+ 
++// CONTROL: a comment only. No behaviour changes, so no test can fail.
+ // A whole snapshot normally takes milliseconds. One `/proc` read that never
+ // answers must not hold a caller forever.
+ const defaultSnapshotDeadlineMs = 5_000

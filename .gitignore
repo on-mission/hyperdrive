@@ -1,0 +1,13 @@
+node_modules
+dist
+out
+.turbo
+coverage
+*.tsbuildinfo
+.DS_Store
+
+# keeper rebuild
+/keeper/target/
+/design/keeper/keeper-outline/target/
+# Guarantees suite results (standard-live.test.ts and guarantees.js collect)
+standard-results/

@@ -1,0 +1,603 @@
+import { opendir, realpath, stat } from 'node:fs/promises'
+import { homedir } from 'node:os'
+import { basename, isAbsolute, join, relative, resolve, sep } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
+import { z } from 'zod'
+import type { JsonValue } from '../../events/json.js'
+import {
+  type HistoryRecord,
+  type HistoryRecordCache,
+  type RecordReaderSourceReport,
+  savedHistoryRecordSchema
+} from '../../usage/history.js'
+import { HistoryCache } from '../../usage/history-cache.js'
+import {
+  type Candidate,
+  candidatesOf,
+  decodeMetadata,
+  type Metadata,
+  trajectoryTimestamp
+} from './history-protobuf.js'
+import { antigravityRateModel } from './prices.js'
+
+// The metadata-only DB scan follows T3 Code's MIT-licensed
+// antigravityUsageReader.ts (apps/server/src/provider/Drivers).
+const fingerprintVersion = 3
+
+type DerivedDatabase = {
+  candidates: Candidate[]
+  malformed: number
+  incomplete?: boolean
+}
+const derivedSchema = z
+  .object({
+    candidates: z.array(
+      z.object({
+        record: savedHistoryRecordSchema,
+        modelId: z.number(),
+        modelQuality: z.number(),
+        timestampQuality: z.number(),
+        keys: z.array(z.string())
+      })
+    ),
+    malformed: z.number().int().nonnegative()
+  })
+  .nullable()
+
+type Discovered = {
+  root: string
+  path: string
+  canonical: string
+  mtimeMs: number
+}
+
+const withinRoot = (root: string, path: string) => {
+  const offset = relative(root, path)
+  return (
+    offset === '' ||
+    (offset !== '..' && !offset.startsWith(`..${sep}`) && !isAbsolute(offset))
+  )
+}
+
+const expandHome = (path: string, home: string) =>
+  path === '~'
+    ? home
+    : path.startsWith(`~${sep}`)
+      ? join(home, path.slice(2))
+      : path
+
+/** T3's five vendor roots; an override replaces them when nonempty. */
+export const antigravityHistoryRoots = async (
+  input: {
+    home?: string
+    env?: Readonly<Record<string, string | undefined>>
+    profileFolder?: string
+  } = {}
+): Promise<string[]> => {
+  const home = input.home ?? homedir()
+  const configured = (input.env ?? process.env)['ANTIGRAVITY_DATA_DIR']
+    ?.split(',')
+    .map(value => value.trim())
+    .filter(Boolean)
+  const defaults = [
+    'antigravity',
+    'antigravity-cli',
+    'antigravity-ide',
+    'antigravity-backup'
+  ].map(name => join(home, '.gemini', name))
+  defaults.push(join(home, '.config', 'antigravity'))
+  const roots = configured?.length ? configured : defaults
+  if (input.profileFolder) {
+    try {
+      if ((await stat(input.profileFolder)).isDirectory())
+        roots.push(input.profileFolder)
+    } catch {
+      /* The optional Hyper profile does not exist. */
+    }
+  }
+  const found = new Set<string>()
+  for (const root of roots) {
+    const absolute = resolve(expandHome(root, home))
+    let canonical = absolute
+    try {
+      canonical = await realpath(absolute)
+    } catch {
+      /* Missing root. */
+    }
+    // Default roots are fixed locations, not invitations to follow a link elsewhere.
+    if (
+      !configured?.length &&
+      defaults.includes(root) &&
+      canonical !== absolute
+    )
+      continue
+    let selected = canonical
+    try {
+      const conversations = join(canonical, 'conversations')
+      if ((await stat(conversations)).isDirectory()) {
+        const destination = await realpath(conversations)
+        if (withinRoot(canonical, destination)) selected = destination
+      }
+    } catch {
+      /* Scan the root itself. */
+    }
+    found.add(selected)
+  }
+  return [...found]
+}
+
+const fingerprint = async (
+  path: string
+): Promise<{ key: string; mtimeMs: number }> => {
+  const main = await stat(path)
+  let wal = '-'
+  let fallbackMs = main.mtimeMs
+  try {
+    const info = await stat(`${path}-wal`)
+    if (info.size > 0) {
+      wal = `${info.size}:${info.mtimeMs}:${info.ctimeMs}`
+      fallbackMs = Math.max(fallbackMs, info.mtimeMs)
+    }
+  } catch (cause) {
+    if (
+      typeof cause !== 'object' ||
+      cause === null ||
+      !('code' in cause) ||
+      cause.code !== 'ENOENT'
+    )
+      throw cause
+  }
+  return {
+    key: `${fingerprintVersion}:${main.size}:${main.mtimeMs}:${main.ctimeMs}/${wal}`,
+    mtimeMs: fallbackMs
+  }
+}
+
+const asBlob = (value: unknown): Uint8Array => {
+  if (!(value instanceof Uint8Array)) throw new Error('Invalid metadata blob')
+  return value
+}
+
+const readDatabase = async (
+  path: string,
+  fallbackMs: number,
+  stopIfCancelled: () => void
+): Promise<DerivedDatabase | null> => {
+  const db = new DatabaseSync(path, { readOnly: true, allowExtension: false })
+  let malformed = 0
+  let incomplete = false
+  try {
+    db.exec('PRAGMA busy_timeout = 100')
+    db.exec('BEGIN')
+    const tables = new Set(
+      db
+        .prepare(
+          "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('gen_metadata', 'steps') LIMIT 2"
+        )
+        .all()
+        .map(row => row['name'])
+    )
+    if (!tables.has('gen_metadata') && !tables.has('steps')) return null
+    const yieldBatch = HistoryCache.batchYield(stopIfCancelled)
+    const readRows = async (
+      table: 'gen_metadata' | 'steps',
+      column: 'data' | 'metadata'
+    ) => {
+      const entries: { idx: number; rowId: number; entry: Metadata }[] = []
+      const statement = db.prepare(
+        `SELECT rowid AS row_id, idx, ${column} AS data FROM ${table} ORDER BY rowid DESC`
+      )
+      for (const row of statement.iterate()) {
+        const pause = yieldBatch()
+        if (pause !== undefined) await pause
+        const rowId = row['row_id']
+        if (typeof rowId !== 'number') throw new Error('Invalid row ID')
+        if (row['data'] === null && table === 'steps') continue
+        try {
+          const idx = row['idx']
+          if (typeof idx !== 'number' || !Number.isSafeInteger(idx))
+            throw new Error('Invalid metadata idx')
+          const entry = decodeMetadata(asBlob(row['data']), table === 'steps')
+          malformed += entry.malformedRetries
+          if (entry.incomplete) incomplete = true
+          entries.push({ idx, rowId, entry })
+        } catch {
+          malformed += 1
+        }
+      }
+      return entries.sort((a, b) => a.idx - b.idx || a.rowId - b.rowId)
+    }
+    const generations = tables.has('gen_metadata')
+      ? await readRows('gen_metadata', 'data')
+      : []
+    let trajectoryMs: number | null = null
+    if (
+      db
+        .prepare(
+          "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'trajectory_metadata_blob' LIMIT 1"
+        )
+        .get()
+    ) {
+      const trajectoryRows = db.prepare(
+        'SELECT data FROM trajectory_metadata_blob'
+      )
+      for (const row of trajectoryRows.iterate()) {
+        const pause = yieldBatch()
+        if (pause !== undefined) await pause
+        try {
+          trajectoryMs = trajectoryTimestamp(asBlob(row['data']))
+          if (trajectoryMs !== null) break
+        } catch {
+          malformed += 1
+        }
+      }
+    }
+    const steps = tables.has('steps') ? await readRows('steps', 'metadata') : []
+    const built = await candidatesOf(
+      basename(path, '.db'),
+      generations,
+      steps,
+      trajectoryMs,
+      fallbackMs,
+      stopIfCancelled
+    )
+    return {
+      candidates: built.candidates,
+      malformed: malformed + built.malformed,
+      incomplete
+    }
+  } finally {
+    try {
+      db.exec('ROLLBACK')
+    } catch {
+      /* Read may have failed. */
+    }
+    db.close()
+  }
+}
+
+const resolveCandidates = async (
+  sources: readonly DerivedDatabase[],
+  since: number | undefined,
+  stopIfCancelled: () => void
+): Promise<{
+  records: HistoryRecord[]
+  duplicates: number
+}> => {
+  const yieldBatch = HistoryCache.batchYield(stopIfCancelled)
+  // Resolution enriches model names; leave reusable cache entries untouched.
+  const all: Candidate[] = []
+  for (const source of sources) {
+    for (const candidate of source.candidates) {
+      const pause = yieldBatch()
+      if (pause !== undefined) await pause
+      all.push({ ...candidate, record: { ...candidate.record } })
+    }
+  }
+  const learned = new Map<number, string | null>()
+  for (const candidate of all) {
+    const pause = yieldBatch()
+    if (pause !== undefined) await pause
+    if (candidate.modelId === 0 || candidate.modelQuality !== 4) continue
+    const prior = learned.get(candidate.modelId)
+    if (prior === undefined && !learned.has(candidate.modelId))
+      learned.set(candidate.modelId, candidate.record.model)
+    else if (prior !== candidate.record.model)
+      learned.set(candidate.modelId, null)
+  }
+  for (const candidate of all) {
+    const pause = yieldBatch()
+    if (pause !== undefined) await pause
+    if (candidate.modelQuality >= 4) continue
+    const name = learned.get(candidate.modelId)
+    if (name) {
+      const rateModel = antigravityRateModel(name)
+      const { rateModel: _staleRateModel, ...baseRecord } = candidate.record
+      candidate.record = {
+        ...baseRecord,
+        model: name,
+        ...(rateModel === name ? {} : { rateModel }),
+        priced: name.startsWith('gemini-')
+      }
+      candidate.modelQuality = 3
+    }
+  }
+  const parents = all.map((_, index) => index)
+  const owner = all.map((_, index) => index)
+  const identities = new Map<string, number>()
+  const find = (index: number): number => {
+    let root = index
+    while (parents[root] !== root) root = parents[root] ?? root
+    while (parents[index] !== root) {
+      const next = parents[index] ?? root
+      parents[index] = root
+      index = next
+    }
+    return root
+  }
+  for (const [index, candidate] of all.entries()) {
+    const pause = yieldBatch()
+    if (pause !== undefined) await pause
+    for (const key of candidate.keys) {
+      const previous = identities.get(key)
+      if (previous !== undefined) {
+        const left = find(index)
+        const right = find(previous)
+        if (left !== right) {
+          parents[right] = left
+          owner[left] = Math.min(owner[left] ?? left, owner[right] ?? right)
+        }
+      }
+      identities.set(key, index)
+    }
+  }
+  const groups = new Map<number, Candidate[]>()
+  for (const [index, candidate] of all.entries()) {
+    const pause = yieldBatch()
+    if (pause !== undefined) await pause
+    const root = find(index)
+    const group = groups.get(root)
+    if (group) group.push(candidate)
+    else groups.set(root, [candidate])
+  }
+  const records: HistoryRecord[] = []
+  let duplicates = 0
+  for (const [root, group] of groups) {
+    const pause = yieldBatch()
+    if (pause !== undefined) await pause
+    const first = all[owner[root] ?? root]
+    const bestModel = [...group].sort(
+      (a, b) => b.modelQuality - a.modelQuality
+    )[0]
+    const bestTime = [...group].sort(
+      (a, b) =>
+        b.timestampQuality - a.timestampQuality ||
+        a.record.timestampMs - b.record.timestampMs
+    )[0]
+    if (!first || !bestModel || !bestTime) continue
+    const maxima = (pick: (candidate: Candidate) => number) =>
+      group.reduce(
+        (maximum, candidate) => Math.max(maximum, pick(candidate)),
+        -Infinity
+      )
+    const input = maxima(
+      c =>
+        c.record.tokens.input -
+        c.record.tokens.cachedRead -
+        c.record.tokens.cacheCreation
+    )
+    const cachedRead = maxima(c => c.record.tokens.cachedRead)
+    const cacheCreation = maxima(c => c.record.tokens.cacheCreation)
+    const output = maxima(c => c.record.tokens.output)
+    const { rateModel: _staleRateModel, ...baseRecord } = first.record
+    const resolvedModel = bestModel.record.model
+    const rateModel = antigravityRateModel(resolvedModel)
+    records.push({
+      ...baseRecord,
+      vendorSessionIds: [
+        ...new Set(
+          group.flatMap(candidate => [
+            candidate.record.vendorSessionId,
+            ...(candidate.record.vendorSessionIds ?? [])
+          ])
+        )
+      ],
+      model: resolvedModel,
+      ...(rateModel === resolvedModel ? {} : { rateModel }),
+      priced: resolvedModel.startsWith('gemini-'),
+      timestampMs: bestTime.record.timestampMs,
+      tokens: {
+        input: input + cachedRead + cacheCreation,
+        cachedRead,
+        cacheCreation,
+        cacheCreationExtended: 0,
+        output,
+        reasoning: Math.min(
+          output,
+          maxima(c => c.record.tokens.reasoning ?? 0)
+        )
+      }
+    })
+    if (since === undefined || bestTime.record.timestampMs >= since)
+      duplicates += group.length - 1
+  }
+  return { records, duplicates }
+}
+
+/**
+ * Reads only derived usage metadata. A count-only scratch sample found exact
+ * matches between Hyper ACP IDs and DB basenames; this is not a universal
+ * guarantee. Hyper uses that exact string match for classification.
+ */
+export const readAntigravityHistory = async (input: {
+  home?: string
+  env?: Readonly<Record<string, string | undefined>>
+  profileFolder?: string
+  since?: number
+  scratchId?: string
+  signal?: AbortSignal
+  cache?: HistoryRecordCache
+}): Promise<{
+  records: HistoryRecord[]
+  sources: RecordReaderSourceReport[]
+}> => {
+  const stopIfCancelled = () => {
+    if (input.signal !== undefined) HistoryCache.throwIfCancelled(input.signal)
+  }
+  stopIfCancelled()
+  const roots = await antigravityHistoryRoots(input)
+  const started = performance.now()
+  const discovered: Discovered[] = []
+  // Resolution crosses roots, so health and record counts share one source.
+  const report: RecordReaderSourceReport = {
+    provider: 'antigravity',
+    folders: ['Antigravity local history'],
+    found: false,
+    unlistedFolders: 0,
+    files: 0,
+    filesSkipped: 0,
+    filesFromCache: 0,
+    unreadableFiles: 0,
+    failedFiles: 0,
+    records: 0,
+    duplicates: 0,
+    malformed: 0,
+    pending: 0,
+    earliestAt: null,
+    durationMs: 0
+  }
+  const seen = new Set<string>()
+  const completedRoots: string[] = []
+  for (const root of roots) {
+    let fullyRead = input.scratchId === undefined
+    const walk = async (directory: string): Promise<void> => {
+      stopIfCancelled()
+      let dir: Awaited<ReturnType<typeof opendir>>
+      try {
+        dir = await opendir(directory)
+      } catch (cause) {
+        fullyRead = false
+        if (
+          directory !== root ||
+          !(
+            typeof cause === 'object' &&
+            cause !== null &&
+            'code' in cause &&
+            cause.code === 'ENOENT'
+          )
+        )
+          report.unreadableFiles += 1
+        return
+      }
+      if (directory === root) report.found = true
+      try {
+        for (;;) {
+          stopIfCancelled()
+          const entry = await dir.read()
+          if (!entry) break
+          if (entry.isSymbolicLink()) continue
+          const path = join(directory, entry.name)
+          if (entry.isDirectory()) await walk(path)
+          else if (
+            entry.isFile() &&
+            (input.scratchId === undefined
+              ? entry.name.endsWith('.db')
+              : entry.name === `${input.scratchId}.db`)
+          ) {
+            const canonical = await realpath(path).catch(() => path)
+            if (!withinRoot(root, canonical)) {
+              fullyRead = false
+              report.unreadableFiles += 1
+              continue
+            }
+            if (seen.has(canonical)) continue
+            seen.add(canonical)
+            try {
+              const current = await fingerprint(canonical)
+              discovered.push({
+                root,
+                path,
+                canonical,
+                mtimeMs: current.mtimeMs
+              })
+              report.files += 1
+            } catch {
+              fullyRead = false
+              report.unreadableFiles += 1
+            }
+          }
+        }
+      } catch (cause) {
+        if (input.signal?.aborted) throw cause
+        fullyRead = false
+        report.unreadableFiles += 1
+      } finally {
+        await dir.close()
+      }
+    }
+    await walk(root)
+    if (fullyRead) completedRoots.push(root)
+  }
+  discovered.sort(
+    (a, b) => b.mtimeMs - a.mtimeMs || a.path.localeCompare(b.path)
+  )
+  const derived: DerivedDatabase[] = []
+  const include = (data: DerivedDatabase) => {
+    report.malformed += data.malformed
+    if (data.incomplete) report.unreadableFiles += 1
+    derived.push(data)
+  }
+  for (const item of discovered) {
+    stopIfCancelled()
+    let readingDatabase = false
+    try {
+      if ((await realpath(item.path)) !== item.canonical)
+        throw new Error('Database changed during discovery')
+      stopIfCancelled()
+      const current = await fingerprint(item.canonical)
+      stopIfCancelled()
+      const saved = input.cache?.get(item.canonical, current.key)
+      if (saved !== undefined) {
+        const parsed = derivedSchema.safeParse(saved)
+        if (parsed.success) {
+          report.filesFromCache += 1
+          if (parsed.data) include(parsed.data)
+          continue
+        }
+      }
+      readingDatabase = true
+      const data = await readDatabase(
+        item.canonical,
+        current.mtimeMs,
+        stopIfCancelled
+      )
+      // A scratch database without usage tables is a layout Hyper cannot
+      // read, never a conversation without usage.
+      if (data === null && input.scratchId !== undefined)
+        throw new Error('The scratch database has no usage tables')
+      if (
+        !data?.incomplete &&
+        (await fingerprint(item.canonical)).key === current.key
+      )
+        input.cache?.set(
+          item.canonical,
+          current.key,
+          data as unknown as JsonValue
+        )
+      else input.cache?.delete(item.canonical)
+      if (data) include(data)
+    } catch {
+      stopIfCancelled()
+      if (readingDatabase) report.failedFiles += 1
+      else report.unreadableFiles += 1
+      input.cache?.delete(item.canonical)
+    }
+  }
+  input.cache?.prune(
+    path =>
+      completedRoots.some(root => withinRoot(root, path)) && !seen.has(path)
+  )
+  const resolved = await resolveCandidates(
+    derived,
+    input.since,
+    stopIfCancelled
+  )
+  stopIfCancelled()
+  const since = input.since
+  const records =
+    since === undefined
+      ? resolved.records
+      : resolved.records.filter(record => record.timestampMs >= since)
+  report.records = records.length
+  report.duplicates = resolved.duplicates
+  report.earliestAt = resolved.records.reduce<number | null>(
+    (earliest, record) =>
+      earliest === null
+        ? record.timestampMs
+        : Math.min(earliest, record.timestampMs),
+    null
+  )
+  const elapsed = Math.round(performance.now() - started)
+  report.durationMs = elapsed
+  return { records, sources: [report] }
+}

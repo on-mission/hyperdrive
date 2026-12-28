@@ -1,0 +1,551 @@
+{
+  "provenance": "Frames and public outputs executed through today's Claude runtime test harness; session and turn IDs normalized.",
+  "cases": [
+    {
+      "name": "Bash bash",
+      "frames": [
+        {
+          "type": "assistant",
+          "parent_tool_use_id": null,
+          "message": {
+            "role": "assistant",
+            "id": "message-bash",
+            "model": "claude-opus-5-5",
+            "content": [
+              {
+                "type": "tool_use",
+                "id": "bash",
+                "name": "Bash",
+                "input": {
+                  "command": "rg foo\ncat bar"
+                }
+              }
+            ]
+          }
+        },
+        {
+          "type": "user",
+          "message": {
+            "role": "user",
+            "content": [
+              {
+                "type": "tool_result",
+                "tool_use_id": "bash",
+                "content": "done"
+              }
+            ]
+          }
+        }
+      ],
+      "events": [
+        {
+          "type": "tool.started",
+          "toolCallId": "bash",
+          "input": "rg foo\ncat bar",
+          "subject": "rg foo",
+          "name": "Bash",
+          "kind": "command",
+          "turnId": "turn-1"
+        },
+        {
+          "type": "tool.completed",
+          "toolCallId": "bash",
+          "output": "done",
+          "status": "completed",
+          "turnId": "turn-1"
+        }
+      ]
+    },
+    {
+      "name": "Read file",
+      "frames": [
+        {
+          "type": "assistant",
+          "parent_tool_use_id": null,
+          "message": {
+            "role": "assistant",
+            "id": "message-file",
+            "model": "claude-opus-5-5",
+            "content": [
+              {
+                "type": "tool_use",
+                "id": "file",
+                "name": "Read",
+                "input": {
+                  "file_path": "src/a.ts"
+                }
+              }
+            ]
+          }
+        },
+        {
+          "type": "user",
+          "message": {
+            "role": "user",
+            "content": [
+              {
+                "type": "tool_result",
+                "tool_use_id": "file",
+                "content": "done"
+              }
+            ]
+          }
+        }
+      ],
+      "events": [
+        {
+          "type": "tool.started",
+          "toolCallId": "file",
+          "input": "src/a.ts",
+          "subject": "src/a.ts",
+          "name": "Read",
+          "kind": "other",
+          "turnId": "turn-1"
+        },
+        {
+          "type": "tool.completed",
+          "toolCallId": "file",
+          "output": "done",
+          "status": "completed",
+          "turnId": "turn-1"
+        }
+      ]
+    },
+    {
+      "name": "WebSearch search",
+      "frames": [
+        {
+          "type": "assistant",
+          "parent_tool_use_id": null,
+          "message": {
+            "role": "assistant",
+            "id": "message-search",
+            "model": "claude-opus-5-5",
+            "content": [
+              {
+                "type": "tool_use",
+                "id": "search",
+                "name": "WebSearch",
+                "input": {
+                  "query": "foo"
+                }
+              }
+            ]
+          }
+        },
+        {
+          "type": "user",
+          "message": {
+            "role": "user",
+            "content": [
+              {
+                "type": "tool_result",
+                "tool_use_id": "search",
+                "content": "done"
+              }
+            ]
+          }
+        }
+      ],
+      "events": [
+        {
+          "type": "tool.started",
+          "toolCallId": "search",
+          "input": "foo",
+          "subject": "foo",
+          "name": "WebSearch",
+          "kind": "web-search",
+          "turnId": "turn-1"
+        },
+        {
+          "type": "tool.completed",
+          "toolCallId": "search",
+          "output": "done",
+          "status": "completed",
+          "turnId": "turn-1"
+        }
+      ]
+    },
+    {
+      "name": "WebFetch fetch",
+      "frames": [
+        {
+          "type": "assistant",
+          "parent_tool_use_id": null,
+          "message": {
+            "role": "assistant",
+            "id": "message-fetch",
+            "model": "claude-opus-5-5",
+            "content": [
+              {
+                "type": "tool_use",
+                "id": "fetch",
+                "name": "WebFetch",
+                "input": {
+                  "url": "https://example.test/a"
+                }
+              }
+            ]
+          }
+        },
+        {
+          "type": "user",
+          "message": {
+            "role": "user",
+            "content": [
+              {
+                "type": "tool_result",
+                "tool_use_id": "fetch",
+                "content": "done"
+              }
+            ]
+          }
+        }
+      ],
+      "events": [
+        {
+          "type": "tool.started",
+          "toolCallId": "fetch",
+          "input": "https://example.test/a",
+          "subject": "https://example.test/a",
+          "name": "WebFetch",
+          "kind": "web-search",
+          "turnId": "turn-1"
+        },
+        {
+          "type": "tool.completed",
+          "toolCallId": "fetch",
+          "output": "done",
+          "status": "completed",
+          "turnId": "turn-1"
+        }
+      ]
+    },
+    {
+      "name": "Edit edit",
+      "frames": [
+        {
+          "type": "assistant",
+          "parent_tool_use_id": null,
+          "message": {
+            "role": "assistant",
+            "id": "message-edit",
+            "model": "claude-opus-5-5",
+            "content": [
+              {
+                "type": "tool_use",
+                "id": "edit",
+                "name": "Edit",
+                "input": {
+                  "file_path": "src/a.ts",
+                  "old_string": "old",
+                  "new_string": "new"
+                }
+              }
+            ]
+          }
+        },
+        {
+          "type": "user",
+          "message": {
+            "role": "user",
+            "content": [
+              {
+                "type": "tool_result",
+                "tool_use_id": "edit",
+                "content": "done"
+              }
+            ]
+          },
+          "tool_use_result": {
+            "filePath": "src/a.ts",
+            "oldString": "old",
+            "newString": "new",
+            "structuredPatch": [
+              {
+                "oldStart": 1,
+                "oldLines": 1,
+                "newStart": 1,
+                "newLines": 1,
+                "lines": ["-old", "+new"]
+              }
+            ]
+          }
+        }
+      ],
+      "events": [
+        {
+          "type": "tool.started",
+          "toolCallId": "edit",
+          "input": "src/a.ts",
+          "subject": "src/a.ts",
+          "name": "Edit",
+          "kind": "file-change",
+          "turnId": "turn-1"
+        },
+        {
+          "type": "tool.completed",
+          "toolCallId": "edit",
+          "output": "done",
+          "changes": [
+            {
+              "kind": "update",
+              "path": "src/a.ts",
+              "before": "old",
+              "after": "new",
+              "diff": "@@ -1,1 +1,1 @@\n-old\n+new"
+            }
+          ],
+          "status": "completed",
+          "turnId": "turn-1"
+        }
+      ]
+    },
+    {
+      "name": "mcp__weather__forecast mcp",
+      "frames": [
+        {
+          "type": "assistant",
+          "parent_tool_use_id": null,
+          "message": {
+            "role": "assistant",
+            "id": "message-mcp",
+            "model": "claude-opus-5-5",
+            "content": [
+              {
+                "type": "tool_use",
+                "id": "mcp",
+                "name": "mcp__weather__forecast",
+                "input": {
+                  "city": "Boise"
+                }
+              }
+            ]
+          }
+        },
+        {
+          "type": "user",
+          "message": {
+            "role": "user",
+            "content": [
+              {
+                "type": "tool_result",
+                "tool_use_id": "mcp",
+                "content": "done"
+              }
+            ]
+          }
+        }
+      ],
+      "events": [
+        {
+          "type": "tool.started",
+          "toolCallId": "mcp",
+          "input": "{\"city\":\"Boise\"}",
+          "name": "mcp__weather__forecast",
+          "kind": "mcp",
+          "turnId": "turn-1"
+        },
+        {
+          "type": "tool.completed",
+          "toolCallId": "mcp",
+          "output": "done",
+          "status": "completed",
+          "turnId": "turn-1"
+        }
+      ]
+    },
+    {
+      "name": "mcp__hyper__echo app",
+      "frames": [
+        {
+          "type": "assistant",
+          "parent_tool_use_id": null,
+          "message": {
+            "role": "assistant",
+            "id": "message-app",
+            "model": "claude-opus-5-5",
+            "content": [
+              {
+                "type": "tool_use",
+                "id": "app",
+                "name": "mcp__hyper__echo",
+                "input": {
+                  "text": "hi"
+                }
+              }
+            ]
+          }
+        },
+        {
+          "type": "user",
+          "message": {
+            "role": "user",
+            "content": [
+              {
+                "type": "tool_result",
+                "tool_use_id": "app",
+                "content": "done"
+              }
+            ]
+          }
+        }
+      ],
+      "events": [
+        {
+          "type": "tool.started",
+          "toolCallId": "app",
+          "input": "{\"text\":\"hi\"}",
+          "name": "mcp__hyper__echo",
+          "kind": "mcp",
+          "turnId": "turn-1"
+        },
+        {
+          "type": "tool.completed",
+          "toolCallId": "app",
+          "output": "done",
+          "status": "completed",
+          "turnId": "turn-1"
+        }
+      ]
+    },
+    {
+      "name": "Read image",
+      "frames": [
+        {
+          "type": "assistant",
+          "parent_tool_use_id": null,
+          "message": {
+            "role": "assistant",
+            "id": "message-image",
+            "model": "claude-opus-5-5",
+            "content": [
+              {
+                "type": "tool_use",
+                "id": "image",
+                "name": "Read",
+                "input": {
+                  "file_path": "shot.png"
+                }
+              }
+            ]
+          }
+        },
+        {
+          "type": "user",
+          "message": {
+            "role": "user",
+            "content": [
+              {
+                "type": "tool_result",
+                "tool_use_id": "image",
+                "content": "done"
+              }
+            ]
+          },
+          "tool_use_result": {
+            "type": "image",
+            "file": {
+              "base64": "YQ==",
+              "type": "image/png"
+            }
+          }
+        }
+      ],
+      "events": [
+        {
+          "type": "tool.started",
+          "toolCallId": "image",
+          "input": "shot.png",
+          "subject": "shot.png",
+          "name": "Read",
+          "kind": "other",
+          "turnId": "turn-1"
+        },
+        {
+          "type": "tool.completed",
+          "toolCallId": "image",
+          "output": "done",
+          "images": [
+            {
+              "path": "shot.png",
+              "mediaType": "image/png",
+              "data": "YQ=="
+            }
+          ],
+          "status": "completed",
+          "turnId": "turn-1"
+        }
+      ]
+    },
+    {
+      "name": "Write file",
+      "frames": [
+        {
+          "type": "assistant",
+          "parent_tool_use_id": null,
+          "message": {
+            "role": "assistant",
+            "id": "message-write",
+            "model": "claude-opus-5-5",
+            "content": [
+              {
+                "type": "tool_use",
+                "id": "write",
+                "name": "Write",
+                "input": {
+                  "file_path": "src/b.ts",
+                  "content": "new"
+                }
+              }
+            ]
+          }
+        },
+        {
+          "type": "user",
+          "message": {
+            "role": "user",
+            "content": [
+              {
+                "type": "tool_result",
+                "tool_use_id": "write",
+                "content": "done"
+              }
+            ]
+          },
+          "tool_use_result": {
+            "type": "create",
+            "filePath": "src/b.ts",
+            "content": "new",
+            "originalFile": null
+          }
+        }
+      ],
+      "events": [
+        {
+          "type": "tool.started",
+          "toolCallId": "write",
+          "input": "src/b.ts",
+          "subject": "src/b.ts",
+          "name": "Write",
+          "kind": "file-change",
+          "turnId": "turn-1"
+        },
+        {
+          "type": "tool.completed",
+          "toolCallId": "write",
+          "output": "done",
+          "changes": [
+            {
+              "kind": "add",
+              "path": "src/b.ts",
+              "after": "new"
+            }
+          ],
+          "status": "completed",
+          "turnId": "turn-1"
+        }
+      ]
+    }
+  ]
+}

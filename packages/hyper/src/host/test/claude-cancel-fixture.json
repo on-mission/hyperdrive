@@ -1,0 +1,36 @@
+[
+  {
+    "type": "control_request",
+    "request_id": "00000000-0000-4000-8000-000000000011",
+    "request": {
+      "subtype": "can_use_tool",
+      "tool_name": "Bash",
+      "display_name": "Bash",
+      "input": {
+        "command": "printf hi",
+        "description": "Print hi using printf"
+      },
+      "description": "Print hi using printf",
+      "decision_reason_type": "rule",
+      "decision_reason_rule_source": "flagSettings",
+      "server_policy_ask_only": false,
+      "tool_use_id": "toolu_fixture_0000000000000012"
+    }
+  },
+  {
+    "type": "control_cancel_request",
+    "request_id": "00000000-0000-4000-8000-000000000011"
+  },
+  {
+    "type": "control_response",
+    "response": {
+      "subtype": "success",
+      "request_id": "00000000-0000-4000-8000-000000000011",
+      "response": {
+        "behavior": "deny",
+        "message": "Cancelled",
+        "toolUseID": "toolu_fixture_0000000000000012"
+      }
+    }
+  }
+]

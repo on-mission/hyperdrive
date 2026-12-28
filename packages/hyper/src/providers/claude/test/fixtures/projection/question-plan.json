@@ -1,0 +1,63 @@
+{
+  "provenance": "Synthetic worker envelopes using the SDK AskUserQuestion and TodoWrite message shapes.",
+  "frames": [
+    {
+      "kind": "callback",
+      "id": "question-1",
+      "name": "permission",
+      "input": {
+        "toolName": "AskUserQuestion",
+        "toolInput": {
+          "questions": [
+            {
+              "question": "Which color?",
+              "options": [{ "label": "Blue" }, { "label": "Red" }]
+            }
+          ]
+        },
+        "options": { "toolUseID": "question-tool" }
+      }
+    },
+    {
+      "kind": "callback-disposition",
+      "id": "question-1",
+      "name": "permission",
+      "status": "accepted"
+    },
+    {
+      "kind": "message",
+      "message": {
+        "type": "assistant",
+        "message": {
+          "id": "msg-plan",
+          "content": [
+            {
+              "type": "tool_use",
+              "id": "todo-1",
+              "name": "TodoWrite",
+              "input": {}
+            }
+          ]
+        }
+      }
+    },
+    {
+      "kind": "message",
+      "message": {
+        "type": "user",
+        "message": {
+          "content": [
+            {
+              "type": "tool_result",
+              "tool_use_id": "todo-1",
+              "is_error": false
+            }
+          ]
+        },
+        "tool_use_result": {
+          "newTodos": [{ "content": "Check the plan", "status": "pending" }]
+        }
+      }
+    }
+  ]
+}

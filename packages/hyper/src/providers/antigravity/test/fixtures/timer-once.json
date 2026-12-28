@@ -1,0 +1,251 @@
+[
+  {
+    "dir": "out",
+    "frame": {
+      "jsonrpc": "2.0",
+      "id": "command/t1/0",
+      "method": "session/prompt",
+      "params": {
+        "sessionId": "00000000-0000-4000-8000-000000000023",
+        "prompt": [
+          {
+            "type": "text",
+            "text": "We are testing our tooling in a throwaway folder. Use your schedule tool to set one one-shot timer: DurationSeconds=20, TimerCondition='never', Prompt='timer fired'. Call no other tools and end your turn. When the timer fires, reply with only the word: woke"
+          }
+        ]
+      }
+    }
+  },
+  {
+    "dir": "in",
+    "frame": {
+      "jsonrpc": "2.0",
+      "method": "session/update",
+      "params": {
+        "sessionId": "00000000-0000-4000-8000-000000000023",
+        "update": {
+          "sessionUpdate": "usage_update",
+          "used": 0,
+          "size": 1048576
+        }
+      }
+    }
+  },
+  {
+    "dir": "in",
+    "frame": {
+      "jsonrpc": "2.0",
+      "method": "session/update",
+      "params": {
+        "sessionId": "00000000-0000-4000-8000-000000000023",
+        "update": {
+          "sessionUpdate": "session_info_update",
+          "title": "Set one-shot timer with schedule tool"
+        }
+      }
+    }
+  },
+  {
+    "dir": "in",
+    "frame": {
+      "jsonrpc": "2.0",
+      "method": "session/update",
+      "params": {
+        "sessionId": "00000000-0000-4000-8000-000000000023",
+        "update": {
+          "sessionUpdate": "usage_update",
+          "used": 12191,
+          "size": 1048576,
+          "_meta": {
+            "antigravity": {
+              "turnUsage": {
+                "inputTokens": 12076,
+                "outputTokens": 115,
+                "cachedReadTokens": 0,
+                "cachedWriteTokens": 0,
+                "thoughtTokens": 84,
+                "totalTokens": 12191
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  {
+    "dir": "in",
+    "frame": {
+      "jsonrpc": "2.0",
+      "method": "session/update",
+      "params": {
+        "sessionId": "00000000-0000-4000-8000-000000000023",
+        "update": {
+          "sessionUpdate": "tool_call",
+          "toolCallId": "call_fixture_00000000024",
+          "name": "schedule",
+          "args": {
+            "DurationSeconds": 20,
+            "Prompt": "timer fired",
+            "TimerCondition": "never"
+          },
+          "status": "in_progress",
+          "kind": "other",
+          "title": "Run schedule",
+          "rawInput": {
+            "DurationSeconds": 20,
+            "Prompt": "timer fired",
+            "TimerCondition": "never"
+          }
+        }
+      }
+    }
+  },
+  {
+    "dir": "in",
+    "frame": {
+      "jsonrpc": "2.0",
+      "method": "session/update",
+      "params": {
+        "sessionId": "00000000-0000-4000-8000-000000000023",
+        "update": {
+          "sessionUpdate": "agent_message_chunk",
+          "content": {
+            "type": "text",
+            "text": "Timer set for 20 seconds. Waiting for it to fire"
+          },
+          "messageId": "step-3"
+        }
+      }
+    }
+  },
+  {
+    "dir": "in",
+    "frame": {
+      "jsonrpc": "2.0",
+      "method": "session/update",
+      "params": {
+        "sessionId": "00000000-0000-4000-8000-000000000023",
+        "update": {
+          "sessionUpdate": "agent_message_chunk",
+          "content": { "type": "text", "text": "." },
+          "messageId": "step-3"
+        }
+      }
+    }
+  },
+  {
+    "dir": "in",
+    "frame": {
+      "jsonrpc": "2.0",
+      "method": "session/update",
+      "params": {
+        "sessionId": "00000000-0000-4000-8000-000000000023",
+        "update": {
+          "sessionUpdate": "usage_update",
+          "used": 12409,
+          "size": 1048576,
+          "_meta": {
+            "antigravity": {
+              "turnUsage": {
+                "inputTokens": 24460,
+                "outputTokens": 140,
+                "cachedReadTokens": 0,
+                "cachedWriteTokens": 0,
+                "thoughtTokens": 94,
+                "totalTokens": 24600
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  {
+    "dir": "in",
+    "frame": {
+      "jsonrpc": "2.0",
+      "method": "session/update",
+      "params": {
+        "sessionId": "00000000-0000-4000-8000-000000000023",
+        "update": {
+          "sessionUpdate": "tool_call_update",
+          "toolCallId": "call_fixture_00000000024",
+          "name": "schedule",
+          "args": {
+            "DurationSeconds": 20,
+            "Prompt": "timer fired",
+            "TimerCondition": "never"
+          },
+          "status": "completed",
+          "kind": "other",
+          "title": "Run schedule",
+          "rawInput": {
+            "DurationSeconds": 20,
+            "Prompt": "timer fired",
+            "TimerCondition": "never"
+          }
+        }
+      }
+    }
+  },
+  {
+    "dir": "in",
+    "frame": {
+      "jsonrpc": "2.0",
+      "method": "session/update",
+      "params": {
+        "sessionId": "00000000-0000-4000-8000-000000000023",
+        "update": {
+          "sessionUpdate": "agent_message_chunk",
+          "content": { "type": "text", "text": "\n\nwoke" },
+          "messageId": "step-5"
+        }
+      }
+    }
+  },
+  {
+    "dir": "in",
+    "frame": {
+      "jsonrpc": "2.0",
+      "method": "session/update",
+      "params": {
+        "sessionId": "00000000-0000-4000-8000-000000000023",
+        "update": {
+          "sessionUpdate": "usage_update",
+          "used": 12553,
+          "size": 1048576,
+          "_meta": {
+            "antigravity": {
+              "turnUsage": {
+                "inputTokens": 26663,
+                "outputTokens": 155,
+                "cachedReadTokens": 10335,
+                "cachedWriteTokens": 0,
+                "thoughtTokens": 106,
+                "totalTokens": 37153
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  {
+    "dir": "in",
+    "frame": {
+      "jsonrpc": "2.0",
+      "result": {
+        "stopReason": "end_turn",
+        "usage": {
+          "inputTokens": 26663,
+          "outputTokens": 155,
+          "cachedReadTokens": 10335,
+          "cachedWriteTokens": 0,
+          "thoughtTokens": 106,
+          "totalTokens": 37153
+        }
+      },
+      "id": "command/t1/0"
+    }
+  }
+]

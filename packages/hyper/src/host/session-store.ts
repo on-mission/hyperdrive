@@ -1,0 +1,3358 @@
+import { mkdirSync, statSync } from 'node:fs'
+import { join } from 'node:path'
+import {
+  DatabaseSync,
+  type StatementResultingChanges,
+  type StatementSync
+} from 'node:sqlite'
+import { setImmediate } from 'node:timers/promises'
+import { isDeepStrictEqual } from 'node:util'
+import { deserialize, serialize } from 'node:v8'
+import { earlierConversationEnd } from '../conversation/handoff.js'
+import {
+  configuredSessionSettings,
+  historyChange,
+  type ProjectedTypes,
+  projectedChangeTypes,
+  projectedDisplayTypes,
+  projectHistory,
+  reportedForkEphemeral,
+  savedApprovalFact
+} from '../conversation/history.js'
+import { jsonValueSchema } from '../events/json.js'
+import {
+  advanceHistoryState,
+  affectsSessionState,
+  eventId,
+  type HistoryState,
+  initialHistoryState,
+  projectionVersion
+} from '../events/projection.js'
+import { type ReaderCache, validReaderCache } from '../events/reader-cache.js'
+import type { RecentSection } from '../events/recent.js'
+import {
+  type Goal,
+  type HeldWork,
+  type ImageRef,
+  type LogEntry,
+  logEntrySchema,
+  usageContextSchema
+} from '../events/schema.js'
+import { historyTypeCandidate } from '../events/typed-read.js'
+import type {
+  DeclaredToolSet,
+  Failure,
+  JsonValue,
+  ProviderId,
+  SessionId,
+  SessionSettings
+} from '../events/values.js'
+import { HyperFailure } from '../failure.js'
+import type {
+  Incarnation,
+  RequestId,
+  Seq,
+  SourceKey
+} from '../keeper/record.js'
+import type {
+  BeforeResume,
+  ForkPoint,
+  ForkResult,
+  OpenRequest,
+  ResumeHandle,
+  SteerOutcome
+} from '../providers/contract.js'
+import type { DeferredCommand } from './commands.js'
+import { carriesMessage, isHeldQueueCommand, isPrompt } from './commands.js'
+import type {
+  CommandEntry,
+  CommandResult,
+  SessionLedger,
+  ToolEntry
+} from './ledger.js'
+import { commandIsOpen, TableSessionLedger } from './ledger.js'
+import {
+  applyLeftAtOpen,
+  emptyLeftAtOpen,
+  type LeftAtOpenFold
+} from './left-at-open.js'
+import {
+  initialObservedQueue,
+  type ObservedQueue,
+  observeQueueEntry,
+  observesQueue
+} from './message-queue.js'
+import { MessageTailStore } from './message-tail-store.js'
+import type { PumpCommit, PumpStore } from './pump.js'
+import { decodeSavedValue, encodeSavedValue } from './saved-value.js'
+import { repairCodexToolPages } from './store-migrations/9-codex-tool-page.js'
+import { repairGrokFinishedTools } from './store-migrations/11-grok-finished-tools.js'
+import { messageTailSchema } from './store-migrations/12-message-tail.js'
+import {
+  changedHistoryRepair,
+  finishHistoryRepair,
+  type HistoryRepair,
+  pendingHistoryRepairs,
+  runHistoryRepair
+} from './store-migrations/deferred-repair.js'
+import { historyTypeSchema } from './store-migrations/history-type.js'
+import { historyVersionSchema } from './store-migrations/history-version.js'
+import {
+  migrateStore,
+  oldestMigratableVersion,
+  storeSession
+} from './store-migrations/index.js'
+import { exists } from './store-migrations/values.js'
+
+const legacyConversationEnd =
+  '[Conversation context restored. Reply with "Ready." only and do not call any tools until the next message.]'
+
+export type SessionDefinition = {
+  readonly sessionId: SessionId
+  readonly providerId: ProviderId
+  readonly incarnation: Incarnation
+  readonly settings: SessionSettings
+  readonly declaredTools: DeclaredToolSet
+  /** Tool list at this process launch, retained for first-turn replay. */
+  readonly launchTools?: DeclaredToolSet
+  readonly bodyVersion: number
+  /** Set at launch. Imported or older bindings can lack this value. */
+  readonly takeoverVersion?: number
+}
+
+export type ConversationExpectation = {
+  incarnation: Incarnation
+  /** Journal position at planning. Later bookkeeping rows can follow it. */
+  historyRevision: number
+}
+export type ConversationTarget = Pick<
+  SessionDefinition,
+  'providerId' | 'settings' | 'declaredTools'
+>
+export type ReplaceConversationInput = {
+  sessionId: SessionId
+  operationId: string
+  expected: ConversationExpectation
+  target?: ConversationTarget
+  mode:
+    | { kind: 'resume'; resume?: ResumeHandle }
+    | { kind: 'fork'; point: ForkPoint }
+    | { kind: 'fresh' | 'relaunch' }
+  historyChange: JsonValue
+  firstPrompt?: { text: string }
+}
+
+export type ReplacementOutcome = {
+  from: Incarnation
+  to: Incarnation
+  status: 'pending' | 'confirmed'
+  firstPrompt?: 'pending'
+  firstPromptCommandId?: string
+}
+
+export type ReplacementPlan = {
+  input: ReplaceConversationInput
+  definition: SessionDefinition
+  fork?: {
+    source: ResumeHandle
+    point: ForkPoint
+    runsIn: 'source' | 'candidate'
+  }
+  resume?: ResumeHandle
+  result: ReplacementOutcome
+  refusal?: Failure
+  step:
+    | 'planned'
+    | 'source-stopped'
+    | 'candidate-spawned'
+    | 'committed'
+    | 'abandoned'
+}
+
+export type CreateSessionInput = ConversationTarget & {
+  sessionId?: SessionId
+  operationId?: string
+  start?: {
+    kind: 'fork'
+    point: ForkPoint
+    expected: ConversationExpectation
+    ephemeral?: boolean
+    sourceSessionId?: SessionId
+  }
+  scratch?: { sourceSessionId: SessionId; operationId: string }
+  seedHistory?: {
+    sourceSessionId: SessionId
+    through: HistoryCursor | 'latest'
+    marker: JsonValue
+  }
+}
+
+export type ScratchDeleteResult =
+  | { status: 'deleted' | 'skipped' | 'unknown' }
+  | { refused: Failure }
+
+type DeferredRow = {
+  input: DeferredCommand
+  epoch: number
+  delivery?: CommandResult
+  dispatchedAt?: Seq
+}
+
+const waitsForDeferredTurn = (
+  command: DeferredCommand,
+  delivery: CommandResult
+) =>
+  isPrompt(command.command) &&
+  delivery.refused === undefined &&
+  (delivery.delivery === 'queued' || delivery.delivery === 'written')
+
+type ScratchOwnership = {
+  operationId: string
+  incarnation: Incarnation
+  sourceVendorSessionId: string | null
+  deletion?: ScratchDeleteResult
+}
+
+export type ForkOutcome = ForkResult | { unknown: true }
+
+export type HistoryCursor = { entry: number; eventIndex: number | null }
+export type HistoryTail = {
+  incarnation: Incarnation
+  position: number
+}
+
+export type HistoryBatch<Body extends JsonValue> = Omit<
+  PumpCommit<Body>,
+  'ends'
+> & {
+  readonly ends: readonly Omit<PumpCommit<Body>['ends'][number], 'body'>[]
+}
+
+export type HistoryDecodeIssue = {
+  part: 'row' | 'raw'
+  reason: string
+  raw: JsonValue
+}
+
+export class HistoryDecodeError extends Error {
+  readonly position: number
+  readonly issue: HistoryDecodeIssue
+
+  constructor(position: number, issue: HistoryDecodeIssue) {
+    super(issue.reason)
+    this.position = position
+    this.issue = issue
+  }
+}
+
+export type HistoryEntry<Body extends JsonValue> = {
+  cursor: HistoryCursor
+  decodeIssues?: readonly HistoryDecodeIssue[]
+  incarnation: Incarnation
+  definition: SessionDefinition
+  resume: ResumeHandle | undefined
+} & (
+  | { type: 'batch'; batch: HistoryBatch<Body> }
+  | { type: 'change'; change: JsonValue }
+)
+
+type StoredHistory<Body extends JsonValue> =
+  | Omit<Extract<HistoryEntry<Body>, { type: 'batch' }>, 'cursor'>
+  | Omit<Extract<HistoryEntry<Body>, { type: 'change' }>, 'cursor'>
+
+type LocalHistory<Body extends JsonValue> =
+  | Omit<
+      Extract<StoredHistory<Body>, { type: 'batch' }>,
+      'definition' | 'incarnation' | 'decodeIssues'
+    >
+  | Omit<
+      Extract<StoredHistory<Body>, { type: 'change' }>,
+      'definition' | 'incarnation' | 'decodeIssues'
+    >
+
+type HistorySource = 'keeper' | 'local' | 'seed'
+
+type LookupKind =
+  | 'approval'
+  | 'command'
+  | 'display-key'
+  | 'event'
+  | 'final-item'
+  | 'host-tools'
+  | 'message'
+  | 'prompt-rejection'
+  | 'prompt-confirmed'
+  | 'prompt-start'
+  | 'question'
+  | 'usage'
+  | 'raw-key'
+  | 'settings'
+  | 'turn-completed'
+
+const fieldsOf = (value: unknown): Record<string, unknown> | undefined =>
+  value === null || typeof value !== 'object' || Array.isArray(value)
+    ? undefined
+    : (value as Record<string, unknown>)
+
+const commandOf = (value: unknown): string | null => {
+  const fields = fieldsOf(value)
+  const id =
+    fields?.['type'] === 'command'
+      ? fields['commandId']
+      : fields?.['type'] === 'message.queued'
+        ? fields['messageId']
+        : undefined
+  return typeof id === 'string' ? id : null
+}
+
+const rawChange = (change: JsonValue): boolean =>
+  fieldsOf(change)?.['type'] === 'raw'
+
+type SummaryStart = Pick<
+  Extract<LogEntry, { type: 'session.started' }>,
+  'at' | 'model' | 'folder'
+>
+
+export type HistorySummary = {
+  selectionIssue?: string
+  projection?: HistoryState
+  settings?: SessionSettings
+  start?: SummaryStart
+  forkedFrom?: Extract<LogEntry, { type: 'session.forked' }>['from']
+  lastCompletedTurn?: string | undefined
+  hasUserMessages?: true
+  observedQueue?: ObservedQueue
+  leftAtOpen?: LeftAtOpenFold
+  quitTurns?: Set<string>
+  openApprovals?: Map<
+    string,
+    { turnId: string | undefined; turnEnded: boolean; blocking?: false }
+  >
+  openTools?: Set<string>
+  openHelpers?: Map<string, string | undefined>
+  openCompactions?: Map<string, string | null>
+  /** Held work the harness reported and hasn't ended, by work id. */
+  openWork?: Map<string, HeldWork>
+  seedVendorIds?: string[]
+  /**
+   * The goal the harness last reported for this conversation; null after a
+   * clear, a fork, or a summarize, restore, rebind or switch. Absent in a
+   * summary saved before goals, where none was ever reported.
+   */
+  goal?: Goal | null
+}
+
+const summaryEvent = (type: unknown): boolean =>
+  affectsSessionState(type) ||
+  observesQueue(type) ||
+  type === 'session.started' ||
+  type === 'session.forked' ||
+  type === 'tool.started' ||
+  type === 'tool.completed' ||
+  type === 'helper.started' ||
+  type === 'helper.completed' ||
+  type === 'compaction.started' ||
+  type === 'compaction.finished' ||
+  type === 'goal.updated' ||
+  type === 'goal.cleared' ||
+  type === 'session.compacted' ||
+  type === 'session.restored' ||
+  type === 'session.rebound' ||
+  type === 'session.switched' ||
+  type === 'work.changed' ||
+  type === 'work.ended'
+
+type Boundary<Body extends JsonValue> = PumpCommit<Body>['ends'][number] & {
+  readonly bodyVersion: number
+  /** Original replay checkpoint; older releases continue to read body. */
+  readonly replayBody?: Body
+}
+
+type ResumeBase = {
+  readonly resume: ResumeHandle
+  readonly body: JsonValue
+  readonly bodyVersion: number | null
+  /** A goal call the agent was started with, sent before the resume. */
+  readonly beforeResume?: BeforeResume
+}
+
+export type RestartPlan = Omit<ResumeBase, 'resume'> & {
+  readonly resume?: ResumeHandle
+  readonly from: Incarnation
+  readonly to: Incarnation
+  readonly step: 'planned' | 'old-stopped' | 'new-spawned'
+  readonly retryUnstartedPrompt?: string
+}
+
+export type PendingHandoff = {
+  text: string
+  legacyId?: string
+  operationId?: string
+}
+
+type SavedState<Body extends JsonValue> = {
+  readonly savedSeq: Seq | null
+  readonly pendingHandoff?: PendingHandoff | null
+  readonly retriedPrompt?: string
+  readonly stopped?: boolean
+  readonly restart?: RestartPlan
+  readonly resumeBase?: ResumeBase
+  readonly forkBase?: {
+    source: ResumeHandle
+    point: ForkPoint
+    ephemeral?: boolean
+  }
+  readonly activeTurnId: string | null
+  readonly settled: readonly Boundary<Body>[]
+  readonly resume: ResumeHandle | undefined
+  readonly resumeStatus: PumpCommit<Body>['resumeStatus']
+  readonly resumeFailure?: Failure | undefined
+}
+
+const initial: SavedState<never> = {
+  savedSeq: null,
+  activeTurnId: null,
+  settled: [],
+  resume: undefined,
+  resumeStatus: undefined
+}
+
+const unpack = <T>(row: Record<string, unknown>): T =>
+  decodeSavedValue(row['value'] as Uint8Array) as T
+
+const decodeHistoryBlob = <T>(
+  bytes: Uint8Array,
+  part: HistoryDecodeIssue['part'],
+  readable?: (value: unknown) => boolean
+):
+  | { value: T; issue?: never }
+  | { value?: never; issue: HistoryDecodeIssue } => {
+  try {
+    const value = unpack<T>({ value: bytes })
+    if (readable !== undefined && !readable(value))
+      throw new Error('The saved value has an unreadable shape.')
+    return { value }
+  } catch (error) {
+    const reason = error instanceof Error ? error.message : String(error)
+    return {
+      issue: {
+        part,
+        reason,
+        raw: {
+          encoding: 'base64',
+          bytes: Buffer.from(bytes).toString('base64')
+        }
+      }
+    }
+  }
+}
+
+const readableHistoryRow = (value: unknown): boolean => {
+  const row = fieldsOf(value)
+  if (row?.['type'] === 'change') return Object.hasOwn(row, 'change')
+  if (row?.['type'] !== 'batch') return false
+  const batch = fieldsOf(row['batch'])
+  return (
+    Array.isArray(batch?.['display']) &&
+    batch['display'].every(display => {
+      const item = fieldsOf(display)
+      return (
+        typeof item?.['key'] === 'string' &&
+        fieldsOf(item['event']) !== undefined
+      )
+    }) &&
+    Array.isArray(batch?.['ends'])
+  )
+}
+
+const unpackIndexed = <T>(row: Record<string, unknown>): T => {
+  const decoded = decodeHistoryBlob<T>(
+    row['value'] as Uint8Array,
+    'row',
+    readableHistoryRow
+  )
+  if (decoded.issue !== undefined)
+    throw new HistoryDecodeError(Number(row['position']), decoded.issue)
+  return decoded.value
+}
+
+const table = <Entry>(
+  db: DatabaseSync,
+  name: 'commands' | 'tools',
+  encode: (entry: Entry) => Uint8Array,
+  write: (work: () => StatementResultingChanges) => void
+) => {
+  const get = db.prepare(`SELECT value FROM ${name} WHERE key = ?`)
+  const set = db.prepare(`
+    INSERT INTO ${name} (key, value) VALUES (?, ?)
+    ON CONFLICT(key) DO UPDATE SET value = excluded.value
+  `)
+  const values = db.prepare(`SELECT value FROM ${name} ORDER BY rowid`)
+  return {
+    get(key: string): Entry | undefined {
+      const row = get.get(key)
+      return row === undefined ? undefined : unpack<Entry>(row)
+    },
+    set(key: string, entry: Entry): void {
+      write(() => set.run(key, encode(entry)))
+    },
+    *values(): Iterable<Entry> {
+      for (const row of values.iterate()) yield unpack<Entry>(row)
+    }
+  }
+}
+
+// Serialize brief contention with readers in other processes. There is one
+// host writer, and store transactions never span an await.
+const storeBusyTimeoutMs = 1_000
+// Values are written in V8's format. Reads take both it and the portable
+// format, which marks each value itself; writing portable values would be a
+// store step of its own.
+const writePortableValues = false
+/**
+ * The shape version every store is brought to and created at, kept in each
+ * store's `PRAGMA user_version`. Raise it with a new step in
+ * `store-migrations` whenever a saved shape changes.
+ */
+export const sessionStoreVersion = 12
+
+export class DurableSessionStore<Body extends JsonValue> {
+  private currentDefinition: SessionDefinition
+  readonly ledger: SessionLedger
+  readonly directory: string
+
+  private readonly db: DatabaseSync
+  private insertLookup?: StatementSync
+  private insertHistory?: StatementSync
+  private insertType?: StatementSync
+  private advanceTypeMark?: StatementSync
+  private typeTable?: boolean
+  private readerCacheWrite?: StatementSync
+  private readonly writeCommandEntry: (key: string, entry: CommandEntry) => void
+
+  private constructor(
+    directory: string,
+    db: DatabaseSync,
+    definition: SessionDefinition
+  ) {
+    this.db = db
+    this.directory = directory
+    this.currentDefinition = definition
+    const commands = table<CommandEntry>(
+      db,
+      'commands',
+      this.encode,
+      this.write
+    )
+    const openCommands = db.prepare(
+      'SELECT value FROM commands WHERE is_open = 1 ORDER BY rowid'
+    )
+    const saveCommand = db.prepare(`
+      INSERT INTO commands (key, value, is_open) VALUES (?, ?, ?)
+      ON CONFLICT(key) DO UPDATE SET value = excluded.value, is_open = excluded.is_open
+    `)
+    this.writeCommandEntry = (key, entry) => {
+      this.write(() =>
+        saveCommand.run(key, this.encode(entry), Number(commandIsOpen(entry)))
+      )
+    }
+    this.ledger = new TableSessionLedger(
+      table<ToolEntry>(db, 'tools', this.encode, this.write),
+      {
+        ...commands,
+        *openValues() {
+          for (const row of openCommands.iterate())
+            yield unpack<CommandEntry>(row)
+        },
+        set: (key, entry) => {
+          const save = () => this.writeCommandEntry(key, entry)
+          if (entry.result?.refused !== undefined) {
+            this.transaction(() => {
+              save()
+              this.finishDeferred.run(key)
+            })
+            return
+          }
+          if (
+            entry.command.type !== 'prompt' ||
+            commands.get(key) !== undefined
+          ) {
+            save()
+            return
+          }
+          this.transaction(() => {
+            save()
+            this.recordUserMessage(entry)
+          })
+        }
+      }
+    )
+  }
+
+  get definition(): SessionDefinition {
+    return this.currentDefinition
+  }
+
+  static create<Body extends JsonValue>(
+    directory: string,
+    definition: SessionDefinition
+  ): DurableSessionStore<Body> {
+    mkdirSync(directory, { recursive: true, mode: 0o700 })
+    const db = new DatabaseSync(join(directory, 'session.sqlite'), {
+      timeout: storeBusyTimeoutMs
+    })
+    try {
+      db.exec(`
+        BEGIN;
+        CREATE TABLE bindings (id TEXT PRIMARY KEY, value BLOB NOT NULL, archived_resume BLOB);
+        CREATE TABLE state (
+          incarnation TEXT NOT NULL, value BLOB NOT NULL, resume BLOB,
+          resume_status TEXT, active_turn_id TEXT
+        );
+        CREATE TABLE history_head (value BLOB);
+        INSERT INTO history_head VALUES (NULL);
+        CREATE TABLE history (
+          position INTEGER PRIMARY KEY, binding TEXT NOT NULL, source TEXT NOT NULL,
+          seq INTEGER, value BLOB NOT NULL
+        );
+        CREATE INDEX keeper_positions ON history(binding, seq)
+          WHERE source = 'keeper';
+        CREATE TABLE history_raw (position INTEGER PRIMARY KEY, value BLOB NOT NULL);
+        CREATE TABLE history_lookup (
+          kind TEXT NOT NULL, id TEXT NOT NULL, binding TEXT NOT NULL,
+          position INTEGER NOT NULL, offset INTEGER NOT NULL DEFAULT -1, detail TEXT,
+          PRIMARY KEY (kind, id, binding, position, offset)
+        ) WITHOUT ROWID;
+        CREATE INDEX prompt_start_turn ON history_lookup(binding, detail)
+          WHERE kind = 'prompt-start';
+        CREATE TABLE append_operations (
+          binding TEXT NOT NULL, id TEXT NOT NULL, first INTEGER NOT NULL, count INTEGER NOT NULL,
+          PRIMARY KEY (binding, id)
+        );
+        CREATE TABLE commands (key TEXT PRIMARY KEY, value BLOB NOT NULL, is_open INTEGER NOT NULL);
+        CREATE INDEX open_commands ON commands(is_open) WHERE is_open = 1;
+        CREATE TABLE tools (key TEXT PRIMARY KEY, value BLOB NOT NULL);
+        CREATE TABLE deferred_commands (id TEXT PRIMARY KEY, value BLOB NOT NULL, finished INTEGER NOT NULL DEFAULT 0);
+        CREATE INDEX active_deferred_commands ON deferred_commands(finished) WHERE finished = 0;
+        CREATE TABLE replacements (id TEXT PRIMARY KEY, value BLOB NOT NULL);
+        CREATE TABLE promotion (incarnation TEXT NOT NULL, history_base INTEGER NOT NULL, has_messages INTEGER NOT NULL);
+        CREATE TABLE forks (id TEXT PRIMARY KEY, input BLOB NOT NULL, value BLOB NOT NULL);
+        CREATE TABLE scratch_ownership (value BLOB NOT NULL);
+        CREATE TABLE creation (input BLOB NOT NULL);
+        ${historyVersionSchema}
+        ${historyTypeSchema}
+        ${messageTailSchema}
+        PRAGMA user_version = ${sessionStoreVersion};
+      `)
+      db.prepare('INSERT INTO bindings VALUES (?, ?, NULL)').run(
+        definition.incarnation,
+        writePortableValues
+          ? encodeSavedValue(definition)
+          : serialize(definition)
+      )
+      db.prepare('INSERT INTO state VALUES (?, ?, NULL, NULL, NULL)').run(
+        definition.incarnation,
+        writePortableValues ? encodeSavedValue(initial) : serialize(initial)
+      )
+      db.exec('COMMIT')
+      return new DurableSessionStore(directory, db, definition)
+    } catch (error) {
+      db.close()
+      throw error
+    }
+  }
+
+  /**
+   * Opens a store at this build's version. An older store is brought up to
+   * date only with `migrate`, which only the host's migration pass passes,
+   * after taking the host lock and before any agent attaches; any other open
+   * of an older store is refused, so nothing reads it in its old shape.
+   */
+  static open<Body extends JsonValue>(
+    directory: string,
+    options: { migrate?: boolean } = {}
+  ): DurableSessionStore<Body> {
+    const file = join(directory, 'session.sqlite')
+    statSync(file)
+    const db = new DatabaseSync(file, {
+      timeout: storeBusyTimeoutMs
+    })
+    try {
+      const found = Number(
+        db.prepare('PRAGMA user_version').get()?.['user_version']
+      )
+      if (!Number.isSafeInteger(found) || found > sessionStoreVersion)
+        throw new HyperFailure(
+          'hyper-unavailable',
+          `This folder has session store version ${String(found)}. This build reads version ${sessionStoreVersion}.`
+        )
+      if (found < oldestMigratableVersion)
+        throw new HyperFailure(
+          'hyper-unavailable',
+          `This folder has session store version ${found}, from an older Hyper. This build can migrate store version ${oldestMigratableVersion} or newer.`
+        )
+      const open = () => {
+        const row = db
+          .prepare(
+            'SELECT bindings.value FROM bindings JOIN state ON bindings.id = state.incarnation'
+          )
+          .get()
+        if (row === undefined)
+          throw new Error('Missing Keeper session definition.')
+        return new DurableSessionStore<Body>(
+          directory,
+          db,
+          unpack<SessionDefinition>(row)
+        )
+      }
+      if (found < sessionStoreVersion) {
+        if (options.migrate !== true)
+          throw new HyperFailure(
+            'hyper-unavailable',
+            `This session store (version ${found}) has not been brought up to version ${sessionStoreVersion} yet.`
+          )
+        return migrateStore(
+          db,
+          found,
+          sessionStoreVersion,
+          () => {
+            const store = open()
+            store.state()
+            store.historySummary()
+            store.promotion()
+            store.replacements()
+            return store
+          },
+          storeSession(directory)
+        )
+      }
+      return open()
+    } catch (error) {
+      db.close()
+      throw error
+    }
+  }
+
+  private encode = (value: unknown): Uint8Array =>
+    writePortableValues ? encodeSavedValue(value) : serialize(value)
+
+  private write = (work: () => StatementResultingChanges): void => {
+    work()
+  }
+
+  private finishTransaction(result: 'COMMIT' | 'ROLLBACK'): void {
+    this.db.exec(result)
+  }
+
+  private stateFields(row: Record<string, unknown>) {
+    return {
+      resume:
+        row['resume'] === null
+          ? undefined
+          : unpack<ResumeHandle>({ value: row['resume'] }),
+      resumeStatus: (row['resume_status'] ??
+        undefined) as SavedState<Body>['resumeStatus'],
+      activeTurnId: row['active_turn_id'] as string | null
+    }
+  }
+
+  snapshotState() {
+    const row = this.db
+      .prepare('SELECT resume, resume_status, active_turn_id FROM state')
+      .get()
+    if (row === undefined) throw new Error('Missing Keeper session state.')
+    return this.stateFields(row)
+  }
+
+  state(): SavedState<Body> {
+    const row = this.db
+      .prepare('SELECT value, resume, resume_status, active_turn_id FROM state')
+      .get()
+    if (row === undefined) throw new Error('Missing Keeper session state.')
+    return {
+      ...unpack<
+        Omit<SavedState<Body>, 'resume' | 'resumeStatus' | 'activeTurnId'>
+      >(row),
+      ...this.stateFields(row)
+    }
+  }
+
+  private saveState(state: SavedState<Body>): void {
+    const { resume, resumeStatus, activeTurnId, ...body } = state
+    this.write(() =>
+      this.db
+        .prepare(
+          'UPDATE state SET value = ?, resume = ?, resume_status = ?, active_turn_id = ?'
+        )
+        .run(
+          this.encode(body),
+          resume === undefined ? null : this.encode(resume),
+          resumeStatus ?? null,
+          activeTurnId
+        )
+    )
+  }
+
+  markExited(): void {
+    this.saveState({ ...this.state(), stopped: true, activeTurnId: null })
+  }
+
+  markStopped(): void {
+    const { restart: _restart, ...current } = this.state()
+    this.saveState({ ...current, stopped: true, activeTurnId: null })
+  }
+
+  recordAgentLaunch(takeoverVersion: number): void {
+    const { launchTools: _launchTools, ...current } = this.currentDefinition
+    const definition = { ...current, takeoverVersion }
+    this.write(() =>
+      this.db
+        .prepare('UPDATE bindings SET value = ? WHERE id = ?')
+        .run(this.encode(definition), definition.incarnation)
+    )
+    this.currentDefinition = definition
+  }
+
+  saveRestart(plan: RestartPlan): void {
+    this.saveState({ ...this.state(), restart: plan })
+  }
+
+  beginIncarnation(
+    definition: SessionDefinition,
+    plan: RestartPlan,
+    epoch: number
+  ): void {
+    this.db.exec('BEGIN IMMEDIATE')
+    try {
+      const { pendingHandoff } = this.state()
+      const resume = this.snapshotState().resume
+      this.db
+        .prepare('UPDATE bindings SET archived_resume = ? WHERE id = ?')
+        .run(
+          resume === undefined ? null : this.encode(resume),
+          this.definition.incarnation
+        )
+      const commands = this.db
+        .prepare('SELECT value FROM commands WHERE is_open = 1 ORDER BY rowid')
+        .all()
+      for (const row of commands) {
+        const command = unpack<CommandEntry>(row)
+        const safe =
+          command.unsubmitted === true ||
+          command.result?.delivery === 'not-written'
+        // A message that was never submitted goes out from the next host.
+        // A continue that was never submitted is dropped: its caller was
+        // told it failed.
+        if (safe && carriesMessage(command.command)) {
+          if (
+            command.queued === undefined &&
+            this.deferred(command.id) === undefined
+          )
+            this.queueCommand(
+              {
+                id: command.id,
+                ...(command.messageId === undefined
+                  ? {}
+                  : { messageId: command.messageId }),
+                command: command.command,
+                owningTurnId: null,
+                queued: command.queued
+              },
+              epoch - 1
+            )
+          this.db.prepare('DELETE FROM commands WHERE key = ?').run(command.id)
+        } else {
+          const result: CommandResult = safe
+            ? { delivery: 'not-written' }
+            : { delivery: 'unknown' }
+          this.db
+            .prepare('UPDATE commands SET value = ?, is_open = 0 WHERE key = ?')
+            .run(this.encode({ ...command, result }), command.id)
+        }
+      }
+      for (const row of this.db
+        .prepare('SELECT value FROM deferred_commands WHERE finished = 0')
+        .all()) {
+        const saved = unpack<DeferredRow>(row)
+        if (
+          isPrompt(saved.input.command) &&
+          (saved.dispatchedAt === undefined ||
+            !this.db
+              .prepare('SELECT 1 FROM commands WHERE key = ?')
+              .get(saved.input.id))
+        ) {
+          this.db
+            .prepare('UPDATE deferred_commands SET value = ? WHERE id = ?')
+            .run(
+              this.encode({ input: saved.input, epoch: epoch - 1 }),
+              saved.input.id
+            )
+        } else {
+          this.finishDeferredCommand(
+            saved.input.id,
+            saved.delivery ?? { delivery: 'unknown' },
+            -1
+          )
+          this.finishDeferred.run(saved.input.id)
+        }
+      }
+      if (plan.retryUnstartedPrompt !== undefined)
+        this.db
+          .prepare('DELETE FROM commands WHERE key = ?')
+          .run(plan.retryUnstartedPrompt)
+      this.db.exec('DELETE FROM tools')
+      this.db
+        .prepare('INSERT INTO bindings VALUES (?, ?, NULL)')
+        .run(definition.incarnation, this.encode(definition))
+      this.db
+        .prepare('UPDATE state SET incarnation = ?')
+        .run(definition.incarnation)
+      this.saveState({
+        ...initial,
+        ...(pendingHandoff === undefined ? {} : { pendingHandoff }),
+        restart: plan,
+        ...(plan.retryUnstartedPrompt === undefined
+          ? {}
+          : { retriedPrompt: plan.retryUnstartedPrompt }),
+        resume: plan.resume,
+        ...(plan.resume === undefined
+          ? {}
+          : {
+              resumeBase: {
+                resume: plan.resume,
+                body: plan.body,
+                bodyVersion: plan.bodyVersion,
+                ...(plan.beforeResume === undefined
+                  ? {}
+                  : { beforeResume: plan.beforeResume })
+              }
+            })
+      })
+      this.advanceHistory(0, [], { resetSettings: true })
+      this.finishTransaction('COMMIT')
+      this.currentDefinition = definition
+    } catch (error) {
+      this.finishTransaction('ROLLBACK')
+      throw error
+    }
+  }
+
+  turnKeys(): ReadonlySet<SourceKey> {
+    return new Set(
+      this.db
+        .prepare(
+          "SELECT id FROM history_lookup WHERE kind = 'display-key' AND binding = ?"
+        )
+        .all(this.definition.incarnation)
+        .map(row => row['id'] as SourceKey)
+    )
+  }
+
+  pumpStore(): PumpStore {
+    const state = this.state()
+    const incarnation = this.definition.incarnation
+    const position = this.historyRevision()
+    const key = this.db.prepare(
+      'SELECT 1 FROM history_lookup WHERE kind = ? AND id = ? AND binding = ? LIMIT 1'
+    )
+    const shown = this.db.prepare(`
+      SELECT 1 FROM history_lookup WHERE kind = 'display-key' AND id = ? AND binding = ?
+      AND (detail IS NULL OR position > ?) LIMIT 1
+    `)
+    const previousReplayFrom = state.settled.at(-2)?.replayFrom
+    return {
+      savedSeq: state.savedSeq,
+      replayFrom: state.settled.at(-1)?.replayFrom ?? { seq: 0, byteOffset: 0 },
+      ...(previousReplayFrom === undefined ? {} : { previousReplayFrom }),
+      activeTurnId: state.activeTurnId,
+      shownKeys: {
+        has: id => shown.get(id, incarnation, position) !== undefined
+      },
+      finalizedItems: {
+        has: id => key.get('final-item', id, incarnation) !== undefined
+      },
+      confirmedPrompts: {
+        has: id => key.get('prompt-confirmed', id, incarnation) !== undefined
+      },
+      rawKeys: { has: id => key.get('raw-key', id, incarnation) !== undefined },
+      indexedKeys: true
+    }
+  }
+
+  private keeperLookup(kind: LookupKind, id: string, after: Seq) {
+    return this.db
+      .prepare(`
+      SELECT history_lookup.detail FROM history_lookup JOIN history USING (position)
+      WHERE kind = ? AND id = ? AND history_lookup.binding = ?
+        AND source = 'keeper' AND seq > ? ORDER BY position LIMIT 1
+    `)
+      .get(kind, id, this.definition.incarnation, after)
+  }
+
+  /** Submitted prompts whose correlated start or rejection is not in history. */
+  submittedPromptsAwaitingStart(): { pending: string[]; unreadable: string[] } {
+    const incarnation = this.definition.incarnation
+    const prefix = `message/${incarnation}/`
+    const rows = this.db
+      .prepare(`
+      SELECT substr(message.id, ?) AS id, commands.value
+      FROM history_lookup AS message
+      LEFT JOIN commands ON commands.key = substr(message.id, ?)
+      WHERE message.kind = 'message' AND message.binding = ?
+        AND message.id >= ? AND message.id < ?
+        AND NOT EXISTS (SELECT 1 FROM history_lookup AS start
+          WHERE start.kind IN ('prompt-start', 'prompt-rejection')
+            AND start.id = substr(message.id, ?) AND start.binding = message.binding)
+      ORDER BY message.position
+    `)
+      .all(
+        prefix.length + 1,
+        prefix.length + 1,
+        incarnation,
+        prefix,
+        `${prefix}\u{10ffff}`,
+        prefix.length + 1
+      )
+    const pending: string[] = []
+    const unreadable: string[] = []
+    for (const row of rows) {
+      const id = row['id'] as string
+      try {
+        if (!(row['value'] instanceof Uint8Array))
+          throw new Error('Missing command')
+        const entry = unpack<CommandEntry>(row)
+        if (
+          entry.id !== id ||
+          entry.command == null ||
+          typeof entry.command.type !== 'string'
+        )
+          throw new Error('Unreadable command')
+        if (
+          entry.result !== undefined &&
+          (typeof entry.result !== 'object' ||
+            entry.result === null ||
+            ![
+              'queued',
+              'written',
+              'not-written',
+              'partial',
+              'unknown'
+            ].includes(entry.result.delivery))
+        )
+          throw new Error('Unreadable command delivery')
+        if (entry.unsubmitted !== undefined && entry.unsubmitted !== true)
+          throw new Error('Unreadable command submission')
+        if (
+          !isPrompt(entry.command) ||
+          entry.unsubmitted === true ||
+          entry.result?.delivery === 'not-written' ||
+          entry.result?.refused !== undefined
+        )
+          continue
+        if (
+          entry.result?.delivery === 'unknown' ||
+          entry.result?.delivery === 'partial'
+        )
+          unreadable.push(id)
+        else pending.push(id)
+      } catch {
+        unreadable.push(id)
+      }
+    }
+    return { pending, unreadable }
+  }
+
+  /** Persist a written prompt's start proved by replay or a completed turn. */
+  recoverPromptStart(
+    commandId: string,
+    turnId: string,
+    replayedAt?: Seq
+  ): boolean {
+    let recovered = false
+    this.transaction(() => {
+      if (this.promptStart(commandId) !== undefined) {
+        recovered = true
+        return
+      }
+      const command = this.db
+        .prepare('SELECT value FROM commands WHERE key = ?')
+        .get(commandId)
+      if (command === undefined) return
+      const entry = unpack<CommandEntry>(command)
+      if (!isPrompt(entry.command) || entry.result?.delivery !== 'written')
+        return
+      const proof =
+        replayedAt === undefined
+          ? this.db
+              .prepare(`
+        SELECT history_lookup.position FROM history_lookup JOIN history USING (position)
+        WHERE history_lookup.kind = 'turn-completed' AND history_lookup.id = ?
+          AND history_lookup.binding = ? AND history.source = 'keeper'
+        ORDER BY history_lookup.position DESC LIMIT 1
+      `)
+              .get(turnId, this.definition.incarnation)
+          : this.db
+              .prepare(`
+        SELECT position FROM history WHERE binding = ? AND source = 'keeper'
+          AND seq >= ? ORDER BY seq LIMIT 1
+      `)
+              .get(this.definition.incarnation, replayedAt)
+      if (proof === undefined) return
+      this.lookup(
+        'prompt-start',
+        commandId,
+        this.definition.incarnation,
+        Number(proof['position']),
+        -1,
+        turnId
+      )
+      recovered = true
+    })
+    return recovered
+  }
+
+  promptStart(id: string, after: Seq = -1): { turnId: string } | undefined {
+    const row = this.keeperLookup('prompt-start', id, after)
+    return row === undefined ? undefined : { turnId: row['detail'] as string }
+  }
+
+  promptConfirmation(
+    id: string
+  ): { turnId: string; evidence: JsonValue } | undefined {
+    const row = this.db
+      .prepare(`
+      SELECT history.position, history.value, offset FROM history_lookup JOIN history USING (position)
+      WHERE kind = 'prompt-confirmed' AND id = ? AND history_lookup.binding = ?
+      ORDER BY position LIMIT 1
+    `)
+      .get(id, this.definition.incarnation)
+    if (row === undefined) return undefined
+    const saved = unpackIndexed<LocalHistory<Body>>(row)
+    const event =
+      saved.type === 'batch'
+        ? saved.batch.display[Number(row['offset'])]?.event
+        : fieldsOf(saved.change)
+    if (
+      event?.['type'] !== 'turn.confirmed' ||
+      typeof event['turnId'] !== 'string'
+    )
+      return undefined
+    const evidence = jsonValueSchema.safeParse(event['evidence'])
+    return evidence.success
+      ? { turnId: event['turnId'], evidence: evidence.data }
+      : undefined
+  }
+
+  promptConfirmed(id: string): JsonValue | undefined {
+    return this.promptConfirmation(id)?.evidence
+  }
+
+  promptRejected(id: string, after: Seq = -1): boolean {
+    return this.keeperLookup('prompt-rejection', id, after) !== undefined
+  }
+
+  /** The harness's reason for rejecting this prompt, when it gave one. */
+  promptRejection(id: string, after: Seq = -1): Failure | undefined {
+    const detail = this.keeperLookup('prompt-rejection', id, after)?.['detail']
+    if (typeof detail !== 'string') return undefined
+    // A damaged row gives no reason: the caller reports the plain rejection.
+    try {
+      const reason: unknown = JSON.parse(detail)
+      return reason !== null &&
+        typeof reason === 'object' &&
+        typeof Reflect.get(reason, 'code') === 'string' &&
+        typeof Reflect.get(reason, 'message') === 'string'
+        ? (reason as Failure)
+        : undefined
+    } catch {
+      return undefined
+    }
+  }
+
+  rejectedTurn(turnId: string): boolean {
+    return (
+      this.db
+        .prepare(`
+      SELECT 1 FROM history_lookup AS start JOIN history_lookup AS rejection
+        ON rejection.kind = 'prompt-rejection' AND rejection.id = start.id
+        AND rejection.binding = start.binding
+      WHERE start.kind = 'prompt-start' AND start.binding = ? AND start.detail = ?
+      LIMIT 1
+    `)
+        .get(this.definition.incarnation, turnId) !== undefined
+    )
+  }
+
+  turnCompleted(turnId: string, after: Seq): boolean {
+    return this.keeperLookup('turn-completed', turnId, after) !== undefined
+  }
+
+  hasCompletedTurn(turnId: string): boolean {
+    return (
+      this.db
+        .prepare(
+          "SELECT 1 FROM history_lookup WHERE kind = 'turn-completed' AND id = ? AND binding = ? LIMIT 1"
+        )
+        .get(turnId, this.definition.incarnation) !== undefined
+    )
+  }
+
+  settingsResult(
+    id: string
+  ): NonNullable<PumpCommit<Body>['settings']>[number] | undefined {
+    const row = this.db
+      .prepare(`
+      SELECT history.position, history.value, offset FROM history_lookup JOIN history USING (position)
+      WHERE kind = 'settings' AND id = ? AND history_lookup.binding = ?
+      ORDER BY position DESC, offset LIMIT 1
+    `)
+      .get(id, this.definition.incarnation)
+    if (row === undefined) return undefined
+    return unpackIndexed<Extract<LocalHistory<Body>, { type: 'batch' }>>(row)
+      .batch.settings?.[Number(row['offset'])]
+  }
+
+  hostToolsResult(
+    id: string
+  ): NonNullable<PumpCommit<Body>['hostTools']>[number] | undefined {
+    const row = this.db
+      .prepare(`
+      SELECT history.position, history.value, offset FROM history_lookup JOIN history USING (position)
+      WHERE kind = 'host-tools' AND id = ? AND history_lookup.binding = ?
+      ORDER BY position DESC, offset LIMIT 1
+    `)
+      .get(id, this.definition.incarnation)
+    if (row === undefined) return undefined
+    return unpackIndexed<Extract<LocalHistory<Body>, { type: 'batch' }>>(row)
+      .batch.hostTools?.[Number(row['offset'])]
+  }
+
+  private get finishDeferred() {
+    return this.db.prepare(
+      'UPDATE deferred_commands SET finished = 1 WHERE id = ? AND finished = 0'
+    )
+  }
+
+  stageCreation(
+    input: CreateSessionInput,
+    seed: readonly HistoryEntry<Body>[],
+    scratch?: ScratchOwnership,
+    handoff?: string
+  ): void {
+    this.transaction(() => {
+      this.db.prepare('INSERT INTO creation VALUES (?)').run(this.encode(input))
+      if (handoff !== undefined)
+        this.saveState({ ...this.state(), pendingHandoff: { text: handoff } })
+      const saveDefinition = this.db.prepare(
+        'INSERT OR IGNORE INTO bindings VALUES (?, ?, ?)'
+      )
+      const recorded = new Set<Incarnation>([this.definition.incarnation])
+      const seedResumes = new Map<Incarnation, ResumeHandle>()
+      for (const row of seed) {
+        if (!recorded.has(row.incarnation)) {
+          saveDefinition.run(row.incarnation, this.encode(row.definition), null)
+          recorded.add(row.incarnation)
+        }
+        if (
+          row.resume !== undefined &&
+          row.incarnation !== this.definition.incarnation
+        )
+          seedResumes.set(row.incarnation, row.resume)
+        this.writeHistory('seed', row, null)
+      }
+      const saveResume = this.db.prepare(
+        'UPDATE bindings SET archived_resume = ? WHERE id = ?'
+      )
+      for (const [binding, resume] of seedResumes)
+        saveResume.run(this.encode(resume), binding)
+      this.advanceHistory(seed.length, seed, { seed: true })
+      if (scratch !== undefined)
+        this.db
+          .prepare('INSERT INTO scratch_ownership VALUES (?)')
+          .run(this.encode(scratch))
+    })
+  }
+
+  scratchOwnership(): ScratchOwnership | undefined {
+    const row = this.db.prepare('SELECT value FROM scratch_ownership').get()
+    return row === undefined ? undefined : unpack(row)
+  }
+
+  saveScratchDeletion(
+    ownership: ScratchOwnership,
+    deletion: ScratchDeleteResult
+  ): void {
+    this.write(() =>
+      this.db
+        .prepare('UPDATE scratch_ownership SET value = ?')
+        .run(this.encode({ ...ownership, deletion }))
+    )
+  }
+
+  creationInput(): CreateSessionInput | undefined {
+    const row = this.db.prepare('SELECT input AS value FROM creation').get()
+    return row === undefined ? undefined : unpack(row)
+  }
+
+  commandEvents(id: string): readonly JsonValue[] {
+    return this.indexedChanges('command', id)
+  }
+
+  turnRows(turnId: string): readonly HistoryEntry<Body>[] {
+    const found = this.db
+      .prepare(`
+      SELECT DISTINCT history.position, history.binding FROM history_lookup
+      JOIN history USING (position)
+      WHERE kind = 'turn-completed' AND id = ? AND history.source != 'seed'
+      ORDER BY history.position
+    `)
+      .all(turnId)
+    const positions = new Set<number>()
+    for (const row of found) {
+      positions.add(Number(row['position']))
+      const binding = String(row['binding'])
+      const marker = this.db
+        .prepare(
+          'SELECT first FROM append_operations WHERE binding = ? AND id = ?'
+        )
+        .get(binding, eventId(`quit/${binding}/${turnId}`))
+      if (marker !== undefined) positions.add(Number(marker['first']))
+    }
+    return [...positions]
+      .sort((a, b) => a - b)
+      .flatMap(position =>
+        this.historyRange(position - 1, position, false).map(row =>
+          row.type !== 'batch'
+            ? row
+            : {
+                ...row,
+                batch: {
+                  ...row.batch,
+                  display: row.batch.display.filter(
+                    item =>
+                      item.event.type === 'turn.completed' &&
+                      item.event['turnId'] === turnId
+                  )
+                }
+              }
+        )
+      )
+  }
+
+  localEvents(
+    key: 'approval_id' | 'event_id',
+    id: string
+  ): readonly JsonValue[] {
+    return this.indexedChanges(key === 'approval_id' ? 'approval' : 'event', id)
+  }
+
+  hasQuestion(id: string): boolean {
+    const rows = this.db
+      .prepare(`
+      SELECT history.position, history.value, offset FROM history_lookup JOIN history USING (position)
+      WHERE kind = 'question' AND id = ?
+    `)
+      .all(id)
+    for (const row of rows) {
+      const saved = unpackIndexed<LocalHistory<Body>>(row)
+      const event =
+        saved.type === 'batch'
+          ? saved.batch.display[Number(row['offset'])]?.event
+          : fieldsOf(saved.change)
+      if (!this.readIndexedEvent(event).success)
+        throw new HyperFailure('other', 'A saved question could not be read.', {
+          sessionId: this.definition.sessionId,
+          raw: event as JsonValue | undefined
+        })
+    }
+    return rows.length > 0
+  }
+
+  private readIndexedEvent(event: Record<string, unknown> | undefined) {
+    return logEntrySchema.safeParse({
+      formatVersion: 1,
+      id: 'index-entry',
+      sessionId: this.definition.sessionId,
+      ...event
+    })
+  }
+
+  usageContext(turnId: string) {
+    const row = this.db
+      .prepare(`
+      SELECT history.position, history.value, offset FROM history_lookup JOIN history USING (position)
+      WHERE kind = 'usage' AND id = ? ORDER BY position DESC, offset DESC LIMIT 1
+    `)
+      .get(turnId)
+    if (row === undefined) return undefined
+    const saved = unpackIndexed<LocalHistory<Body>>(row)
+    const event =
+      saved.type === 'batch'
+        ? saved.batch.display[Number(row['offset'])]?.event
+        : fieldsOf(saved.change)
+    return usageContextSchema.safeParse(event?.['context']).data
+  }
+
+  private indexedChanges(kind: LookupKind, id: string): readonly JsonValue[] {
+    return this.db
+      .prepare(`
+      SELECT history.position, history.value FROM history_lookup
+      JOIN history USING (position) WHERE kind = ? AND id = ?
+      ORDER BY position
+    `)
+      .all(kind, id)
+      .map(
+        row =>
+          unpackIndexed<Extract<LocalHistory<Body>, { type: 'change' }>>(row)
+            .change
+      )
+  }
+
+  replacements(): readonly ReplacementPlan[] {
+    return this.db
+      .prepare('SELECT value FROM replacements ORDER BY rowid')
+      .all()
+      .map(row => unpack<ReplacementPlan>(row))
+  }
+
+  promotion():
+    | {
+        incarnation: Incarnation
+        historyBase: number
+        hasUserMessages: boolean
+      }
+    | undefined {
+    const row = this.db
+      .prepare('SELECT incarnation, history_base, has_messages FROM promotion')
+      .get()
+    if (row === undefined) return undefined
+    return {
+      incarnation: row['incarnation'] as Incarnation,
+      historyBase: Number(row['history_base']),
+      hasUserMessages: row['has_messages'] === 1
+    }
+  }
+
+  promoteReplacement(
+    plan: ReplacementPlan,
+    historyBase: number,
+    hasUserMessages: boolean
+  ): void {
+    this.transaction(() => {
+      this.saveReplacement(plan)
+      this.db.exec('DELETE FROM promotion')
+      this.db
+        .prepare('INSERT INTO promotion VALUES (?, ?, ?)')
+        .run(plan.result.to, historyBase, Number(hasUserMessages))
+    })
+  }
+
+  saveReplacement(plan: ReplacementPlan): void {
+    this.write(() =>
+      this.db
+        .prepare(`
+        INSERT INTO replacements VALUES (?, ?) ON CONFLICT(id) DO UPDATE SET value = excluded.value
+      `)
+        .run(plan.input.operationId, this.encode(plan))
+    )
+  }
+
+  fork(id: string): { input: unknown; result: ForkOutcome } | undefined {
+    const row = this.db
+      .prepare('SELECT input, value FROM forks WHERE id = ?')
+      .get(id)
+    if (row === undefined) return undefined
+    return { input: unpack({ value: row['input'] }), result: unpack(row) }
+  }
+
+  saveFork(id: string, input: unknown, result: ForkOutcome): void {
+    this.write(() =>
+      this.db
+        .prepare(`
+        INSERT INTO forks VALUES (?, ?, ?) ON CONFLICT(id) DO UPDATE SET value = excluded.value
+      `)
+        .run(id, this.encode(input), this.encode(result))
+    )
+  }
+
+  setInitialFork(
+    source: ResumeHandle,
+    point: ForkPoint,
+    ephemeral?: boolean
+  ): void {
+    this.saveState({
+      ...this.state(),
+      forkBase: {
+        source,
+        point,
+        ...(ephemeral === undefined ? {} : { ephemeral })
+      }
+    })
+  }
+
+  private recordForkSeedResume(resume: ResumeHandle): void {
+    const row = this.db
+      .prepare(
+        "SELECT position, value FROM history WHERE source = 'seed' AND binding = ? ORDER BY position DESC LIMIT 1"
+      )
+      .get(this.definition.incarnation)
+    if (row === undefined) return
+    const marker = unpack<LocalHistory<Body>>(row)
+    if (marker.type !== 'change') return
+    this.db
+      .prepare('UPDATE history SET value = ? WHERE position = ?')
+      .run(this.encode({ ...marker, resume }), Number(row['position']))
+  }
+
+  setInitialResume(resume: ResumeHandle): void {
+    const state = this.state()
+    this.saveState({
+      ...state,
+      resume,
+      resumeBase: { resume, body: null, bodyVersion: null }
+    })
+  }
+
+  private deferred(id: string): DeferredRow | undefined {
+    const row = this.db
+      .prepare('SELECT value FROM deferred_commands WHERE id = ?')
+      .get(id)
+    return row === undefined ? undefined : unpack(row)
+  }
+
+  deferredResult(input: DeferredCommand): CommandResult | undefined {
+    const existing = this.deferred(input.id)
+    if (existing === undefined) return undefined
+    if (
+      !isDeepStrictEqual(
+        {
+          ...existing.input,
+          messageId: existing.input.messageId ?? existing.input.id,
+          owningTurnId:
+            input.owningTurnId === undefined
+              ? undefined
+              : existing.input.owningTurnId
+        },
+        { ...input, messageId: input.messageId ?? input.id }
+      )
+    )
+      throw new Error('Command ID already has different queued input.')
+    return existing.delivery ?? { delivery: 'queued' }
+  }
+
+  queueCommand(input: DeferredCommand, epoch: number): CommandResult {
+    const existing = this.deferredResult(input)
+    if (existing !== undefined) return existing
+    this.write(() =>
+      this.db
+        .prepare('INSERT INTO deferred_commands(id, value) VALUES (?, ?)')
+        .run(input.id, this.encode({ input, epoch }))
+    )
+    return { delivery: 'queued' }
+  }
+
+  async unsentDeferredPrompts(): Promise<DeferredCommand[]> {
+    const prompts: DeferredCommand[] = []
+    for (const row of this.db
+      .prepare(
+        'SELECT value FROM deferred_commands WHERE finished = 0 ORDER BY rowid'
+      )
+      .all()) {
+      const { input } = unpack<DeferredRow>(row)
+      if (!isPrompt(input.command)) continue
+      const saved = await this.ledger.getCommand(input.id)
+      if (
+        saved === null ||
+        saved.unsubmitted ||
+        saved.result?.delivery === 'not-written'
+      )
+        prompts.push(input)
+    }
+    return prompts
+  }
+
+  hasPendingDeferredCommands(): boolean {
+    return (
+      this.db
+        .prepare('SELECT 1 FROM deferred_commands WHERE finished = 0 LIMIT 1')
+        .get() !== undefined
+    )
+  }
+
+  hasHeldDeferredCommands(
+    requests: ReadonlyMap<RequestId, OpenRequest> | undefined
+  ): boolean {
+    for (const row of this.db
+      .prepare('SELECT value FROM deferred_commands WHERE finished = 0')
+      .iterate()) {
+      if (isHeldQueueCommand(unpack<DeferredRow>(row).input.command, requests))
+        return true
+    }
+    return false
+  }
+
+  nextDeferredCommand(
+    epoch: number,
+    idle: boolean,
+    seq: Seq,
+    admit: (item: DeferredCommand) => boolean = () => true
+  ): DeferredCommand | undefined {
+    for (const row of this.db
+      .prepare(
+        'SELECT value FROM deferred_commands WHERE finished = 0 ORDER BY rowid'
+      )
+      .iterate()) {
+      const {
+        input,
+        epoch: savedBy,
+        delivery,
+        dispatchedAt
+      } = unpack<DeferredRow>(row)
+      if (savedBy >= epoch || !admit(input)) continue
+      // An admitted prompt holds the queue until its own turn starts or
+      // the command is refused, including after a host replacement.
+      if (delivery !== undefined || (isPrompt(input.command) && !idle))
+        return undefined
+      if (dispatchedAt === undefined)
+        this.write(() =>
+          this.db
+            .prepare('UPDATE deferred_commands SET value = ? WHERE id = ?')
+            .run(
+              this.encode({ input, epoch: savedBy, dispatchedAt: seq }),
+              input.id
+            )
+        )
+      return input
+    }
+    return undefined
+  }
+
+  finishDeferredCommand(
+    id: string,
+    delivery: CommandResult,
+    dispatchedAt: Seq
+  ): void {
+    const current = this.deferred(id)
+    if (current === undefined || current.delivery !== undefined) return
+    this.write(() =>
+      this.db
+        .prepare(
+          'UPDATE deferred_commands SET value = ?, finished = max(finished, ?) WHERE id = ?'
+        )
+        .run(
+          this.encode({
+            ...current,
+            delivery,
+            dispatchedAt: current.dispatchedAt ?? dispatchedAt
+          }),
+          waitsForDeferredTurn(current.input, delivery) ? 0 : 1,
+          id
+        )
+    )
+  }
+
+  private transaction(work: () => void | boolean): void {
+    this.db.exec('BEGIN IMMEDIATE')
+    try {
+      this.finishTransaction(work() === false ? 'ROLLBACK' : 'COMMIT')
+    } catch (error) {
+      this.finishTransaction('ROLLBACK')
+      throw error
+    }
+  }
+
+  historyRevision(): number {
+    return Number(
+      this.db.prepare('SELECT max(position) AS revision FROM history').get()?.[
+        'revision'
+      ] ?? 0
+    )
+  }
+
+  loadLegacyHandoff(plan: ReplacementPlan): void {
+    const prompt = plan.input.firstPrompt
+    if (prompt === undefined) return
+    const legacyId =
+      plan.result.firstPromptCommandId ??
+      `replacement/${plan.input.operationId}`
+    const started = this.promptStart(legacyId)
+    const state = this.state()
+    const pending =
+      plan.result.firstPrompt === 'pending' ||
+      (started !== undefined && started.turnId === state.activeTurnId)
+    const completed =
+      started !== undefined &&
+      this.db
+        .prepare(
+          `SELECT history.position, history.value FROM history_lookup JOIN history USING (position)
+         WHERE kind = 'turn-completed' AND id = ? AND history_lookup.binding = ?
+           AND source = 'keeper'`
+        )
+        .all(started.turnId, this.definition.incarnation)
+        .some(row =>
+          unpack<Extract<LocalHistory<Body>, { type: 'batch' }>>(
+            row
+          ).batch.display.some(
+            ({ event }) =>
+              event.type === 'turn.completed' &&
+              event['turnId'] === started.turnId &&
+              event['outcome'] === 'completed'
+          )
+        )
+    const marker = historyChange(plan.input.historyChange)?.event.type
+    const { text } = prompt
+    const replaceEnding =
+      (marker === 'session.compacted' || marker === 'session.restored') &&
+      (text === legacyConversationEnd ||
+        text.endsWith(`\n${legacyConversationEnd}`))
+    this.saveState({
+      ...state,
+      pendingHandoff:
+        pending && !completed
+          ? {
+              text: replaceEnding
+                ? text.slice(0, -legacyConversationEnd.length) +
+                  earlierConversationEnd
+                : text,
+              legacyId,
+              operationId: plan.input.operationId
+            }
+          : null
+    })
+  }
+
+  preparePromotion(
+    predecessor: HistorySummary,
+    plan: ReplacementPlan,
+    inheritedHandoff?: SavedState<Body>['pendingHandoff']
+  ): void {
+    this.transaction(() => {
+      this.saveState({
+        ...this.state(),
+        pendingHandoff:
+          plan.input.firstPrompt === undefined
+            ? (inheritedHandoff ?? null)
+            : {
+                text: plan.input.firstPrompt.text,
+                operationId: plan.input.operationId
+              }
+      })
+      const entries: HistoryEntry<Body>[] = [
+        {
+          type: 'change',
+          incarnation: this.definition.incarnation,
+          definition: plan.definition,
+          resume: plan.resume,
+          cursor: { entry: 0, eventIndex: null },
+          change: plan.input.historyChange
+        },
+        ...this.history(false)
+      ]
+      this.advanceHistory(entries.length, entries, {
+        predecessor,
+        resetSettings: true
+      })
+    })
+  }
+
+  readerCache(): ReaderCache | undefined {
+    try {
+      const state = this.state()
+      // A fork's seed row is rewritten when its first resume handle arrives.
+      if (state.forkBase !== undefined && state.resume === undefined) return
+      const row = this.db
+        .prepare('SELECT value FROM reader_cache_v2 WHERE id = 1')
+        .get()
+      if (row?.['value'] == null) return
+      const value = deserialize(row['value'] as Uint8Array) as unknown
+      return validReaderCache(value, this.definition.sessionId)
+        ? value
+        : undefined
+    } catch {
+      return
+    }
+  }
+
+  recentSection(
+    number: number,
+    side: 'before' | 'after'
+  ): RecentSection | undefined {
+    try {
+      const operator = side === 'before' ? '<' : '>='
+      const order = side === 'before' ? 'DESC' : 'ASC'
+      const row = this.db
+        .prepare(`SELECT number, position, state FROM recent_messages
+        WHERE version = ? AND kind = 1 AND number ${operator} ? ORDER BY number ${order} LIMIT 1`)
+        .get(projectionVersion, number)
+      return row === undefined
+        ? undefined
+        : {
+            count: Number(row['number']),
+            position: Number(row['position']),
+            checkpoint: deserialize(row['state'] as Uint8Array),
+            ids: []
+          }
+    } catch {
+      return undefined
+    }
+  }
+
+  recentNumber(id: string): number | undefined {
+    try {
+      const row = this.db
+        .prepare(
+          'SELECT number FROM recent_messages WHERE version = ? AND kind = 0 AND id = ? ORDER BY number DESC LIMIT 1'
+        )
+        .get(projectionVersion, id)
+      return row === undefined ? undefined : Number(row['number'])
+    } catch {
+      return undefined
+    }
+  }
+
+  saveRecent(sections: readonly RecentSection[], reset: boolean): void {
+    const state = this.state()
+    if (
+      sections.length === 0 ||
+      (state.forkBase !== undefined && state.resume === undefined)
+    )
+      return
+    this.transaction(() => {
+      this.db.exec(
+        'CREATE TABLE IF NOT EXISTS recent_messages (version INTEGER NOT NULL, kind INTEGER NOT NULL, number INTEGER NOT NULL, id TEXT, position INTEGER, state BLOB, PRIMARY KEY(version, kind, number)); CREATE INDEX IF NOT EXISTS recent_message_id ON recent_messages(version, kind, id, number)'
+      )
+      if (reset)
+        this.db
+          .prepare('DELETE FROM recent_messages WHERE version = ?')
+          .run(projectionVersion)
+      const save = this.db.prepare(
+        'INSERT OR REPLACE INTO recent_messages VALUES (?, ?, ?, ?, ?, ?)'
+      )
+      for (const section of sections) {
+        for (const [index, id] of section.ids.entries())
+          save.run(
+            projectionVersion,
+            0,
+            section.count - section.ids.length + index + 1,
+            id,
+            null,
+            null
+          )
+        save.run(
+          projectionVersion,
+          1,
+          section.count,
+          null,
+          section.position,
+          serialize(section.checkpoint)
+        )
+      }
+    })
+  }
+
+  recentAllowed(): boolean {
+    const state = this.state()
+    return state.forkBase === undefined || state.resume !== undefined
+  }
+
+  messageTailIndex(): MessageTailStore {
+    return new MessageTailStore(this.db)
+  }
+
+  pendingHistoryRepairs(): readonly HistoryRepair[] {
+    return pendingHistoryRepairs(this.db)
+  }
+
+  async repairSavedHistory(
+    repair: HistoryRepair,
+    signal?: AbortSignal
+  ): Promise<boolean> {
+    const work =
+      repair === 'codex-tool-page'
+        ? repairCodexToolPages(this.db)
+        : repairGrokFinishedTools(this.db)
+    await runHistoryRepair(work, signal)
+    return changedHistoryRepair(this.db, repair)
+  }
+
+  finishHistoryRepair(repair: HistoryRepair): void {
+    finishHistoryRepair(this.db, repair)
+  }
+
+  invalidateRepairedHistory(grok: boolean): void {
+    this.transaction(() => {
+      for (const cache of ['recent_messages', 'reader_cache_v2'])
+        if (exists(this.db, cache)) this.db.exec(`DELETE FROM ${cache}`)
+      if (grok && exists(this.db, 'turn_index_v1'))
+        this.db.exec('DELETE FROM turn_index_v1')
+      if (exists(this.db, 'message_tail_head'))
+        this.db.exec(
+          'DELETE FROM message_tail_head; DELETE FROM message_tail_open'
+        )
+    })
+  }
+
+  /**
+   * One row of the derived turn index (row 0 its head, then its
+   * checkpoints), or undefined when absent or unreadable. A cache, never a
+   * saved format: a reader rebuilds it from the log.
+   */
+  turnIndexRow(id: number): unknown {
+    try {
+      const exists = this.db
+        .prepare(
+          "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'turn_index_v1'"
+        )
+        .get()
+      if (exists === undefined) return undefined
+      const row = this.db
+        .prepare('SELECT value FROM turn_index_v1 WHERE id = ?')
+        .get(id)
+      return row?.['value'] == null
+        ? undefined
+        : deserialize(row['value'] as Uint8Array)
+    } catch {
+      return undefined
+    }
+  }
+
+  /** Writes turn index rows; `fresh` drops every earlier row first. */
+  saveTurnIndex(
+    rows: readonly { id: number; position: number; value: unknown }[],
+    fresh: boolean
+  ): void {
+    if (this.db.isTransaction)
+      throw new Error('The turn index cannot join a history transaction.')
+    this.db.exec(
+      'CREATE TABLE IF NOT EXISTS turn_index_v1 (id INTEGER PRIMARY KEY, position INTEGER NOT NULL, value BLOB NOT NULL)'
+    )
+    const write = this.db.prepare(
+      'INSERT OR REPLACE INTO turn_index_v1 (id, position, value) VALUES (?, ?, ?)'
+    )
+    this.db.exec('BEGIN IMMEDIATE')
+    try {
+      if (fresh) this.db.exec('DELETE FROM turn_index_v1')
+      for (const row of rows)
+        write.run(row.id, row.position, serialize(row.value))
+      this.db.exec('COMMIT')
+    } catch (error) {
+      this.db.exec('ROLLBACK')
+      throw error
+    }
+  }
+
+  saveReaderCache(value: ReaderCache, replaceInvalid = false): void {
+    const state = this.state()
+    if (state.forkBase !== undefined && state.resume === undefined) return
+    if (this.db.isTransaction)
+      throw new Error('Reader cache cannot join a history transaction.')
+    if (
+      value.tail.incarnation !== this.definition.incarnation ||
+      value.tail.position > this.historyRevision()
+    )
+      return
+    if (replaceInvalid) {
+      const valid = this.readerCache()
+      if (valid !== undefined && valid.tail.position >= value.tail.position)
+        return
+    }
+    if (this.readerCacheWrite === undefined) {
+      const exists = this.db
+        .prepare(
+          "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'reader_cache_v2'"
+        )
+        .get()
+      if (exists === undefined)
+        this.db.exec(
+          'CREATE TABLE reader_cache_v2 (id INTEGER PRIMARY KEY, position INTEGER NOT NULL, value BLOB NOT NULL)'
+        )
+      this.readerCacheWrite = this.db.prepare(`
+        INSERT INTO reader_cache_v2 (id, position, value) VALUES (1, ?, ?)
+        ON CONFLICT(id) DO UPDATE SET position = excluded.position, value = excluded.value
+        WHERE excluded.position > reader_cache_v2.position
+          OR ? = 1
+      `)
+    }
+    this.readerCacheWrite.run(
+      value.tail.position,
+      serialize(value),
+      Number(replaceInvalid)
+    )
+  }
+
+  /** The store's history version: its salt and counter (see store-migrations/history-version.ts). */
+  historyVersion(): string {
+    const row = this.db.prepare('SELECT value, salt FROM history_version').get()
+    return `${String(row?.['salt'])}:${String(row?.['value'])}`
+  }
+
+  historySummary(): HistorySummary {
+    const row = this.db.prepare('SELECT value FROM history_head').get()
+    return row?.['value'] == null ? {} : unpack(row)
+  }
+
+  /** Older checkpoints skipped malformed approval bodies. Repair only their lifecycle facts. */
+  restoreApprovalFacts(): void {
+    const rows = this.db.prepare(`
+      SELECT history_lookup.id, history.position, history.value FROM history_lookup JOIN history USING (position)
+      WHERE kind = 'approval' ORDER BY history.position
+    `)
+    const latest = new Map<
+      string,
+      {
+        fact: NonNullable<ReturnType<typeof savedApprovalFact>>
+        readable: boolean
+      }
+    >()
+    for (const row of rows.iterate()) {
+      const decoded = decodeHistoryBlob<LocalHistory<Body>>(
+        row['value'] as Uint8Array,
+        'row',
+        readableHistoryRow
+      )
+      if (decoded.issue !== undefined) {
+        latest.delete(String(row['id']))
+        continue
+      }
+      if (decoded.value.type !== 'change') continue
+      const fact = savedApprovalFact(decoded.value.change)
+      if (fact !== undefined)
+        latest.set(fact.approvalId, {
+          fact,
+          readable: logEntrySchema.safeParse(decoded.value.change).success
+        })
+    }
+    const unreadable = [...latest.values()].filter(({ readable }) => !readable)
+    if (unreadable.length === 0) return
+    const summary = this.historySummary()
+    let changed = false
+    for (const { fact } of unreadable) {
+      if (fact.type === 'approval.resolved') {
+        if (summary.openApprovals?.delete(fact.approvalId)) changed = true
+      } else if (!summary.openApprovals?.has(fact.approvalId)) {
+        summary.openApprovals ??= new Map()
+        summary.openApprovals.set(fact.approvalId, {
+          turnId: fact.turnId,
+          turnEnded:
+            fact.turnId !== undefined &&
+            summary.lastCompletedTurn === fact.turnId,
+          ...(fact.blocking === false ? { blocking: false as const } : {})
+        })
+        changed = true
+      }
+    }
+    if (changed)
+      this.db
+        .prepare('UPDATE history_head SET value = ?')
+        .run(serialize(summary))
+  }
+
+  private advanceHistory(
+    count: number,
+    added: readonly HistoryEntry<Body>[] = [],
+    change?: {
+      resetSettings?: true
+      forkResume?: ResumeHandle
+      seed?: true
+      predecessor?: HistorySummary
+    }
+  ): void {
+    let hasUserMessages = false
+    const quits: string[] = []
+    const inputs = added.flatMap<HistoryEntry<Body>>(row => {
+      if (row.type === 'batch') {
+        for (const { event } of row.batch.display)
+          if (event.type === 'message.user') hasUserMessages = true
+        const display = row.batch.display.filter(({ event }) =>
+          summaryEvent(event.type)
+        )
+        return display.length > 0 ||
+          row.batch.settings?.some(output => output.result.kind === 'applied')
+          ? [{ ...row, batch: { ...row.batch, display, raw: [] } }]
+          : []
+      }
+      const data = row.change
+      if (data === null || typeof data !== 'object' || Array.isArray(data))
+        return []
+      const marker = data['turnId']
+      if (data['kind'] === 'quit-turn' && typeof marker === 'string')
+        quits.push(marker)
+      const wrapped = data['event']
+      return summaryEvent(data['type']) ||
+        data['type'] === 'session.selection' ||
+        (wrapped !== null &&
+          typeof wrapped === 'object' &&
+          !Array.isArray(wrapped) &&
+          summaryEvent(wrapped['type']))
+        ? [row]
+        : []
+    })
+    if (
+      inputs.length === 0 &&
+      !hasUserMessages &&
+      change === undefined &&
+      quits.length === 0
+    ) {
+      return
+    }
+    const summary = change?.predecessor ?? this.historySummary()
+    if (change?.seed) {
+      const ids = [
+        ...new Set(
+          added.flatMap(row =>
+            row.resume === undefined ? [] : [row.resume.vendorSessionId]
+          )
+        )
+      ]
+      if (ids.length > 0) summary.seedVendorIds = ids
+    }
+    if (quits.length > 0) {
+      summary.quitTurns ??= new Set()
+      for (const turn of quits) summary.quitTurns.add(turn)
+    }
+    if (hasUserMessages) summary.hasUserMessages = true
+    if (change?.resetSettings) {
+      delete summary.settings
+      delete summary.selectionIssue
+    }
+    if (inputs.length > 0) {
+      const sessionId = this.definition.sessionId
+      const projected = projectHistory(sessionId, {
+        definition: this.definition,
+        entries: inputs,
+        historyRevision: count,
+        resume: undefined
+      })
+      const entries = projected.entries.map(entry => {
+        if (entry.type === 'session.forked') {
+          summary.openTools?.clear()
+          summary.openHelpers?.clear()
+          summary.openCompactions?.clear()
+          summary.openApprovals?.clear()
+          summary.openWork?.clear()
+        }
+        if (entry.type === 'session.started' && summary.start === undefined)
+          summary.start = {
+            at: entry.at,
+            model: entry.model,
+            folder: entry.folder
+          }
+        else if (
+          entry.type === 'session.forked' &&
+          entry.sessionId === sessionId
+        )
+          summary.forkedFrom = entry.from
+        if (observesQueue(entry.type)) {
+          summary.observedQueue ??= initialObservedQueue()
+          observeQueueEntry(summary.observedQueue, entry)
+        }
+        const approval = savedApprovalFact(
+          entry.type === 'raw' && entry.issue !== undefined
+            ? entry.frame
+            : entry
+        )
+        if (approval?.type === 'approval.requested') {
+          summary.openApprovals ??= new Map()
+          summary.openApprovals.set(approval.approvalId, {
+            turnId: approval.turnId,
+            turnEnded: false,
+            ...(approval.blocking === false ? { blocking: false as const } : {})
+          })
+        } else if (approval?.type === 'approval.resolved') {
+          summary.openApprovals?.delete(approval.approvalId)
+        }
+        switch (entry.type) {
+          case 'tool.started':
+            summary.openTools ??= new Set()
+            summary.openTools.add(entry.toolCallId)
+            break
+          case 'tool.completed':
+            summary.openTools?.delete(entry.toolCallId)
+            break
+          case 'helper.started':
+            summary.openHelpers ??= new Map()
+            summary.openHelpers.set(entry.helperId, entry.turnId)
+            break
+          case 'helper.completed':
+            summary.openHelpers?.delete(entry.helperId)
+            break
+          case 'compaction.started':
+            summary.openCompactions ??= new Map()
+            summary.openCompactions.set(entry.attemptId, entry.turnId)
+            break
+          case 'compaction.finished':
+            summary.openCompactions?.delete(entry.attemptId)
+            break
+          case 'goal.updated':
+            summary.goal = entry.goal
+            break
+          // A fork's own history starts with no goal.
+          case 'session.forked':
+            if (entry.sessionId === sessionId) summary.goal = null
+            break
+          // The new conversation starts with no goal; a relaunch of the same
+          // one keeps it.
+          case 'goal.cleared':
+          case 'session.compacted':
+          case 'session.restored':
+          case 'session.rebound':
+          case 'session.switched':
+            summary.goal = null
+            break
+          case 'work.changed':
+            summary.openWork ??= new Map()
+            summary.openWork.delete(entry.work.workId)
+            summary.openWork.set(entry.work.workId, entry.work)
+            break
+          case 'work.ended':
+            summary.openWork?.delete(entry.workId)
+            break
+          case 'turn.completed':
+            summary.lastCompletedTurn = entry.turnId
+            for (const approval of summary.openApprovals?.values() ?? [])
+              if (
+                approval.turnId !== undefined &&
+                approval.turnId === entry.turnId
+              )
+                approval.turnEnded = true
+            for (const [id, turn] of summary.openCompactions ?? [])
+              if (turn === null || turn === entry.turnId)
+                summary.openCompactions?.delete(id)
+            break
+        }
+        if (
+          entry.type === 'turn.completed' &&
+          entry.turnId !== undefined &&
+          summary.quitTurns?.delete(entry.turnId) === true &&
+          (entry.outcome === 'stopped' || entry.outcome === 'failed')
+        )
+          return { ...entry, cutOffAt: entry.at }
+        return entry
+      })
+      if (
+        entries.some(
+          entry =>
+            affectsSessionState(entry.type) ||
+            entry.type === 'message.user' ||
+            (entry.type === 'raw' &&
+              entry.issue !== undefined &&
+              savedApprovalFact(entry.frame) !== undefined)
+        )
+      ) {
+        summary.projection ??= initialHistoryState(sessionId)
+        advanceHistoryState(
+          summary.projection,
+          sessionId,
+          entries,
+          (record, entry) => {
+            summary.leftAtOpen = applyLeftAtOpen(
+              summary.leftAtOpen ?? emptyLeftAtOpen,
+              record,
+              entry
+            )
+          }
+        )
+      }
+      let selectionIssue: string | undefined
+      const configured = configuredSessionSettings(
+        {
+          definition: this.definition,
+          entries: inputs
+        },
+        reason => {
+          selectionIssue ??= reason
+        }
+      )
+      if (configured !== this.definition.settings) {
+        summary.settings = configured
+        delete summary.selectionIssue
+      }
+      if (selectionIssue !== undefined) summary.selectionIssue = selectionIssue
+    }
+    const ephemeral = reportedForkEphemeral(change?.forkResume)
+    if (ephemeral !== undefined && summary.forkedFrom !== undefined)
+      summary.forkedFrom = { ...summary.forkedFrom, ephemeral }
+    this.db
+      .prepare('UPDATE history_head SET value = ?')
+      .run(this.encode(summary))
+  }
+
+  /** Whether this store has the type index. A store that does not is read in full. */
+  hasHistoryType(): boolean {
+    this.typeTable ??=
+      this.db
+        .prepare(
+          "SELECT 1 AS present FROM sqlite_master WHERE type = 'table' AND name = 'history_type'"
+        )
+        .get() !== undefined
+    return this.typeTable
+  }
+
+  /** The last history position whose type rows are filled from the start. */
+  typedThrough(): number {
+    return this.hasHistoryType() ? (this.historyTypeMark() ?? 0) : 0
+  }
+
+  private historyTypeMark(): number | undefined {
+    const row = this.db.prepare('SELECT position FROM history_type_mark').get()
+    return row === undefined ? undefined : Number(row['position'])
+  }
+
+  /**
+   * Fills the type index through `through`, committing the marker with each
+   * chunk before yielding. A concurrent fill can advance the marker while
+   * this one waits. A missing or stalled marker leaves the index unusable.
+   */
+  async ensureHistoryTypes(through = this.historyRevision()): Promise<boolean> {
+    if (!this.hasHistoryType()) return false
+    for (;;) {
+      const from = this.historyTypeMark()
+      if (from === undefined) return false
+      if (from >= through) return true
+      const to = Math.min(from + 2_000, through)
+      this.transaction(() => {
+        const entries = this.historyRange(from, to, true)
+        if (entries.at(-1)?.cursor.entry !== to) return false
+        for (const entry of entries) {
+          const decoded = {
+            providerId: entry.definition.providerId,
+            ...(entry.decodeIssues === undefined
+              ? {}
+              : { decodeIssues: entry.decodeIssues })
+          }
+          if (entry.type === 'batch')
+            this.rememberTypes(entry.cursor.entry, {
+              display: entry.batch.display,
+              raw: entry.batch.raw,
+              ...(entry.batch.starts === undefined
+                ? {}
+                : { starts: entry.batch.starts }),
+              ...decoded
+            })
+          else
+            this.rememberTypes(entry.cursor.entry, {
+              change: entry.change,
+              ...decoded
+            })
+        }
+        this.db
+          .prepare(
+            'UPDATE history_type_mark SET position = ? WHERE position < ?'
+          )
+          .run(to, to)
+        return true
+      })
+      if ((this.historyTypeMark() ?? 0) < to) return false
+      if (to === through) return true
+      await setImmediate()
+    }
+  }
+
+  /** Positions in `(after, through]` that carry one of `types`, in log order. */
+  historyTypePositions(
+    types: readonly string[],
+    after: number,
+    through: number
+  ): number[] {
+    if (!this.hasHistoryType() || types.length === 0 || after >= through)
+      return []
+    const marks = types.map(() => '?').join(', ')
+    return this.db
+      .prepare(
+        `SELECT DISTINCT position FROM history_type
+         WHERE type IN (${marks}) AND position > ? AND position <= ?
+         ORDER BY position`
+      )
+      .all(...types, after, through)
+      .map(row => Number(row['position']))
+  }
+
+  /**
+   * The rows at `positions`, in that order. `bindings` decodes them as a
+   * snapshot took them.
+   */
+  historyAt(
+    positions: readonly number[],
+    raw: boolean,
+    bindings?: ReturnType<DurableSessionStore<Body>['savedBindings']>
+  ): readonly HistoryEntry<Body>[] {
+    const entries: HistoryEntry<Body>[] = []
+    for (let index = 0; index < positions.length; index += 200) {
+      const chunk = positions.slice(index, index + 200)
+      const marks = chunk.map(() => '?').join(', ')
+      entries.push(
+        ...this.unpackHistory(
+          this.historyRows(
+            raw,
+            `WHERE position IN (${marks}) ORDER BY position`
+          ).iterate(...chunk),
+          bindings
+        )
+      )
+    }
+    return entries
+  }
+
+  private indexType(type: string, position: number, offset: number): void {
+    this.insertType ??= this.db.prepare(
+      'INSERT OR IGNORE INTO history_type (type, position, offset) VALUES (?, ?, ?)'
+    )
+    this.insertType.run(type, position, offset)
+  }
+
+  /** Advances the contiguous mark when `position` is the next untyped row. */
+  private noteTyped(position: number): void {
+    if (!this.hasHistoryType()) return
+    this.advanceTypeMark ??= this.db.prepare(
+      'UPDATE history_type_mark SET position = ? WHERE position = ?'
+    )
+    this.advanceTypeMark.run(position, position - 1)
+  }
+
+  /**
+   * Records one slot. Diagnostic raws are candidates for every typed walk.
+   * A request for raw entries scans the whole log.
+   */
+  private indexProjected(
+    position: number,
+    offset: number,
+    projected: ProjectedTypes,
+    frame?: unknown
+  ): void {
+    for (const type of projected.types)
+      if (type !== 'raw') this.indexType(type, position, offset)
+    if (
+      projected.rawApproval ||
+      (projected.diagnostic && savedApprovalFact(frame) !== undefined)
+    )
+      this.indexType('raw-approval', position, offset)
+    if (projected.diagnostic)
+      this.indexType(historyTypeCandidate, position, offset)
+  }
+
+  /**
+   * Records the projected types of one committed row. A wrapper is its inner
+   * event, plus `notice` when the wrapper generates one. A display event is
+   * the type `projectHistory` emits, not the label stored on an event that
+   * fails to parse. Raw approval frames use `raw-approval` so session-state
+   * reads can find them. Decode failures mark the row as a candidate.
+   */
+  private rememberTypes(
+    position: number,
+    parts: {
+      display?: readonly { readonly event?: object }[]
+      raw?: readonly { readonly frame?: unknown }[]
+      starts?: readonly unknown[]
+      change?: unknown
+      providerId?: string
+      decodeIssues?: readonly { readonly raw: unknown }[]
+    }
+  ): void {
+    if (!this.hasHistoryType()) return
+    const providerId = parts.providerId ?? this.definition.providerId
+    for (const [offset, item] of (parts.display ?? []).entries()) {
+      const event = item.event
+      if (event === undefined)
+        this.indexProjected(position, offset, {
+          types: ['raw'],
+          diagnostic: true
+        })
+      else
+        this.indexProjected(
+          position,
+          offset,
+          projectedDisplayTypes(event, providerId),
+          event
+        )
+    }
+    for (const [offset, frame] of (parts.raw ?? []).entries())
+      if (savedApprovalFact(frame.frame) !== undefined)
+        this.indexType('raw-approval', position, offset)
+    if (parts.change !== undefined)
+      this.indexProjected(
+        position,
+        -1,
+        projectedChangeTypes(parts.change as JsonValue),
+        parts.change
+      )
+    for (const offset of (parts.starts ?? []).keys())
+      this.indexType('prompt-start', position, offset)
+    const issues = parts.decodeIssues ?? []
+    if (issues.length === 0) return
+    this.indexType(historyTypeCandidate, position, -2)
+    if (issues.some(issue => savedApprovalFact(issue.raw) !== undefined))
+      this.indexType('raw-approval', position, -2)
+  }
+
+  private lookup(
+    kind: LookupKind,
+    id: string,
+    binding: Incarnation,
+    position: number,
+    offset = -1,
+    detail: string | null = null
+  ): void {
+    this.insertLookup ??= this.db.prepare(
+      'INSERT OR IGNORE INTO history_lookup VALUES (?, ?, ?, ?, ?, ?)'
+    )
+    this.insertLookup.run(kind, id, binding, position, offset, detail)
+  }
+
+  private writeHistory(
+    source: HistorySource,
+    row: StoredHistory<Body>,
+    seq: Seq | null,
+    messageKey?: string
+  ): number {
+    const binding = row.incarnation
+    let value: LocalHistory<Body>
+    let raw: JsonValue | HistoryBatch<Body>['raw'] | undefined
+    if (row.type === 'batch') {
+      const { raw: frames, ...batch } = row.batch
+      if (frames.length > 0) raw = frames
+      value = {
+        type: 'batch',
+        resume: row.resume,
+        batch: { ...batch, raw: [] }
+      }
+    } else if (rawChange(row.change)) {
+      raw = row.change
+      value = {
+        type: 'change',
+        resume: row.resume,
+        change: { ...fieldsOf(row.change), frame: null } as JsonValue
+      }
+    } else {
+      value = {
+        type: 'change',
+        resume: row.resume,
+        change: row.change
+      }
+    }
+
+    this.insertHistory ??= this.db.prepare(
+      'INSERT INTO history(binding, source, seq, value) VALUES (?, ?, ?, ?)'
+    )
+    const position = Number(
+      this.insertHistory.run(binding, source, seq, this.encode(value))
+        .lastInsertRowid
+    )
+    if (raw !== undefined)
+      this.db
+        .prepare('INSERT INTO history_raw VALUES (?, ?)')
+        .run(position, this.encode(raw))
+
+    const lookupDisplay = (
+      event: Record<string, unknown> | undefined,
+      offset: number
+    ) => {
+      if (event?.['type'] === 'turn.confirmed') {
+        if (typeof event['commandId'] === 'string')
+          this.lookup(
+            'prompt-confirmed',
+            event['commandId'],
+            binding,
+            position,
+            offset
+          )
+        return
+      }
+      // Every question with a questionId is indexed here, the only place
+      // history rows are saved. Store step 7 relies on it: a session with no
+      // question row in history_lookup is not read at all.
+      if (event?.['type'] === 'question') {
+        if (
+          typeof event['questionId'] === 'string' &&
+          event['questionId'].length > 0
+        )
+          this.lookup(
+            'question',
+            event['questionId'],
+            binding,
+            position,
+            offset
+          )
+        return
+      }
+      if (event?.['type'] !== 'usage') return
+      const parsed = this.readIndexedEvent(event)
+      if (!parsed.success) return
+      if (parsed.data.type === 'usage')
+        this.lookup('usage', parsed.data.turnId, binding, position, offset)
+    }
+    if (row.type === 'batch')
+      for (const [offset, event] of row.batch.display.entries())
+        lookupDisplay(event.event, offset)
+    if (row.type === 'change') {
+      const fields = fieldsOf(row.change)
+      lookupDisplay(fields, -1)
+      const command = commandOf(fields)
+      if (command !== null) this.lookup('command', command, binding, position)
+      if (typeof fields?.['id'] === 'string')
+        this.lookup('event', fields['id'], binding, position)
+      if (typeof fields?.['approvalId'] === 'string')
+        this.lookup('approval', fields['approvalId'], binding, position)
+      if (
+        fields?.['type'] === 'turn.completed' &&
+        typeof fields['turnId'] === 'string'
+      )
+        this.lookup('turn-completed', fields['turnId'], binding, position)
+    } else if (source === 'keeper') {
+      for (const [offset, event] of row.batch.display.entries()) {
+        this.lookup(
+          'display-key',
+          event.key,
+          binding,
+          position,
+          offset,
+          event.type === 'final' ? 'final' : null
+        )
+        if (event.type === 'final')
+          this.lookup(
+            'final-item',
+            event.vendorItemId,
+            binding,
+            position,
+            offset
+          )
+        if (
+          event.event.type === 'turn.completed' &&
+          typeof event.event['turnId'] === 'string'
+        )
+          this.lookup(
+            'turn-completed',
+            event.event['turnId'],
+            binding,
+            position
+          )
+      }
+      for (const [offset, entry] of row.batch.raw.entries())
+        this.lookup('raw-key', entry.key, binding, position, offset)
+      for (const end of row.batch.ends)
+        this.lookup('turn-completed', end.turnId, binding, position)
+      for (const start of row.batch.starts ?? [])
+        if (start.commandId !== undefined)
+          this.lookup(
+            'prompt-start',
+            start.commandId,
+            binding,
+            position,
+            -1,
+            start.turnId
+          )
+      for (const id of row.batch.promptsNotStarted ?? []) {
+        const reason = row.batch.promptRejections?.[id]
+        this.lookup(
+          'prompt-rejection',
+          id,
+          binding,
+          position,
+          -1,
+          reason === undefined ? null : JSON.stringify(reason)
+        )
+      }
+      for (const [offset, settings] of (row.batch.settings ?? []).entries())
+        if (settings.commandId !== undefined)
+          this.lookup('settings', settings.commandId, binding, position, offset)
+      for (const [offset, tools] of (row.batch.hostTools ?? []).entries())
+        this.lookup('host-tools', tools.commandId, binding, position, offset)
+    } else if (messageKey !== undefined) {
+      this.lookup('message', messageKey, binding, position)
+    }
+    if (row.type === 'batch')
+      this.rememberTypes(position, {
+        display: row.batch.display,
+        raw: row.batch.raw,
+        ...(row.batch.starts === undefined ? {} : { starts: row.batch.starts })
+      })
+    else this.rememberTypes(position, { change: row.change })
+    this.noteTyped(position)
+    return position
+  }
+
+  appendHistory(operationId: string, entries: readonly JsonValue[]): void {
+    this.transaction(() => {
+      const binding = this.definition.incarnation
+      const existing = this.db
+        .prepare(
+          'SELECT first, count FROM append_operations WHERE binding = ? AND id = ?'
+        )
+        .get(binding, operationId)
+      if (existing !== undefined) {
+        const first = Number(existing['first'])
+        const saved =
+          existing['count'] === entries.length
+            ? this.historyRange(first - 1, first + entries.length - 1, true)
+            : []
+        if (
+          existing['count'] !== entries.length ||
+          !isDeepStrictEqual(
+            saved.map(row => (row.type === 'change' ? row.change : undefined)),
+            entries
+          )
+        )
+          throw new Error('History operation ID already has different input.')
+        return
+      }
+      this.db
+        .prepare('INSERT INTO append_operations VALUES (?, ?, ?, ?)')
+        .run(binding, operationId, this.historyRevision() + 1, entries.length)
+      const state = this.snapshotState()
+      const added = entries.map(change => {
+        const row = {
+          type: 'change' as const,
+          resume: state.resume,
+          definition: this.definition,
+          incarnation: binding,
+          change
+        }
+        return {
+          ...row,
+          cursor: {
+            entry: this.writeHistory('local', row, null),
+            eventIndex: null
+          }
+        }
+      })
+      this.advanceHistory(added.length, added)
+    })
+  }
+
+  private recordUserMessage(
+    entry: CommandEntry,
+    options?: {
+      images?: readonly ImageRef[] | undefined
+      turnId?: string | undefined
+      unconfirmed?: boolean
+    }
+  ): void {
+    const { images, turnId, unconfirmed = false } = options ?? {}
+    const { command } = entry
+    if (command.type !== 'prompt' && command.type !== 'steer') return
+    const state = this.state()
+    // Keep the user entry already saved before the vendor rejected this prompt.
+    if (state.retriedPrompt === entry.id) return
+    const keyFor = (suffix: string): SourceKey =>
+      this.messageKey(`${entry.id}${suffix}`)
+    const key = keyFor('')
+    const unknown: HistoryBatch<Body>['display'] = unconfirmed
+      ? [
+          {
+            type: 'event',
+            key: keyFor('/unknown'),
+            event: {
+              type: 'message.resolved',
+              at: Date.now(),
+              messageId: entry.messageId ?? entry.id,
+              outcome: 'unknown',
+              reason:
+                'The turn stopped before the provider confirmed this message.'
+            }
+          }
+        ]
+      : []
+    const row: StoredHistory<Body> = {
+      type: 'batch',
+      definition: this.definition,
+      incarnation: this.definition.incarnation,
+      resume: state.resume,
+      batch: {
+        savedSeq: state.savedSeq ?? -1,
+        activeTurnId: state.activeTurnId,
+        ends: [],
+        raw: [],
+        resume: undefined,
+        display: [
+          {
+            type: 'event',
+            key,
+            event: {
+              type: 'message.user',
+              at: Date.now(),
+              messageId: entry.messageId ?? entry.id,
+              text: command.text,
+              steer: command.type === 'steer',
+              ...(unconfirmed ? { unconfirmed: true } : {}),
+              ...(command.metadata === undefined
+                ? {}
+                : { metadata: command.metadata }),
+              ...(command.kind === undefined ? {} : { kind: command.kind }),
+              ...((command.images ?? images) === undefined ||
+              (command.images ?? images)?.length === 0
+                ? {}
+                : { images: command.images ?? images }),
+              ...((turnId ?? entry.owningTurnId) === null
+                ? {}
+                : { turnId: turnId ?? entry.owningTurnId })
+            }
+          },
+          ...unknown
+        ]
+      }
+    }
+    if (this.userMessage(entry.id) !== undefined) return
+    const position = this.writeHistory('local', row, null, key)
+    this.advanceHistory(1, [
+      { ...row, cursor: { entry: position, eventIndex: null } }
+    ])
+  }
+
+  private messageKey(id: string, kind = 'message'): SourceKey {
+    return `${kind}/${this.definition.incarnation}/${id}` as SourceKey
+  }
+
+  userMessage(id: string): HistoryBatch<Body> | undefined {
+    const incarnation = this.definition.incarnation
+    const row = this.db
+      .prepare(`
+      SELECT history.position, history.value FROM history_lookup JOIN history USING (position)
+      WHERE kind = 'message' AND id = ? AND history_lookup.binding = ? LIMIT 1
+    `)
+      .get(`message/${incarnation}/${id}`, incarnation)
+    return row === undefined
+      ? undefined
+      : unpackIndexed<Extract<LocalHistory<Body>, { type: 'batch' }>>(row).batch
+  }
+
+  confirmedMessage(id: string): boolean {
+    const saved = this.userMessage(id)
+    if (saved === undefined) return false
+    const unconfirmed = saved.display.some(
+      item =>
+        item.type === 'event' &&
+        item.event.type === 'message.user' &&
+        item.event['unconfirmed'] === true
+    )
+    return (
+      !unconfirmed ||
+      this.db
+        .prepare('SELECT 1 FROM append_operations WHERE binding = ? AND id = ?')
+        .get(this.definition.incarnation, `steer/delivered/${id}`) !== undefined
+    )
+  }
+
+  /**
+   * The vendor has this message: it was echoed, or it started a turn. The
+   * start may belong to an agent that has been restarted since.
+   */
+  messageArrived(id: string): boolean {
+    return (
+      this.confirmedMessage(id) ||
+      this.db
+        .prepare(
+          "SELECT 1 FROM history_lookup WHERE kind = 'prompt-start' AND id = ? LIMIT 1"
+        )
+        .get(id) !== undefined
+    )
+  }
+
+  recordSteer(id: string, outcome: SteerOutcome): void {
+    const commands = table<CommandEntry>(
+      this.db,
+      'commands',
+      this.encode,
+      this.write
+    )
+    const entry = commands.get(id)
+    if (entry?.command.type !== 'steer' || entry.result?.steer !== undefined)
+      return
+    this.writeCommandEntry(id, {
+      ...entry,
+      result: { delivery: 'written', ...entry.result, steer: outcome }
+    })
+  }
+
+  acceptedSteerTurn(id: string): string | null | undefined {
+    const entry = table<CommandEntry>(
+      this.db,
+      'commands',
+      this.encode,
+      this.write
+    ).get(id)
+    return entry?.command.type === 'steer' && entry.result?.steer === 'accepted'
+      ? entry.owningTurnId
+      : undefined
+  }
+
+  unconfirmedSteer(id: string): HistoryBatch<Body> | undefined {
+    if (this.userMessage(id) !== undefined) return undefined
+    let saved: HistoryBatch<Body> | undefined
+    this.transaction(() => {
+      this.recordUnconfirmedSteer(id, true)
+      saved = this.userMessage(id)
+    })
+    return saved
+  }
+
+  private recordUnconfirmedSteer(id: string, acceptedOnly = false): void {
+    const entry = table<CommandEntry>(
+      this.db,
+      'commands',
+      this.encode,
+      this.write
+    ).get(id)
+    if (
+      entry?.command.type !== 'steer' ||
+      (acceptedOnly && entry.result?.steer !== 'accepted') ||
+      entry.queued !== undefined ||
+      this.userMessage(id) !== undefined
+    )
+      return
+    this.recordUserMessage(entry, { unconfirmed: true })
+  }
+
+  deliverSteer(
+    id: string,
+    images?: readonly ImageRef[],
+    turnId?: string
+  ): HistoryBatch<Body> | undefined {
+    const entry = table<CommandEntry>(
+      this.db,
+      'commands',
+      this.encode,
+      this.write
+    ).get(id)
+    if (entry?.command.type !== 'steer') return undefined
+    const saved = this.userMessage(id)
+    if (saved !== undefined) {
+      const event = saved.display.find(
+        item => item.type === 'event' && item.event.type === 'message.user'
+      )
+      if (
+        event?.type !== 'event' ||
+        event.event.type !== 'message.user' ||
+        event.event['unconfirmed'] !== true
+      )
+        return undefined
+      if (this.confirmedMessage(id)) return undefined
+      const state = this.state()
+      const key = this.messageKey(id, 'steer-delivered')
+      const batch: HistoryBatch<Body> = {
+        savedSeq: state.savedSeq ?? -1,
+        activeTurnId: state.activeTurnId,
+        ends: [],
+        raw: [],
+        resume: undefined,
+        display: [
+          {
+            type: 'event',
+            key,
+            event: {
+              type: 'message.resolved',
+              at: Date.now(),
+              messageId: entry.messageId ?? id,
+              outcome: 'delivered'
+            }
+          }
+        ]
+      }
+      const row: StoredHistory<Body> = {
+        type: 'batch',
+        definition: this.definition,
+        incarnation: this.definition.incarnation,
+        resume: state.resume,
+        batch
+      }
+      this.transaction(() => {
+        this.db
+          .prepare('INSERT INTO append_operations VALUES (?, ?, ?, ?)')
+          .run(
+            this.definition.incarnation,
+            `steer/delivered/${id}`,
+            this.historyRevision() + 1,
+            1
+          )
+        const position = this.writeHistory('local', row, null)
+        this.advanceHistory(1, [
+          { ...row, cursor: { entry: position, eventIndex: null } }
+        ])
+      })
+      return batch
+    }
+    this.transaction(() => this.recordUserMessage(entry, { images, turnId }))
+    return this.userMessage(id)
+  }
+
+  savedBindings(
+    { resume }: { resume: ResumeHandle | undefined } = this.snapshotState()
+  ): readonly {
+    definition: SessionDefinition
+    resume: ResumeHandle | undefined
+  }[] {
+    return this.db
+      .prepare('SELECT id, value, archived_resume FROM bindings ORDER BY rowid')
+      .all()
+      .map(row => ({
+        definition: unpack<SessionDefinition>(row),
+        resume:
+          row['id'] === this.definition.incarnation
+            ? resume
+            : row['archived_resume'] === null
+              ? undefined
+              : unpack<ResumeHandle>({ value: row['archived_resume'] })
+      }))
+  }
+
+  private historyRows(raw: boolean, where: string) {
+    return this.db.prepare(
+      `SELECT history.position, history.binding, history.source, history.seq, history.value${raw ? ', history_raw.value AS raw' : ''}
+       FROM history ${raw ? 'LEFT JOIN history_raw USING (position)' : ''} ${where}`
+    )
+  }
+
+  private unpackHistory(
+    rows: Iterable<Record<string, unknown>>,
+    bindings: ReturnType<
+      DurableSessionStore<Body>['savedBindings']
+    > = this.savedBindings()
+  ): HistoryEntry<Body>[] {
+    const byBinding = new Map(
+      bindings.map(
+        binding => [binding.definition.incarnation, binding] as const
+      )
+    )
+    return Array.from(rows, row => {
+      const incarnation = row['binding'] as Incarnation
+      const binding = byBinding.get(incarnation)
+      if (binding === undefined) throw new Error('Missing history binding.')
+      const saved = decodeHistoryBlob<
+        LocalHistory<Body> & Pick<HistoryEntry<Body>, 'decodeIssues'>
+      >(row['value'] as Uint8Array, 'row', readableHistoryRow)
+      const raw =
+        row['raw'] == null
+          ? undefined
+          : decodeHistoryBlob<JsonValue | HistoryBatch<Body>['raw']>(
+              row['raw'] as Uint8Array,
+              'raw',
+              value =>
+                saved.value?.type === 'change'
+                  ? fieldsOf(value)?.['type'] === 'raw'
+                  : Array.isArray(value) &&
+                    value.every(frame => {
+                      const entry = fieldsOf(frame)
+                      return (
+                        typeof entry?.['key'] === 'string' &&
+                        Object.hasOwn(entry, 'frame') &&
+                        typeof entry['at'] === 'number'
+                      )
+                    })
+            )
+      const decodeIssues = [
+        ...(saved.value?.decodeIssues ?? []),
+        saved.issue,
+        raw?.issue
+      ].filter(issue => issue !== undefined)
+      const head = {
+        incarnation,
+        definition: binding.definition,
+        cursor: { entry: Number(row['position']), eventIndex: null },
+        resume:
+          row['source'] === 'keeper' ? binding.resume : saved.value?.resume,
+        ...(decodeIssues.length === 0 ? {} : { decodeIssues })
+      }
+      if (saved.issue !== undefined)
+        return {
+          ...head,
+          type: 'batch',
+          batch: {
+            savedSeq: Number(row['seq'] ?? -1),
+            activeTurnId: null,
+            resume: undefined,
+            display: [],
+            raw: [],
+            ends: []
+          }
+        }
+      if (saved.value.type === 'change')
+        return {
+          ...head,
+          type: 'change',
+          change:
+            raw?.value === undefined
+              ? saved.value.change
+              : (raw.value as JsonValue)
+        }
+      return {
+        ...head,
+        type: 'batch',
+        batch: {
+          ...saved.value.batch,
+          raw: (raw?.value ?? []) as HistoryBatch<Body>['raw']
+        }
+      }
+    })
+  }
+
+  history(raw = true): readonly HistoryEntry<Body>[] {
+    return this.unpackHistory(
+      this.historyRows(raw, 'ORDER BY position').iterate()
+    )
+  }
+
+  /** `bindings`: decode with these instead of the bindings saved now, as a snapshot took them. */
+  historyRange(
+    after: number,
+    through: number,
+    raw: boolean,
+    bindings?: ReturnType<DurableSessionStore<Body>['savedBindings']>
+  ): readonly HistoryEntry<Body>[] {
+    return this.unpackHistory(
+      this.historyRows(
+        raw,
+        'WHERE position > ? AND position <= ? ORDER BY position'
+      ).iterate(after, through),
+      bindings
+    )
+  }
+
+  /**
+   * The fork seed rows whose resume may still be rewritten in place, with the
+   * resume saved now, by position. That happens only before a fork's first
+   * resume (see commit), so any other store has none to report.
+   */
+  seedResumes(): Map<number, ResumeHandle | undefined> {
+    const resumes = new Map<number, ResumeHandle | undefined>()
+    const state = this.state()
+    if (state.forkBase === undefined || state.resume !== undefined)
+      return resumes
+    for (const row of this.db
+      .prepare(
+        "SELECT position, value FROM history WHERE source = 'seed' AND binding = ?"
+      )
+      .iterate(this.definition.incarnation)) {
+      const marker = unpack<LocalHistory<Body>>(row)
+      if (marker.type === 'change')
+        resumes.set(Number(row['position']), marker.resume)
+    }
+    return resumes
+  }
+
+  historyTail(): HistoryTail {
+    return {
+      incarnation: this.definition.incarnation,
+      position: this.historyRevision()
+    }
+  }
+
+  historySince(from: HistoryTail, raw = true): readonly HistoryEntry<Body>[] {
+    return this.unpackHistory(
+      this.historyRows(raw, 'WHERE position > ? ORDER BY position').iterate(
+        from.position
+      )
+    )
+  }
+
+  commits(after: Seq = -1, raw = true): readonly HistoryBatch<Body>[] {
+    const rows = this.historyRows(
+      raw,
+      "WHERE source = 'keeper' AND binding = ? AND seq > ? ORDER BY seq"
+    ).iterate(this.definition.incarnation, after)
+    return Array.from(rows, row => ({
+      ...unpack<Extract<LocalHistory<Body>, { type: 'batch' }>>(row).batch,
+      raw: row['raw'] == null ? [] : unpack({ value: row['raw'] })
+    }))
+  }
+
+  async commit(
+    input: PumpCommit<Body> & {
+      readonly unconfirmedSteers?: readonly string[]
+    },
+    bodyVersion: number = this.definition.bodyVersion,
+    withHostTools?: (body: JsonValue, tools: DeclaredToolSet) => JsonValue
+  ): Promise<void> {
+    const { unconfirmedSteers = [], ...batch } = input
+    this.db.exec('BEGIN IMMEDIATE')
+    try {
+      const current = this.state()
+      if (current.savedSeq !== null && batch.savedSeq <= current.savedSeq)
+        throw new Error('Keeper session cursor must advance.')
+      if (
+        current.forkBase !== undefined &&
+        current.resume === undefined &&
+        batch.resume !== undefined
+      )
+        this.recordForkSeedResume(batch.resume)
+      const { restart, ...currentState } = current
+      const applied = batch.hostTools?.filter(
+        result => result.result.kind === 'applied'
+      )
+      const latestTools = applied?.at(-1)?.tools
+      if (latestTools !== undefined && withHostTools === undefined)
+        throw new Error('Provider cannot update the saved tool selection.')
+      let settled: Boundary<Body>[] = [
+        ...current.settled,
+        ...batch.ends.map(end => ({ ...end, bodyVersion }))
+      ].slice(-2)
+      if (latestTools !== undefined && withHostTools !== undefined) {
+        settled = settled.map(boundary => ({
+          ...boundary,
+          replayBody:
+            boundary.replayBody === undefined
+              ? current.settled.includes(boundary)
+                ? (withHostTools(
+                    boundary.body,
+                    this.definition.declaredTools
+                  ) as Body)
+                : boundary.body
+              : boundary.replayBody,
+          body: withHostTools(boundary.body, latestTools) as Body
+        }))
+      }
+      const definition =
+        latestTools === undefined
+          ? this.definition
+          : {
+              ...this.definition,
+              ...(current.settled.length === 0 &&
+              this.definition.launchTools === undefined
+                ? { launchTools: this.definition.declaredTools }
+                : {}),
+              declaredTools: latestTools
+            }
+      const state: SavedState<Body> = {
+        ...currentState,
+        ...(restart !== undefined &&
+        !(
+          restart.step === 'new-spawned' &&
+          restart.to === this.definition.incarnation &&
+          batch.resumeStatus === 'confirmed'
+        )
+          ? { restart }
+          : {}),
+        savedSeq: batch.savedSeq,
+        activeTurnId: batch.activeTurnId,
+        settled,
+        resume: batch.resume ?? current.resume,
+        resumeStatus: batch.resumeStatus ?? current.resumeStatus,
+        resumeFailure:
+          batch.resumeStatus === undefined
+            ? current.resumeFailure
+            : batch.resumeFailure
+      }
+      const stored: StoredHistory<Body> = {
+        type: 'batch',
+        definition,
+        incarnation: this.definition.incarnation,
+        resume: state.resume,
+        batch: {
+          ...batch,
+          display: batch.display.map(item => {
+            const windows = item.event['windows']
+            if (item.event.type !== 'limits' || !Array.isArray(windows))
+              return item
+            return {
+              ...item,
+              event: {
+                ...item.event,
+                windows: windows.map((window: unknown) => {
+                  if (
+                    window === null ||
+                    typeof window !== 'object' ||
+                    Array.isArray(window)
+                  )
+                    return window
+                  const { label, model, ...rest } = window as Record<
+                    string,
+                    unknown
+                  >
+                  return {
+                    ...rest,
+                    ...(label == null
+                      ? {}
+                      : {
+                          // Older Hyper builds require this legacy field on saved labels.
+                          label: { ...(label as object), isPlural: false }
+                        }),
+                    ...(model == null ? {} : { model })
+                  }
+                })
+              }
+            }
+          }) as typeof batch.display,
+          ends: batch.ends.map(({ body: _body, ...end }) => end)
+        }
+      }
+      const position = this.writeHistory('keeper', stored, batch.savedSeq)
+      for (const report of batch.hostTools ?? []) {
+        const row = this.db
+          .prepare('SELECT value FROM commands WHERE key = ?')
+          .get(report.commandId)
+        if (row === undefined) continue
+        const entry = unpack<CommandEntry>(row)
+        if (entry.command.type !== 'set-host-tools') continue
+        const updated: CommandEntry = {
+          ...entry,
+          result: {
+            ...entry.result,
+            delivery: entry.result?.delivery ?? 'written',
+            hostTools: report.result
+          }
+        }
+        this.db
+          .prepare('UPDATE commands SET value = ?, is_open = ? WHERE key = ?')
+          .run(
+            this.encode(updated),
+            Number(commandIsOpen(updated)),
+            report.commandId
+          )
+      }
+      if (latestTools !== undefined)
+        this.db
+          .prepare('UPDATE bindings SET value = ? WHERE id = ?')
+          .run(this.encode(definition), definition.incarnation)
+      if (batch.starts?.some(start => start.commandId !== undefined)) {
+        const finish = this.finishDeferred
+        for (const start of batch.starts)
+          if (start.commandId !== undefined) finish.run(start.commandId)
+      }
+      this.saveState(state)
+      if (state.pendingHandoff != null) {
+        for (const { event } of batch.display) {
+          if (
+            event.type !== 'turn.completed' ||
+            event['outcome'] !== 'completed' ||
+            typeof event['turnId'] !== 'string'
+          )
+            continue
+          const start = this.db
+            .prepare(
+              "SELECT id FROM history_lookup WHERE binding = ? AND kind = 'prompt-start' AND detail = ? LIMIT 1"
+            )
+            .get(this.definition.incarnation, event['turnId'])
+          if (typeof start?.['id'] !== 'string') continue
+          const id = start['id']
+          const row = this.db
+            .prepare('SELECT value FROM commands WHERE key = ?')
+            .get(id)
+          if (
+            id === state.pendingHandoff.legacyId ||
+            (row !== undefined &&
+              unpack<CommandEntry>(row).carriesHandoff === true)
+          ) {
+            this.saveState({ ...state, pendingHandoff: null })
+            break
+          }
+        }
+      }
+      this.advanceHistory(
+        1,
+        [{ ...stored, cursor: { entry: position, eventIndex: null } }],
+        current.forkBase !== undefined &&
+          current.resume === undefined &&
+          batch.resume !== undefined
+          ? { forkResume: batch.resume }
+          : undefined
+      )
+      for (const id of unconfirmedSteers) this.recordUnconfirmedSteer(id)
+      this.finishTransaction('COMMIT')
+      this.currentDefinition = definition
+    } catch (error) {
+      this.finishTransaction('ROLLBACK')
+      throw error
+    }
+  }
+
+  close(): void {
+    this.db.close()
+  }
+}

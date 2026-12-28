@@ -1,0 +1,53 @@
+[
+  {
+    "method": "thread/status/changed",
+    "params": {
+      "threadId": "root",
+      "status": {
+        "type": "active",
+        "activeFlags": []
+      }
+    }
+  },
+  {
+    "method": "thread/status/changed",
+    "params": {
+      "threadId": "root",
+      "status": {
+        "type": "systemError"
+      }
+    }
+  },
+  {
+    "method": "error",
+    "params": {
+      "error": {
+        "message": "The 'no-such-codex-model-547172' model is not supported when using Codex with a ChatGPT account.",
+        "codexErrorInfo": "modelNotFound",
+        "additionalDetails": null,
+        "misalignment": null
+      },
+      "willRetry": false,
+      "threadId": "root",
+      "turnId": "turn"
+    }
+  },
+  {
+    "method": "turn/completed",
+    "params": {
+      "threadId": "root",
+      "turn": {
+        "id": "turn",
+        "items": [],
+        "itemsView": "notLoaded",
+        "status": "failed",
+        "error": {
+          "message": "The 'no-such-codex-model-547172' model is not supported when using Codex with a ChatGPT account.",
+          "codexErrorInfo": "modelNotFound",
+          "additionalDetails": null,
+          "misalignment": null
+        }
+      }
+    }
+  }
+]

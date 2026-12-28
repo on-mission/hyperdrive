@@ -1,0 +1,457 @@
+import { setImmediate } from 'node:timers/promises'
+import {
+  createSharedProjection,
+  projectionVersion
+} from '../events/projection.js'
+import type { SharedEntry } from '../events/schema.js'
+import { deliversEntry } from '../events/typed-read.js'
+import type { SessionId } from '../events/values.js'
+import {
+  type HistorySnapshot,
+  pageRows
+} from '../host/files/session-history.js'
+import type { createKeeperHost } from '../host/host.js'
+import type {
+  MessageTailHead,
+  MessageTailPoint,
+  MessageTailPositions,
+  MessageTailStore,
+  TailMessage,
+  TailPosition
+} from '../host/message-tail-store.js'
+import { UnreadableMessageTail } from '../host/message-tail-store.js'
+
+type Host = Pick<
+  ReturnType<typeof createKeeperHost>,
+  | 'historySnapshot'
+  | 'extendHistorySnapshot'
+  | 'messageTailPages'
+  | 'readHistory'
+  | 'withRecent'
+>
+type Project = ReturnType<typeof createSharedProjection>
+type Page = ReturnType<Host['readHistory']>['entries']
+type Direction = {
+  before?: string
+  after?: string | null
+  raw?: boolean
+  types?: readonly SharedEntry['type'][]
+}
+
+const checkpointRows = 256
+const entryChunk = 128
+const indexLogic = `${projectionVersion}:2`
+const vendorRaw = 'vendor-raw'
+
+// Full pages are immutable once written. Re-project the active store's last
+// partial page so an appended approval closure sees the same page as a full read.
+const stableThrough = (view: HistorySnapshot): number => {
+  let through = 0
+  for (const [index, segment] of view.segments.entries()) {
+    const rows =
+      index === view.segments.length - 1
+        ? segment.last - (segment.last % pageRows)
+        : segment.last
+    if (rows > 0) through = segment.base + rows
+  }
+  return through
+}
+
+const prefixAt = (view: HistorySnapshot, cursor: number): string =>
+  JSON.stringify(
+    view.segments
+      .filter(segment => segment.base <= cursor)
+      .map(segment => [
+        segment.incarnation ?? null,
+        segment.base,
+        Math.min(segment.last, cursor - segment.base),
+        segment.seeds.size > 0
+      ])
+  )
+
+const empty = (id: SessionId): MessageTailPoint => ({
+  cursor: 0,
+  messages: 0,
+  entries: 0,
+  lastByType: new Map(),
+  checkpoint: createSharedProjection(id).checkpoint()
+})
+
+const projectPage = (project: Project, view: HistorySnapshot, entries: Page) =>
+  project.iterate({ ...view, entries }, true)
+
+const resolvesApproval = (row: Page[number]): boolean => {
+  if (row.type === 'batch')
+    return row.batch.display.some(
+      ({ event }) => event.type === 'approval.resolved'
+    )
+  const change = row.change
+  if (change === null || typeof change !== 'object' || Array.isArray(change))
+    return false
+  const event = change['event']
+  return (
+    change['type'] === 'approval.resolved' ||
+    (event !== null &&
+      typeof event === 'object' &&
+      !Array.isArray(event) &&
+      event['type'] === 'approval.resolved')
+  )
+}
+
+const addEntry = (
+  point: MessageTailPositions,
+  entry: SharedEntry
+): TailMessage | undefined => {
+  const type =
+    entry.type === 'raw' && entry.issue === undefined ? vendorRaw : entry.type
+  const position = { page: point.cursor, entry: ++point.entries }
+  point.lastByType.set(type, position)
+  if (type === 'message.user' || type === 'text.completed')
+    return { ...position, number: ++point.messages, id: entry.id, type }
+  return undefined
+}
+
+const lastDelivered = (
+  point: MessageTailPositions,
+  input: Direction
+): TailPosition => {
+  let last = { page: 0, entry: 0 }
+  for (const [type, position] of point.lastByType) {
+    const entry = type === vendorRaw ? { type: 'raw' } : { type, issue: '' }
+    if (position.entry > last.entry && deliversEntry(entry, input))
+      last = position
+  }
+  return last
+}
+
+const locate = (
+  store: MessageTailStore,
+  head: MessageTailHead,
+  tail: MessageTailPositions,
+  count: number,
+  input: Direction
+) => {
+  const user = input.types === undefined || input.types.includes('message.user')
+  const text =
+    input.types === undefined || input.types.includes('text.completed')
+  const type =
+    user === text ? undefined : user ? 'message.user' : 'text.completed'
+  const id = input.before ?? input.after
+  const anchor =
+    id == null || !(user || text) ? undefined : store.anchor(id, type)
+  if (id != null && anchor === undefined) return undefined
+  const before = (pivot: number, offset: number) =>
+    user || text ? store.seek('before', pivot, offset, type) : undefined
+  const after = (pivot: number, offset: number) =>
+    user || text ? store.seek('after', pivot, offset, type) : undefined
+  const end = lastDelivered(tail, input)
+  const first =
+    input.before !== undefined
+      ? before(anchor!.number, count)
+      : input.after !== undefined
+        ? anchor
+        : before(tail.messages + 1, count)
+  const last =
+    input.before !== undefined
+      ? (before(anchor!.number, 0) ?? { page: 0, entry: 0 })
+      : input.after !== undefined
+        ? (after(anchor?.number ?? 0, count - 1) ?? end)
+        : end
+  // A checkpoint at the page containing the boundary may already have
+  // consumed entries which follow that message. Start strictly before it.
+  const point =
+    first === undefined
+      ? undefined
+      : head.messages < first.number
+        ? head
+        : store.checkpointBefore(first.number)
+  return { from: first?.entry ?? 0, last, newer: last.entry < end.entry, point }
+}
+
+export const createMessageTail = (
+  host: Host,
+  nameModel: Parameters<typeof createSharedProjection>[1],
+  reportRejectedEvent: Parameters<typeof createSharedProjection>[2],
+  assertOpen: () => void,
+  report: (message: string, id: SessionId) => void
+) => {
+  const pending = new Map<SessionId, Promise<void>>()
+  const ready = new Map<SessionId, boolean>()
+  const views = new Map<SessionId, HistorySnapshot>()
+  const dirty = new Set<SessionId>()
+  const rebuilding = new Set<SessionId>()
+  const index = <T>(id: SessionId, read: (store: MessageTailStore) => T) =>
+    host.withRecent(id, store => read(store.messageTailIndex()))
+
+  const pages = (
+    view: HistorySnapshot,
+    from: number,
+    through = view.historyRevision
+  ) => host.messageTailPages(view, from, through)
+
+  const prepare = async (view: HistorySnapshot, preparedOnly = false) => {
+    const id = view.sessionId
+    const through = stableThrough(view)
+    const saved = index(id, store => {
+      store.ensure()
+      return store.head()
+    })
+    const valid =
+      saved !== undefined &&
+      saved.logic === indexLogic &&
+      saved.cursor <= through &&
+      saved.prefix === prefixAt(view, saved.cursor)
+    let head: MessageTailHead
+    if (valid) {
+      head = saved
+      const tail = index(id, store => store.open(view.version))
+      if (tail !== undefined) return { head, tail }
+      if (preparedOnly) return null
+      const previous = views.get(id)
+      if (
+        previous !== undefined &&
+        previous.historyRevision < view.historyRevision &&
+        previous.segments.length === view.segments.length &&
+        previous.tail.incarnation === view.tail.incarnation &&
+        prefixAt(previous, previous.historyRevision) ===
+          prefixAt(view, previous.historyRevision)
+      ) {
+        const held = index(id, store => store.open(previous.version))
+        if (held?.held === true) {
+          // Appends with no closure cannot release this hold. Avoid re-reading
+          // its entire suffix on each commit; the durable restart point stays put.
+          let released = false
+          for (const page of pages(view, previous.historyRevision)) {
+            if (page.some(resolvesApproval)) {
+              released = true
+              break
+            }
+            if ((page.at(-1)?.cursor.entry ?? 0) < view.historyRevision)
+              await setImmediate()
+          }
+          if (!released) {
+            const tail = { ...held, cursor: view.historyRevision }
+            assertOpen()
+            index(id, store => store.saveOpen(view.version, tail))
+            return { head, tail }
+          }
+        }
+      }
+    } else {
+      if (preparedOnly) return null
+      head = {
+        ...empty(id),
+        logic: indexLogic,
+        prefix: prefixAt(view, 0),
+        savedCheckpoint: 0
+      }
+      index(id, store => store.save(head, true))
+    }
+
+    const tail: MessageTailPositions = {
+      cursor: head.cursor,
+      entries: head.entries,
+      messages: head.messages,
+      lastByType: new Map(head.lastByType)
+    }
+    const project = createSharedProjection(
+      id,
+      undefined,
+      undefined,
+      undefined,
+      head.checkpoint
+    )
+    const messages: TailMessage[] = []
+    const flush = () => {
+      assertOpen()
+      if (messages.length > 0) index(id, store => store.stage(messages))
+      messages.length = 0
+    }
+    for (const page of pages(view, head.cursor)) {
+      const cursor = page.at(-1)?.cursor.entry
+      if (cursor === undefined) continue
+      tail.cursor = cursor
+      let work = 0
+      // One input row can release several pages of output. Bound the fold
+      // and each index transaction by replayed entries, independently of rows.
+      for (const entry of projectPage(project, view, page)) {
+        if (entry !== undefined) {
+          const message = addEntry(tail, entry)
+          if (message !== undefined) messages.push(message)
+        }
+        if (++work === entryChunk) {
+          flush()
+          work = 0
+          await setImmediate()
+        }
+      }
+      // Pending output lives only in the replay. On restart, pick up from
+      // the last complete page before the hold and replay its saved rows.
+      if (cursor <= through && !project.hasPending()) {
+        head = {
+          ...tail,
+          lastByType: new Map(tail.lastByType),
+          logic: indexLogic,
+          prefix: prefixAt(view, cursor),
+          savedCheckpoint:
+            cursor - head.savedCheckpoint >= checkpointRows
+              ? cursor
+              : head.savedCheckpoint,
+          checkpoint: project.checkpoint()
+        }
+        assertOpen()
+        index(id, store => store.save(head, false, messages))
+        messages.length = 0
+      } else if (cursor < view.historyRevision) flush()
+      if (cursor < view.historyRevision) await setImmediate()
+    }
+    assertOpen()
+    index(id, store =>
+      store.saveOpen(
+        view.version,
+        { ...tail, held: project.hasPending() },
+        messages
+      )
+    )
+    return { head, tail }
+  }
+
+  const serial = <T>(id: SessionId, work: () => Promise<T>): Promise<T> => {
+    const previous = pending.get(id)
+    const result = previous === undefined ? work() : previous.then(work)
+    const done = result.then(
+      () => {},
+      () => {}
+    )
+    pending.set(id, done)
+    void done.then(() => {
+      if (pending.get(id) !== done) return
+      pending.delete(id)
+      if (dirty.delete(id)) committed(id)
+    })
+    return result
+  }
+
+  const committed = (id: SessionId): void => {
+    if (ready.get(id) === false) return
+    if (pending.has(id)) {
+      dirty.add(id)
+      return
+    }
+    void serial(id, async () => {
+      assertOpen()
+      if (!ready.has(id))
+        ready.set(
+          id,
+          index(id, store => store.hasHead())
+        )
+      if (ready.get(id) !== true) return
+      const previous = views.get(id)
+      const view =
+        (previous === undefined
+          ? undefined
+          : host.extendHistorySnapshot(previous)) ?? host.historySnapshot(id)
+      if (view.version === previous?.version) return
+      await prepare(view)
+      views.set(id, view)
+    }).catch(error =>
+      report(`Could not update message tail: ${String(error)}`, id)
+    )
+  }
+
+  const readWindow = async (
+    view: HistorySnapshot,
+    count: number,
+    direction: Direction,
+    preparedOnly: boolean
+  ) => {
+    assertOpen()
+    const id = view.sessionId
+    const prepared = await prepare(view, preparedOnly)
+    if (prepared === null) return null
+    const { head, tail } = prepared
+    ready.set(id, true)
+    views.set(id, view)
+    const range = index(id, store =>
+      locate(store, head, tail, count, direction)
+    )
+    if (range === undefined) return undefined
+    const { from, last, point, newer } = range
+    const entries: SharedEntry[] = []
+    if (from < last.entry) {
+      const project = createSharedProjection(
+        id,
+        nameModel,
+        reportRejectedEvent,
+        undefined,
+        point?.checkpoint
+      )
+      let number = point?.entries ?? 0
+      let work = 0
+      window: for (const page of pages(view, point?.cursor ?? 0, last.page)) {
+        for (const entry of projectPage(project, view, page)) {
+          if (entry !== undefined) {
+            if (++number > from && deliversEntry(entry, direction))
+              entries.push(entry)
+            if (number === last.entry) break window
+          }
+          if (++work === entryChunk) {
+            work = 0
+            await setImmediate()
+          }
+        }
+        if (number < last.entry) await setImmediate()
+      }
+    }
+    return { entries, older: from > 0, newer }
+  }
+
+  const read = (
+    view: HistorySnapshot,
+    count: number,
+    direction: Direction,
+    preparedOnly = false
+  ) =>
+    serial(view.sessionId, async () => {
+      try {
+        return await readWindow(view, count, direction, preparedOnly)
+      } catch (error) {
+        if (error instanceof UnreadableMessageTail) {
+          const id = view.sessionId
+          assertOpen()
+          index(id, store => store.invalidate())
+          views.delete(id)
+          ready.set(id, true)
+        }
+        throw error
+      }
+    })
+
+  return {
+    read,
+    readPrepared(view: HistorySnapshot, count: number, direction: Direction) {
+      return pending.has(view.sessionId)
+        ? null
+        : read(view, count, direction, true)
+    },
+    committed,
+    rebuild(id: SessionId) {
+      if (rebuilding.has(id)) return
+      rebuilding.add(id)
+      void setImmediate().then(() => {
+        if (!rebuilding.delete(id)) return
+        ready.set(id, true)
+        committed(id)
+      })
+    },
+    created(id: SessionId) {
+      ready.set(id, true)
+    },
+    forget(id: SessionId) {
+      ready.delete(id)
+      views.delete(id)
+      dirty.delete(id)
+      rebuilding.delete(id)
+    }
+  }
+}

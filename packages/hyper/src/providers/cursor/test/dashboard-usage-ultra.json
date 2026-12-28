@@ -1,0 +1,31 @@
+{
+  "me": {
+    "membershipType": "ultra",
+    "userId": 12345,
+    "email": "cursor@example.com"
+  },
+  "currentPeriodUsage": {
+    "billingCycleStart": "1797062552000",
+    "billingCycleEnd": "1799740952000",
+    "planUsage": {
+      "totalSpend": 166970,
+      "includedSpend": 40000,
+      "bonusSpend": 126970,
+      "limit": 40000,
+      "remainingBonus": false,
+      "autoPercentUsed": 43.60111111111111,
+      "apiPercentUsed": 100,
+      "totalPercentUsed": 45.127027027027026
+    },
+    "spendLimitUsage": {
+      "totalSpend": 149,
+      "individualLimit": 100,
+      "individualUsed": 149,
+      "limitType": "user"
+    },
+    "enabled": true,
+    "displayMessage": "You've hit your usage limit",
+    "autoModelSelectedDisplayMessage": "You've used 45% of your included total usage",
+    "namedModelSelectedDisplayMessage": "You've used 100% of your included API usage"
+  }
+}

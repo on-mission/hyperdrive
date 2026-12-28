@@ -1,0 +1,148 @@
+import type { ImageRef } from '../events/schema.js'
+import type { TurnId } from '../events/turn-id.js'
+import { withImageReferences } from './image-text.js'
+export const earlierConversationEnd =
+  '[End of the earlier conversation. The next message follows.]'
+
+import type { ConversationPart } from './turns.js'
+
+export type HandoffLimits = {
+  messageChars?: number
+  answerChars?: number
+  firstTurns?: number
+  middleTurns?: number
+  lastTurns?: number
+}
+
+/** Format a caller-selected conversation into Hyper's default handoff. */
+export const formatHandoff = (
+  parts: readonly ConversationPart[],
+  options: {
+    limits?: HandoffLimits
+    summary?:
+      | string
+      | { text: string; from: TurnId; to: TurnId; source?: 'caller' | 'agent' }
+      | null
+  } = {}
+): {
+  text: string
+  included: TurnId[]
+  leftOut: { from: TurnId; to: TurnId; count: number }[]
+} => {
+  const turns = parts.filter(part => part.kind === 'turn')
+  const first = options.limits?.firstTurns ?? 5
+  const middleCount = options.limits?.middleTurns ?? 15
+  const last = options.limits?.lastTurns ?? 40
+  const selected = new Set<number>()
+  if (turns.length <= first + middleCount + last)
+    turns.forEach((_, i) => {
+      selected.add(i)
+    })
+  else {
+    for (let i = 0; i < first; i++) selected.add(i)
+    for (let i = turns.length - last; i < turns.length; i++) selected.add(i)
+    const middle = turns.length - first - last
+    for (let i = 0; i < middleCount; i++)
+      selected.add(first + Math.floor(((i + 0.5) * middle) / middleCount))
+  }
+  const included: TurnId[] = []
+  const leftOut: { from: TurnId; to: TurnId; count: number }[] = []
+  const lines: string[] = []
+  let callerSummary: string | undefined
+  if (options.summary != null) {
+    const supplied =
+      typeof options.summary === 'string'
+        ? options.summary
+        : options.summary.text
+    const from =
+      typeof options.summary === 'string' ? turns[0]?.id : options.summary.from
+    const to =
+      typeof options.summary === 'string'
+        ? turns.at(-1)?.id
+        : options.summary.to
+    if (
+      typeof options.summary !== 'string' &&
+      options.summary.source === 'caller'
+    )
+      callerSummary = supplied
+    else
+      lines.push(
+        `[Summary of ${from ?? '?'} to ${to ?? '?'}, written by the agent itself]`,
+        supplied,
+        ''
+      )
+  }
+  if (callerSummary === undefined || parts.length > 0) lines.push('[Turns]')
+  const clip = (value: string, limit: number) => {
+    const chars = Array.from(value)
+    if (chars.length <= limit) return value
+    if (limit < 2) return limit === 1 ? '…' : ''
+    return `${chars.slice(0, limit - 2).join('')} …`
+  }
+  const messageText = (message: {
+    text: string
+    images?: readonly ImageRef[] | undefined
+  }) => {
+    const text = clip(message.text, options.limits?.messageChars ?? 1500)
+    return withImageReferences(text, message.images)
+  }
+  let index = 0
+  let gap: { from: TurnId; to: TurnId; count: number } | undefined
+  const flush = () => {
+    if (gap !== undefined) {
+      leftOut.push(gap)
+      lines.push(`[${gap.count} turns left out: ${gap.from} to ${gap.to}]`)
+      gap = undefined
+    }
+  }
+  const newestHarness = parts.findLastIndex(
+    part => part.kind === 'harness-summary'
+  )
+  for (const [partIndex, part] of parts.entries()) {
+    if (part.kind === 'harness-summary' && partIndex !== newestHarness) continue
+    if (part.kind === 'turn') {
+      if (!selected.has(index++)) {
+        if (gap === undefined) gap = { from: part.id, to: part.id, count: 1 }
+        else {
+          gap.to = part.id
+          gap.count++
+        }
+        continue
+      }
+      flush()
+      included.push(part.id)
+      let first = true
+      for (const message of part.messages) {
+        lines.push(`${first ? part.id : '  '} user: ${messageText(message)}`)
+        first = false
+      }
+      if (part.final !== null)
+        lines.push(
+          `${first ? part.id : '  '} agent: ${clip(part.final.text, options.limits?.answerChars ?? 3000)}`
+        )
+    } else {
+      flush()
+      if (part.kind === 'summary')
+        lines.push(
+          `[Summary of ${part.replaces[0] ?? '?'} to ${part.replaces.at(-1) ?? '?'}, made earlier]`,
+          part.text
+        )
+      else if (part.kind === 'harness-summary')
+        lines.push('[Summary by the harness]', part.text)
+      else
+        for (const item of part.items)
+          if (item.kind === 'message') lines.push(`user: ${messageText(item)}`)
+    }
+  }
+  flush()
+  lines.push(earlierConversationEnd)
+  const text = lines.join('\n')
+  return {
+    text:
+      callerSummary === undefined
+        ? text
+        : `${callerSummary}${callerSummary.endsWith('\n') ? '' : '\n'}${text}`,
+    included,
+    leftOut
+  }
+}

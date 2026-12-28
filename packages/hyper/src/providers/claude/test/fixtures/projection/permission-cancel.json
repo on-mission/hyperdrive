@@ -1,0 +1,71 @@
+{
+  "provenance": "Synthetic worker envelopes for a permission request, cancellation, and late reply.",
+  "frames": [
+    {
+      "kind": "callback",
+      "id": "worker-callback-1",
+      "name": "permission",
+      "input": {
+        "toolName": "Bash",
+        "toolInput": {
+          "command": "printf hi",
+          "description": "Print hi using printf"
+        },
+        "options": {
+          "toolUseID": "toolu_fixture_0000000000000012"
+        }
+      }
+    },
+    {
+      "kind": "callback-cancelled",
+      "id": "worker-callback-1",
+      "name": "permission"
+    },
+    {
+      "kind": "callback-disposition",
+      "id": "worker-callback-1",
+      "name": "permission",
+      "status": "cancelled"
+    },
+    {
+      "kind": "callback-disposition",
+      "id": "worker-callback-1",
+      "name": "permission",
+      "status": "late"
+    },
+    {
+      "kind": "message",
+      "message": {
+        "type": "user",
+        "message": {
+          "role": "user",
+          "content": [
+            {
+              "type": "tool_result",
+              "tool_use_id": "toolu_fixture_0000000000000012",
+              "content": "hi",
+              "is_error": false
+            }
+          ]
+        },
+        "tool_result_meta": [
+          {
+            "id": "toolu_fixture_0000000000000012",
+            "permission_decision": {
+              "decision": "accept",
+              "source": "hook",
+              "reason_type": "hook"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "kind": "message",
+      "message": {
+        "type": "result",
+        "is_error": false
+      }
+    }
+  ]
+}

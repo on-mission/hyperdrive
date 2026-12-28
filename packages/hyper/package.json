@@ -1,0 +1,98 @@
+{
+  "name": "@on-mission/hyperdrive",
+  "version": "0.1.0",
+  "description": "Drive AI coding harnesses (Claude Code, Codex, Cursor, Grok, Antigravity) through one unified interface, with a sidecar that keeps agents running while your app restarts.",
+  "keywords": [
+    "ai",
+    "agents",
+    "agent-harness",
+    "claude-code",
+    "codex",
+    "cursor",
+    "grok",
+    "antigravity",
+    "coding-agent"
+  ],
+  "homepage": "https://github.com/on-mission/hyperdrive#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/on-mission/hyperdrive.git",
+    "directory": "packages/hyper"
+  },
+  "bugs": {
+    "url": "https://github.com/on-mission/hyperdrive/issues"
+  },
+  "private": false,
+  "license": "MIT",
+  "type": "module",
+  "engines": {
+    "node": ">=24"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/npm-entry.d.ts",
+      "default": "./dist/npm-entry.js"
+    },
+    "./compat.json": "./compat.json",
+    "./providers": {
+      "types": "./dist/providers/registry.d.ts",
+      "default": "./dist/providers/registry.js"
+    },
+    "./providers/codex": {
+      "types": "./dist/providers/codex/index.d.ts",
+      "default": "./dist/providers/codex/index.js"
+    },
+    "./providers/claude": {
+      "types": "./dist/providers/claude/index.d.ts",
+      "default": "./dist/providers/claude/index.js"
+    },
+    "./providers/grok-cli": {
+      "types": "./dist/providers/grok-cli/index.d.ts",
+      "default": "./dist/providers/grok-cli/index.js"
+    },
+    "./providers/cursor": {
+      "types": "./dist/providers/cursor/index.d.ts",
+      "default": "./dist/providers/cursor/index.js"
+    },
+    "./providers/antigravity": {
+      "types": "./dist/providers/antigravity/index.d.ts",
+      "default": "./dist/providers/antigravity/index.js"
+    }
+  },
+  "files": [
+    "dist",
+    "compat.json",
+    "CHANGELOG.md",
+    "THIRD-PARTY-NOTICES.md"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
+  "scripts": {
+    "build": "node scripts/check-compat.mjs && tsc -p tsconfig.json",
+    "type-check": "tsc -p tsconfig.typecheck.json --noEmit && tsc -p test-mutations/tsconfig.json --noEmit",
+    "test": "vitest run --passWithNoTests",
+    "build:package": "node scripts/check-compat.mjs && node -e \"require('node:fs').rmSync('dist', { recursive: true, force: true })\" && tsc -p tsconfig.build.json",
+    "prepack": "pnpm run build:package",
+    "postpack": "pnpm run build"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "1.32.2",
+    "radash": "^12.1.0",
+    "zod": "^4.1.12"
+  },
+  "devDependencies": {
+    "@anthropic-ai/claude-agent-sdk": "0.3.337",
+    "@anthropic-ai/sdk": "1.17.0",
+    "esbuild": "0.28.2",
+    "tsx": "4.23.1",
+    "typescript": "5.8.3"
+  },
+  "optionalDependencies": {
+    "@on-mission/hyperdrive-keeper-darwin-arm64": "0.1.0",
+    "@on-mission/hyperdrive-keeper-darwin-x64": "0.1.0",
+    "@on-mission/hyperdrive-keeper-linux-x64": "0.1.0",
+    "@on-mission/hyperdrive-keeper-linux-arm64": "0.1.0",
+    "@on-mission/hyperdrive-keeper-win32-x64": "0.1.0"
+  }
+}
