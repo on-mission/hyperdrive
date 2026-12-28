@@ -2,20 +2,64 @@ name: CI
 
 # Pull requests only: a push to main runs no CI. What lands on main is the
 # PR head these jobs already checked.
+#
+# Nothing here starts a runner until three things hold (see CONTRIBUTING.md):
+#   1. the repository's kill switch is off (vars.GLOBAL_ACTIONS_KILL_SWITCH);
+#   2. the PR carries the `ci` label, which only maintainers can add;
+#   3. scripts/pr-checks.sh passed locally on the PR head and an approver
+#      (vars.CI_APPROVERS) posted "## PR checks — passed at <sha>" on the PR.
+# 1 and 2 are job conditions, so a PR without them costs no runner at all; the
+# gate job checks 3 in seconds before anything heavy starts.
 on:
   pull_request:
+    types: [opened, synchronize, reopened, labeled]
 
 permissions: {}
 
+# A new push cancels the older run. Adding some other label starts a run whose
+# jobs all skip; its own group keeps it from cancelling a real run.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ (github.event.action != 'labeled' || github.event.label.name == 'ci') && 'run' || github.run_id }}
   cancel-in-progress: true
 
 # Public PR checks: lint, types, offline tests and build, plus the Linux
 # process tests and their mutation checks on three Linux legs. Read-only token.
 jobs:
+  gate:
+    name: gate
+    if: >-
+      vars.GLOBAL_ACTIONS_KILL_SWITCH != 'true'
+      && contains(github.event.pull_request.labels.*.name, 'ci')
+      && (github.event.action != 'labeled' || github.event.label.name == 'ci')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      pull-requests: read
+    steps:
+      - name: Local checks posted at this head by an approver
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+          APPROVERS: ${{ vars.CI_APPROVERS || 'sodiray' }}
+        run: |
+          set -euo pipefail
+          export MARKER="## PR checks — passed at ${HEAD}"
+          posters="$(gh api --paginate "repos/${REPO}/issues/${PR}/comments" \
+            --jq '.[] | select((.body | split("\n")[0] | rtrimstr("\r")) == env.MARKER) | .user.login')"
+          IFS=, read -ra approvers <<< "$APPROVERS"
+          for login in $posters; do
+            for approver in "${approvers[@]}"; do
+              if [ "${login,,}" = "${approver,,}" ]; then echo "Attested by ${login}: ${MARKER}"; exit 0; fi
+            done
+          done
+          echo "::error title=Local checks not attested::No \"${MARKER}\" comment from an approver (${APPROVERS}). Run scripts/pr-checks.sh --post on that commit."
+          exit 1
+
   checks:
     name: checks
+    needs: gate
     runs-on: ubuntu-latest
     # Hang cap, not a measured budget. The number to record on the first green
     # run is this job's wall clock and which step dominates it. No dependency
@@ -58,6 +102,7 @@ jobs:
         run: pnpm run check
 
   hyper-linux:
+    needs: gate
     name: hyper-linux (${{ matrix.leg }})
     strategy:
       # A distribution-specific failure is diagnosed by which legs passed, so
