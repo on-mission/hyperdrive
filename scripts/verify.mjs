@@ -2,6 +2,7 @@ import { spawnSync } from 'node:child_process'
 import {
   accessSync, constants, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 } from 'node:fs'
+import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -68,7 +69,7 @@ const scratch = mkdtempSync(join(tmpdir(), 'hyper-verify-'))
 const hyper = join(root, 'packages', 'hyper')
 
 const testProject = (name, cwd, output, { file, localEnv = env } = {}) => {
-  const vitest = fileURLToPath(import.meta.resolve('vitest/vitest.mjs'))
+  const vitest = createRequire(join(cwd, 'package.json')).resolve('vitest/vitest.mjs')
   let failure
   try {
     command(process.execPath, [
@@ -100,32 +101,60 @@ const checkTests = (name, cwd, output) => {
 }
 
 const mutations = () => {
-  const sourceStatus = () => capture('git', 'status', '--porcelain', '--untracked-files=all', '--', 'packages/hyper/src')
-  if (sourceStatus()) throw new Error('Commit or move changes in packages/hyper/src before running mutations.')
-  const directory = join(hyper, 'test-mutations')
-  const { mutations: manifest } = JSON.parse(readFileSync(join(directory, 'manifest.json'), 'utf8'))
-  if (!manifest.length) throw new Error('No mutations configured.')
-  const baseline = JSON.parse(readFileSync(join(scratch, 'hyper.json'), 'utf8'))
-  for (const { patch, test, expect, env: overrides } of manifest) {
-    if (!baseline.testResults.some(result => result.name === join(hyper, test) && result.status === 'passed' &&
-      result.assertionResults.some(assertion => assertion.status === 'passed'))) {
-      throw new Error(`Missing passing baseline for ${test}.`)
+  const gitEnv = Object.fromEntries(Object.entries(env).filter(([name]) => !name.startsWith('GIT_')))
+  const git = (cwd, ...args) => command('git', args, { cwd, localEnv: gitEnv, capture: true })
+  const sourceStatus = cwd => git(cwd, 'status', '--porcelain', '--untracked-files=all', '--', 'packages/hyper/src')
+  if (git(root, 'status', '--porcelain', '--untracked-files=no') || sourceStatus(root)) {
+    throw new Error('Run --linux mutations from a committed checkout with no untracked Hyper source.')
+  }
+  if (git(root, 'rev-parse', 'HEAD') !== summary.sha) {
+    throw new Error('HEAD changed after the baseline tests started.')
+  }
+
+  const checkout = join(scratch, 'mutations')
+  // Terminal interrupts reach the foreground child too. Let its failure
+  // unwind these finally blocks before restoring the parent's signal behavior.
+  const unwindThroughChild = () => {}
+  process.on('SIGINT', unwindThroughChild)
+  process.on('SIGTERM', unwindThroughChild)
+  try {
+    // Only the copy has its source patched, even if the verifier is interrupted.
+    git(root, 'clone', '--quiet', '--shared', '--no-checkout', '--template=', '--', root, checkout)
+    git(checkout, '-c', 'core.hooksPath=/dev/null', 'checkout', '--detach', '--quiet', summary.sha)
+    pnpm('--dir', checkout, 'install', '--frozen-lockfile', '--offline')
+
+    const mutationHyper = join(checkout, 'packages', 'hyper')
+    const directory = join(mutationHyper, 'test-mutations')
+    const { mutations: manifest } = JSON.parse(readFileSync(join(directory, 'manifest.json'), 'utf8'))
+    if (!manifest.length) throw new Error('No mutations configured.')
+    const baseline = JSON.parse(readFileSync(join(scratch, 'hyper.json'), 'utf8'))
+    for (const { patch, test, expect, env: overrides } of manifest) {
+      if (!baseline.testResults.some(result => result.name === join(hyper, test) && result.status === 'passed' &&
+        result.assertionResults.some(assertion => assertion.status === 'passed'))) {
+        throw new Error(`Missing passing baseline for ${test}.`)
+      }
+      const patchPath = join(directory, patch)
+      git(checkout, 'apply', '--', patchPath)
+      const output = join(scratch, 'mutation.json')
+      try {
+        rmSync(output, { force: true })
+        const { counts, failure } = testProject(patch, mutationHyper, output, {
+          file: test, localEnv: { ...env, ...overrides }
+        })
+        const actual = failure && counts.failed > 0 ? 0 : !failure && counts.failed === 0 ? 1 : null
+        if (actual !== expect) throw new Error(`${patch} returned ${actual ?? 'an invalid result'}, expected ${expect}.`)
+        console.log(`${patch}: ${actual === 0 ? 'caught' : 'control passed'}`)
+      } finally {
+        git(checkout, 'apply', '-R', '--', patchPath)
+        if (sourceStatus(checkout)) throw new Error(`Source restoration failed after ${patch}.`)
+      }
     }
-    const patchPath = join(directory, patch)
-    command('git', ['apply', '--check', '--', patchPath])
-    command('git', ['apply', '--', patchPath])
-    const output = join(scratch, 'mutation.json')
+  } finally {
     try {
-      rmSync(output, { force: true })
-      const { counts, failure } = testProject(patch, hyper, output, {
-        file: test, localEnv: { ...env, ...overrides }
-      })
-      const actual = failure && counts.failed > 0 ? 0 : !failure && counts.failed === 0 ? 1 : null
-      if (actual !== expect) throw new Error(`${patch} returned ${actual ?? 'an invalid result'}, expected ${expect}.`)
-      console.log(`${patch}: ${actual === 0 ? 'caught' : 'control passed'}`)
+      rmSync(checkout, { recursive: true, force: true })
     } finally {
-      command('git', ['apply', '-R', '--', patchPath])
-      if (sourceStatus()) throw new Error(`Source restoration failed after ${patch}.`)
+      process.off('SIGINT', unwindThroughChild)
+      process.off('SIGTERM', unwindThroughChild)
     }
   }
 }

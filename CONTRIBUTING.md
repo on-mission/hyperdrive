@@ -16,8 +16,9 @@ type-checking and Keeper tests, builds the workspace and Keeper, then runs
 Hyper and CLI tests with the Keeper it just built. For an inner loop,
 `pnpm run verify --fast` reuses that release Keeper. Add `--report <file>`
 to write a JSON summary. On Linux, use `pnpm run verify --linux` as a non-root
-user with a clean `packages/hyper/src` to add the Linux skip guard and mutation
-checks.
+user to add the Linux skip guard and mutation checks. Commit tracked changes
+and keep untracked files out of `packages/hyper/src` first. Mutations run in
+a disposable checkout with dependencies installed from the local pnpm store.
 
 `HYPER_KEEPER_TEST_BINARY` overrides Keeper discovery for offline Vitest
 commands. The verify command sets it itself. `HYPER_KEEPER_BINARY` overrides
