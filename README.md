@@ -4,17 +4,8 @@ Hyper runs coding-agent sessions across providers. The TypeScript manager uses t
 
 Install with `npm install @on-mission/hyperdrive`.
 
-Use the Node version in `.nvmrc` and the pnpm version pinned in `package.json`.
-
-```sh
-corepack enable
-pnpm install
-cargo build --release --manifest-path keeper/Cargo.toml
-pnpm run check
-```
-
-
-See [CONTRIBUTING.md](CONTRIBUTING.md) for checks and building a Keeper release binary.
+For a source checkout, follow the [locked setup in CONTRIBUTING.md](CONTRIBUTING.md)
+and run `pnpm run verify` before submitting a change.
 
 ## Hyper modules
 

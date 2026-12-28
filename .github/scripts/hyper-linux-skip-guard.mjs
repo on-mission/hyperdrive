@@ -1,7 +1,7 @@
 // hyper-linux-skip-guard — fail a hyper-linux leg unless the Linux code ran.
 //
-// Usage (from the workspace root, by ci.yml's hyper-linux job):
-//   node .github/scripts/hyper-linux-skip-guard.mjs <vitest-json-report>
+// Run through pnpm run verify --linux, or from a POSIX shell at the workspace root:
+//   GITHUB_WORKSPACE="$PWD" node .github/scripts/hyper-linux-skip-guard.mjs <vitest-json-report>
 // Reads GITHUB_WORKSPACE to find packages/hyper. Exit 0 when the run proves
 // the guarded tests ran, 1 otherwise (including a report it cannot read).
 //
@@ -16,9 +16,7 @@
 // No allowlist: a guarded test that must skip on Linux gets an explicit
 // exception here, by name and with the reason.
 // Skips in other files are listed as a notice, not failed.
-//
-// Editing this file selects the hyper-linux lane (`hyper` in
-// scripts/pr-checks.config.mjs).
+
 
 import { readFileSync, readdirSync, realpathSync } from 'node:fs'
 import { join, relative, sep } from 'node:path'
