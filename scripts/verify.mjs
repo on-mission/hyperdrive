@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { parseArgs } from 'node:util'
+import { keeperTestResults } from './keeper-test-results.mjs'
 
 const root = fileURLToPath(new URL('../', import.meta.url))
 const { values: flags } = parseArgs({
@@ -39,6 +40,7 @@ const command = (executable, args, { cwd = root, localEnv = env, capture = false
   if (result.status !== 0) {
     throw new Error(`${executable} ${args.join(' ')} exited ${result.status ?? result.signal}${capture && !echo && result.stderr ? `: ${result.stderr.trim()}` : ''}`)
   }
+  if (capture === 'all') return `${result.stdout}\n${result.stderr}`
   return capture ? result.stdout.trim() : undefined
 }
 const capture = (executable, ...args) => command(executable, args, { capture: true })
@@ -111,21 +113,14 @@ const checkTests = (name, cwd, output) => {
 }
 
 const keeperTests = () => {
+  command(process.execPath, ['--test', 'scripts/keeper-test-results.test.mjs'])
   const output = command(cargo, [
     'test', '--color', 'never', '--locked', '--manifest-path', manifestPath,
     '--target-dir', 'keeper/target'
-  ], { capture: true, echo: true })
-  const counts = { passed: 0, failed: 0, skipped: 0 }
-  for (const [, passed, failed, ignored] of output.matchAll(
-    /^test result: ok\. (\d+) passed; (\d+) failed; (\d+) ignored/gm
-  )) {
-    counts.passed += Number(passed)
-    counts.failed += Number(failed)
-    counts.skipped += Number(ignored)
-  }
+  ], { capture: 'all', echo: true })
+  const { counts, error } = keeperTestResults(output)
   summary.tests.keeper = counts
-  if (counts.failed > 0) throw new Error(`Keeper reported ${counts.failed} failed tests.`)
-  if (counts.passed === 0) throw new Error('Keeper ran zero passing tests.')
+  if (error) throw new Error(error)
 }
 
 const mutations = () => {
