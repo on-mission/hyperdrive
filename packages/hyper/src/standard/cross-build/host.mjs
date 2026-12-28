@@ -704,12 +704,11 @@ try {
         )
       )
     } else {
-      assert.equal(
-        rows.filter(
-          row => row.type === 'notice' && row.message.includes('PARENT-OAK')
-        ).length,
-        1
+      const wake = rows.filter(
+        row => row.type === 'text.completed' && row.text.includes('PARENT-OAK')
       )
+      assert.equal(wake.length, 1, 'The helper wake must deliver its text once')
+      assert.equal(wake[0].turnId, ofType(rows, 'turn.started')[1].turnId)
     }
     assert.equal(await agentPid(), pid)
     if (passBack) {
