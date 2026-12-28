@@ -23,7 +23,7 @@ const pnpm = (...args) => {
   if (!env.npm_execpath) throw new Error('Run this command with pnpm run verify.')
   command(process.execPath, [env.npm_execpath, ...args])
 }
-const command = (executable, args, { cwd = root, localEnv = env, capture = false } = {}) => {
+const command = (executable, args, { cwd = root, localEnv = env, capture = false, echo = false } = {}) => {
   const result = spawnSync(executable, args, {
     cwd,
     env: localEnv,
@@ -31,9 +31,13 @@ const command = (executable, args, { cwd = root, localEnv = env, capture = false
     stdio: capture ? 'pipe' : 'inherit',
     maxBuffer: 8 * 1024 * 1024
   })
+  if (echo) {
+    process.stdout.write(result.stdout ?? '')
+    process.stderr.write(result.stderr ?? '')
+  }
   if (result.error) throw result.error
   if (result.status !== 0) {
-    throw new Error(`${executable} ${args.join(' ')} exited ${result.status ?? result.signal}${capture && result.stderr ? `: ${result.stderr.trim()}` : ''}`)
+    throw new Error(`${executable} ${args.join(' ')} exited ${result.status ?? result.signal}${capture && !echo && result.stderr ? `: ${result.stderr.trim()}` : ''}`)
   }
   return capture ? result.stdout.trim() : undefined
 }
@@ -88,9 +92,12 @@ const testProject = (name, cwd, output, { file, localEnv = env } = {}) => {
     throw failure ?? error
   }
   const counts = {
-    passed: result.numPassedTests,
-    failed: result.numFailedTests,
-    skipped: result.numPendingTests
+    passed: result?.numPassedTests,
+    failed: result?.numFailedTests,
+    skipped: result?.numPendingTests
+  }
+  if (!Object.values(counts).every(count => Number.isSafeInteger(count) && count >= 0)) {
+    throw new Error(`${name} produced invalid Vitest counts.`)
   }
   if (!file) summary.tests[name] = counts
   if (counts.passed + counts.failed === 0) throw new Error(`${name} ran zero tests.`)
@@ -98,8 +105,27 @@ const testProject = (name, cwd, output, { file, localEnv = env } = {}) => {
 }
 
 const checkTests = (name, cwd, output) => {
-  const { failure } = testProject(name, cwd, output)
+  const { counts, failure } = testProject(name, cwd, output)
   if (failure) throw failure
+  if (counts.failed > 0) throw new Error(`${name} reported ${counts.failed} failed tests.`)
+}
+
+const keeperTests = () => {
+  const output = command(cargo, [
+    'test', '--color', 'never', '--locked', '--manifest-path', manifestPath,
+    '--target-dir', 'keeper/target'
+  ], { capture: true, echo: true })
+  const counts = { passed: 0, failed: 0, skipped: 0 }
+  for (const [, passed, failed, ignored] of output.matchAll(
+    /^test result: ok\. (\d+) passed; (\d+) failed; (\d+) ignored/gm
+  )) {
+    counts.passed += Number(passed)
+    counts.failed += Number(failed)
+    counts.skipped += Number(ignored)
+  }
+  summary.tests.keeper = counts
+  if (counts.failed > 0) throw new Error(`Keeper reported ${counts.failed} failed tests.`)
+  if (counts.passed === 0) throw new Error('Keeper ran zero passing tests.')
 }
 
 const mutations = () => {
@@ -181,7 +207,7 @@ try {
   step('Frozen lockfile', () => pnpm('install', '--lockfile-only', '--frozen-lockfile', '--ignore-scripts', '--offline'))
   step('Biome lint', () => pnpm('run', 'lint'))
   step('Type-check', () => pnpm('run', 'type-check'))
-  step('Keeper tests', () => command(cargo, ['test', '--locked', '--manifest-path', manifestPath, '--target-dir', 'keeper/target']), flags.fast)
+  step('Keeper tests', keeperTests, flags.fast)
   step('Release Keeper', () => command(cargo, ['build', '--locked', '--release', '--manifest-path', manifestPath, '--target-dir', 'keeper/target']), flags.fast)
   step('Workspace build', () => pnpm('run', 'build'))
   step('Keeper binary', () => {
