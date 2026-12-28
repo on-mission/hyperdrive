@@ -1,0 +1,352 @@
+name: Release
+
+# Promotes a merged `release` PR's candidate to npm. Runs on every push to main:
+#   - a commit with no merged PR, or whose PR isn't labelled `release`, is an
+#     ordinary merge, and nothing is released;
+#   - a release PR may not change anything under .github/ (the workflows and
+#     the verifier that authorize it), and is checked by the verifier as it
+#     was on main before the merge (github.event.before), never the PR's copy;
+#   - the PR head's own tree, read from git, must equal the merged commit's
+#     tree;
+#   - it needs the newest successful candidate.yml run for that exact head
+#     that still has its artifact, named for that attempt; it is fetched by ID and
+#     checked against GitHub's digest, and the run attempt against GitHub's
+#     record; the manifest, each tarball's digest, layout and package.json
+#     (read with npm's own reader) must check out;
+#   - the version must be stable (X.Y.Z) and newer than npm's latest.
+# Anything stale, missing or mismatched fails here and needs a fresh candidate.
+# Then v<version> is created at the merged commit and the candidate's tarballs
+# are published with npm trusted publishing (OIDC, no token) from the `npm`
+# environment: Keepers first, main last. Nothing is rebuilt, and no code from
+# the PR runs here; the artifact is only read and hashed. A re-run checks the
+# existing tag and skips any version already published with the same
+# integrity.
+#
+# GitHub runs this file from the merged commit, so a change to it takes
+# effect in the push that merges it. The trust boundary is therefore these
+# settings plus the rule that every push to public main is a reviewed export
+# Ray approves:
+#   1. Branch ruleset on main: Restrict updates, Restrict deletions, Block
+#      force pushes. Bypass list: only the release owners (Ray).
+#   2. Two tag rulesets on v*, so whoever may create a tag still cannot move
+#      or delete one:
+#      a. Restrict creations. Bypass list: the release owners (Ray) and
+#         GitHub Actions, whose GITHUB_TOKEN this workflow's tag job uses.
+#         Only that job asks for contents: write; ci.yml and candidate.yml
+#         stay read-only.
+#      b. Restrict updates, Restrict deletions, Block force pushes. No bypass.
+#      If the bypass picker does not offer GitHub Actions, leave out (a):
+#      only the release owners can write to the repository, and a v* tag that
+#      already points anywhere but the merged commit makes the tag job fail
+#      before anything is published.
+#   3. Environment `npm`: no required reviewers, no secrets; deployment
+#      branches and tags = selected branches, only `main`.
+#   4. npm, on each of the six packages (@on-mission/hyperdrive and
+#      @on-mission/hyperdrive-keeper-{darwin-arm64,darwin-x64,linux-x64,
+#      linux-arm64,win32-x64}): one trusted publisher, GitHub Actions,
+#      organization `on-mission`, repository `hyperdrive`, workflow filename
+#      `release.yml`, environment `npm`, granted direct publish (not only
+#      staged).
+#   5. Later, once a release has gone through trusted publishing: set each
+#      package's publishing access to "require 2FA and disallow tokens", so
+#      no token can publish around this workflow.
+
+on:
+  push:
+    branches: [main]
+
+permissions: {}
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    name: verify the candidate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: read
+    outputs:
+      release: ${{ steps.pr.outputs.release }}
+      version: ${{ steps.check.outputs.version }}
+      node: ${{ steps.check.outputs.node }}
+    steps:
+      - name: Find the merged pull request
+        id: pr
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ github.sha }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          prs="$(gh api "repos/$REPO/commits/$SHA/pulls" --jq "[.[] | select(.merged_at != null and .base.ref == \"main\" and .merge_commit_sha == \"$SHA\")]")"
+          count="$(jq length <<<"$prs")"
+          if [ "$count" = 0 ]; then
+            echo "No merged pull request for $SHA: an ordinary push, nothing to release."
+            echo "release=false" >> "$GITHUB_OUTPUT"; exit 0
+          fi
+          if [ "$count" != 1 ]; then echo "::error::$count merged pull requests claim $SHA"; exit 1; fi
+          if [ "$(jq '.[0].labels | map(.name) | index("release") != null' <<<"$prs")" != true ]; then
+            echo "PR #$(jq '.[0].number' <<<"$prs") is not a release PR: an ordinary merge, nothing to release."
+            echo "release=false" >> "$GITHUB_OUTPUT"; exit 0
+          fi
+          {
+            echo "release=true"
+            echo "number=$(jq '.[0].number' <<<"$prs")"
+            echo "head=$(jq -r '.[0].head.sha' <<<"$prs")"
+          } >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+        if: steps.pr.outputs.release == 'true'
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      # The verifier and Node pin as they were on main before this push. The
+      # PR's own copies are never run.
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+        if: steps.pr.outputs.release == 'true'
+        with:
+          ref: ${{ github.event.before }}
+          path: trusted
+          sparse-checkout: |
+            .github/scripts
+            .nvmrc
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - name: The release PR changes nothing under .github/
+        if: steps.pr.outputs.release == 'true'
+        env:
+          BEFORE: ${{ github.event.before }}
+          SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          if [ -z "$BEFORE" ] || [ "$BEFORE" = 0000000000000000000000000000000000000000 ]; then
+            echo "::error::No previous main commit to check against."; exit 1
+          fi
+          changed="$(git diff --name-only "$BEFORE" "$SHA" -- .github)"
+          if [ -n "$changed" ]; then
+            echo "::error::A release PR may not change .github/ (it holds the checks that authorize the release). Land these in an ordinary PR first:"
+            echo "$changed"
+            exit 1
+          fi
+      - name: The PR head's tree equals the merged tree
+        id: tree
+        if: steps.pr.outputs.release == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+          HEAD: ${{ steps.pr.outputs.head }}
+        run: |
+          set -euo pipefail
+          head_tree="$(gh api "repos/$REPO/git/commits/$HEAD" --jq .tree.sha)"
+          merged_tree="$(git rev-parse "$SHA^{tree}")"
+          if [ "$head_tree" != "$merged_tree" ]; then
+            echo "::error::The merged commit's tree $merged_tree is not the PR head's tree $head_tree (the head was not up to date with main, or main moved). Update the branch and build a fresh candidate."
+            exit 1
+          fi
+          echo "tree=$head_tree" >> "$GITHUB_OUTPUT"
+      - name: Find the candidate run for the PR head
+        id: run
+        if: steps.pr.outputs.release == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          HEAD: ${{ steps.pr.outputs.head }}
+          NUMBER: ${{ steps.pr.outputs.number }}
+        run: |
+          set -euo pipefail
+          # Newest first. A successful run can still have skipped its jobs (no
+          # label at the time), so take the newest that has the artifact. Fork
+          # runs carry no pull_requests list; the head SHA, tree and manifest
+          # bind the run instead.
+          runs="$(gh api "repos/$REPO/actions/workflows/candidate.yml/runs?head_sha=$HEAD&event=pull_request&status=success&per_page=100" \
+            --jq "[.workflow_runs[] | select(.head_sha == \"$HEAD\")] | sort_by(.run_number) | reverse | .[] | \"\(.id) \(.run_attempt)\"")"
+          while read -r id attempt; do
+            [ -n "$id" ] || continue
+            artifact="$(gh api "repos/$REPO/actions/runs/$id/artifacts" \
+              --jq "[.artifacts[] | select(.name == \"release-candidate-$attempt\" and .expired == false and .workflow_run.id == $id and .workflow_run.head_sha == \"$HEAD\")] | if length == 1 then .[0] | \"\(.id) \(.digest // \"\")\" else empty end")"
+            [ -n "$artifact" ] || continue
+            read -r artifact_id digest <<<"$artifact"
+            # GitHub's own record of that attempt, not the manifest's claim.
+            meta="$(gh api "repos/$REPO/actions/runs/$id/attempts/$attempt" --jq '[.conclusion, .event, .path, .head_sha] | join(" ")')"
+            if [ "$meta" != "success pull_request .github/workflows/candidate.yml $HEAD" ]; then
+              echo "::error::Candidate run $id attempt $attempt is '$meta', not a successful candidate.yml pull_request run at $HEAD."
+              exit 1
+            fi
+            case "$digest" in sha256:*) ;; *) echo "::error::Artifact $artifact_id has no sha256 digest."; exit 1 ;; esac
+            { echo "id=$id"; echo "attempt=$attempt"; echo "artifact=$artifact_id"; echo "digest=${digest#sha256:}"; } >> "$GITHUB_OUTPUT"
+            echo "Candidate run $id (attempt $attempt), artifact $artifact_id, for #$NUMBER at $HEAD"
+            exit 0
+          done <<<"$runs"
+          echo "::error::Release PR #$NUMBER has no successful candidate run with a release-candidate-<attempt> artifact from its latest attempt for its head $HEAD. Push or re-label to build a fresh candidate, then merge again."
+          exit 1
+      - name: Download the candidate by artifact ID
+        if: steps.pr.outputs.release == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          ARTIFACT: ${{ steps.run.outputs.artifact }}
+          DIGEST: ${{ steps.run.outputs.digest }}
+        run: |
+          set -euo pipefail
+          zip="$RUNNER_TEMP/candidate.zip"
+          gh api "repos/$REPO/actions/artifacts/$ARTIFACT/zip" > "$zip"
+          actual="$(sha256sum "$zip" | cut -d' ' -f1)"
+          if [ "$actual" != "$DIGEST" ]; then echo "::error::Artifact $ARTIFACT is $actual, GitHub recorded $DIGEST."; exit 1; fi
+          # Exactly the manifest and six tarballs, flat.
+          names="$(unzip -Z1 "$zip" | sort)"
+          if [ "$(grep -c . <<<"$names")" != 7 ] || grep -qv -E '^(manifest\.json|[a-z0-9.-]+\.tgz)$' <<<"$names"; then
+            echo "::error::Artifact $ARTIFACT holds unexpected entries:"; echo "$names"; exit 1
+          fi
+          unzip -q "$zip" -d "$RUNNER_TEMP/candidate"
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+        if: steps.pr.outputs.release == 'true'
+        with:
+          node-version-file: trusted/.nvmrc
+      - name: Check the candidate against the merged commit
+        id: check
+        if: steps.pr.outputs.release == 'true'
+        env:
+          HEAD_SHA: ${{ steps.pr.outputs.head }}
+          PR_NUMBER: ${{ steps.pr.outputs.number }}
+          TREE: ${{ steps.tree.outputs.tree }}
+          CANDIDATE_RUN_ID: ${{ steps.run.outputs.id }}
+          CANDIDATE_RUN_ATTEMPT: ${{ steps.run.outputs.attempt }}
+        run: |
+          set -euo pipefail
+          VERSION="$(jq -r .version packages/hyper/package.json)"
+          export VERSION
+          node trusted/.github/scripts/release-manifest.mjs verify "$RUNNER_TEMP/candidate" > "$RUNNER_TEMP/publish-order.jsonl"
+          cat "$RUNNER_TEMP/publish-order.jsonl"
+          { echo "version=$VERSION"; echo "node=$(tr -d '[:space:]' < trusted/.nvmrc)"; } >> "$GITHUB_OUTPUT"
+      # Before the tag exists: stable releases only, each newer than npm's
+      # latest (an explicit --tag latest skips npm's own guard), and any of the
+      # six exact versions already on npm (a re-run after a partial publish)
+      # must have the manifest's integrity. The publish job checks again.
+      - name: Newer than npm's latest, and no conflicting version on npm
+        if: steps.pr.outputs.release == 'true'
+        env:
+          REGISTRY: https://registry.npmjs.org/
+        run: |
+          set -euo pipefail
+          while IFS= read -r line; do
+            name="$(jq -r .name <<<"$line")"; version="$(jq -r .version <<<"$line")"
+            if latest="$(npm view "$name" dist-tags.latest --registry "$REGISTRY" 2>"$RUNNER_TEMP/view.err")"; then :
+            elif grep -q E404 "$RUNNER_TEMP/view.err"; then latest=""
+            else cat "$RUNNER_TEMP/view.err"; echo "::error::Could not read $name's latest from npm."; exit 1
+            fi
+            if [ -n "$latest" ]; then
+              order="$(node -e 'const p=v=>v.split(".").map(Number), [a,b]=[p(process.argv[1]),p(process.argv[2])]; const d=a.findIndex((x,i)=>x!==b[i]); console.log(d<0?"eq":a[d]>b[d]?"gt":"lt")' "$version" "$latest")"
+              if [ "$order" = lt ] || ! grep -qE '^[0-9]+\.[0-9]+\.[0-9]+$' <<<"$latest"; then
+                echo "::error::$name@$version is not newer than npm's latest $latest."; exit 1
+              fi
+            fi
+            # Every exact version, whatever latest says. Absent only on E404; an
+            # existing version must report a non-empty integrity equal to the
+            # manifest's (npm exits 0 with empty output when the field is missing).
+            integrity="$(jq -r .integrity <<<"$line")"
+            if existing="$(npm view "$name@$version" dist.integrity --registry "$REGISTRY" 2>"$RUNNER_TEMP/view.err")"; then
+              if [ "$existing" != "$integrity" ]; then
+                echo "::error::$name@$version is already on npm with integrity '${existing:-none}', not the candidate's $integrity."; exit 1
+              fi
+            elif grep -q E404 "$RUNNER_TEMP/view.err"; then existing=""
+            else cat "$RUNNER_TEMP/view.err"; echo "::error::Could not read $name@$version from npm."; exit 1
+            fi
+            state="not published"; [ -z "$existing" ] || state="published with the same integrity"
+            echo "$name@$version (npm latest: ${latest:-none}; this version: $state)"
+          done < "$RUNNER_TEMP/publish-order.jsonl"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: steps.pr.outputs.release == 'true'
+        with:
+          name: verified-release
+          path: |
+            ${{ runner.temp }}/candidate/*.tgz
+            ${{ runner.temp }}/candidate/manifest.json
+            ${{ runner.temp }}/publish-order.jsonl
+          if-no-files-found: error
+
+  tag:
+    name: tag v${{ needs.verify.outputs.version }}
+    needs: verify
+    if: needs.verify.outputs.release == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - name: Create or confirm the tag at the merged commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+          TAG: v${{ needs.verify.outputs.version }}
+        run: |
+          set -euo pipefail
+          existing="$(gh api "repos/$REPO/git/ref/tags/$TAG" --jq '.object.sha' 2>/dev/null || true)"
+          if [ -n "$existing" ]; then
+            if [ "$existing" != "$SHA" ]; then echo "::error::$TAG already points at $existing, not $SHA."; exit 1; fi
+            echo "$TAG already at $SHA (a re-run)."
+          else
+            gh api "repos/$REPO/git/refs" -f ref="refs/tags/$TAG" -f sha="$SHA" >/dev/null
+            echo "Created $TAG at $SHA."
+          fi
+
+  publish:
+    name: publish ${{ needs.verify.outputs.version }}
+    needs: [verify, tag]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    # No reviewers: the environment only names this job for npm trusted publishing.
+    environment: npm
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: verified-release
+          path: ${{ runner.temp }}/release
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+        with:
+          node-version: ${{ needs.verify.outputs.node }}
+          registry-url: https://registry.npmjs.org
+      - name: The pinned Node's npm supports trusted publishing (>= 11.5.1)
+        run: |
+          set -euo pipefail
+          v="$(npm --version)"
+          node -e 'const [a,b,c]=process.argv[1].split(".").map(Number); process.exit(a>11||(a===11&&(b>5||(b===5&&c>=1)))?0:1)' "$v" \
+            || { echo "::error::npm $v is older than 11.5.1, the trusted-publishing floor. Raise the Node pin in .nvmrc."; exit 1; }
+          echo "npm $v"
+      - name: Publish, Keepers first and main last
+        working-directory: ${{ runner.temp }}/release
+        env:
+          REGISTRY: https://registry.npmjs.org/
+        run: |
+          set -euo pipefail
+          while IFS= read -r line; do
+            name="$(jq -r .name <<<"$line")"; version="$(jq -r .version <<<"$line")"
+            file="$(jq -r .file <<<"$line")"; integrity="$(jq -r .integrity <<<"$line")"
+            actual="sha512-$(openssl dgst -sha512 -binary "$file" | base64 -w0)"
+            if [ "$actual" != "$integrity" ]; then echo "::error::$file changed since verification"; exit 1; fi
+            published="$(npm view "$name@$version" dist.integrity --registry "$REGISTRY" 2>/dev/null || true)"
+            if [ -n "$published" ]; then
+              if [ "$published" != "$integrity" ]; then
+                echo "::error::$name@$version is already published with a different integrity ($published). Stopping."
+                exit 1
+              fi
+              echo "$name@$version already published with the same integrity; skipping."
+              continue
+            fi
+            npm publish "./$file" --access public --registry "$REGISTRY" --tag latest --ignore-scripts
+            for _ in 1 2 3 4 5 6; do
+              published="$(npm view "$name@$version" dist.integrity --registry "$REGISTRY" 2>/dev/null || true)"
+              [ -n "$published" ] && break; sleep 10
+            done
+            if [ "$published" != "$integrity" ]; then echo "::error::$name@$version published integrity is '${published:-none}', expected $integrity"; exit 1; fi
+            echo "Published $name@$version ($integrity)"
+          done < publish-order.jsonl

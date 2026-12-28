@@ -17,6 +17,11 @@ import { type HarnessOptions, harnessOptionsSchema } from '../events/json.js'
 import type { NamedModel } from '../events/model-name.js'
 import type { ProviderId, SessionId } from '../events/values.js'
 import { HyperFailure, operationFailure } from '../failure.js'
+import {
+  type ChangeDiagnostic,
+  changeDiagnostic,
+  measureChangeAsync
+} from '../host/change/diagnostic.js'
 import type { createKeeperHost } from '../host/host.js'
 import type { ConversationTarget } from '../host/session-store.js'
 import type { Catalogue, ResolvedSelection } from '../providers/catalogue.js'
@@ -138,15 +143,23 @@ export const conversationMethods = (options: {
   const mutating = <T>(
     sessionId: string,
     action: (signal: AbortSignal) => Promise<T>,
-    callerSignal?: AbortSignal
+    callerSignal?: AbortSignal,
+    diagnostic?: ChangeDiagnostic
   ): Promise<T> => {
     if (callerSignal === undefined) {
       options.validate(sessionId)
+      const admitted = diagnostic?.('serialization')
       return host.duringWork(signal =>
         options.serialize(sessionId, async () => {
+          admitted?.()
           signal.throwIfAborted()
           try {
-            await host.prepareHistory(sessionId as SessionId)
+            if (diagnostic === undefined)
+              await host.prepareHistory(sessionId as SessionId)
+            else
+              await measureChangeAsync(diagnostic, 'prepare-history', () =>
+                host.prepareHistory(sessionId as SessionId)
+              )
             return await host.duringWork(action)
           } finally {
             options.changed(sessionId)
@@ -276,8 +289,26 @@ export const conversationMethods = (options: {
         }
       })()
     },
-    restoreTo: input =>
-      mutating(input.sessionId, () => restoreTo(host, input, operations)),
+    restoreTo: input => {
+      const diagnostic =
+        options.report === undefined
+          ? undefined
+          : changeDiagnostic(
+              options.report,
+              'restoreConversation',
+              input.sessionId,
+              input.commandId
+            )
+      return mutating(
+        input.sessionId,
+        signal =>
+          measureChangeAsync(diagnostic, 'restore', () =>
+            restoreTo(host, input, { ...operations, diagnostic, signal })
+          ),
+        undefined,
+        diagnostic
+      )
+    },
     summarize: input =>
       mutating(input.sessionId, signal =>
         summarize(host, input, summaryOptions(signal))

@@ -1300,6 +1300,8 @@ export const createSessionManagerForKeeper = async (
   const ids = async (): Promise<SessionId[]> => {
     const directory = join(dataDirectory, 'sessions')
     const entries = await readdir(directory, { withFileTypes: true })
+    const diagnosticSession = (name: string) =>
+      identifierSchema.safeParse(name).success ? { sessionId: name } : {}
     const sessions = await Promise.all(
       entries
         .filter(
@@ -1309,21 +1311,21 @@ export const createSessionManagerForKeeper = async (
         .map(async entry => {
           if (unmigrated(entry.name as SessionId) !== undefined)
             return asId(entry.name)
-          const session = identifierSchema.safeParse(entry.name).success
-            ? { sessionId: entry.name }
-            : {}
           const file = await stat(
             join(directory, entry.name, 'session.sqlite')
           ).catch(error => {
-            if (!isErrno(error, 'ENOENT'))
+            if (options.report !== undefined && !isErrno(error, 'ENOENT'))
               report(
                 `${entry.name}: The session file could not be read. ${String(error)}`,
-                { ...session, error }
+                { ...diagnosticSession(entry.name), error }
               )
             return null
           })
-          if (file !== null && !file.isFile())
-            report(`${entry.name}: The session store is not a file.`, session)
+          if (options.report !== undefined && file !== null && !file.isFile())
+            report(
+              `${entry.name}: The session store is not a file.`,
+              diagnosticSession(entry.name)
+            )
           return file?.isFile() ? asId(entry.name) : null
         })
     )
@@ -1331,9 +1333,12 @@ export const createSessionManagerForKeeper = async (
   }
   /** Read every session, leaving out one deleted since the folder was listed. */
   const everySession = async <T>(
-    read: (sessionId: SessionId) => T
-  ): Promise<T[]> =>
-    (await ids()).flatMap(id => {
+    read: (sessionId: SessionId) => T,
+    onEnumerated?: () => void
+  ): Promise<T[]> => {
+    const sessions = await ids()
+    onEnumerated?.()
+    return sessions.flatMap(id => {
       try {
         return [read(id)]
       } catch (error) {
@@ -1341,6 +1346,7 @@ export const createSessionManagerForKeeper = async (
         throw error
       }
     })
+  }
   /** The failure of a session whose store is still at an older version, if it is one. */
   const unmigrated = (sessionId: SessionId) => {
     const current = failed.get(sessionId)
@@ -2858,16 +2864,24 @@ export const createSessionManagerForKeeper = async (
         unreadableView(id) ?? viewOf(id, timing)
       if (options.report === undefined) return everySession(read)
       const started = performance.now()
+      let enumerate = 0
       const timings: { id: SessionId; ms: number; phases: ViewTiming }[] = []
-      const sessions = await everySession(id => {
-        const viewStarted = performance.now()
-        const phases = newViewTiming()
-        const view = read(id, phases)
-        timings.push({ id, ms: performance.now() - viewStarted, phases })
-        return view
-      })
+      const sessions = await everySession(
+        id => {
+          const viewStarted = performance.now()
+          const phases = newViewTiming()
+          const view = read(id, phases)
+          timings.push({ id, ms: performance.now() - viewStarted, phases })
+          return view
+        },
+        () => {
+          enumerate = performance.now() - started
+        }
+      )
       const total = performance.now() - started
       if (total >= 300) {
+        const sumOfViews = timings.reduce((sum, view) => sum + view.ms, 0)
+        const other = total - sumOfViews - enumerate
         const slowest = timings
           .sort((a, b) => b.ms - a.ms)
           .slice(0, 3)
@@ -2876,7 +2890,7 @@ export const createSessionManagerForKeeper = async (
               `${id}=${viewMs(ms)} (${formatViewTiming(phases)})`
           )
         report(
-          `Slow session list: total=${total.toFixed(1)}ms sessions=${sessions.length} slowest=${slowest.join(' ')}`
+          `Slow session list: total=${viewMs(total)} sumOfViews=${viewMs(sumOfViews)} enumerate=${viewMs(enumerate)} other=${viewMs(other)} sessions=${sessions.length} slowest=${slowest.join(' ')}`
         )
       }
       return sessions

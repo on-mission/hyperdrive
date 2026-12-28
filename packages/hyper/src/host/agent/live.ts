@@ -60,6 +60,7 @@ import { forkSupportFor } from './start-input.js'
 
 type Tool = Extract<OpenRequest, { kind: 'tool-call' }>
 type Exit = Extract<RecordEntry, { kind: 'exit' }>
+const shutdownFlushMs = 1_000
 export type HostHooks = {
   onAgentGone?(
     sessionId: SessionId,
@@ -116,6 +117,7 @@ export type HostHooks = {
 export type LiveAgent = {
   readonly store: DurableSessionStore<JsonValue>
   readonly keeper: KeeperClient
+  readonly dispose: () => void
   readonly commands: CommandInbox
   readonly queueHeld: () => boolean
   readonly promptBlocked: () => 'held' | 'hidden' | null
@@ -172,19 +174,29 @@ export const createAgentRunner = ({
   nodeBinary: string
   goalReplies: GoalReplies
 }) => {
-  const run = async (
+  const start = async (
     store: DurableSessionStore<JsonValue>,
     keeper: KeeperClient,
     provider: Provider,
-    publish = true,
+    cleanup: {
+      closeKeeper: () => void
+      dispose: () => void
+      registered: () => void
+    },
+    publish: boolean,
     attachSignal: AbortSignal = lifecycle.signal()
   ): Promise<Failed | null> => {
     const { sessionId } = store.definition
+    if (lifecycle.phase() === 'releasing')
+      return failure('host-releasing', 'The Keeper host is releasing.', {
+        sessionId
+      })
     if (publish) loadLegacyHandoff(files, store)
     const outstanding = store.submittedPromptsAwaitingStart()
     const live: LiveAgent = {
       store,
       keeper,
+      dispose: cleanup.dispose,
       commands: new CommandInbox(),
       queueHeld: () => !live.visible || gates.isHeld(sessionId),
       promptBlocked: () =>
@@ -243,6 +255,16 @@ export const createAgentRunner = ({
     const ready = Promise.withResolvers<'ready'>()
     let exitFailure: Failure | undefined
     let pumpError: { error: unknown } | undefined
+    // Give the pump a chance to flush durable input and release its lease.
+    // Closing the client at the deadline interrupts even a withheld control
+    // reply. The store stays open until the pump has finished.
+    let shutdownTimer: ReturnType<typeof setTimeout> | undefined
+    const stopWaitingForKeeper = () => {
+      shutdownTimer = setTimeout(cleanup.closeKeeper, shutdownFlushMs)
+    }
+    live.controller.signal.addEventListener('abort', stopWaitingForKeeper, {
+      once: true
+    })
     live.result = drive(provider, {
       socketRoot,
       nodeBinary,
@@ -298,65 +320,92 @@ export const createAgentRunner = ({
         return failure('pump-failed', String(error))
       })
       .then(async result => {
-        if (publish && result?.failure.code === 'watch-closed') {
-          const identity = await keeper.identify().catch(() => null)
-          if (identity !== null && identity.child === null) {
-            await gone(store)
-            await processes.stop(keeper).catch(() => undefined)
-            result = null
+        try {
+          if (publish && result?.failure.code === 'watch-closed') {
+            const identity = await keeper.identify().catch(() => null)
+            if (identity !== null && identity.child === null) {
+              await gone(store)
+              await processes.stop(keeper).catch(() => undefined)
+              result = null
+            }
           }
-        }
-        live.ready = false
-        live.child = null
-        // Requests the pump knew but never opened can no longer open.
-        live.known.clear()
-        for (const waiters of live.exposureWaiters.values())
-          for (const release of waiters) release()
-        live.exposureWaiters.clear()
-        for (const waiters of live.closeWaiters.values())
-          for (const release of waiters) release()
-        live.closeWaiters.clear()
-        live.steers.clear()
-        notifyStopWaiters()
-        live.commands.close()
-        live.prompts.settleAll()
-        notifyStopWaiters()
-        if (result !== null) {
-          live.failure = result.failure
-          try {
-            if (live.visible)
-              hooks.onFailure?.(sessionId, result.failure, {
-                provider: provider.id,
-                options: result.options,
-                ...pumpError
-              })
-          } catch {
-            /* Observer only. */
+          live.ready = false
+          live.child = null
+          // Requests the pump knew but never opened can no longer open.
+          live.known.clear()
+          for (const waiters of live.exposureWaiters.values())
+            for (const release of waiters) release()
+          live.exposureWaiters.clear()
+          for (const waiters of live.closeWaiters.values())
+            for (const release of waiters) release()
+          live.closeWaiters.clear()
+          live.steers.clear()
+          notifyStopWaiters()
+          live.commands.close()
+          live.prompts.settleAll()
+          notifyStopWaiters()
+          if (result !== null) {
+            live.failure = result.failure
+            try {
+              if (live.visible)
+                hooks.onFailure?.(sessionId, result.failure, {
+                  provider: provider.id,
+                  options: result.options,
+                  ...pumpError
+                })
+            } catch {
+              /* Observer only. */
+            }
           }
+          return (
+            result ??
+            (exitFailure === undefined
+              ? null
+              : { failure: exitFailure, options: ['restart-agent'] as const })
+          )
+        } finally {
+          clearTimeout(shutdownTimer)
+          live.controller.signal.removeEventListener(
+            'abort',
+            stopWaitingForKeeper
+          )
         }
-        return (
-          result ??
-          (exitFailure === undefined
-            ? null
-            : { failure: exitFailure, options: ['restart-agent'] as const })
-        )
       })
     const slot: Slot = publish ? 'active' : 'candidate'
     roster.set(sessionId, live, slot)
+    cleanup.registered()
     const signal = attachSignal ?? lifecycle.attachSignal()
     const cancel = () => {
       if (live.ready) return
       live.controller.abort()
-      keeper.close()
+      cleanup.closeKeeper()
     }
     signal?.addEventListener('abort', cancel, { once: true })
-    if (signal?.aborted) cancel()
-    const result = await Promise.race([ready.promise, live.result])
-    signal?.removeEventListener('abort', cancel)
-    if (result === 'ready') return null
-    roster.remove(sessionId, slot)
-    keeper.close()
-    store.close()
+    let result: Failed | null
+    let keepLive = false
+    try {
+      if (signal?.aborted) cancel()
+      const first = await Promise.race([ready.promise, live.result])
+      if (first === 'ready' && roster.get(sessionId, slot) === live) {
+        keepLive = true
+        return null
+      }
+      result =
+        first === 'ready'
+          ? failure('keeper-exited', 'The agent was stopped during startup.', {
+              kind: 'provider-unavailable',
+              provider: provider.id,
+              sessionId
+            })
+          : first
+    } finally {
+      signal?.removeEventListener('abort', cancel)
+      // Once teardown removes this agent, it owns disposal after the pump.
+      if (!keepLive && roster.get(sessionId, slot) === live) {
+        roster.remove(sessionId, slot)
+        cleanup.dispose()
+      }
+    }
     return (
       result ??
       failure(
@@ -365,6 +414,52 @@ export const createAgentRunner = ({
         { kind: 'provider-unavailable', provider: provider.id, sessionId }
       )
     )
+  }
+
+  // From invocation onward, the runner owns both handles, even before roster
+  // registration. A startup abort can close the client to unblock the pump.
+  const run = async (
+    store: DurableSessionStore<JsonValue>,
+    keeper: KeeperClient,
+    provider: Provider,
+    publish = true,
+    attachSignal?: AbortSignal
+  ): Promise<Failed | null> => {
+    let keeperClosed = false
+    const closeKeeper = () => {
+      if (keeperClosed) return
+      keeperClosed = true
+      keeper.close()
+    }
+    let disposed = false
+    const dispose = () => {
+      if (disposed) return
+      disposed = true
+      try {
+        closeKeeper()
+      } finally {
+        store.close()
+      }
+    }
+    let registered = false
+    try {
+      return await start(
+        store,
+        keeper,
+        provider,
+        {
+          closeKeeper,
+          dispose,
+          registered: () => {
+            registered = true
+          }
+        },
+        publish,
+        attachSignal
+      )
+    } finally {
+      if (!registered) dispose()
+    }
   }
 
   const gone = async (

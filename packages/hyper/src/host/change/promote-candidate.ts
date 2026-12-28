@@ -7,6 +7,11 @@ import {
   type ReplacementPlan
 } from '../session-store.js'
 import type { ChangeContext } from './context.js'
+import {
+  type ChangeDiagnostic,
+  measureChange,
+  measureChangeAsync
+} from './diagnostic.js'
 import type { TakeAway } from './take-away.js'
 
 /** Stop the source and promote the confirmed replacement. */
@@ -22,6 +27,7 @@ export const createPromoteCandidate = (
     root,
     source,
     signal,
+    diagnostic,
     deferredConfirmation
   }: {
     index: DurableSessionStore<JsonValue>
@@ -30,11 +36,14 @@ export const createPromoteCandidate = (
     root: string
     source: string
     signal: AbortSignal
+    diagnostic?: ChangeDiagnostic | undefined
     deferredConfirmation: boolean
   }) => {
     let plan = initialPlan
     const { sessionId } = plan.input
-    await takeAway(source, sessionId)
+    await measureChangeAsync(diagnostic, 'source-stop', () =>
+      takeAway(source, sessionId)
+    )
     signal.throwIfAborted()
     const change = plan.input.historyChange
     if (
@@ -92,12 +101,16 @@ export const createPromoteCandidate = (
           predecessor.definition.providerId
           ? predecessor.state().pendingHandoff
           : null
-      candidate.store.preparePromotion(summary, plan, inheritedHandoff)
-      files.promoteReplacement(
-        index,
-        plan,
-        (prior?.historyBase ?? 0) + predecessor.historyRevision() + 1,
-        hasUserMessages
+      measureChange(diagnostic, 'candidate-head', () =>
+        candidate.store.preparePromotion(summary, plan, inheritedHandoff)
+      )
+      measureChange(diagnostic, 'root-promotion', () =>
+        files.promoteReplacement(
+          index,
+          plan,
+          (prior?.historyBase ?? 0) + predecessor.historyRevision() + 1,
+          hasUserMessages
+        )
       )
     } finally {
       if (predecessor !== index) predecessor.close()

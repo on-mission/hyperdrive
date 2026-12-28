@@ -11,6 +11,7 @@ import {
 import { TurnId, type TurnRef } from '../events/turn-id.js'
 import { HyperFailure } from '../failure.js'
 import { type ConversationItem, itemOf, type Request } from './items.js'
+import { finishWork } from './work.js'
 
 export type IndexedConversationItem = {
   item: ConversationItem
@@ -174,6 +175,8 @@ export type TurnIndexCheckpoint = {
  */
 export type TurnIndexBuilder = {
   push: (entry: LogEntry) => void
+  pushInSteps: (entry: LogEntry) => Generator<void, void> | undefined
+  finishInSteps: () => Generator<void, TurnIndexResult>
   finish: () => TurnIndexResult
   checkpoint: () => TurnIndexCheckpoint
   /** Where a message or item this builder holds was logged, if it holds it. */
@@ -261,12 +264,21 @@ const builder = (
     bindingId: carried === undefined ? initialBindingId : carried.bindingId
   }
   if (state.active !== null) byId.set(state.active.id, [])
-  const cut = (
+  const cut = function* (
     eventIds: readonly string[],
-    turnIds: readonly TurnId[]
-  ): { first: number; removed: ShownItem[] } => {
-    const ids = new Set(eventIds)
-    const turns = new Set(turnIds)
+    turnIds: readonly TurnId[],
+    cooperative: boolean
+  ): Generator<void, { first: number; removed: ShownItem[] }> {
+    const ids = new Set<string>()
+    for (const id of eventIds) {
+      ids.add(id)
+      if (cooperative) yield
+    }
+    const turns = new Set<TurnId>()
+    for (const id of turnIds) {
+      turns.add(id)
+      if (cooperative) yield
+    }
     let first = -1
     let kept = 0
     const removed: ShownItem[] = []
@@ -280,6 +292,7 @@ const builder = (
         if (first < 0) first = kept
         removed.push(item)
       } else shown[kept++] = item
+      if (cooperative) yield
     }
     shown.length = kept
     return { first, removed }
@@ -310,7 +323,10 @@ const builder = (
       byId.set(TurnId.you(turn.id), [message.content.id])
     }
   }
-  const push = (entry: LogEntry): void => {
+  const accept = (
+    entry: LogEntry,
+    cooperative: boolean
+  ): Generator<void, void> | undefined => {
     const at = position++
     if (entry.type === 'question')
       requests.set(`question/${entry.questionId}`, { id: entry.id })
@@ -351,22 +367,41 @@ const builder = (
               ? { context: entry.composedText }
               : {})
           }
-    if (entry.type === 'session.compacted' && current !== null) {
-      const { first, removed } = cut(
-        entry.collapsedEventIds,
-        entry.collapsedTurnIds
-      )
-      observe?.cut?.(at, removed.flatMap(positionsOf))
-      shown.splice(first < 0 ? shown.length : first, 0, {
-        ...current,
-        replaced: removed
-      })
-    } else if (current !== null) shown.push(current)
-    if (entry.type === 'session.restored') {
-      // Cut first: the observer is optional, the cut is not.
-      const { removed } = cut(entry.discardedEventIds, entry.discardedTurnIds)
-      observe?.cut?.(at, removed.flatMap(positionsOf))
+    if (
+      entry.type === 'session.compacted' ||
+      entry.type === 'session.restored'
+    ) {
+      const change = entry
+      const apply = function* (): Generator<void, void> {
+        if (change.type === 'session.compacted' && current !== null) {
+          const { first, removed } = yield* cut(
+            change.collapsedEventIds,
+            change.collapsedTurnIds,
+            cooperative
+          )
+          observe?.cut?.(at, removed.flatMap(positionsOf))
+          shown.splice(first < 0 ? shown.length : first, 0, {
+            ...current,
+            replaced: removed
+          })
+        } else if (change.type === 'session.restored') {
+          if (current !== null) shown.push(current)
+          const { removed } = yield* cut(
+            change.discardedEventIds,
+            change.discardedTurnIds,
+            cooperative
+          )
+          observe?.cut?.(at, removed.flatMap(positionsOf))
+        }
+        vendorTurns.clear()
+        state.bindingId = change.toBindingId
+      }
+      const work = apply()
+      if (cooperative) return work
+      finishWork(work)
+      return
     }
+    if (current !== null) shown.push(current)
     if (entry.type === 'session.forked') {
       vendorTurns.clear()
       state.bindingId = entry.sessionId
@@ -375,16 +410,6 @@ const builder = (
     if (entry.type === 'session.switched') {
       vendorTurns.clear()
       state.bindingId = entry.to.bindingId
-      return
-    }
-    if (entry.type === 'session.compacted') {
-      vendorTurns.clear()
-      state.bindingId = entry.toBindingId
-      return
-    }
-    if (entry.type === 'session.restored') {
-      vendorTurns.clear()
-      state.bindingId = entry.toBindingId
       return
     }
     if (entry.type === 'session.rebound') {
@@ -534,8 +559,9 @@ const builder = (
         byId.set(TurnId.you(active.id), [message.content.id])
       }
     }
+    return undefined
   }
-  const indexed = (shown: ShownItem): IndexedConversationItem => ({
+  const indexedFields = (shown: ShownItem) => ({
     item: { ...shown.content, turnId: shown.turn?.id ?? null },
     turn: shown.turn,
     position: shown.position,
@@ -544,23 +570,43 @@ const builder = (
       ? { presentationPosition: shown.turn.startedPosition }
       : {}),
     late: isLate(shown),
-    ...(shown.context === undefined ? {} : { context: shown.context }),
+    ...(shown.context === undefined ? {} : { context: shown.context })
+  })
+  const indexed = (shown: ShownItem): IndexedConversationItem => ({
+    ...indexedFields(shown),
     ...(shown.replaced === undefined
       ? {}
       : { replaced: shown.replaced.map(indexed) })
   })
+  const indexedInSteps = function* (
+    shown: ShownItem
+  ): Generator<void, IndexedConversationItem> {
+    yield
+    const item = indexedFields(shown)
+    if (shown.replaced === undefined) return item
+    const replaced: IndexedConversationItem[] = []
+    for (const child of shown.replaced)
+      replaced.push(yield* indexedInSteps(child))
+    return { ...item, replaced }
+  }
   const positionOf = (id: string): number | undefined => {
     for (const message of messages.values())
       if (message.content.id === id) return message.position
     if (latest?.content.id === id) return latest.position
     return shown.find(item => item.content.id === id)?.position
   }
-  const finish = (): TurnIndexResult => ({
+  const result = (items: IndexedConversationItem[]): TurnIndexResult => ({
     turns,
-    items: shown.map(indexed),
+    items,
     reboundPositions,
     resolve: (id: TurnRef) => byId.get(id) ?? null
   })
+  const finish = (): TurnIndexResult => result(shown.map(indexed))
+  const finishInSteps = function* (): Generator<void, TurnIndexResult> {
+    const items: IndexedConversationItem[] = []
+    for (const item of shown) items.push(yield* indexedInSteps(item))
+    return result(items)
+  }
   const stubOf = (turn: BuildingTurn): TurnStub => ({
     id: turn.id,
     vendorTurnId: turn.vendorTurnId,
@@ -660,8 +706,12 @@ const builder = (
     return [...bound].map(([id, value]) => ({ id, ...value }))
   }
   return {
-    push,
+    push: entry => {
+      accept(entry, false)
+    },
+    pushInSteps: entry => accept(entry, true),
     finish,
+    finishInSteps,
     checkpoint,
     positionOf,
     messageRefs,
@@ -678,67 +728,76 @@ const build = (
   return index.finish()
 }
 
-const activeItems = (
+const activeItemsInSteps = function* (
   entries: readonly LogEntry[],
-  options?: {
-    initialBindingId?: string | null
-    index?: TurnIndexResult
+  index: TurnIndexResult,
+  cooperative = true
+): Generator<void, ActiveLogItem[]> {
+  const turnByStartedId = new Map<string, IndexedTurn>()
+  for (const turn of index.turns) {
+    turnByStartedId.set(turn.started, turn)
+    if (cooperative) yield
   }
-): ActiveLogItem[] => {
-  const indexed =
-    options?.index?.turns ??
-    build(entries, options?.initialBindingId ?? null).turns
-  const turnByStartedId = new Map(indexed.map(turn => [turn.started, turn]))
   const items: ActiveLogItem[] = []
   for (const [position, entry] of entries.entries()) {
+    if (cooperative) yield
     if (entry.type === 'turn.started') {
       const turn = turnByStartedId.get(entry.id)
-      if (turn !== undefined) {
-        items.push({ kind: 'turn', turn, position })
-      }
+      if (turn !== undefined) items.push({ kind: 'turn', turn, position })
       continue
     }
-    if (entry.type === 'session.compacted') {
-      const collapsedTurns = new Set(entry.collapsedTurnIds)
-      const collapsedEvents = new Set(entry.collapsedEventIds)
-      const matchesCompaction = (item: ActiveLogItem): boolean =>
-        item.kind === 'turn'
-          ? collapsedTurns.has(item.turn.id) ||
-            collapsedEvents.has(item.turn.started)
-          : collapsedEvents.has(item.compaction.id) ||
-            item.compaction.collapsedTurnIds.some(id => collapsedTurns.has(id))
-      const firstMatch = items.findIndex(matchesCompaction)
-      if (firstMatch < 0) continue
-      const before = items
-        .slice(0, firstMatch)
-        .filter(item => !matchesCompaction(item))
-      const after = items
-        .slice(firstMatch + 1)
-        .filter(item => !matchesCompaction(item))
-      items.length = 0
-      items.push(
-        ...before,
-        { kind: 'compaction', compaction: entry, position },
-        ...after
-      )
+    if (entry.type !== 'session.compacted' && entry.type !== 'session.restored')
       continue
+    const compacted = entry.type === 'session.compacted'
+    const turns = new Set<TurnId>()
+    for (const id of compacted
+      ? entry.collapsedTurnIds
+      : entry.discardedTurnIds) {
+      turns.add(id)
+      if (cooperative) yield
     }
-    if (entry.type === 'session.restored') {
-      const discardedTurns = new Set(entry.discardedTurnIds)
-      const discardedEvents = new Set(entry.discardedEventIds)
-      const kept = items.filter(item =>
+    const events = new Set<string>()
+    for (const id of compacted
+      ? entry.collapsedEventIds
+      : entry.discardedEventIds) {
+      events.add(id)
+      if (cooperative) yield
+    }
+    let kept = 0
+    let first = -1
+    for (const item of items) {
+      if (cooperative) yield
+      if (
         item.kind === 'turn'
-          ? !discardedTurns.has(item.turn.id) &&
-            !discardedEvents.has(item.turn.started)
-          : !discardedEvents.has(item.compaction.id) &&
-            !item.compaction.collapsedTurnIds.some(id => discardedTurns.has(id))
-      )
-      items.length = 0
-      items.push(...kept)
+          ? turns.has(item.turn.id) || events.has(item.turn.started)
+          : events.has(item.compaction.id) ||
+            item.compaction.collapsedTurnIds.some(id => turns.has(id))
+      ) {
+        if (first < 0) first = kept
+      } else items[kept++] = item
     }
+    items.length = kept
+    if (compacted && first >= 0)
+      items.splice(first, 0, {
+        kind: 'compaction',
+        compaction: entry,
+        position
+      })
   }
   return items
 }
+
+const activeItems = (
+  entries: readonly LogEntry[],
+  options?: { initialBindingId?: string | null; index?: TurnIndexResult }
+): ActiveLogItem[] =>
+  finishWork(
+    activeItemsInSteps(
+      entries,
+      options?.index ?? build(entries, options?.initialBindingId ?? null),
+      false
+    )
+  )
 
 /** Active items saved after a handoff cursor, in conversation order. */
 const select = (
@@ -983,6 +1042,7 @@ type TurnIndexMembers = {
   ) => TurnIndexResult
   select: typeof select
   activeItems: typeof activeItems
+  activeItemsInSteps: typeof activeItemsInSteps
   toolFiles: typeof toolFiles
   read: typeof read
   conversationTurnSchema: typeof conversationTurnSchema
@@ -999,6 +1059,7 @@ export const TurnIndex: TurnIndexMembers = {
   build,
   select,
   activeItems,
+  activeItemsInSteps,
   toolFiles,
   read,
   conversationTurnSchema

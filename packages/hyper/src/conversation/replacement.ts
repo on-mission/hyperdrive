@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto'
 import type { LogEntry } from '../events/schema.js'
 import type { Failure, SessionId } from '../events/values.js'
 import { HyperFailure, operationFailure } from '../failure.js'
+import type { ChangeDiagnostic } from '../host/change/diagnostic.js'
 import type { createKeeperHost } from '../host/host.js'
 import type { ReplacementOutcome } from '../host/session-store.js'
 import { Handoff } from './handoff.js'
@@ -101,7 +102,8 @@ export const savedReplacementEvent = async <Type extends LogEntry['type']>(
   sessionId: SessionId,
   operationId: string,
   fingerprint: string,
-  type: Type
+  type: Type,
+  diagnostic?: ChangeDiagnostic
 ): Promise<Extract<LogEntry, { type: Type }> | undefined> => {
   const operation = host.getConversationReplacement({ sessionId, operationId })
   if (operation === undefined) return undefined
@@ -121,10 +123,13 @@ export const savedReplacementEvent = async <Type extends LogEntry['type']>(
       { sessionId }
     )
   if (operation.step !== 'committed') {
-    const result = await host.continueConversationReplacement({
-      sessionId,
-      operationId
-    })
+    const result = await host.continueConversationReplacement(
+      {
+        sessionId,
+        operationId
+      },
+      diagnostic
+    )
     finishReplacement(host, result, sessionId, operationId)
   }
   return change.event as Extract<LogEntry, { type: Type }>
@@ -151,7 +156,8 @@ export const prefixReplacement = <
   sessionId: SessionId,
   operationId: string,
   fingerprint: string,
-  type: Type
+  type: Type,
+  diagnostic?: ChangeDiagnostic
 ) => {
   type Marker = Extract<LogEntry, { type: Type }>
   const prefixId = `prefix/${operationId}`
@@ -161,7 +167,8 @@ export const prefixReplacement = <
       sessionId,
       operationId,
       fingerprint,
-      type
+      type,
+      diagnostic
     )
     if (fresh !== undefined) return fresh
     const saved = host.getConversationReplacement({
@@ -187,10 +194,13 @@ export const prefixReplacement = <
         'The conversation replacement was abandoned.',
         { sessionId }
       )
-    const result = await host.continueConversationReplacement({
-      sessionId,
-      operationId: prefixId
-    })
+    const result = await host.continueConversationReplacement(
+      {
+        sessionId,
+        operationId: prefixId
+      },
+      diagnostic
+    )
     if ('refused' in result && prefixRefused(result.refused.code))
       return undefined
     finishReplacement(host, result, sessionId, prefixId)
@@ -202,10 +212,15 @@ export const prefixReplacement = <
     build: (
       id: string,
       mode: import('../host/session-store.js').ReplaceConversationInput['mode']
-    ) => {
-      input: Parameters<PrefixHost['replaceConversation']>[0]
-      marker: Marker
-    }
+    ) =>
+      | {
+          input: Parameters<PrefixHost['replaceConversation']>[0]
+          marker: Marker
+        }
+      | Promise<{
+          input: Parameters<PrefixHost['replaceConversation']>[0]
+          marker: Marker
+        }>
   ): Promise<Marker> => {
     const prior = host.getConversationReplacement({
       sessionId,
@@ -213,28 +228,31 @@ export const prefixReplacement = <
     })
     let refusal = prior?.refusal
     if (point !== undefined && prior?.step !== 'abandoned') {
-      const prefix = build(prefixId, { kind: 'fork', point })
-      const result = await host.replaceConversation(prefix.input)
+      const prefix = await build(prefixId, { kind: 'fork', point })
+      const result = await host.replaceConversation(prefix.input, diagnostic)
       if (!('refused' in result) || !prefixRefused(result.refused.code)) {
         finishReplacement(host, result, sessionId, prefixId)
         return prefix.marker
       }
       refusal = result.refused
     }
-    const fresh = build(operationId, { kind: 'fresh' })
-    const result = await host.replaceConversation({
-      ...fresh.input,
-      ...(refusal === undefined
-        ? {}
-        : {
-            historyChange: conversationChange(
-              operationId,
-              fingerprint,
-              fresh.marker,
-              `The provider could not fork the conversation. Continuing with a text handoff. ${refusal.message}`
-            )
-          })
-    })
+    const fresh = await build(operationId, { kind: 'fresh' })
+    const result = await host.replaceConversation(
+      {
+        ...fresh.input,
+        ...(refusal === undefined
+          ? {}
+          : {
+              historyChange: conversationChange(
+                operationId,
+                fingerprint,
+                fresh.marker,
+                `The provider could not fork the conversation. Continuing with a text handoff. ${refusal.message}`
+              )
+            })
+      },
+      diagnostic
+    )
     finishReplacement(host, result, sessionId, operationId)
     return fresh.marker
   }

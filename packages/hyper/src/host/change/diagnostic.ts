@@ -3,8 +3,9 @@ import type { Diagnostic } from '../../manager/public.js'
 /** Optional phase markers for a single explicit session deletion or agent stop. */
 export const changeDiagnostic = (
   report: ((diagnostic: Diagnostic) => void) | undefined,
-  operation: 'deleteSession' | 'stopAgent',
-  sessionId: string
+  operation: 'deleteSession' | 'stopAgent' | 'restoreConversation',
+  sessionId: string,
+  commandId?: string
 ) => {
   const origin = performance.now()
   return (phase: string) => {
@@ -14,7 +15,7 @@ export const changeDiagnostic = (
         report?.({
           sessionId,
           ...(state === 'error' ? { error } : {}),
-          message: `${operation} sessionId=${sessionId} phase=${phase} state=${state} elapsedMs=${Math.round(performance.now() - origin)} phaseMs=${Math.round(performance.now() - started)}`
+          message: `${operation} sessionId=${sessionId}${commandId === undefined ? '' : ` commandId=${commandId}`} phase=${phase} state=${state} elapsedMs=${Math.round(performance.now() - origin)} phaseMs=${Math.round(performance.now() - started)}`
         })
       } catch {
         // Diagnostics are observers and cannot affect the operation.
@@ -27,3 +28,35 @@ export const changeDiagnostic = (
 }
 
 export type ChangeDiagnostic = ReturnType<typeof changeDiagnostic>
+
+export const measureChange = <T>(
+  diagnostic: ChangeDiagnostic | undefined,
+  phase: string,
+  work: () => T
+): T => {
+  const done = diagnostic?.(phase)
+  try {
+    const result = work()
+    done?.()
+    return result
+  } catch (error) {
+    done?.('error', error)
+    throw error
+  }
+}
+
+export const measureChangeAsync = async <T>(
+  diagnostic: ChangeDiagnostic | undefined,
+  phase: string,
+  work: () => Promise<T>
+): Promise<T> => {
+  const done = diagnostic?.(phase)
+  try {
+    const result = await work()
+    done?.()
+    return result
+  } catch (error) {
+    done?.('error', error)
+    throw error
+  }
+}

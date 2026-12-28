@@ -5,6 +5,7 @@ export const earlierConversationEnd =
   '[End of the earlier conversation. The next message follows.]'
 
 import type { ConversationPart } from './turns.js'
+import { finishWork } from './work.js'
 
 export type HandoffLimits = {
   messageChars?: number
@@ -15,7 +16,7 @@ export type HandoffLimits = {
 }
 
 /** Format a caller-selected conversation into Hyper's default handoff. */
-export const formatHandoff = (
+export const formatHandoffInSteps = function* (
   parts: readonly ConversationPart[],
   options: {
     limits?: HandoffLimits
@@ -23,13 +24,23 @@ export const formatHandoff = (
       | string
       | { text: string; from: TurnId; to: TurnId; source?: 'caller' | 'agent' }
       | null
-  } = {}
-): {
-  text: string
-  included: TurnId[]
-  leftOut: { from: TurnId; to: TurnId; count: number }[]
-} => {
-  const turns = parts.filter(part => part.kind === 'turn')
+  } = {},
+  cooperative = true
+): Generator<
+  void,
+  {
+    text: string
+    included: TurnId[]
+    leftOut: { from: TurnId; to: TurnId; count: number }[]
+  }
+> {
+  const turns: Extract<ConversationPart, { kind: 'turn' }>[] = []
+  let newestHarness = -1
+  for (const [position, part] of parts.entries()) {
+    if (part.kind === 'turn') turns.push(part)
+    else if (part.kind === 'harness-summary') newestHarness = position
+    if (cooperative) yield
+  }
   const first = options.limits?.firstTurns ?? 5
   const middleCount = options.limits?.middleTurns ?? 15
   const last = options.limits?.lastTurns ?? 40
@@ -74,7 +85,12 @@ export const formatHandoff = (
   }
   if (callerSummary === undefined || parts.length > 0) lines.push('[Turns]')
   const clip = (value: string, limit: number) => {
-    const chars = Array.from(value)
+    if (value.length <= limit) return value
+    const chars: string[] = []
+    for (const char of value) {
+      chars.push(char)
+      if (chars.length > limit) break
+    }
     if (chars.length <= limit) return value
     if (limit < 2) return limit === 1 ? '…' : ''
     return `${chars.slice(0, limit - 2).join('')} …`
@@ -95,10 +111,8 @@ export const formatHandoff = (
       gap = undefined
     }
   }
-  const newestHarness = parts.findLastIndex(
-    part => part.kind === 'harness-summary'
-  )
   for (const [partIndex, part] of parts.entries()) {
+    if (cooperative) yield
     if (part.kind === 'harness-summary' && partIndex !== newestHarness) continue
     if (part.kind === 'turn') {
       if (!selected.has(index++)) {
@@ -113,6 +127,7 @@ export const formatHandoff = (
       included.push(part.id)
       let first = true
       for (const message of part.messages) {
+        if (cooperative) yield
         lines.push(`${first ? part.id : '  '} user: ${messageText(message)}`)
         first = false
       }
@@ -130,8 +145,10 @@ export const formatHandoff = (
       else if (part.kind === 'harness-summary')
         lines.push('[Summary by the harness]', part.text)
       else
-        for (const item of part.items)
+        for (const item of part.items) {
+          if (cooperative) yield
           if (item.kind === 'message') lines.push(`user: ${messageText(item)}`)
+        }
     }
   }
   flush()
@@ -146,3 +163,8 @@ export const formatHandoff = (
     leftOut
   }
 }
+
+export const formatHandoff = (
+  parts: Parameters<typeof formatHandoffInSteps>[0],
+  options?: Parameters<typeof formatHandoffInSteps>[1]
+) => finishWork(formatHandoffInSteps(parts, options, false))

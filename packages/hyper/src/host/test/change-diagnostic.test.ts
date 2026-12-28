@@ -11,8 +11,8 @@ test('deletion reports a waiting pump and continues after it settles', async () 
     tools: { cancelAll: vi.fn() },
     controller: new AbortController(),
     result: pending.promise,
-    keeper: { close: vi.fn() },
-    store: { close: vi.fn(), definition: { providerId: 'fake' } }
+    dispose: vi.fn(),
+    store: { definition: { providerId: 'fake' } }
   }
   const takeAway = createTakeAway({
     roster: { get: () => live, remove: vi.fn() },
@@ -50,18 +50,33 @@ test('deletion reports a waiting pump and continues after it settles', async () 
   ).toBe(true)
 })
 
-test('diagnostic observers cannot change results and failures are marked', async () => {
+test.each([
+  false,
+  true
+])('a rejected pump still stops the Keeper (stop fails: %s)', async stopFails => {
   const pending = Promise.withResolvers<null>()
   const lines: Diagnostic[] = []
   const live = {
     tools: { cancelAll() {} },
     controller: new AbortController(),
     result: pending.promise,
+    dispose: vi.fn(),
     store: { definition: { providerId: 'fake' } }
   }
+  const keeper = { close: vi.fn() }
+  const stopError = Error('stop failed')
+  const stop = vi.fn(async () => {
+    if (stopFails) throw stopError
+  })
+  const signal = new AbortController().signal
   const takeAway = createTakeAway({
     roster: { get: () => live, remove() {} },
-    providerFor: () => undefined
+    processes: { connect: async () => keeper, stop },
+    stopSignals: {
+      wait: (_id: string, action: (signal: AbortSignal) => Promise<void>) =>
+        action(signal)
+    },
+    providerFor: () => ({ id: 'fake' })
   } as never)
   const diagnostic = changeDiagnostic(
     line => {
@@ -74,7 +89,17 @@ test('diagnostic observers cannot change results and failures are marked', async
   const done = takeAway('unused', sessionId, 'active', diagnostic)
   const error = Error('pump failed')
   pending.reject(error)
-  await expect(done).rejects.toBe(error)
+  if (stopFails) {
+    await expect(done).rejects.toMatchObject({
+      cause: error,
+      errors: [error, stopError]
+    })
+  } else {
+    await expect(done).rejects.toBe(error)
+  }
+  expect(live.dispose).toHaveBeenCalledOnce()
+  expect(stop).toHaveBeenCalledWith(keeper, diagnostic, { id: 'fake' }, signal)
+  expect(keeper.close).toHaveBeenCalledOnce()
   expect(lines[1]).toMatchObject({
     sessionId: incarnation,
     error,

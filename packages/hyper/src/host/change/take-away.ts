@@ -28,32 +28,12 @@ export const createTakeAway = ({
       return undefined
     }
   }
-  return async (
+  const stopKeeper = async (
     directory: string,
     sessionId: SessionId,
-    slot: Slot | null = 'active',
+    driven: Provider | undefined,
     diagnostic?: ChangeDiagnostic
-  ): Promise<void> => {
-    const live = slot === null ? undefined : roster.get(sessionId, slot)
-    const driven =
-      live === undefined
-        ? undefined
-        : providerFor(live.store.definition.providerId)
-    if (live !== undefined && slot !== null) {
-      roster.remove(sessionId, slot)
-      live.tools.cancelAll()
-      const pump = diagnostic?.('pump-abort-settle')
-      live.controller.abort()
-      try {
-        await live.result
-        pump?.()
-      } catch (error) {
-        pump?.('error', error)
-        throw error
-      }
-      live.keeper.close()
-      live.store.close()
-    }
+  ) => {
     const connecting = diagnostic?.('keeper-connect')
     let keeper: Awaited<ReturnType<typeof processes.connect>>
     try {
@@ -73,6 +53,50 @@ export const createTakeAway = ({
     } finally {
       keeper.close()
     }
+  }
+
+  return async (
+    directory: string,
+    sessionId: SessionId,
+    slot: Slot | null = 'active',
+    diagnostic?: ChangeDiagnostic
+  ): Promise<void> => {
+    const live = slot === null ? undefined : roster.get(sessionId, slot)
+    const driven =
+      live === undefined
+        ? undefined
+        : providerFor(live.store.definition.providerId)
+    let failure: { error: unknown } | undefined
+    if (live !== undefined && slot !== null) {
+      roster.remove(sessionId, slot)
+      live.tools.cancelAll()
+      const pump = diagnostic?.('pump-abort-settle')
+      live.controller.abort()
+      try {
+        await live.result
+        pump?.()
+      } catch (error) {
+        pump?.('error', error)
+        failure = { error }
+      } finally {
+        try {
+          live.dispose()
+        } catch (error) {
+          failure ??= { error }
+        }
+      }
+    }
+    try {
+      await stopKeeper(directory, sessionId, driven, diagnostic)
+    } catch (error) {
+      if (failure === undefined) throw error
+      throw new AggregateError(
+        [failure.error, error],
+        'Agent teardown and Keeper stop both failed.',
+        { cause: failure.error }
+      )
+    }
+    if (failure !== undefined) throw failure.error
   }
 }
 export type TakeAway = ReturnType<typeof createTakeAway>

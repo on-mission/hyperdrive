@@ -1137,6 +1137,7 @@ test('a snapshot reports an unreadable old incarnation and keeps the current vie
     vi.spyOn(files, 'openActive').mockReturnValue({
       index,
       store: current,
+      promotion: undefined,
       close() {}
     })
     vi.spyOn(index, 'replacements').mockReturnValue([

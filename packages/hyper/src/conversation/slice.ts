@@ -13,6 +13,7 @@ import {
   type IndexedTurn,
   TurnIndex
 } from './turn-index.js'
+import { finishWork } from './work.js'
 
 export const inTurnRange = (
   { item, position, late }: IndexedConversationItem,
@@ -81,25 +82,37 @@ const parseToolArgs = (input: string): unknown => {
   return error === undefined ? parsed : input
 }
 
-export const resolvePivotIndex = (
+export function* resolvePivotIndexInSteps(
   items: readonly ActiveLogItem[],
   byId: ReadonlyMap<string, LogEntry>,
   at: CommandRequestData['summarize']['target'],
-  sessionId: string
-): number => {
-  const index = items.findIndex(item => {
-    if (item.kind !== 'turn') return false
-    if ('turnId' in at) return item.turn.id === at.turnId
-    const messages =
-      item.turn.batchMessages ?? (item.turn.you === null ? [] : [item.turn.you])
-    return messages.some(id => {
-      const message = byId.get(id)
-      return (
-        message?.type === 'message.user' &&
-        (message.id === at.messageId || message.messageId === at.messageId)
-      )
-    })
-  })
+  sessionId: string,
+  cooperative = true
+): Generator<void, number> {
+  let index = -1
+  for (const [position, item] of items.entries()) {
+    if (cooperative) yield
+    if (item.kind !== 'turn') continue
+    if ('turnId' in at) {
+      if (item.turn.id === at.turnId) index = position
+    } else {
+      const messages =
+        item.turn.batchMessages ??
+        (item.turn.you === null ? [] : [item.turn.you])
+      for (const id of messages) {
+        const message = byId.get(id)
+        if (
+          message?.type === 'message.user' &&
+          (message.id === at.messageId || message.messageId === at.messageId)
+        ) {
+          index = position
+          break
+        }
+        if (cooperative) yield
+      }
+    }
+    if (index >= 0) break
+  }
   if (index < 0)
     throw new HyperFailure(
       'invalid-request',
@@ -115,6 +128,14 @@ export const resolvePivotIndex = (
     )
   return index
 }
+
+export const resolvePivotIndex = (
+  items: readonly ActiveLogItem[],
+  byId: ReadonlyMap<string, LogEntry>,
+  at: CommandRequestData['summarize']['target'],
+  sessionId: string
+): number =>
+  finishWork(resolvePivotIndexInSteps(items, byId, at, sessionId, false))
 
 export type SummaryRow = {
   position: number
@@ -193,6 +214,37 @@ type TurnSliceData = {
   eventIds: string[]
 }
 
+const includedTurnEvent = (entry: LogEntry): boolean =>
+  entry.type !== 'raw' &&
+  entry.type !== 'command' &&
+  entry.type !== 'message.handover' &&
+  entry.type !== 'message.held' &&
+  entry.type !== 'message.released' &&
+  entry.type !== 'text.delta' &&
+  entry.type !== 'reasoning.delta' &&
+  entry.type !== 'tool.output' &&
+  entry.type !== 'message.queued' &&
+  entry.type !== 'message.resolved'
+
+/** The same ordered IDs extractTurnData returns, without constructing a transcript. */
+export function* turnEventIds(
+  turn: IndexedTurn,
+  log: readonly LogEntry[],
+  positions: ReadonlyMap<string, number>
+): Generator<string | undefined> {
+  if (turn.batchMessages !== undefined) yield* turn.batchMessages
+  else if (turn.you !== null) yield turn.you
+  const start = positions.get(turn.started) ?? 0
+  const end =
+    turn.completed === null
+      ? log.length - 1
+      : (positions.get(turn.completed) ?? start)
+  for (let index = start; index <= end && index < log.length; index++) {
+    const entry = log[index]!
+    yield includedTurnEvent(entry) ? entry.id : undefined
+  }
+}
+
 export const extractTurnData = (
   turn: IndexedTurn,
   log: readonly LogEntry[],
@@ -228,20 +280,7 @@ export const extractTurnData = (
   }
 
   for (const entry of log.slice(start, end + 1)) {
-    if (
-      entry.type !== 'raw' &&
-      entry.type !== 'command' &&
-      entry.type !== 'message.handover' &&
-      entry.type !== 'message.held' &&
-      entry.type !== 'message.released' &&
-      entry.type !== 'text.delta' &&
-      entry.type !== 'reasoning.delta' &&
-      entry.type !== 'tool.output' &&
-      entry.type !== 'message.queued' &&
-      entry.type !== 'message.resolved'
-    ) {
-      eventIds.push(entry.id)
-    }
+    if (includedTurnEvent(entry)) eventIds.push(entry.id)
     if (entry.type === 'reasoning.completed') {
       const item = {
         type: 'reasoning',

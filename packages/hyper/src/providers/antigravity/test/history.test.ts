@@ -1,10 +1,68 @@
-import { mkdir, mkdtemp, rm } from 'node:fs/promises'
+import { realpathSync } from 'node:fs'
+import { mkdir, mkdtemp, rm, utimes, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest'
 import type { HistoryRecordCache } from '../../../usage/history.js'
 import { readAntigravityHistory } from '../history.js'
+
+const fsTrace = vi.hoisted(() => ({
+  stat: [] as string[],
+  realpath: [] as string[],
+  readdir: [] as string[],
+  opendir: [] as string[],
+  counts: new Map<string, number>(),
+  afterStat: undefined as
+    | ((path: string, nth: number) => Promise<void> | void)
+    | undefined,
+  afterReaddir: undefined as
+    | ((path: string, names: readonly string[]) => Promise<void> | void)
+    | undefined,
+  rejectReaddir: undefined as ((path: string) => Error | undefined) | undefined,
+  rejectStat: undefined as ((path: string) => Error | undefined) | undefined
+}))
+
+vi.mock('node:fs/promises', async importOriginal => {
+  const actual = await importOriginal<typeof import('node:fs/promises')>()
+  return {
+    ...actual,
+    async stat(path: string, opts?: { bigint?: false }) {
+      const key = String(path)
+      const rejected = fsTrace.rejectStat?.(key)
+      if (rejected) throw rejected
+      const result = await actual.stat(path, opts)
+      fsTrace.stat.push(key)
+      const nth = (fsTrace.counts.get(key) ?? 0) + 1
+      fsTrace.counts.set(key, nth)
+      await fsTrace.afterStat?.(key, nth)
+      return result
+    },
+    async realpath(path: string) {
+      fsTrace.realpath.push(String(path))
+      return actual.realpath(path)
+    },
+    async readdir(path: string, opts?: { withFileTypes?: boolean }) {
+      const key = String(path)
+      fsTrace.readdir.push(key)
+      const rejected = fsTrace.rejectReaddir?.(key)
+      if (rejected) throw rejected
+      const entries = await actual.readdir(
+        path,
+        opts as { withFileTypes: true }
+      )
+      const names = entries.map(entry =>
+        typeof entry === 'string' ? entry : entry.name
+      )
+      await fsTrace.afterReaddir?.(key, names)
+      return entries
+    },
+    async opendir(path: string) {
+      fsTrace.opendir.push(String(path))
+      return actual.opendir(path)
+    }
+  }
+})
 
 const varint = (value: number): number[] => {
   const bytes: number[] = []
@@ -113,6 +171,15 @@ let originalPlatform: PropertyDescriptor | undefined
 
 beforeEach(async () => {
   entries.clear()
+  fsTrace.stat.length = 0
+  fsTrace.realpath.length = 0
+  fsTrace.readdir.length = 0
+  fsTrace.opendir.length = 0
+  fsTrace.counts.clear()
+  fsTrace.afterStat = undefined
+  fsTrace.afterReaddir = undefined
+  fsTrace.rejectReaddir = undefined
+  fsTrace.rejectStat = undefined
   folder = await mkdtemp(join(tmpdir(), 'hyper-ag-history-'))
   root = join(folder, 'vendor')
   originalPlatform = Object.getOwnPropertyDescriptor(process, 'platform')
@@ -129,8 +196,8 @@ afterEach(async () => {
   await rm(folder, { recursive: true, force: true })
 })
 
-const openDb = (name: string) => {
-  const db = new DatabaseSync(join(root, `${name}.db`))
+const openDb = (name: string, directory = root) => {
+  const db = new DatabaseSync(join(directory, `${name}.db`))
   db.exec(
     'CREATE TABLE gen_metadata (idx INTEGER, data BLOB); CREATE TABLE steps (idx INTEGER, metadata BLOB, message_content TEXT); CREATE TABLE trajectory_metadata_blob (data BLOB)'
   )
@@ -146,6 +213,20 @@ const addStep = (db: DatabaseSync, idx: number, value: Uint8Array) =>
       'INSERT INTO steps (idx, metadata, message_content) VALUES (?, ?, ?)'
     )
     .run(idx, value, 'PRIVATE_MESSAGE_SENTINEL')
+const writeSession = (name: string, directory = root) => {
+  const db = openDb(name, directory)
+  addGeneration(
+    db,
+    0,
+    generation({
+      usage: usage({ uncached: 10, output: 4, id11: name }),
+      model: 'gemini-4-hydrogen',
+      modelId: 1,
+      seconds: 1_780_000_000
+    })
+  )
+  db.close()
+}
 const read = (since?: number) =>
   readAntigravityHistory({
     home: folder,
@@ -273,5 +354,206 @@ describe('Antigravity history metadata reader', () => {
     })
     expect(result.records).toEqual([])
     expect(result.sources[0]).toMatchObject({ files: 1, failedFiles: 1 })
+  })
+
+  test('an unchanged database keeps the same records and cache entry', async () => {
+    await mkdir(root)
+    const db = openDb('session-a')
+    addGeneration(
+      db,
+      0,
+      generation({
+        usage: usage({ uncached: 10, output: 4, id11: 'main' }),
+        model: 'gemini-4-hydrogen',
+        modelId: 1,
+        seconds: 1_780_000_000
+      })
+    )
+    db.close()
+    const first = await read()
+    const stored = [...entries.entries()]
+    const second = await read()
+    expect(second.records).toEqual(first.records)
+    expect(second.sources[0]).toMatchObject({
+      files: 1,
+      filesFromCache: 1
+    })
+    expect([...entries.entries()]).toEqual(stored)
+  })
+
+  test('a database rewritten while it is read is not cached', async () => {
+    await mkdir(root)
+    const db = openDb('session-a')
+    addGeneration(
+      db,
+      0,
+      generation({
+        usage: usage({ uncached: 10, output: 4, id11: 'main' }),
+        model: 'gemini-4-hydrogen',
+        modelId: 1,
+        seconds: 1_780_000_000
+      })
+    )
+    db.close()
+    const canonical = realpathSync(join(root, 'session-a.db'))
+    fsTrace.afterStat = async (path, nth) => {
+      if (path === canonical && nth === 2) {
+        const later = new Date(Date.now() + 60_000)
+        await utimes(canonical, later, later)
+      }
+    }
+    const result = await read()
+    expect(result.records.length).toBeGreaterThan(0)
+    expect(result.sources[0]).toMatchObject({ files: 1, filesFromCache: 0 })
+    expect(entries.has(canonical)).toBe(false)
+  })
+
+  test('a listed wal is part of the fingerprint', async () => {
+    await mkdir(root)
+    const db = openDb('session-a')
+    addGeneration(
+      db,
+      0,
+      generation({
+        usage: usage({ uncached: 10, output: 4, id11: 'main' }),
+        model: 'gemini-4-hydrogen',
+        modelId: 1,
+        seconds: 1_780_000_000
+      })
+    )
+    db.close()
+    const firstDb = realpathSync(join(root, 'session-a.db'))
+    const wal = `${firstDb}-wal`
+    await writeFile(wal, Buffer.alloc(8))
+    const first = await read()
+    const withWal = entries.get(firstDb)?.fingerprint
+    expect(withWal).toContain('/8:')
+    await writeFile(wal, Buffer.alloc(12))
+    const changed = await read()
+    expect(changed.records).toEqual(first.records)
+    expect(changed.sources[0]).toMatchObject({ files: 1, filesFromCache: 0 })
+    expect(entries.get(firstDb)?.fingerprint).toContain('/12:')
+    expect(entries.get(firstDb)?.fingerprint).not.toBe(withWal)
+  })
+
+  test('a cache hit lists each directory once and does not stat a missing wal', async () => {
+    await mkdir(join(root, 'more'), { recursive: true })
+    const writeDb = (name: string) => {
+      const db = openDb(name)
+      addGeneration(
+        db,
+        0,
+        generation({
+          usage: usage({ uncached: 10, output: 4, id11: name }),
+          model: 'gemini-4-hydrogen',
+          modelId: 1,
+          seconds: 1_780_000_000
+        })
+      )
+      db.close()
+    }
+    writeDb('session-a')
+    writeDb('more/session-b')
+    const rootReal = realpathSync(root)
+    const firstDb = realpathSync(join(root, 'session-a.db'))
+    const nestedDb = realpathSync(join(root, 'more', 'session-b.db'))
+    await read()
+    fsTrace.stat.length = 0
+    fsTrace.realpath.length = 0
+    fsTrace.readdir.length = 0
+    fsTrace.opendir.length = 0
+    const hit = await read()
+    expect(hit.sources[0]).toMatchObject({ files: 2, filesFromCache: 2 })
+    expect(fsTrace.opendir).toEqual([])
+    expect(fsTrace.readdir).toEqual([rootReal, join(rootReal, 'more')])
+    expect(fsTrace.stat.filter(path => path === firstDb)).toEqual([firstDb])
+    expect(fsTrace.stat.filter(path => path === nestedDb)).toEqual([nestedDb])
+    expect(fsTrace.stat.filter(path => path.endsWith('.db-wal'))).toEqual([])
+    expect(fsTrace.realpath.filter(path => path === firstDb)).toEqual([firstDb])
+    expect(fsTrace.realpath.filter(path => path === nestedDb)).toEqual([
+      nestedDb
+    ])
+  })
+
+  test('an abort after a listing is the cancelled failure, unwrapped', async () => {
+    await mkdir(root)
+    writeSession('session-a')
+    const controller = new AbortController()
+    const rootReal = realpathSync(root)
+    fsTrace.afterReaddir = (path, names) => {
+      if (path === rootReal && names.some(name => name.endsWith('.db')))
+        controller.abort()
+    }
+    await expect(
+      readAntigravityHistory({
+        home: folder,
+        cache,
+        signal: controller.signal
+      })
+    ).rejects.toMatchObject({
+      name: 'HyperFailure',
+      kind: 'cancelled',
+      message: 'The usage history read was cancelled.'
+    })
+  })
+
+  test('a listed root keeps files found before a directory disappears', async () => {
+    await mkdir(join(root, 'later'), { recursive: true })
+    writeSession('session-a')
+    const rootReal = realpathSync(root)
+    fsTrace.afterReaddir = async (path, names) => {
+      if (path === rootReal && names.includes('later'))
+        await rm(join(root, 'later'), { recursive: true, force: true })
+    }
+    const result = await read()
+    expect(result.records.length).toBeGreaterThan(0)
+    expect(result.sources[0]).toMatchObject({
+      found: true,
+      files: 1,
+      unreadableFiles: 1
+    })
+  })
+
+  test('a root that vanishes after it is listed is found and unreadable', async () => {
+    await mkdir(root)
+    writeSession('session-a')
+    const rootReal = realpathSync(root)
+    fsTrace.afterReaddir = async path => {
+      if (path === rootReal) await rm(root, { recursive: true, force: true })
+    }
+    const result = await read()
+    expect(result.sources[0]).toMatchObject({
+      found: true,
+      files: 0,
+      unreadableFiles: 1
+    })
+  })
+
+  test('a plain readdir or stat error is unreadable and the other files are still read', async () => {
+    const other = join(folder, 'other')
+    await mkdir(join(root, 'broken'), { recursive: true })
+    await mkdir(other, { recursive: true })
+    writeSession('session-ok')
+    writeSession('session-bad')
+    writeSession('session-other', other)
+    vi.stubEnv('ANTIGRAVITY_DATA_DIR', `${root},${other}`)
+    const rootReal = realpathSync(root)
+    const badDb = realpathSync(join(root, 'session-bad.db'))
+    fsTrace.rejectReaddir = path =>
+      path === join(rootReal, 'broken')
+        ? new Error('readdir failed')
+        : undefined
+    fsTrace.rejectStat = path =>
+      path === badDb ? new Error('stat failed') : undefined
+    const result = await read()
+    expect(result.records.map(record => record.dedupeKey).sort()).toEqual([
+      'antigravity:11:session-ok',
+      'antigravity:11:session-other'
+    ])
+    expect(result.sources[0]).toMatchObject({
+      found: true,
+      files: 2,
+      unreadableFiles: 2
+    })
   })
 })

@@ -19,6 +19,7 @@ import {
 import type { AbandonReplacement } from './abandon-replacement.js'
 import type { CarryOutReplacement } from './carry-out-replacement.js'
 import type { ChangeContext } from './context.js'
+import type { ChangeDiagnostic } from './diagnostic.js'
 import type { Ensure } from './ensure.js'
 import { pendingHandoffRestart } from './handoff-restart.js'
 import { operationMatches } from './same-operation.js'
@@ -151,7 +152,8 @@ export const createReplace = ({
   }
 
   async function replaceConversation(
-    input: ReplaceConversationInput
+    input: ReplaceConversationInput,
+    diagnostic?: ChangeDiagnostic
   ): Promise<ReplacementOutcome | { refused: Failure }> {
     lifecycle.signal().throwIfAborted()
     const {
@@ -249,7 +251,7 @@ export const createReplace = ({
       gates.startChange(input.sessionId)
       try {
         index.saveReplacement(plan)
-        return await trackReplacement(index, plan)
+        return await trackReplacement(index, plan, diagnostic)
       } finally {
         gates.endChange(input.sessionId)
       }
@@ -269,10 +271,13 @@ export const createReplace = ({
     )
   }
 
-  async function continueConversationReplacement(input: {
-    sessionId: SessionId
-    operationId: string
-  }): Promise<ReplacementOutcome | { refused: Failure }> {
+  async function continueConversationReplacement(
+    input: {
+      sessionId: SessionId
+      operationId: string
+    },
+    diagnostic?: ChangeDiagnostic
+  ): Promise<ReplacementOutcome | { refused: Failure }> {
     if (lifecycle.phase() !== 'live' || gates.isChanging(input.sessionId))
       return {
         refused: failure('session-busy', 'The replacement is busy.').failure
@@ -295,7 +300,7 @@ export const createReplace = ({
             'No pending replacement matches the operation.'
           ).failure
         }
-      return await trackReplacement(index, plan)
+      return await trackReplacement(index, plan, diagnostic)
     } finally {
       gates.endChange(input.sessionId)
       index.close()

@@ -1736,6 +1736,63 @@ contractTest('4.12 restoreTo', async () => {
 })
 
 contractTest(
+  'another session can read before restore finishes its history pass',
+  async () => {
+    let atRead: (() => void) | undefined
+    let readStarted = false
+    let sawReadBeforePlan = false
+    await fixture(
+      async ({ manager, turn, root }) => {
+        await turn('first')
+        await turn('second')
+        const other = await manager.startSession({
+          sessionId: 'restore-neighbour',
+          provider: 'fake',
+          model: 'fake-model',
+          folder: root,
+          text: ''
+        })
+        const read = Promise.withResolvers<void>()
+        atRead = () => {
+          setImmediate(() => {
+            void manager
+              .read(other, () => {
+                readStarted = true
+              })
+              .then(() => read.resolve(), read.reject)
+          })
+        }
+        let clock = performance.now() + 100
+        const timing = vi.spyOn(performance, 'now').mockImplementation(() => {
+          clock += 20
+          return clock
+        })
+        try {
+          const result = await manager.restoreTo({
+            ...parent,
+            at: { turnId: T2 },
+            commandId: 'restore-with-neighbour'
+          })
+          await read.promise
+          expect(result.keptTurnIds).toEqual([T1])
+          expect(sawReadBeforePlan).toBe(true)
+        } finally {
+          timing.mockRestore()
+        }
+      },
+      {
+        report: ({ message }) => {
+          if (message.includes('phase=read-project-history state=start'))
+            atRead?.()
+          if (message.includes('phase=plan-restore state=start'))
+            sawReadBeforePlan = readStarted
+        }
+      }
+    )
+  }
+)
+
+contractTest(
   'restore carries the supplied handoff exactly after reopening',
   async () => {
     for (const fork of [true, false])

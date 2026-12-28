@@ -20,6 +20,7 @@ import {
 import type { AbandonReplacement } from './abandon-replacement.js'
 import type { Attach } from './attach.js'
 import type { ChangeContext } from './context.js'
+import { type ChangeDiagnostic, measureChangeAsync } from './diagnostic.js'
 import type { Fork } from './fork.js'
 import { pendingHandoffRestart } from './handoff-restart.js'
 import type { LaunchAgent } from './launch-agent.js'
@@ -87,15 +88,15 @@ export const createCarryOutReplacement = ({
     const store = exists
       ? DurableSessionStore.open<JsonValue>(directory)
       : DurableSessionStore.create<JsonValue>(directory, plan.definition)
-    if (plan.resume !== undefined && store.state().resumeBase === undefined)
-      store.setInitialResume(plan.resume)
-    if (
-      plan.fork?.runsIn === 'candidate' &&
-      store.state().forkBase === undefined
-    )
-      store.setInitialFork(plan.fork.source, plan.fork.point)
-    let keeper: KeeperClient
+    let keeper: KeeperClient | undefined
     try {
+      if (plan.resume !== undefined && store.state().resumeBase === undefined)
+        store.setInitialResume(plan.resume)
+      if (
+        plan.fork?.runsIn === 'candidate' &&
+        store.state().forkBase === undefined
+      )
+        store.setInitialFork(plan.fork.source, plan.fork.point)
       keeper =
         (await connectKeeper(directory)) ??
         (await launchAgent({
@@ -121,18 +122,21 @@ export const createCarryOutReplacement = ({
           }),
           provider
         }))
+      plan = { ...plan, step: 'candidate-spawned' }
+      index.saveReplacement(plan)
     } catch (error) {
-      store.close()
+      try {
+        keeper?.close()
+      } finally {
+        store.close()
+      }
       throw error
     }
-    plan = { ...plan, step: 'candidate-spawned' }
-    index.saveReplacement(plan)
     const result = await run(store, keeper, provider, false)
-    if (result !== null) {
-      const refused = result.failure
-      return { plan, refused }
-    }
-    const candidate = roster.get(sessionId, 'candidate')!
+    if (result !== null) return { plan, refused: result.failure }
+    const candidate = roster.get(sessionId, 'candidate')
+    if (candidate?.store !== store)
+      throw new Error('The replacement candidate was stopped during startup.')
     return { plan, candidate }
   }
 
@@ -201,7 +205,8 @@ export const createCarryOutReplacement = ({
 
   const finishReplacement = async (
     index: DurableSessionStore<JsonValue>,
-    original: ReplacementPlan
+    original: ReplacementPlan,
+    diagnostic?: ChangeDiagnostic
   ): Promise<ReplacementOutcome | { refused: Failure }> => {
     let plan = original
     const signal = lifecycle.signal()
@@ -242,14 +247,17 @@ export const createCarryOutReplacement = ({
         )
         if (attached !== null) return { refused: attached.failure }
       }
-      const result = await forkConversation(
-        {
-          sessionId,
-          operationId: `replacement/${plan.input.operationId}`,
-          expected: plan.input.expected,
-          point: plan.fork.point
-        },
-        true
+      const point = plan.fork.point
+      const result = await measureChangeAsync(diagnostic, 'vendor-fork', () =>
+        forkConversation(
+          {
+            sessionId,
+            operationId: `replacement/${plan.input.operationId}`,
+            expected: plan.input.expected,
+            point
+          },
+          true
+        )
       )
       if (!('resume' in result)) {
         const refused =
@@ -267,14 +275,21 @@ export const createCarryOutReplacement = ({
     const existing = roster.get(sessionId, 'candidate')
     const started =
       existing === undefined
-        ? await startCandidate({ index, plan, provider, directory, sessionId })
+        ? await measureChangeAsync(diagnostic, 'candidate-start', () =>
+            startCandidate({ index, plan, provider, directory, sessionId })
+          )
         : { plan, candidate: existing }
     if ('refused' in started) return { refused: started.refused }
-    const confirmed = await confirmCandidate({
-      plan: started.plan,
-      candidate: started.candidate,
-      sessionId
-    })
+    const confirmed = await measureChangeAsync(
+      diagnostic,
+      'candidate-confirm',
+      () =>
+        confirmCandidate({
+          plan: started.plan,
+          candidate: started.candidate,
+          sessionId
+        })
+    )
     if ('refused' in confirmed) return { refused: confirmed.refused }
     return promoteCandidate({
       index,
@@ -283,18 +298,20 @@ export const createCarryOutReplacement = ({
       root,
       source,
       signal,
+      diagnostic,
       deferredConfirmation: confirmed.deferredConfirmation
     })
   }
 
   const trackReplacement = async (
     index: DurableSessionStore<JsonValue>,
-    plan: ReplacementPlan
+    plan: ReplacementPlan,
+    diagnostic?: ChangeDiagnostic
   ) => {
     const signal = lifecycle.signal()
     const pending = (async () => {
       const finish = (attempt: ReplacementPlan) =>
-        finishReplacement(index, attempt).catch(error => ({
+        finishReplacement(index, attempt, diagnostic).catch(error => ({
           refused: replacementRefusal('replacement-unavailable', error)
         }))
       let result = await finish(plan)

@@ -19,6 +19,7 @@ import {
   itemSources
 } from './items.js'
 import {
+  type ActiveLogItem,
   type IndexedConversationItem,
   type IndexedTurn,
   TurnIndex,
@@ -136,7 +137,9 @@ type Names = (provider: string, model: string) => NamedModel
 type Positioned = {
   position: number
   through: number
-  make: () => z.infer<typeof partSchema>
+  make: () =>
+    | z.infer<typeof partSchema>
+    | Generator<undefined, z.infer<typeof partSchema>>
 }
 const latestItemPosition = (item: IndexedConversationItem): number =>
   item.reboundAt ?? item.position
@@ -425,8 +428,22 @@ export type TurnWindow = {
   visibleOutside: ReadonlySet<IndexedTurn['id']>
 }
 
-/** The same projection used by readTurns, for internal handoff planning. */
+export type PreparedTurns = {
+  byId: ReadonlyMap<string, LogEntry>
+  positions: ReadonlyMap<string, number>
+  index: TurnIndexResult
+  visibleTurns: readonly ActiveLogItem[]
+}
+
 export function* turnsFromEntries(
+  ...args: Parameters<typeof turnsFromEntriesInSteps>
+): Generator<ConversationPart> {
+  for (const part of turnsFromEntriesInSteps(...args))
+    if (part !== undefined) yield part
+}
+
+/** The same projection used by readTurns, for internal handoff planning. */
+export function* turnsFromEntriesInSteps(
   entries: readonly LogEntry[],
   initialBindingId: string | null,
   definition: { providerId: string; settings: Record<string, unknown> },
@@ -434,19 +451,32 @@ export function* turnsFromEntries(
   name: Names,
   allowAnyAfter = false,
   range?: { above?: IndexedTurn['id']; below?: IndexedTurn['id'] },
-  windowed?: TurnWindow
-): Generator<ConversationPart> {
+  windowed?: TurnWindow,
+  prepared?: PreparedTurns
+): Generator<ConversationPart | undefined> {
+  const cooperative = prepared !== undefined
   // A window is a part of the log read from a turn index checkpoint: its
   // entries begin at `offset`, and the index and facts go on from there.
   const offset = windowed?.offset ?? 0
-  const index = windowed?.index ?? TurnIndex.build(entries, initialBindingId)
-  const byId = new Map(entries.map(entry => [entry.id, entry]))
-  const positions = new Map(
-    entries.map((entry, position) => [entry.id, offset + position])
-  )
+  const index =
+    prepared?.index ??
+    windowed?.index ??
+    TurnIndex.build(entries, initialBindingId)
+  const byId =
+    prepared?.byId ?? new Map(entries.map(entry => [entry.id, entry]))
+  const positions =
+    prepared?.positions ??
+    new Map(entries.map((entry, position) => [entry.id, offset + position]))
   const entryAt = (position: number) => entries[position - offset]
-  const start = new Map(index.turns.map(turn => [turn.started, turn]))
-  const turnMap = new Map(index.turns.map(turn => [turn.id, turn]))
+  const start = new Map<string, IndexedTurn>()
+  const turnMap = new Map<TurnRefId, IndexedTurn>()
+  const turnNumbers = new Map<TurnRefId, number>()
+  for (const [position, turn] of index.turns.entries()) {
+    start.set(turn.started, turn)
+    turnMap.set(turn.id, turn)
+    turnNumbers.set(turn.id, position)
+    if (cooperative) yield
+  }
   let anchor = -1
   if (input.after !== undefined) {
     anchor = positions.get(input.after) ?? -1
@@ -469,35 +499,45 @@ export function* turnsFromEntries(
         ? expand(item.replaced)
         : [item]
     )
-  const indexedItems = expand(index.items)
-  const visibleIds = new Set(indexedItems.map(({ item }) => item.id))
-  const visibleTurns = TurnIndex.activeItems(entries, { index })
+  const indexedItems = input.original ? expand(index.items) : index.items
+  const visibleIds = new Set<string>()
+  for (const { item } of indexedItems) {
+    visibleIds.add(item.id)
+    if (cooperative) yield
+  }
+  const visibleTurns =
+    prepared?.visibleTurns ?? TurnIndex.activeItems(entries, { index })
   const turnIds = new Set<IndexedTurn['id']>()
   for (const item of visibleTurns) {
+    if (cooperative) yield
     if (item.kind === 'turn') turnIds.add(item.turn.id)
     else if (input.original)
       for (const id of item.compaction.collapsedTurnIds) turnIds.add(id)
   }
   // Turns begun outside a window that the whole log shows: an item there
   // late for one of them belongs to it, not between turns.
-  const windowTurns = new Set(index.turns.map(turn => turn.id))
   for (const id of windowed?.visibleOutside ?? [])
-    if (!windowTurns.has(id)) turnIds.add(id)
+    if (!turnMap.has(id)) turnIds.add(id)
   // A recursively replaced summary can name turns that a later summary omitted.
   if (input.original)
     for (const indexed of indexedItems)
       if (indexed.turn !== null) turnIds.add(indexed.turn.id)
   const groups = new Map<IndexedTurn['id'], IndexedConversationItem[]>()
   const requestById = new Map<string, Request>()
-  const collectRequests = (items: readonly IndexedConversationItem[]) => {
+  const collectRequests = function* (
+    items: readonly IndexedConversationItem[]
+  ): Generator<undefined> {
     for (const indexed of items) {
       if (indexed.item.kind === 'question' || indexed.item.kind === 'approval')
         requestById.set(indexed.item.id, indexed.item)
-      if (indexed.replaced !== undefined) collectRequests(indexed.replaced)
+      if (cooperative) yield
+      if (indexed.replaced !== undefined)
+        yield* collectRequests(indexed.replaced)
     }
   }
-  collectRequests(index.items)
+  if (!cooperative) yield* collectRequests(index.items)
   for (const indexed of indexedItems) {
+    if (cooperative) yield
     if (indexed.turn !== null && turnIds.has(indexed.turn.id)) {
       const group = groups.get(indexed.turn.id) ?? []
       group.push(indexed)
@@ -526,7 +566,6 @@ export function* turnsFromEntries(
   }
   const pivotIndex =
     pivot === undefined ? -1 : index.turns.findIndex(turn => turn.id === pivot)
-  const turnNumbers = new Map(index.turns.map((turn, i) => [turn.id, i]))
   const pivotPosition =
     pivot === undefined
       ? 0
@@ -598,8 +637,10 @@ export function* turnsFromEntries(
     name,
     ...(windowed?.facts === undefined ? {} : { from: windowed.facts })
   })
-  for (const [position, entry] of entries.entries())
+  for (const [position, entry] of entries.entries()) {
     facts.push(entry, offset + position)
+    if (cooperative) yield
+  }
   const {
     turnModels,
     latestPosition,
@@ -609,6 +650,7 @@ export function* turnsFromEntries(
   } = facts
   const parts: Positioned[] = []
   for (const turn of index.turns) {
+    if (cooperative) yield
     if (!turnIds.has(turn.id) || !selected(turn)) continue
     const started = byId.get(turn.started)
     if (started?.type !== 'turn.started') continue
@@ -628,10 +670,7 @@ export function* turnsFromEntries(
         (last, item) => Math.max(last, latestItemPosition(item)),
         latestPosition.get(turn.id) ?? turnPosition
       ),
-      make: () => {
-        const items = turnItems.filter(
-          item => latestItemPosition(item) > anchor
-        )
+      make: function* () {
         const messages: Message[] = []
         const answers: Answer[] = []
         const requests: {
@@ -639,14 +678,18 @@ export function* turnsFromEntries(
           decision: Decision | null
           requestEarlier?: true
         }[] = []
-        for (const { item } of items) {
+        for (const indexed of turnItems) {
+          if (cooperative) yield
+          if (latestItemPosition(indexed) <= anchor) continue
+          const { item } = indexed
           if (item.kind === 'message') {
             const { kind: _kind, turnId: _turnId, ...message } = item
             messages.push(message)
           } else if (item.kind === 'answer') {
             const { kind: _kind, turnId: _turnId, ...answer } = item
             answers.push(answer)
-          } else if (item.kind === 'question' || item.kind === 'approval')
+          } else if (cooperative) continue
+          else if (item.kind === 'question' || item.kind === 'approval')
             requests.push({ request: item, decision: null })
           else if (item.kind === 'decision') {
             const request = requests.find(
@@ -666,35 +709,33 @@ export function* turnsFromEntries(
             }
           }
         }
-        const tools = turn.tools
-          .filter(
-            tool =>
-              input.after === undefined ||
-              (positions.get(tool.started) ?? -1) > anchor ||
-              (tool.completed !== null &&
-                (positions.get(tool.completed) ?? -1) > anchor) ||
-              (positions.get(completedTools.get(tool.started)?.id ?? '') ??
-                -1) > anchor
+        const tools: z.infer<typeof turnPartSchema>['tools'] = []
+        for (const tool of cooperative ? [] : turn.tools) {
+          if (cooperative) yield
+          if (
+            input.after !== undefined &&
+            (positions.get(tool.started) ?? -1) <= anchor &&
+            (tool.completed === null ||
+              (positions.get(tool.completed) ?? -1) <= anchor) &&
+            (positions.get(completedTools.get(tool.started)?.id ?? '') ?? -1) <=
+              anchor
           )
-          .map(tool => {
-            const opened = byId.get(tool.started)
-            const ended =
-              completedTools.get(tool.started) ??
-              (tool.completed === null ? undefined : byId.get(tool.completed))
-            return {
-              name: opened?.type === 'tool.started' ? opened.name : '',
-              status:
-                ended?.type === 'tool.completed'
-                  ? ended.status
-                  : ('running' as const),
-              ...(ended?.type === 'tool.completed' &&
-              ended.status !== 'stopped' &&
-              ended.exitCode !== undefined
-                ? { exitCode: ended.exitCode }
-                : {}),
-              files: TurnIndex.toolFiles(opened, ended)
-            }
+            continue
+          const opened = byId.get(tool.started)
+          const ended =
+            completedTools.get(tool.started) ??
+            (tool.completed === null ? undefined : byId.get(tool.completed))
+          tools.push({
+            name: opened?.type === 'tool.started' ? opened.name : '',
+            status: ended?.type === 'tool.completed' ? ended.status : 'running',
+            ...(ended?.type === 'tool.completed' &&
+            ended.status !== 'stopped' &&
+            ended.exitCode !== undefined
+              ? { exitCode: ended.exitCode }
+              : {}),
+            files: TurnIndex.toolFiles(opened, ended)
           })
+        }
         return {
           kind: 'turn',
           id: turn.id,
@@ -725,6 +766,7 @@ export function* turnsFromEntries(
       ? item.position
       : presentationPosition(item.replaced[0])
   for (const indexed of indexedItems) {
+    if (cooperative) yield
     if (indexed.position <= anchor) continue
     if (indexed.item.kind === 'compaction') {
       const summary = indexed.item
@@ -756,6 +798,7 @@ export function* turnsFromEntries(
     }
   }
   for (const [at, entry] of entries.entries()) {
+    if (cooperative) yield
     const position = offset + at
     if (
       summaryNotice(entry) &&
@@ -788,9 +831,11 @@ export function* turnsFromEntries(
   let between: ConversationItem[] = []
   let through = anchor
   for (const item of parts) {
+    if (cooperative) yield
     if (input.signal?.aborted)
       throw new HyperFailure('cancelled', 'The reader left.')
-    const part = item.make()
+    const made = item.make()
+    const part = 'kind' in made ? made : yield* made
     if (part.kind === 'between') {
       through = Math.max(through, item.through)
       between.push(...part.items)

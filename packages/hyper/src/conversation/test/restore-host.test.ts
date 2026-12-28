@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import { mkdtemp, readFile, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -14,12 +15,12 @@ import type {
 } from '../../host/session-store.js'
 import type { Incarnation, SourceKey } from '../../keeper/record.js'
 import { catalogueSchema } from '../../providers/catalogue.js'
-import { projectHistory } from '../history.js'
-import { type RestoreHost, restoreTo } from '../restore.js'
+import { historyChange, projectHistory } from '../history.js'
+import { planRestore, type RestoreHost, restoreTo } from '../restore.js'
 import { summarize } from '../summarize.js'
 import { handoff, switchSession } from '../switch.js'
 import { TurnIndex } from '../turn-index.js'
-import { turns } from './history-fixture.js'
+import { entry, reassignedLateSteer, turns } from './history-fixture.js'
 
 const sessionId = 'session-1' as SessionId
 const source = 'source' as Incarnation
@@ -82,7 +83,30 @@ const fakeHost = (nativeFork: boolean) => {
     })
     return result
   }
-  const open = (): RestoreHost => ({
+  const open = (): RestoreHost &
+    Pick<
+      ReturnType<typeof import('../../host/host.js').createKeeperHost>,
+      'readHistory'
+    > => ({
+    historySnapshot: () => ({
+      sessionId,
+      segments: [],
+      historyRevision: history.length,
+      through: undefined,
+      definition: history.at(-1)?.definition ?? definition,
+      resume: history.at(-1)?.resume,
+      tail: {
+        incarnation: history.at(-1)?.incarnation ?? source,
+        position: history.length,
+        entry: history.length
+      },
+      version: String(history.length) as ReturnType<
+        RestoreHost['historySnapshot']
+      >['version']
+    }),
+    *historyPages(view) {
+      for (let i = 0; i < view.historyRevision; i++) yield [history[i]!]
+    },
     readHistory: () => ({
       entries: [...history],
       historyRevision: history.length,
@@ -130,12 +154,24 @@ const fakeHost = (nativeFork: boolean) => {
       return promote(operation)
     }
   })
-  const appendHistory = ({ entries }: { entries: readonly JsonValue[] }) => {
+  const appendHistory = ({
+    entries,
+    incarnation
+  }: {
+    entries: readonly JsonValue[]
+    incarnation?: Incarnation
+  }) => {
     const current = history.at(-1)
     if (current === undefined) throw new Error('Missing history.')
     for (const change of entries) {
       history.push({
         ...current,
+        ...(incarnation === undefined
+          ? {}
+          : {
+              incarnation,
+              definition: { ...current.definition, incarnation }
+            }),
         type: 'change',
         change,
         cursor: { entry: history.length + 1, eventIndex: null }
@@ -214,6 +250,278 @@ test.each([
     kind: 'invalid-request',
     refusal: 'command-id-conflict'
   })
+})
+
+test.each([
+  'unchanged',
+  'bookkeeping',
+  'conversation'
+] as const)('restore rechecks only a changed snapshot (%s)', async kind => {
+  const fake = fakeHost(true)
+  const host = fake.open()
+  const historyPages = vi.spyOn(host, 'historyPages')
+  const snapshot = host.historySnapshot
+  let snapshots = 0
+  host.historySnapshot = id => {
+    if (++snapshots === 2 && kind !== 'unchanged')
+      fake.appendHistory({
+        entries: [
+          kind === 'bookkeeping'
+            ? { kind: 'quit-turn', turnId: 'old' }
+            : {
+                type: 'turn.started',
+                id: 'late-turn',
+                formatVersion: 1,
+                sessionId: id,
+                at: 10,
+                turnId: 'late-turn'
+              }
+        ]
+      })
+    return snapshot(id)
+  }
+  const result = restoreTo(host, input)
+  if (kind === 'conversation') {
+    await expect(result).rejects.toThrow()
+    expect(fake.state.replacements).toBe(0)
+  } else {
+    await expect(result).resolves.toMatchObject({ nativePrefix: true })
+    expect(fake.state.replacements).toBe(1)
+  }
+  expect(historyPages).toHaveBeenCalledTimes(kind === 'unchanged' ? 1 : 2)
+})
+
+test('restore lists array-index IDs first and other IDs in first-seen order', async () => {
+  const fake = fakeHost(true)
+  const host = fake.open()
+  const ids = [
+    '10',
+    '02',
+    '4294967295',
+    '3',
+    '4294967294',
+    '000',
+    '256',
+    '3',
+    '0',
+    'b',
+    '01',
+    'a'
+  ]
+  fake.appendHistory({
+    entries: [
+      entry('pivot-message', {
+        type: 'message.user',
+        text: 'Cut here',
+        steer: false
+      }),
+      entry('pivot-start', { type: 'turn.started', turnId: 'vendor-3' }),
+      ...ids.map(id =>
+        entry(id, {
+          type: 'text.completed',
+          turnId: 'vendor-3',
+          text: id
+        })
+      ),
+      entry('pivot-end', {
+        type: 'turn.completed',
+        turnId: 'vendor-3',
+        outcome: 'completed'
+      })
+    ] as JsonValue[]
+  })
+  const result = await restoreTo(host, {
+    ...input,
+    at: { turnId: TurnId.nth(3) }
+  })
+  expect(result.discardedEventIds).toEqual([
+    '0',
+    '3',
+    '10',
+    '256',
+    '4294967294',
+    'pivot-message',
+    '02',
+    '4294967295',
+    '000',
+    'b',
+    '01',
+    'a',
+    'pivot-start',
+    'pivot-end'
+  ])
+})
+
+test('cancelling restore during the history pass closes its pages without replacing', async () => {
+  const fake = fakeHost(true)
+  const host = fake.open()
+  const cancel = new AbortController()
+  const reason = new Error('Cancelled during the history pass')
+  const pages = host.historyPages
+  const replace = vi.spyOn(host, 'replaceConversation')
+  let closed = false
+  host.historyPages = function* (view, options) {
+    try {
+      for (const page of pages(view, options)) {
+        yield page
+        cancel.abort(reason)
+        yield page
+      }
+    } finally {
+      closed = true
+    }
+  }
+  await expect(restoreTo(host, input, { signal: cancel.signal })).rejects.toBe(
+    reason
+  )
+  expect(closed).toBe(true)
+  expect(replace).not.toHaveBeenCalled()
+  expect(fake.saved.size).toBe(0)
+})
+
+test('restore rejects a changed source incarnation even with the same display tail', async () => {
+  const fake = fakeHost(true)
+  const host = fake.open()
+  const snapshot = host.historySnapshot
+  const pages = vi.spyOn(host, 'historyPages')
+  const replace = vi.spyOn(host, 'replaceConversation')
+  let snapshots = 0
+  host.historySnapshot = id => {
+    if (++snapshots === 2)
+      fake.appendHistory({
+        incarnation: 'new-source' as Incarnation,
+        entries: [{ kind: 'quit-turn', turnId: 'old' }]
+      })
+    return snapshot(id)
+  }
+  await expect(restoreTo(host, input)).rejects.toMatchObject({
+    kind: 'invalid-request',
+    message: 'The handoff is stale.'
+  })
+  expect(pages).toHaveBeenCalledTimes(1)
+  expect(replace).not.toHaveBeenCalled()
+  expect(fake.saved.size).toBe(0)
+})
+
+test.each([
+  true,
+  false
+])('sliced restore matches the whole plan after earlier cuts, a replacement, and late batch delivery (%s)', async nativeFork => {
+  const fake = fakeHost(nativeFork)
+  const host = fake.open()
+  const second = 'second-binding' as Incarnation
+  const compacted = entry('old-compact', {
+    type: 'session.compacted',
+    compactionId: 'prior-summary',
+    direction: 'up',
+    pivotTurn: TurnId.nth(2),
+    collapsedTurns: { from: TurnId.nth(1), to: TurnId.nth(1) },
+    collapsedTurnIds: [TurnId.nth(1)],
+    collapsedEventIds: [],
+    summary: 'Kept summary',
+    composedText: 'Context',
+    handoff: '',
+    userMessages: [],
+    filesChanged: [],
+    transcriptPath: null,
+    fromBindingId: source,
+    toBindingId: 'compacted-binding',
+    nativePrefix: false
+  })
+  const restored = entry('old-restore', {
+    type: 'session.restored',
+    restorationId: 'prior-restore',
+    pivotTurn: TurnId.nth(2),
+    keptTurnIds: [TurnId.nth(1)],
+    discardedTurns: { from: TurnId.nth(2), to: TurnId.nth(2) },
+    discardedTurnIds: [TurnId.nth(2)],
+    discardedEventIds: [],
+    restoredMessageText: 'Drop me',
+    handoff: null,
+    fromBindingId: 'compacted-binding',
+    toBindingId: second,
+    nativePrefix: false
+  })
+  const tail = reassignedLateSteer()
+  tail.splice(
+    2,
+    0,
+    entry('batch-message', {
+      type: 'message.user',
+      text: 'A batched message',
+      messageId: 'batched',
+      batchId: 'delivery',
+      turnId: 'vendor-1',
+      steer: false
+    })
+  )
+  fake.appendHistory({
+    incarnation: second,
+    entries: [compacted, restored, ...tail] as JsonValue[]
+  })
+  const request = { ...input, at: { turnId: TurnId.nth(5) } }
+  const before = projectHistory(sessionId, host.readHistory({ sessionId }))
+  const whole = planRestore(request, before.entries, before.initialBindingId)
+  const phases: string[] = []
+  const result = await restoreTo(host, request, {
+    diagnostic: phase => {
+      phases.push(phase)
+      return () => {}
+    }
+  })
+  expect(result).toEqual({
+    restorationId: result.restorationId,
+    bindingId: result.bindingId,
+    nativePrefix: nativeFork,
+    pivotTurn: whole.pivotTurn,
+    keptTurnIds: whole.keptTurnIds,
+    discardedTurns: whole.discardedTurns,
+    discardedTurnIds: whole.discardedTurnIds,
+    discardedEventIds: whole.discardedEventIds,
+    restoredMessageText: whole.restoredMessageText
+  })
+  const saved = fake.saved.get(
+    nativeFork ? `prefix/${input.commandId}` : input.commandId
+  )
+  const marker =
+    saved === undefined
+      ? undefined
+      : historyChange(saved.input.historyChange)?.event
+  const { bindingId, ...restoredResult } = result
+  expect(marker).toEqual({
+    ...restoredResult,
+    type: 'session.restored',
+    id: marker?.id,
+    at: marker?.at,
+    formatVersion: 1,
+    sessionId,
+    handoff: nativeFork ? null : whole.handoff,
+    fromBindingId: second,
+    toBindingId: bindingId
+  })
+  expect(phases.filter(phase => phase === 'generate-handoff')).toHaveLength(
+    nativeFork ? 0 : 1
+  )
+  expect(phases.filter(phase => phase === 'read-project-history')).toHaveLength(
+    1
+  )
+  const final = projectHistory(sessionId, host.readHistory({ sessionId }))
+  const suffix = [marker]
+  if (!nativeFork && marker !== undefined)
+    suffix.push({
+      type: 'notice',
+      id: `event-${createHash('sha256').update(candidate).update('\0').update(`notice/${marker.id}`).digest('hex')}`,
+      formatVersion: 1,
+      sessionId,
+      at: marker.at,
+      message:
+        'The provider could not fork the conversation. Continuing with a text handoff. No fork.'
+    })
+  expect(final.entries).toEqual([...before.entries, ...suffix])
+  expect(await restoreTo(host, request)).toEqual(result)
+  expect(
+    projectHistory(sessionId, host.readHistory({ sessionId })).entries
+  ).toEqual(final.entries)
 })
 
 test('repeating a restore after a crash continues the recorded fork without replanning', async () => {

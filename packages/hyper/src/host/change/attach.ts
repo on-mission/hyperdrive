@@ -1,5 +1,4 @@
 import type { JsonValue, SessionId } from '../../events/values.js'
-import type { KeeperClient } from '../../keeper/client.js'
 import { type Failed, failure } from '../failed.js'
 import { DurableSessionStore, type RestartPlan } from '../session-store.js'
 import { storeOpenFailure } from '../store-migrations/stores.js'
@@ -39,7 +38,7 @@ export const createAttach = (
     store: DurableSessionStore<JsonValue>,
     signal?: AbortSignal
   ): Promise<AttachFailure | null> => {
-    let keeper: KeeperClient | null = null
+    let handedOff = false
     let providerId: string | undefined
     try {
       const { definition } = store
@@ -58,7 +57,7 @@ export const createAttach = (
           ),
           provider: definition.providerId
         }
-      keeper = await processes.connect(directory, signal)
+      const keeper = await processes.connect(directory, signal)
       if (keeper === null) {
         await agentGone(store)
         return failure(
@@ -66,18 +65,17 @@ export const createAttach = (
           'The session Keeper is no longer running.'
         )
       }
+      handedOff = true
       const result = await run(store, keeper, provider, true, signal)
       return result === null ? null : { ...result, provider: provider.id }
     } catch (error) {
-      keeper?.close()
-      if (keeper !== null) store.close()
       return {
         ...failure('keeper-unavailable', String(error)),
         error,
         ...(providerId === undefined ? {} : { provider: providerId })
       }
     } finally {
-      if (keeper === null) store.close()
+      if (!handedOff) store.close()
     }
   }
 
@@ -92,10 +90,12 @@ export const createAttach = (
       const prior = roster.get(sessionId)
       if (prior?.ready) return { state: 'attached' }
       if (prior !== undefined) {
-        await prior.result
-        prior.keeper.close()
-        prior.store.close()
-        roster.remove(sessionId)
+        try {
+          await prior.result
+        } finally {
+          if (roster.get(sessionId) === prior) roster.remove(sessionId)
+          prior.dispose()
+        }
       }
       signal?.throwIfAborted()
       if (lifecycle.phase() !== 'attaching')

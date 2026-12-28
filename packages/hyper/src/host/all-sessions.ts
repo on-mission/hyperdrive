@@ -206,23 +206,38 @@ export const createAllSessions = ({
   }
 
   async function release(): Promise<void> {
-    let running: LiveAgent[] = []
+    const running = new Set<LiveAgent>()
+    const abortRegistered = () => {
+      for (const live of roster.all()) {
+        if (running.has(live)) continue
+        running.add(live)
+        live.tools.forget()
+        live.controller.abort()
+      }
+    }
     return lifecycle.release({
       end: async () => {
         await attach.settled()
-        running = roster.all()
-        for (const live of running) {
-          live.tools.forget()
-          live.controller.abort()
-        }
+        // Existing pumps may be holding up tracked operations. Abort those
+        // first, then pick up any agents registered while that work settled.
+        abortRegistered()
         await lifecycle.settled()
-        await Promise.all(running.map(live => live.result))
+        abortRegistered()
+        const results = await Promise.allSettled(
+          Array.from(running, live => live.result)
+        )
+        const errors = results.flatMap(result =>
+          result.status === 'rejected' ? [result.reason] : []
+        )
+        if (errors.length === 1) throw errors[0]
+        if (errors.length > 1)
+          throw new AggregateError(
+            errors,
+            'Multiple agent pumps failed during release.'
+          )
       },
       close: () => {
-        for (const live of running) {
-          live.keeper.close()
-          live.store.close()
-        }
+        for (const live of running) live.dispose()
         roster.clear()
       }
     })

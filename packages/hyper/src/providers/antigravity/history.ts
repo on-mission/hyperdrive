@@ -1,7 +1,8 @@
-import { opendir, realpath, stat } from 'node:fs/promises'
+import { readdir, realpath, stat } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { basename, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
+import { parallel } from 'radash'
 import { z } from 'zod'
 import type { JsonValue } from '../../events/json.js'
 import {
@@ -23,6 +24,10 @@ import { antigravityRateModel } from './prices.js'
 // The metadata-only DB scan follows T3 Code's MIT-licensed
 // antigravityUsageReader.ts (apps/server/src/provider/Drivers).
 const fingerprintVersion = 3
+
+// The same width as the JSONL history listing. A cache hit used to wait
+// its own turn for every file.
+const listConcurrency = 64
 
 type DerivedDatabase = {
   candidates: Candidate[]
@@ -48,6 +53,8 @@ type Discovered = {
   root: string
   path: string
   canonical: string
+  /** Fingerprint from the listing. A cache hit uses this and does not stat again. */
+  key: string
   mtimeMs: number
 }
 
@@ -126,26 +133,37 @@ export const antigravityHistoryRoots = async (
   return [...found]
 }
 
+const isFsError = (cause: unknown): cause is { code: string } =>
+  typeof cause === 'object' &&
+  cause !== null &&
+  'code' in cause &&
+  typeof cause.code === 'string'
+
+const isEnoent = (cause: unknown) => isFsError(cause) && cause.code === 'ENOENT'
+
+/**
+ * `statWal` is false when the directory listing showed no wal beside this
+ * file, so a missing wal is not stat-ed. The read that can cache a file
+ * stats the wal anyway: a wal that appears while the file is read must
+ * change the key.
+ */
 const fingerprint = async (
-  path: string
+  path: string,
+  statWal: boolean
 ): Promise<{ key: string; mtimeMs: number }> => {
   const main = await stat(path)
   let wal = '-'
   let fallbackMs = main.mtimeMs
-  try {
-    const info = await stat(`${path}-wal`)
-    if (info.size > 0) {
-      wal = `${info.size}:${info.mtimeMs}:${info.ctimeMs}`
-      fallbackMs = Math.max(fallbackMs, info.mtimeMs)
+  if (statWal) {
+    try {
+      const info = await stat(`${path}-wal`)
+      if (info.size > 0) {
+        wal = `${info.size}:${info.mtimeMs}:${info.ctimeMs}`
+        fallbackMs = Math.max(fallbackMs, info.mtimeMs)
+      }
+    } catch (cause) {
+      if (!isEnoent(cause)) throw cause
     }
-  } catch (cause) {
-    if (
-      typeof cause !== 'object' ||
-      cause === null ||
-      !('code' in cause) ||
-      cause.code !== 'ENOENT'
-    )
-      throw cause
   }
   return {
     key: `${fingerprintVersion}:${main.size}:${main.mtimeMs}:${main.ctimeMs}/${wal}`,
@@ -448,76 +466,143 @@ export const readAntigravityHistory = async (input: {
   }
   const seen = new Set<string>()
   const completedRoots: string[] = []
+  // Wal paths from the listing. A name that is not here is not stat-ed.
+  const walPaths = new Set<string>()
+  // A throw inside radash `parallel` comes back as its AggregateError and
+  // hides a cancelled HyperFailure. Callbacks return that, and each await
+  // below throws the failure itself. A rejection from readdir or stat is
+  // unreadable, so the rest of the read continues.
   for (const root of roots) {
     let fullyRead = input.scratchId === undefined
-    const walk = async (directory: string): Promise<void> => {
+    // Set once this root's listing returns. A later ENOENT is a directory
+    // that vanished, not a root that was never there.
+    let listedRoot = false
+    const files: { path: string }[] = []
+    let level = [root]
+    while (level.length > 0) {
       stopIfCancelled()
-      let dir: Awaited<ReturnType<typeof opendir>>
-      try {
-        dir = await opendir(directory)
-      } catch (cause) {
-        fullyRead = false
-        if (
-          directory !== root ||
-          !(
-            typeof cause === 'object' &&
-            cause !== null &&
-            'code' in cause &&
-            cause.code === 'ENOENT'
-          )
-        )
-          report.unreadableFiles += 1
-        return
-      }
-      if (directory === root) report.found = true
-      try {
-        for (;;) {
-          stopIfCancelled()
-          const entry = await dir.read()
-          if (!entry) break
-          if (entry.isSymbolicLink()) continue
-          const path = join(directory, entry.name)
-          if (entry.isDirectory()) await walk(path)
-          else if (
-            entry.isFile() &&
-            (input.scratchId === undefined
-              ? entry.name.endsWith('.db')
-              : entry.name === `${input.scratchId}.db`)
-          ) {
-            const canonical = await realpath(path).catch(() => path)
-            if (!withinRoot(root, canonical)) {
-              fullyRead = false
-              report.unreadableFiles += 1
-              continue
-            }
-            if (seen.has(canonical)) continue
-            seen.add(canonical)
-            try {
-              const current = await fingerprint(canonical)
-              discovered.push({
-                root,
-                path,
-                canonical,
-                mtimeMs: current.mtimeMs
-              })
-              report.files += 1
-            } catch {
-              fullyRead = false
-              report.unreadableFiles += 1
-            }
+      const listed = await parallel(listConcurrency, level, async directory => {
+        try {
+          if (input.signal?.aborted)
+            return { directory, status: 'cancelled' as const }
+          return {
+            directory,
+            status: 'listed' as const,
+            entries: await readdir(directory, { withFileTypes: true })
           }
+        } catch (cause) {
+          if (input.signal?.aborted)
+            return { directory, status: 'cancelled' as const }
+          return { directory, status: 'missing' as const, cause }
+        }
+      })
+      stopIfCancelled()
+      const next: string[] = []
+      for (const item of listed) {
+        if (item.status === 'cancelled') {
+          stopIfCancelled()
+          continue
+        }
+        if (item.status === 'missing') {
+          fullyRead = false
+          const quietMiss =
+            item.directory === root && !listedRoot && isEnoent(item.cause)
+          if (quietMiss) continue
+          report.unreadableFiles += 1
+          continue
+        }
+        if (item.directory === root) {
+          listedRoot = true
+          report.found = true
+        }
+        for (const entry of item.entries) {
+          const path = join(item.directory, entry.name)
+          if (entry.name.endsWith('.db-wal') && !entry.isDirectory())
+            walPaths.add(path)
+          if (entry.isSymbolicLink()) continue
+          if (entry.isDirectory()) {
+            next.push(path)
+            continue
+          }
+          if (!entry.isFile()) continue
+          const selected =
+            input.scratchId === undefined
+              ? entry.name.endsWith('.db')
+              : entry.name === `${input.scratchId}.db`
+          if (selected) files.push({ path })
+        }
+      }
+      level = next
+    }
+    const resolved = await parallel(listConcurrency, files, async file => {
+      const cancelled = () => ({
+        path: file.path,
+        canonical: file.path,
+        kind: 'cancelled' as const
+      })
+      try {
+        if (input.signal?.aborted) return cancelled()
+        const canonical = await realpath(file.path).catch(() => file.path)
+        if (!withinRoot(root, canonical))
+          return { path: file.path, canonical, kind: 'outside' as const }
+        try {
+          const current = await fingerprint(
+            canonical,
+            walPaths.has(`${canonical}-wal`)
+          )
+          return {
+            path: file.path,
+            canonical,
+            kind: 'ready' as const,
+            key: current.key,
+            mtimeMs: current.mtimeMs
+          }
+        } catch {
+          if (input.signal?.aborted)
+            return { path: file.path, canonical, kind: 'cancelled' as const }
+          return { path: file.path, canonical, kind: 'unreadable' as const }
         }
       } catch (cause) {
-        if (input.signal?.aborted) throw cause
+        if (input.signal?.aborted) return cancelled()
+        return {
+          path: file.path,
+          canonical: file.path,
+          kind: 'error' as const,
+          cause
+        }
+      }
+    })
+    stopIfCancelled()
+    for (const file of resolved) {
+      if (file.kind === 'cancelled') {
+        stopIfCancelled()
+        continue
+      }
+      if (file.kind === 'error') throw file.cause
+      if (file.kind === 'outside') {
         fullyRead = false
         report.unreadableFiles += 1
-      } finally {
-        await dir.close()
+        continue
       }
+      if (seen.has(file.canonical)) continue
+      seen.add(file.canonical)
+      if (file.kind === 'unreadable') {
+        fullyRead = false
+        report.unreadableFiles += 1
+        continue
+      }
+      discovered.push({
+        root,
+        path: file.path,
+        canonical: file.canonical,
+        key: file.key,
+        mtimeMs: file.mtimeMs
+      })
+      report.files += 1
     }
-    await walk(root)
     if (fullyRead) completedRoots.push(root)
   }
+  stopIfCancelled()
   discovered.sort(
     (a, b) => b.mtimeMs - a.mtimeMs || a.path.localeCompare(b.path)
   )
@@ -531,12 +616,7 @@ export const readAntigravityHistory = async (input: {
     stopIfCancelled()
     let readingDatabase = false
     try {
-      if ((await realpath(item.path)) !== item.canonical)
-        throw new Error('Database changed during discovery')
-      stopIfCancelled()
-      const current = await fingerprint(item.canonical)
-      stopIfCancelled()
-      const saved = input.cache?.get(item.canonical, current.key)
+      const saved = input.cache?.get(item.canonical, item.key)
       if (saved !== undefined) {
         const parsed = derivedSchema.safeParse(saved)
         if (parsed.success) {
@@ -545,6 +625,13 @@ export const readAntigravityHistory = async (input: {
           continue
         }
       }
+      // Re-stat only when the file will be read. A change while that
+      // read runs fails the comparison below, so it is not cached.
+      if ((await realpath(item.path)) !== item.canonical)
+        throw new Error('Database changed during discovery')
+      stopIfCancelled()
+      const current = await fingerprint(item.canonical, true)
+      stopIfCancelled()
       readingDatabase = true
       const data = await readDatabase(
         item.canonical,
@@ -557,7 +644,7 @@ export const readAntigravityHistory = async (input: {
         throw new Error('The scratch database has no usage tables')
       if (
         !data?.incomplete &&
-        (await fingerprint(item.canonical)).key === current.key
+        (await fingerprint(item.canonical, true)).key === current.key
       )
         input.cache?.set(
           item.canonical,
@@ -573,6 +660,7 @@ export const readAntigravityHistory = async (input: {
       input.cache?.delete(item.canonical)
     }
   }
+  stopIfCancelled()
   input.cache?.prune(
     path =>
       completedRoots.some(root => withinRoot(root, path)) && !seen.has(path)

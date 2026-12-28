@@ -13,6 +13,21 @@ import { incarnation } from '../../test/fake-keeper.js'
 import { createTestSessionManager } from '../../test/session-manager.js'
 import type { Diagnostic } from '../public.js'
 
+const enumeration = vi.hoisted(() => ({
+  onRead: undefined as (() => void) | undefined
+}))
+
+vi.mock('node:fs/promises', async importOriginal => {
+  const actual = await importOriginal<typeof import('node:fs/promises')>()
+  return {
+    ...actual,
+    readdir: (...args: Parameters<typeof actual.readdir>) => {
+      enumeration.onRead?.()
+      return actual.readdir(...args)
+    }
+  }
+})
+
 const createViewStore = (dataDirectory: string, sessionId: string) => {
   DurableSessionStore.create(join(dataDirectory, 'sessions', sessionId), {
     sessionId: sessionId as SessionId,
@@ -79,12 +94,12 @@ test('listing reports one phase breakdown at 100 ms and stays quiet at 99 ms', a
   }
 })
 
-test('a list taking 300 ms reports the three slowest views', async () => {
+test('a list taking 300 ms splits enumeration from views and reports the slowest three', async () => {
   const base = await mkdtemp(join(tmpdir(), 'hyper-list-timing-'))
   onTestFinished(() => rm(base, { recursive: true, force: true }))
   const dataDirectory = join(base, 'data')
   const durations = new Map([
-    ['a', 45],
+    ['a', 5],
     ['b', 86],
     ['c', 73],
     ['d', 95]
@@ -100,6 +115,9 @@ test('a list taking 300 ms reports the three slowest views', async () => {
   })
 
   let clock = 0
+  enumeration.onRead = () => {
+    clock += 40
+  }
   const historySummary = DurableSessionStore.prototype.historySummary
   const perf = vi.spyOn(performance, 'now').mockImplementation(() => clock)
   const summary = vi
@@ -119,12 +137,12 @@ test('a list taking 300 ms reports the three slowest views', async () => {
     ])
     expect(reports).toEqual([])
 
-    durations.set('a', 46)
+    durations.set('a', 6)
     expect(await manager.listSessions()).toEqual(sessions)
     expect(reports).toEqual([
       {
         message:
-          'Slow session list: total=300.0ms sessions=4 slowest=' +
+          'Slow session list: total=300.0ms sumOfViews=260.0ms enumerate=40.0ms other=0.0ms sessions=4 slowest=' +
           [
             ['d', '95'],
             ['b', '86'],
@@ -138,6 +156,7 @@ test('a list taking 300 ms reports the three slowest views', async () => {
       }
     ])
   } finally {
+    enumeration.onRead = undefined
     summary.mockRestore()
     perf.mockRestore()
     await manager.close()
@@ -371,11 +390,7 @@ test('tail and type index writes keep the past views warm across session lists',
     expect(open.mock.calls.some(([directory]) => directory === archive)).toBe(
       false
     )
-    expect(
-      bindings.mock.contexts.map(store =>
-        store instanceof DurableSessionStore ? store.directory : undefined
-      )
-    ).toEqual([files.incarnation(sessionId, active)])
+    expect(bindings).not.toHaveBeenCalled()
 
     files.withIndex(sessionId, index =>
       index.setInitialResume({ vendorSessionId: 'root-resume' })

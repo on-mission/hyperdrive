@@ -2993,6 +2993,23 @@ export class DurableSessionStore<Body extends JsonValue> {
       }))
   }
 
+  /** View lookups only need the resume from each binding, in binding order. */
+  savedViewBindings(
+    { resume }: { resume: ResumeHandle | undefined } = this.snapshotState()
+  ): readonly { resume: ResumeHandle | undefined }[] {
+    return this.db
+      .prepare(
+        'SELECT id, archived_resume FROM bindings WHERE id = ? OR archived_resume IS NOT NULL ORDER BY rowid'
+      )
+      .all(this.definition.incarnation)
+      .map(row => ({
+        resume:
+          row['id'] === this.definition.incarnation
+            ? resume
+            : unpack<ResumeHandle>({ value: row['archived_resume'] })
+      }))
+  }
+
   private historyRows(raw: boolean, where: string) {
     return this.db.prepare(
       `SELECT history.position, history.binding, history.source, history.seq, history.value${raw ? ', history_raw.value AS raw' : ''}

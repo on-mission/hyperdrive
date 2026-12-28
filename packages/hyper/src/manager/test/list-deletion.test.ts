@@ -2,6 +2,7 @@ import { mkdir, mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { expect, test, vi } from 'vitest'
+import { identifierSchema } from '../../events/id.js'
 import { createTestSessionManager } from '../../test/session-manager.js'
 
 const fault = vi.hoisted(() => ({
@@ -37,11 +38,13 @@ test('listing ignores deleted session files but reports other stat errors', asyn
     providers: [],
     report: message => reports.push(message)
   })
+  const validateId = vi.spyOn(identifierSchema, 'safeParse')
   try {
     await mkdir(join(base, 'data', 'sessions', 'removed'))
     fault.code = 'ENOENT'
     expect(await manager.listSessions()).toEqual([])
     expect(reports).toEqual([])
+    expect(validateId).not.toHaveBeenCalledWith('removed')
     fault.code = 'EACCES'
     expect(await manager.listSessions()).toEqual([])
     expect(reports).toEqual([
@@ -82,6 +85,7 @@ test('listing ignores deleted session files but reports other stat errors', asyn
       message: 'invalid id: The session store is not a file.'
     })
   } finally {
+    validateId.mockRestore()
     fault.code = ''
     fault.removeParent = false
     await manager.close()

@@ -1,0 +1,241 @@
+name: Release candidate
+
+# A pull request labelled `release` builds the release candidate from its head:
+# the five Keeper packages on native runners and the main package once, each
+# tested and installed in a clean project, plus a manifest of every tarball's
+# digests. release.yml publishes exactly these tarballs once the PR merges.
+# Read-only throughout: no secrets, no publish, no writes.
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, labeled]
+
+permissions: {}
+
+concurrency:
+  group: candidate-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  main:
+    name: pack @on-mission/hyperdrive
+    if: contains(github.event.pull_request.labels.*.name, 'release') && github.event.pull_request.base.ref == 'main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+        with:
+          # The PR head itself, not GitHub's merge preview: promotion compares
+          # this tree with the merged commit's.
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+        with:
+          node-version-file: .nvmrc
+      - name: Enable Corepack
+        run: corepack enable
+      - name: Install
+        run: pnpm install --frozen-lockfile
+      - name: One version across all six packages
+        id: version
+        run: |
+          set -euo pipefail
+          version="$(node -p 'require("./packages/hyper/package.json").version')"
+          for p in darwin-arm64 darwin-x64 linux-x64 linux-arm64 win32-x64; do
+            v="$(node -p "require('./npm/keeper-$p/package.json').version")"
+            pin="$(node -p "require('./packages/hyper/package.json').optionalDependencies['@on-mission/hyperdrive-keeper-$p']")"
+            if [ "$v" != "$version" ] || [ "$pin" != "$version" ]; then
+              echo "::error::keeper-$p is $v and pinned at $pin; @on-mission/hyperdrive is $version. All six must match."
+              exit 1
+            fi
+          done
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "Release candidate $version"
+      - name: Build
+        run: pnpm --filter ./packages/hyper run build
+      - name: Pack
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/pack"
+          (cd packages/hyper && npm pack --pack-destination "$RUNNER_TEMP/pack")
+          ls -l "$RUNNER_TEMP/pack"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: package-main
+          path: ${{ runner.temp }}/pack/*.tgz
+          if-no-files-found: error
+
+  keeper:
+    name: keeper ${{ matrix.platform }}
+    needs: main
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: darwin-arm64
+            runner: macos-15
+            triple: aarch64-apple-darwin
+          - platform: darwin-x64
+            runner: macos-15-intel
+            triple: x86_64-apple-darwin
+          - platform: linux-x64
+            runner: ubuntu-24.04
+            triple: x86_64-unknown-linux-musl
+          - platform: linux-arm64
+            runner: ubuntu-24.04-arm
+            triple: aarch64-unknown-linux-musl
+          - platform: win32-x64
+            runner: windows-2022
+            triple: x86_64-pc-windows-msvc
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: bash
+    # Expressions go into env and are read as quoted shell variables; none is
+    # spliced into a script.
+    env:
+      EXE: ${{ matrix.platform == 'win32-x64' && 'hyper-keeper.exe' || 'hyper-keeper' }}
+      PLATFORM: ${{ matrix.platform }}
+      TRIPLE: ${{ matrix.triple }}
+      VERSION: ${{ needs.main.outputs.version }}
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+        with:
+          # The PR head itself, not GitHub's merge preview: promotion compares
+          # this tree with the merged commit's.
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+        with:
+          node-version-file: .nvmrc
+      - name: Enable Corepack
+        run: corepack enable
+      - name: Install
+        run: pnpm install --frozen-lockfile
+      # rust-toolchain.toml pins the compiler and lists all five targets; rustup
+      # installs them on first use. Fail if anything else is active.
+      - name: Rust toolchain from rust-toolchain.toml
+        run: |
+          set -euo pipefail
+          # The rustc proxy installs the pinned toolchain on first use (rustup 1.28's
+          # `rustup show` no longer does).
+          rustc --version
+          rustup target add "$TRIPLE"
+          pinned="$(sed -n 's/^channel *= *"\(.*\)"/\1/p' rust-toolchain.toml)"
+          case "$(rustc --version)" in "rustc $pinned "*) ;; *) echo "::error::rustc is not the pinned $pinned"; exit 1 ;; esac
+      - name: musl tools
+        if: startsWith(matrix.platform, 'linux-')
+        run: sudo apt-get -o Acquire::Retries=3 update && sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends musl-tools
+      - name: Build the Keeper (locked, remapped source paths)
+        run: node npm/keeper.mjs build "$PLATFORM"
+      - name: Keeper tests on its target
+        run: cargo test --locked --manifest-path keeper/Cargo.toml --target "$TRIPLE"
+      - name: Check the binary
+        id: binary
+        run: |
+          set -euo pipefail
+          bin="keeper/target/$TRIPLE/release/$EXE"
+          test -f "$bin"
+          case "$PLATFORM" in
+            linux-*)
+              file "$bin"
+              file "$bin" | grep -Eq 'statically linked|static-pie linked' || { echo "::error::$bin is not statically linked"; exit 1; } ;;
+            darwin-*)
+              file "$bin"
+              want="$([ "$PLATFORM" = darwin-arm64 ] && echo arm64 || echo x86_64)"
+              lipo -archs "$bin" | grep -qx "$want" || { echo "::error::$bin is not $want"; exit 1; } ;;
+          esac
+          # No runner home or checkout path may be embedded in the executable.
+          if grep -aqE "/Users/runner|/home/runner|C:\\\\Users\\\\runneradmin|${GITHUB_WORKSPACE}" "$bin"; then
+            echo "::error::$bin embeds a runner path"; exit 1
+          fi
+          echo "path=$PWD/$bin" >> "$GITHUB_OUTPUT"
+      - name: Hyper offline tests with the candidate Keeper
+        env:
+          HYPER_KEEPER_TEST_BINARY: ${{ steps.binary.outputs.path }}
+        run: |
+          set -euo pipefail
+          pnpm --filter ./packages/hyper run build
+          pnpm --filter ./packages/hyper exec vitest run
+      - name: Assemble and pack
+        env:
+          KEEPER_BIN: ${{ steps.binary.outputs.path }}
+        run: |
+          set -euo pipefail
+          node npm/keeper.mjs assemble "$PLATFORM" "$KEEPER_BIN" "$RUNNER_TEMP/stage"
+          mkdir -p "$RUNNER_TEMP/pack"
+          (cd "$RUNNER_TEMP/stage" && npm pack --pack-destination "$RUNNER_TEMP/pack")
+          ls -l "$RUNNER_TEMP/pack"
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: package-main
+          path: ${{ runner.temp }}/main
+      - name: Install both tarballs in a clean project and use them
+        run: |
+          set -euo pipefail
+          smoke="$RUNNER_TEMP/smoke"
+          mkdir -p "$smoke"
+          cd "$smoke"
+          npm init -y >/dev/null
+          npm install --no-audit --no-fund "$RUNNER_TEMP"/main/*.tgz "$RUNNER_TEMP"/pack/*.tgz
+          node "$GITHUB_WORKSPACE/.github/scripts/release-smoke.mjs" "$VERSION"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: package-keeper-${{ matrix.platform }}
+          path: ${{ runner.temp }}/pack/*.tgz
+          if-no-files-found: error
+
+  manifest:
+    name: candidate manifest
+    needs: [main, keeper]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+        with:
+          # The PR head itself, not GitHub's merge preview: promotion compares
+          # this tree with the merged commit's.
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+        with:
+          node-version-file: .nvmrc
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: package-*
+          path: ${{ runner.temp }}/candidate
+          merge-multiple: true
+      - name: Version is not on npm yet
+        env:
+          VERSION: ${{ needs.main.outputs.version }}
+        run: |
+          set -euo pipefail
+          if npm view "@on-mission/hyperdrive@$VERSION" version --registry https://registry.npmjs.org/ >/dev/null 2>&1; then
+            echo "::error::@on-mission/hyperdrive@$VERSION is already published. Bump the version for a release PR."
+            exit 1
+          fi
+      - name: Write the manifest
+        env:
+          VERSION: ${{ needs.main.outputs.version }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: node .github/scripts/release-manifest.mjs write "$RUNNER_TEMP/candidate"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          # One name per attempt: artifacts carry no attempt, so release.yml
+          # binds the attempt through the name.
+          name: release-candidate-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/candidate/*.tgz
+            ${{ runner.temp }}/candidate/manifest.json
+          if-no-files-found: error
+          retention-days: 90

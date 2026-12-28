@@ -2053,9 +2053,14 @@ export const pump = async <
     }
     if (signal?.aborted && input.flushOnAbort) {
       ended = false
-      if (agentExit === undefined) await refresh(false)
-      await commit()
-      await publishDispositions()
+      try {
+        if (agentExit === undefined) await refresh(false)
+      } finally {
+        // A stalled Keeper can lose its control connection on shutdown.
+        // Persist the input already folded even if the final sample fails.
+        await commit()
+        await publishDispositions()
+      }
     }
     return { ok: true }
   } catch (error) {

@@ -14,7 +14,7 @@ import type { HistoryRepair } from '../store-migrations/deferred-repair.js'
 
 type Store = DurableSessionStore<JsonValue>
 type PastView = {
-  bindings: ReturnType<Store['savedBindings']> | undefined
+  bindings: ReturnType<Store['savedViewBindings']> | undefined
   summary:
     | {
         start: HistorySummary['start']
@@ -23,12 +23,31 @@ type PastView = {
       }
     | undefined
 }
+type PastSessionView = {
+  rootStart: HistorySummary['start']
+  rootForkedFrom: HistorySummary['forkedFrom']
+  start: HistorySummary['start']
+  forkedFrom: HistorySummary['forkedFrom']
+  since: number | undefined
+  vendorIds: string[]
+  cacheable: boolean
+}
+type CachedPastSessionView = {
+  version: string
+  incarnation: Incarnation
+  value: PastSessionView
+  currentVendorId: string | undefined
+  vendorIds: string[]
+}
 type PastViewKey = {
   dev: number
   ino: number
   version: string | undefined
 }
-type CachedPastView = PastViewKey & { value: PastView }
+type BindingMode = 'full' | 'narrow'
+type CachedPastView = PastViewKey & {
+  viewsByMode: Partial<Record<BindingMode, PastView & { cacheable: true }>>
+}
 
 export const isSessionId = (id: string): boolean =>
   /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,199}$/.test(id)
@@ -48,12 +67,56 @@ export const createSessionFiles = (options: {
       value === undefined ? root(id) : incarnation(id, value)
     )
   const pastViews = new Map<SessionId, Map<string, CachedPastView>>()
+  const pastSessions = new Map<SessionId, CachedPastSessionView>()
+  const preparing = new Map<SessionId, Promise<void>>()
+  const clearPastViews = (id: SessionId) => {
+    pastViews.delete(id)
+    pastSessions.delete(id)
+  }
+  const readPastSession = (
+    id: SessionId,
+    index: Store,
+    incarnation: Incarnation,
+    currentVendorId: string | undefined,
+    useCache: boolean,
+    read: () => PastSessionView
+  ) => {
+    const version =
+      useCache && !preparing.has(id) ? index.historyVersion() : undefined
+    const cached = pastSessions.get(id)
+    if (
+      version !== undefined &&
+      cached?.version === version &&
+      cached.incarnation === incarnation
+    ) {
+      if (cached.currentVendorId !== currentVendorId) {
+        cached.currentVendorId = currentVendorId
+        cached.vendorIds = cached.value.vendorIds.filter(
+          id => id !== currentVendorId
+        )
+      }
+      return { value: cached.value, vendorIds: cached.vendorIds }
+    }
+
+    if (useCache) pastSessions.delete(id)
+    const value = read()
+    const vendorIds = value.vendorIds.filter(id => id !== currentVendorId)
+    if (version !== undefined && value.cacheable)
+      pastSessions.set(id, {
+        version,
+        incarnation,
+        value,
+        currentVendorId,
+        vendorIds
+      })
+    return { value, vendorIds }
+  }
   const readPastView = (
     id: SessionId,
     value: Incarnation | undefined,
     read: () => PastView | undefined,
-    historyVersion?: () => string
-  ): PastView | undefined => {
+    options: { mode?: BindingMode; historyVersion?: () => string } = {}
+  ): (PastView & { cacheable: boolean }) | undefined => {
     const path = join(
       value === undefined ? root(id) : incarnation(id, value),
       'session.sqlite'
@@ -61,29 +124,37 @@ export const createSessionFiles = (options: {
     let key: PastViewKey | undefined
     try {
       const main = statSync(path, { throwIfNoEntry: false })
-      // Hyper is the sole writer while the host holds the folder lock.
-      // External in-place edits to frozen stores require reopening the host.
-      // Bypass the cache while a WAL exists. The root still records
-      // replacements, so key its cached view by history version.
+      // Archived stores are immutable while the host is open. Reopen the
+      // host after any external archive change, including file replacement.
+      // On a miss, check file identity and bypass caching if we observe a WAL.
       if (
+        !preparing.has(id) &&
         main !== undefined &&
         statSync(`${path}-wal`, { throwIfNoEntry: false }) === undefined
       )
-        key = { dev: main.dev, ino: main.ino, version: historyVersion?.() }
+        key = {
+          dev: main.dev,
+          ino: main.ino,
+          version: options.historyVersion?.()
+        }
     } catch {
       // Let the normal read report an inaccessible store.
     }
     const entries = pastViews.get(id)
     const cached = entries?.get(path)
-    if (
+    const sameFile =
       key !== undefined &&
       cached?.dev === key.dev &&
       cached.ino === key.ino &&
       cached.version === key.version
-    )
-      return cached.value
-
-    entries?.delete(path)
+    const mode = options.mode ?? 'full'
+    // A resume-only read cannot validate an inactive binding definition.
+    const cachedView = sameFile ? cached.viewsByMode[mode] : undefined
+    if (cachedView !== undefined) return cachedView
+    if (!sameFile) {
+      entries?.delete(path)
+      pastSessions.delete(id)
+    }
     const result = read()
     // Retry failed or partial reads, which have their own diagnostics.
     if (
@@ -92,10 +163,14 @@ export const createSessionFiles = (options: {
       result.summary !== undefined
     ) {
       const session = entries ?? new Map<string, CachedPastView>()
-      session.set(path, { ...key, value: result })
+      const value = { ...result, cacheable: true } as const
+      const views = sameFile ? cached.viewsByMode : {}
+      views[mode] = value
+      session.set(path, { ...key, viewsByMode: views })
       pastViews.set(id, session)
+      return value
     }
-    return result
+    return result === undefined ? undefined : { ...result, cacheable: false }
   }
   const reported = new Set<string>()
   const has = (id: string, value: Incarnation): boolean => {
@@ -159,7 +234,6 @@ export const createSessionFiles = (options: {
       startupRepairs.set(id, stores)
     }
   }
-  const preparing = new Map<SessionId, Promise<void>>()
   const prepareHistory = (
     id: SessionId,
     signal?: AbortSignal
@@ -185,7 +259,10 @@ export const createSessionFiles = (options: {
         const store = DurableSessionStore.open<JsonValue>(directory)
         try {
           const repairs = store.pendingHistoryRepairs()
-          if (repairs.length > 0) seen.push({ directory, repairs })
+          if (repairs.length > 0) {
+            clearPastViews(id)
+            seen.push({ directory, repairs })
+          }
           for (const repair of repairs) {
             if (await store.repairSavedHistory(repair, signal)) {
               changed = true
@@ -199,7 +276,7 @@ export const createSessionFiles = (options: {
       // A root checkpoint covers the entire session. Clear it before retiring
       // any marker, so a crash cannot leave a stale index looking current.
       if (changed) {
-        pastViews.delete(id)
+        clearPastViews(id)
         for (const directory of await existingStores()) {
           signal?.throwIfAborted()
           const store = DurableSessionStore.open<JsonValue>(directory)
@@ -241,6 +318,7 @@ export const createSessionFiles = (options: {
       return {
         index,
         store,
+        promotion,
         close() {
           if (store !== index) store.close()
           index.close()
@@ -304,8 +382,9 @@ export const createSessionFiles = (options: {
     prepareHistory,
     rememberHistoryRepairs,
     readPastView,
+    readPastSession,
     invalidatePastViews(id: SessionId) {
-      pastViews.delete(id)
+      clearPastViews(id)
       prepared.delete(id)
       startupRepairs?.delete(id)
     },
@@ -316,7 +395,7 @@ export const createSessionFiles = (options: {
       hasUserMessages: boolean
     ) {
       index.promoteReplacement(plan, historyBase, hasUserMessages)
-      pastViews.delete(plan.input.sessionId)
+      clearPastViews(plan.input.sessionId)
     },
     reportPreviousError(id: string, value: Incarnation, error: unknown) {
       options.report?.(

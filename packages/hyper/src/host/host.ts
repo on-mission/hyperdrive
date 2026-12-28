@@ -388,10 +388,11 @@ export const createKeeperHost = (options: KeeperHostOptions) => {
     forkConversation: (input: Parameters<typeof forkConversation>[0]) =>
       forkConversation(input),
     async replaceConversation(
-      input: Parameters<typeof replacement.replaceConversation>[0]
+      input: Parameters<typeof replacement.replaceConversation>[0],
+      diagnostic?: Parameters<typeof replacement.replaceConversation>[1]
     ) {
       await prepareHistory(input.sessionId)
-      return replacement.replaceConversation(input)
+      return replacement.replaceConversation(input, diagnostic)
     },
     getConversationReplacement: replacement.getConversationReplacement,
     abandonConversationReplacement: abandonment.abandonConversationReplacement,
