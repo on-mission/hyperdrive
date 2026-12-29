@@ -176,13 +176,14 @@ test.skipIf(keeperBinary === null)(
               outcome: 'delivered'
             })
           )
+          // Delivery can be visible before the end of its turn is applied.
+          const view = await manager.getSession(session)
+          expect(view.state).toBe('idle')
+          expect(view.openApprovalIds).toEqual([])
+          expect(view.openNonBlockingApprovalIds?.length).toBe(1)
         },
         { timeout: 15_000 }
       )
-      const view = await manager.getSession(session)
-      expect(view.state).toBe('idle')
-      expect(view.openApprovalIds).toEqual([])
-      expect(view.openNonBlockingApprovalIds?.length).toBe(1)
       expect(
         (await promptsOf(requests)).some(prompt =>
           prompt.some(item => item.text === 'solo')
