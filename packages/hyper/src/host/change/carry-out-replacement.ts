@@ -86,7 +86,7 @@ export const createCarryOutReplacement = ({
       await stat(join(directory, 'session.sqlite')).catch(() => null)
     )?.isFile()
     const store = exists
-      ? DurableSessionStore.open<JsonValue>(directory)
+      ? files.openDirectory(directory)
       : DurableSessionStore.create<JsonValue>(directory, plan.definition)
     let keeper: KeeperClient | undefined
     try {
@@ -241,10 +241,7 @@ export const createCarryOutReplacement = ({
     }
     if (plan.fork?.runsIn === 'source' && plan.resume === undefined) {
       if (!roster.has(sessionId)) {
-        const attached = await open(
-          source,
-          DurableSessionStore.open<JsonValue>(source)
-        )
+        const attached = await open(source, files.openDirectory(source))
         if (attached !== null) return { refused: attached.failure }
       }
       const point = plan.fork.point
@@ -323,9 +320,7 @@ export const createCarryOutReplacement = ({
         lifecycle.phase() === 'live' &&
         !signal.aborted
       ) {
-        const source = DurableSessionStore.open<JsonValue>(
-          files.active(plan.input.sessionId)
-        )
+        const source = files.openDirectory(files.active(plan.input.sessionId))
         try {
           const restart = pendingHandoffRestart(files, source, true)
           if ('fresh' in restart && restart.fresh) {

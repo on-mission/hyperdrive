@@ -2,7 +2,7 @@ import type { JsonValue } from '../../events/values.js'
 import type { LiveAgent } from '../agent/live.js'
 import { failure } from '../failed.js'
 import {
-  DurableSessionStore,
+  type DurableSessionStore,
   type ReplacementOutcome,
   type ReplacementPlan
 } from '../session-store.js'
@@ -53,7 +53,7 @@ export const createPromoteCandidate = (
       change['kind'] === 'launch-settings-changed'
     ) {
       // The source has stopped. The candidate holds these prompts until promotion.
-      const previous = DurableSessionStore.open<JsonValue>(source)
+      const previous = files.openDirectory(source)
       try {
         for (const prompt of await previous.unsentDeferredPrompts())
           candidate.store.queueCommand(prompt, lifecycle.epoch() - 1)
@@ -84,8 +84,7 @@ export const createPromoteCandidate = (
     }
     plan = { ...plan, step: 'committed', result }
     const prior = index.promotion()
-    const predecessor =
-      source === root ? index : DurableSessionStore.open<JsonValue>(source)
+    const predecessor = source === root ? index : files.openDirectory(source)
     try {
       const summary = predecessor.historySummary()
       const hasUserMessages =

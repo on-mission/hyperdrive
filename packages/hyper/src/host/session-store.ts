@@ -706,10 +706,13 @@ export class DurableSessionStore<Body extends JsonValue> {
    */
   static open<Body extends JsonValue>(
     directory: string,
-    options: { migrate?: boolean } = {}
+    options: {
+      migrate?: boolean
+      onMigration?: (bytes: number, done: 0 | 1) => void
+    } = {}
   ): DurableSessionStore<Body> {
     const file = join(directory, 'session.sqlite')
-    statSync(file)
+    const { size } = statSync(file)
     const db = new DatabaseSync(file, {
       timeout: storeBusyTimeoutMs
     })
@@ -747,20 +750,25 @@ export class DurableSessionStore<Body extends JsonValue> {
             'hyper-unavailable',
             `This session store (version ${found}) has not been brought up to version ${sessionStoreVersion} yet.`
           )
-        return migrateStore(
-          db,
-          found,
-          sessionStoreVersion,
-          () => {
-            const store = open()
-            store.state()
-            store.historySummary()
-            store.promotion()
-            store.replacements()
-            return store
-          },
-          storeSession(directory)
-        )
+        try {
+          options.onMigration?.(size, 0)
+          return migrateStore(
+            db,
+            found,
+            sessionStoreVersion,
+            () => {
+              const store = open()
+              store.state()
+              store.historySummary()
+              store.promotion()
+              store.replacements()
+              return store
+            },
+            storeSession(directory)
+          )
+        } finally {
+          options.onMigration?.(size, 1)
+        }
       }
       return open()
     } catch (error) {

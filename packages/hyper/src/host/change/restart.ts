@@ -12,7 +12,7 @@ import {
 } from '../agent/start-input.js'
 import { requestHoldsSession } from '../commands.js'
 import { type AgentResult, failure } from '../failed.js'
-import { DurableSessionStore, type RestartPlan } from '../session-store.js'
+import type { RestartPlan } from '../session-store.js'
 import type { ChangeContext } from './context.js'
 import type { Exclusive } from './exclusively.js'
 import { pendingHandoffRestart } from './handoff-restart.js'
@@ -56,12 +56,16 @@ export const createRestart = ({
   function restartAgent(input: RestartInput): Promise<AgentResult> {
     return change(input.sessionId, async root => {
       if (lifecycle.phase() !== 'attaching')
-        await files.prepareHistory(input.sessionId, lifecycle.hostSignal())
-      const index = DurableSessionStore.open<JsonValue>(root)
+        await files.prepareHistory(
+          input.sessionId,
+          lifecycle.hostSignal(),
+          true
+        )
+      const index = files.openDirectory(root)
       const promotion = index.promotion()
       const directory = files.active(input.sessionId)
       index.close()
-      const store = DurableSessionStore.open<JsonValue>(directory)
+      const store = files.openDirectory(directory)
       let running = false
       let restarted = false
       try {

@@ -1,6 +1,6 @@
 import type { JsonValue, SessionId } from '../../events/values.js'
 import { type Failed, failure } from '../failed.js'
-import { DurableSessionStore, type RestartPlan } from '../session-store.js'
+import type { DurableSessionStore, RestartPlan } from '../session-store.js'
 import { storeOpenFailure } from '../store-migrations/stores.js'
 import type { AbandonReplacement } from './abandon-replacement.js'
 import type { ChangeContext } from './context.js'
@@ -98,15 +98,15 @@ export const createAttach = (
         }
       }
       signal?.throwIfAborted()
-      if (lifecycle.phase() !== 'attaching')
-        await files.prepareHistory(sessionId, lifecycle.hostSignal())
       const directory = files.root(sessionId)
       let root: DurableSessionStore<JsonValue> | undefined
       let store: DurableSessionStore<JsonValue> | undefined
       let active: string
       let state: ReturnType<DurableSessionStore<JsonValue>['state']>
       try {
-        root = DurableSessionStore.open<JsonValue>(directory)
+        if (lifecycle.phase() !== 'attaching')
+          await files.prepareHistory(sessionId, lifecycle.hostSignal(), true)
+        root = files.open(sessionId)
         const replacement = root
           .replacements()
           .find(plan => plan.step !== 'committed' && plan.step !== 'abandoned')
@@ -128,10 +128,7 @@ export const createAttach = (
           promotion === undefined
             ? directory
             : files.incarnation(sessionId, promotion.incarnation)
-        store =
-          active === directory
-            ? root
-            : DurableSessionStore.open<JsonValue>(active)
+        store = active === directory ? root : files.openDirectory(active)
         if (store.pendingHistoryRepairs().includes('grok-finished-tools')) {
           // The Keeper can keep running. Restore its saved tool memory on
           // first use, after the repair has made the history and state agree.

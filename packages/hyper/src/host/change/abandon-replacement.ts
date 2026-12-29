@@ -1,6 +1,6 @@
 import type { Failure, JsonValue, SessionId } from '../../events/values.js'
 import { failure } from '../failed.js'
-import { DurableSessionStore, type ReplacementPlan } from '../session-store.js'
+import type { DurableSessionStore, ReplacementPlan } from '../session-store.js'
 import type { ChangeContext } from './context.js'
 import type { TakeAway } from './take-away.js'
 
@@ -33,7 +33,7 @@ export const createAbandonReplacement = (
         refused: failure('session-busy', 'The replacement is busy.').failure
       }
     const root = files.root(input.sessionId)
-    const index = DurableSessionStore.open<JsonValue>(root)
+    const index = files.openDirectory(root)
     gates.startChange(input.sessionId)
     try {
       const plans = index.replacements()

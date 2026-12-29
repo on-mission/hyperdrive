@@ -73,8 +73,10 @@ export type KeeperHostOptions = HostHooks & {
 export const createKeeperHost = (options: KeeperHostOptions) => {
   const providerFor = (id: string) => findProvider(options.providers, id)
   const sessionsRoot = join(options.directory, 'sessions')
+  const lifecycle = createLifecycle(options.directory)
   const files = createSessionFiles({
     sessionsRoot,
+    ownsFolder: lifecycle.ownsFolder,
     ...(options.report === undefined
       ? {}
       : { report: (message: string) => options.report?.({ message }) })
@@ -88,7 +90,6 @@ export const createKeeperHost = (options: KeeperHostOptions) => {
   })
   const roster = createRoster<LiveAgent>()
   const gates = createGates()
-  const lifecycle = createLifecycle(options.directory)
   const goalReplies: GoalReplies = new Map()
   const runner = createAgentRunner({
     goalReplies,
@@ -268,6 +269,13 @@ export const createKeeperHost = (options: KeeperHostOptions) => {
         })
     })
 
+  const migrationSignal = () => {
+    const attach = lifecycle.attachSignal()
+    const work = lifecycle.hostSignal()
+    return attach === undefined ? work : AbortSignal.any([attach, work])
+  }
+  const prepareStoreViews = (sessionId: SessionId) =>
+    lifecycle.track(files.prepareArchives(sessionId, migrationSignal()))
   const prepareHistory = (sessionId: SessionId) =>
     lifecycle.track(
       (async () => {
@@ -277,13 +285,14 @@ export const createKeeperHost = (options: KeeperHostOptions) => {
             'Keeper host is not admitting work.',
             { sessionId }
           )
-        const signal = lifecycle.hostSignal()
+        const signal = migrationSignal()
         await files.prepareHistory(sessionId, signal)
         await attachDeferred(sessionId)
       })()
     )
 
   const host = {
+    prepareStoreViews,
     prepareHistory,
     reattachDeferred,
     ensureAgent,

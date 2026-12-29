@@ -39,7 +39,6 @@ import { questionShape } from '../store-migrations/7-question-shape.js'
 import { repairGrokFinishedTools } from '../store-migrations/11-grok-finished-tools.js'
 import { migrateStore, storeSession } from '../store-migrations/index.js'
 import {
-  migrateStores,
   type StoreMigrationProgress,
   storePaths,
   storesToMigrate
@@ -110,12 +109,12 @@ test('a store saved by the previous release is brought up to date at open, witho
     onStoreMigration: step => progress.push(step)
   })
   try {
-    const totalBytes = sizes[0]! + sizes[1]!
-    expect(progress).toEqual([
-      { done: 0, total: 2, doneBytes: 0, totalBytes },
-      { done: 1, total: 2, doneBytes: sizes[0], totalBytes },
-      { done: 2, total: 2, doneBytes: totalBytes, totalBytes }
-    ])
+    expect(progress).toEqual(
+      [...sizes].reverse().flatMap(totalBytes => [
+        { done: 0, total: 1, doneBytes: 0, totalBytes },
+        { done: 1, total: 1, doneBytes: totalBytes, totalBytes }
+      ])
+    )
     expect(stores.map(version)).toEqual([
       sessionStoreVersion,
       sessionStoreVersion
@@ -1366,32 +1365,23 @@ test('step 7 does not read the stores of a session without questions, and keeps 
   ).toThrow(/in JSON/)
 })
 
-const prepareHistory = async (dataDirectory: string) => {
-  const startup = await migrateStores(
-    dataDirectory,
-    undefined,
-    new AbortController().signal
-  )
-  expect(startup.failed).toEqual([])
-  const files = createSessionFiles({
-    sessionsRoot: join(dataDirectory, 'sessions')
+const migrationFiles = (dataDirectory: string) =>
+  createSessionFiles({
+    sessionsRoot: join(dataDirectory, 'sessions'),
+    ownsFolder: () => true
   })
-  files.rememberHistoryRepairs(startup.pendingRepairs)
-  await files.prepareHistory('fixture-session' as SessionId)
+
+const prepareHistory = async (dataDirectory: string) => {
+  await migrationFiles(dataDirectory).prepareHistory(
+    'fixture-session' as SessionId
+  )
 }
 
-test('startup finds archived repair markers and first use skips sessions without them', async () => {
+test('history preparation discovers repair markers and skips stores it already checked', async () => {
   const dataDirectory = await copyOfFixture()
-  await prepareHistory(dataDirectory)
-  const files = createSessionFiles({
-    sessionsRoot: join(dataDirectory, 'sessions')
-  })
+  const files = migrationFiles(dataDirectory)
   const id = 'fixture-session' as SessionId
-  const starter = () =>
-    migrateStores(dataDirectory, undefined, new AbortController().signal)
-  const clean = await starter()
-  expect(clean.pendingRepairs).toEqual([])
-  files.rememberHistoryRepairs(clean.pendingRepairs)
+  await files.prepareHistory(id)
   const opened = vi.spyOn(DurableSessionStore, 'open')
   try {
     await files.prepareHistory(id)
@@ -1399,31 +1389,118 @@ test('startup finds archived repair markers and first use skips sessions without
   } finally {
     opened.mockRestore()
   }
-
   const archive = storePaths(dataDirectory).find(path =>
     path.split(sep).includes('incarnations')
-  )
-  if (archive === undefined) throw new Error('Fixture has no past incarnation.')
+  )!
   const db = new DatabaseSync(archive)
   try {
     plantStuckTools(db, grokProviderId)
     db.exec('PRAGMA user_version = 10')
-    migrateStore(
-      db,
-      10,
-      sessionStoreVersion,
-      () => undefined,
-      storeSession(dirname(archive))
-    )
   } finally {
     db.close()
   }
-  const restart = await starter()
-  expect(restart.failed).toEqual([])
-  expect(restart.pendingRepairs).toEqual([dirname(archive)])
-  files.rememberHistoryRepairs(restart.pendingRepairs)
-  await files.prepareHistory(id)
-  expect((await starter()).pendingRepairs).toEqual([])
+  const reopened = migrationFiles(dataDirectory)
+  await reopened.prepareHistory(id)
+  const store = reopened.openDirectory(dirname(archive))
+  try {
+    expect(store.pendingHistoryRepairs()).toEqual([])
+    expect(version(archive)).toBe(sessionStoreVersion)
+  } finally {
+    store.close()
+  }
+})
+
+test.each([
+  'valid',
+  'broken'
+] as const)('concurrent first views migrate a %s retired store once after attach', async archiveKind => {
+  const dataDirectory = await copyOfFixture()
+  await prepareHistory(dataDirectory)
+  const files = migrationFiles(dataDirectory)
+  const id = 'fixture-session' as SessionId
+  const next = 'next-store' as Incarnation
+  const current = files.openActive(id)
+  let archive: string
+  try {
+    const from = current.store.definition.incarnation
+    archive = join(current.store.directory, 'session.sqlite')
+    const definition = { ...current.store.definition, incarnation: next }
+    const healthy = 'healthy' as SessionId
+    const healthyStore = DurableSessionStore.create(files.root(healthy), {
+      ...definition,
+      sessionId: healthy
+    })
+    healthyStore.markStopped()
+    healthyStore.close()
+    const nextStore = DurableSessionStore.create(
+      files.incarnation(id, next),
+      definition
+    )
+    nextStore.markStopped()
+    nextStore.close()
+    const revision =
+      (current.promotion?.historyBase ?? 0) + current.store.historyRevision()
+    files.promoteReplacement(
+      current.index,
+      {
+        input: {
+          sessionId: id,
+          operationId: next,
+          expected: { incarnation: from, historyRevision: revision },
+          mode: { kind: 'fresh' },
+          historyChange: null
+        },
+        definition,
+        result: { from, to: next, status: 'confirmed' },
+        step: 'committed'
+      },
+      revision + 1,
+      false
+    )
+  } finally {
+    current.close()
+  }
+  const db = new DatabaseSync(archive)
+  try {
+    db.exec('PRAGMA user_version = 14')
+    if (archiveKind === 'broken') db.exec('DELETE FROM bindings')
+  } finally {
+    db.close()
+  }
+  const state = protectedState(archive)
+  const progress: StoreMigrationProgress[] = []
+  const manager = await createTestSessionManager({
+    dataDirectory,
+    socketRoot: testSocketRoot(dirname(dataDirectory)),
+    keeperBinary: 'unused',
+    providers: [],
+    onStoreMigration: item => progress.push(item)
+  })
+  try {
+    expect(version(archive)).toBe(14)
+    expect(progress).toEqual([])
+    const [list, session] = await Promise.all([
+      manager.listSessions(),
+      manager.getSession({ sessionId: id })
+    ])
+    expect(list).toContainEqual(
+      expect.objectContaining({ sessionId: id, failure: session.failure })
+    )
+    expect(list).toContainEqual(
+      expect.objectContaining({ sessionId: 'healthy', failure: null })
+    )
+    if (archiveKind === 'valid') {
+      expect(session.failure).toBeNull()
+      expect(version(archive)).toBe(sessionStoreVersion)
+    } else {
+      expect(session.failure?.code).toBe('store-migration-failed')
+      expect(version(archive)).toBe(14)
+    }
+    expect(protectedState(archive)).toBe(state)
+    expect(progress.map(({ done }) => done)).toEqual([0, 1])
+  } finally {
+    await manager.close()
+  }
 })
 
 test('opening non-Codex and non-Grok stores from version 8 does no history row work', async () => {

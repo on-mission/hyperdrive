@@ -1,5 +1,5 @@
 import { mkdir, readdir, stat } from 'node:fs/promises'
-import { dirname, join, relative, sep } from 'node:path'
+import { join } from 'node:path'
 import type { SessionId } from '../events/values.js'
 import { HyperFailure } from '../failure.js'
 import type { AgentRunner, LiveAgent } from './agent/live.js'
@@ -12,7 +12,6 @@ import type { Lifecycle } from './lifecycle.js'
 import type { Roster } from './roster.js'
 import type { RestartPlan } from './session-store.js'
 import {
-  migrateStores,
   type StoreMigrationProgress,
   storeOpenFailure
 } from './store-migrations/stores.js'
@@ -118,21 +117,7 @@ export const createAllSessions = ({
   }): Promise<AttachResult> {
     const result = await lifecycle.open(input.lockTimeoutMs, async signal => {
       await mkdir(sessionsRoot, { recursive: true, mode: 0o700 })
-      // Holding the host lock and before any agent attaches: older stores are
-      // brought up to date. One that fails keeps its version and its session
-      // is reported failed; the others attach.
-      const migration = await migrateStores(
-        dirname(sessionsRoot),
-        input.onStoreMigration,
-        signal
-      )
-      files.rememberHistoryRepairs(migration.pendingRepairs)
-      const unmigrated = new Map<SessionId, unknown>()
-      for (const { path, error } of migration.failed) {
-        const sessionId = relative(sessionsRoot, path).split(sep)[0]
-        if (sessionId !== undefined && !unmigrated.has(sessionId as SessionId))
-          unmigrated.set(sessionId as SessionId, error)
-      }
+      files.setMigrationProgress(input.onStoreMigration)
       const entries = await readdir(sessionsRoot, { withFileTypes: true })
       const outcomes = await Promise.all(
         entries
@@ -140,14 +125,6 @@ export const createAllSessions = ({
           .map(async entry => {
             gates.hold(entry.name as SessionId)
             const sessionId = entry.name as SessionId
-            if (unmigrated.has(sessionId))
-              return {
-                sessionId,
-                result: {
-                  state: 'failed' as const,
-                  detail: storeOpenFailure(unmigrated.get(sessionId))
-                }
-              }
             try {
               await stat(join(sessionsRoot, entry.name, 'session.sqlite'))
             } catch (error) {

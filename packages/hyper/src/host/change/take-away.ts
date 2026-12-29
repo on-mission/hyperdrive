@@ -1,24 +1,24 @@
-import type { JsonValue, SessionId } from '../../events/values.js'
+import type { SessionId } from '../../events/values.js'
 import type { AnyProvider as Provider } from '../../providers/contract.js'
 import type { Slot } from '../roster.js'
-import { DurableSessionStore } from '../session-store.js'
 import type { ChangeContext } from './context.js'
 import type { ChangeDiagnostic } from './diagnostic.js'
 
 /** Ends one agent and its Keeper. A null slot has only a Keeper to end. */
 export const createTakeAway = ({
   processes,
+  files,
   roster,
   providerFor,
   stopSignals
 }: Pick<
   ChangeContext,
-  'processes' | 'roster' | 'providerFor' | 'stopSignals'
+  'processes' | 'files' | 'roster' | 'providerFor' | 'stopSignals'
 >) => {
   // An agent this host is not driving is known only by its saved session.
   const savedProvider = (directory: string): Provider | undefined => {
     try {
-      const store = DurableSessionStore.open<JsonValue>(directory)
+      const store = files.openDirectory(directory)
       try {
         return providerFor(store.definition.providerId)
       } finally {
