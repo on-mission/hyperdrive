@@ -22,6 +22,9 @@
 #
 # Heavy runs on a shared machine: set THROTTLE to a throttle command, and the
 # whole run holds its exclusive `pr-checks` lock, one heavy step at a time.
+# Off CI it also runs at lower priority (nice 10, and utility QoS on macOS)
+# with two Vitest workers per package; PR_CHECKS_FULL_SPEED=1 runs it at full
+# speed.
 
 set -euo pipefail
 umask 022
@@ -38,6 +41,25 @@ fi
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
+
+# On a developer machine (not CI), leave room for whatever else runs there:
+# lower priority for the whole run, and two Vitest workers per package.
+# PR_CHECKS_FULL_SPEED=1 skips both.
+local_run=true
+case "${CI:-}" in ''|false|0) ;; *) local_run=false ;; esac
+[[ -n "${GITHUB_ACTIONS:-}" ]] && local_run=false
+if [[ "$local_run" == true && "${PR_CHECKS_FULL_SPEED:-}" != 1 ]]; then
+  export VITEST_MAX_FORKS="${VITEST_MAX_FORKS:-2}" VITEST_MAX_THREADS="${VITEST_MAX_THREADS:-2}"
+  if [[ -z "${PR_CHECKS_NICED:-}" ]]; then
+    export PR_CHECKS_NICED=1
+    args=()
+    if [[ "$POST" == true ]]; then args=(--post); fi
+    lower=(nice -n 10)
+    if [[ "$(uname -s)" == Darwin ]] && command -v taskpolicy >/dev/null 2>&1; then lower+=(taskpolicy -c utility); fi
+    exec "${lower[@]}" bash "$ROOT/scripts/pr-checks.sh" ${args[@]+"${args[@]}"}
+  fi
+  echo "pr-checks: nice $(ps -o nice= -p $$ | tr -d " "), VITEST_MAX_FORKS=$VITEST_MAX_FORKS, VITEST_MAX_THREADS=$VITEST_MAX_THREADS"
+fi
 
 if [[ -n "${THROTTLE:-}" && -z "${PR_CHECKS_LOCKED:-}" ]]; then
   export PR_CHECKS_LOCKED=1
