@@ -1,6 +1,7 @@
 import { mkdtemp, readFile, rm } from 'node:fs/promises'
 import { join } from 'node:path'
 import { expect, inject, test, vi } from 'vitest'
+import type { SharedEntry } from '../../events/schema.js'
 import { createSessionManager, cursor } from '../../index.js'
 import { stdioChannel } from '../../test/fake-keeper.js'
 import { testAgentEnvironment, testTempRoot } from '../../test/temp-root.js'
@@ -119,9 +120,23 @@ test.skipIf(keeperBinary === null).each([false, true])(
         commandId: 'second'
       })
       if (missing) {
-        await expect(sent).rejects.toMatchObject({
-          kind: 'conversation-missing',
-          message: 'Cursor cannot find this saved conversation.'
+        await expect(sent).resolves.toBe('queued')
+        await vi.waitFor(async () => {
+          const entries: SharedEntry[] = []
+          await manager.read(session, entry => {
+            entries.push(entry)
+          })
+          expect(entries).toContainEqual(
+            expect.objectContaining({
+              type: 'message.resolved',
+              messageId: 'second',
+              outcome: 'failed',
+              failure: expect.objectContaining({
+                kind: 'conversation-missing',
+                message: 'Cursor cannot find this saved conversation.'
+              })
+            })
+          )
         })
       } else {
         await expect(sent).resolves.toBe('queued')

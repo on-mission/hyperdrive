@@ -924,20 +924,27 @@ export const createRouting = (options: {
         recordMissed(sessionId, id)
         return
       }
+      const failure =
+        error instanceof HyperFailure ? failureFields(error) : undefined
       const unknown =
-        error instanceof HyperFailure && error.delivery === 'unknown'
+        failure?.delivery === 'unknown' ||
+        (failure === undefined &&
+          (!(await options.host.wasNotSubmitted(sessionId, id)) ||
+            !(await options.host.wasNotSubmitted(
+              sessionId,
+              privateCommandId(id, 'steer')
+            ))))
       record(sessionId, {
         type: 'message.resolved',
         messageId: id,
         outcome: unknown ? 'unknown' : 'failed',
-        ...(unknown
-          ? {}
-          : {
-              reason:
-                error instanceof Error && error.message
-                  ? error.message
-                  : 'The message was not delivered.'
-            })
+        reason:
+          error instanceof Error && error.message
+            ? error.message
+            : unknown
+              ? 'Hyper could not confirm whether this arrived.'
+              : 'The message was not delivered.',
+        ...(failure === undefined ? {} : { failure })
       })
     }
   }
@@ -1017,7 +1024,10 @@ export const createRouting = (options: {
               type: 'message.resolved',
               messageId: message.messageId,
               outcome: 'failed',
-              reason: ready.refused.message || 'The agent could not resume.'
+              reason: ready.refused.message || 'The agent could not resume.',
+              failure: failureFields(
+                operationFailure(ready.refused, { sessionId })
+              )
             })
           } else if (
             ready.resumeMissing ||
@@ -1432,6 +1442,7 @@ export const createRouting = (options: {
           retryMayRelease(queue(sessionId), id, queuedInLog))
       let result: SendRoute
       if (durableQueue) {
+        if (release) releaseForQueuedSend(sessionId, id)
         if (!queuedInLog) {
           const entry = makeEntry(
             sessionId,
@@ -1446,7 +1457,6 @@ export const createRouting = (options: {
           options.append(sessionId, entry)
         }
 
-        if (release) releaseForQueuedSend(sessionId, id)
         result = 'queued'
       } else {
         if (release)
