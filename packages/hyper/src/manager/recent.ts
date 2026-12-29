@@ -22,7 +22,8 @@ export const readRecent = async (
   reportRejectedEvent: Parameters<typeof createSharedProjection>[2],
   report: (message: string) => void,
   sectionSize = 128,
-  sectionRows = recentBuildRows
+  sectionRows = recentBuildRows,
+  persist = true
 ) => {
   const { sessionId } = view
   // A section ends after `sectionSize` messages, or sooner once `sectionRows`
@@ -97,11 +98,18 @@ export const readRecent = async (
     ids.push(...entries.filter(isMessage).map(entry => entry.id))
     rowsSince += rows.length
     if (due(ids.length, rowsSince) && !project.hasPending()) {
+      const anchor = entries.at(-1)
+      const checkpoint = persist
+        ? project.checkpoint()
+        : anchor === undefined
+          ? undefined
+          : project.readerCheckpoint(anchor)
+      if (checkpoint === undefined) return undefined
       total += ids.length
       sections.push({
         count: total,
         position: rows.at(-1)!.cursor.entry,
-        checkpoint: project.checkpoint(),
+        checkpoint,
         ids
       })
       ids = []
@@ -110,15 +118,22 @@ export const readRecent = async (
     }
   }
   total += ids.length
-  try {
-    host.withRecent(sessionId, store => store.saveRecent(sections, reset))
-  } catch (error) {
-    report(`Could not save recent reader states: ${String(error)}`)
-    return undefined
+  if (persist) {
+    try {
+      host.withRecent(sessionId, store => store.saveRecent(sections, reset))
+    } catch (error) {
+      report(`Could not save recent reader states: ${String(error)}`)
+      return undefined
+    }
   }
   const lookup = (value: string) => {
     const current = ids.findLastIndex(item => item === value)
     if (current >= 0) return total - ids.length + current + 1
+    for (const section of sections) {
+      const index = section.ids.lastIndexOf(value)
+      if (index >= 0) return section.count - section.ids.length + index + 1
+    }
+    if (reset && !persist) return undefined
     const number = host.withRecent(sessionId, store =>
       store.recentNumber(value)
     )
@@ -142,9 +157,20 @@ export const readRecent = async (
         ? anchor + count
         : undefined
   const { first, last } = host.withRecent(sessionId, store => {
-    const first = start === 0 ? undefined : store.recentSection(start, 'before')
+    const first =
+      start === 0
+        ? undefined
+        : (sections.findLast(section => section.count < start) ??
+          (reset && !persist
+            ? undefined
+            : store.recentSection(start, 'before')))
     const last =
-      end === undefined ? undefined : store.recentSection(end, 'after')
+      end === undefined
+        ? undefined
+        : ((reset && !persist
+            ? undefined
+            : store.recentSection(end, 'after')) ??
+          sections.find(section => section.count > end))
     return {
       first:
         first !== undefined && first.position <= revision ? first : undefined,
@@ -154,7 +180,7 @@ export const readRecent = async (
   const through = last?.position ?? revision
   // A span longer than `sectionRows`, saved by an older reader, gains the
   // sections it lacks as it is projected, so the next page read is short.
-  const refine = through - (first?.position ?? 0) > sectionRows
+  const refine = persist && through - (first?.position ?? 0) > sectionRows
   const refined: RecentSection[] = []
   let canSave = false
   let firstWalk = true

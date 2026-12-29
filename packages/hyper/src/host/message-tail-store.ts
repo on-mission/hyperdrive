@@ -1,4 +1,5 @@
 import type { DatabaseSync } from 'node:sqlite'
+import { setImmediate } from 'node:timers/promises'
 import { deserialize, serialize } from 'node:v8'
 import type { SharedProjectionCheckpoint } from '../events/projection.js'
 import { rowEndSequence } from '../events/sequence.js'
@@ -66,6 +67,12 @@ export type MessageTailSlot = 0 | 1
 const prefix = (slot: MessageTailSlot) =>
   slot === 0 ? 'message_tail_' : 'message_tail_next_'
 const trimRows = 128
+
+type PayloadPointer = { readonly messageTailPayload: string }
+const payloadPointer = (value: unknown): value is PayloadPointer =>
+  value != null &&
+  typeof value === 'object' &&
+  typeof (value as Partial<PayloadPointer>).messageTailPayload === 'string'
 
 /** The session-wide message index lives beside the turn index in the root store. */
 export class MessageTailStore {
@@ -144,6 +151,129 @@ export class MessageTailStore {
     )
   }
 
+  readHead(check: () => void): Promise<MessageTailHead | undefined> {
+    return this.readPoint('head', 'id', 1, check)
+  }
+
+  async checkpointAtOrBefore(
+    cursor: number,
+    epoch: string,
+    newerThan: number,
+    check: () => void
+  ): Promise<MessageTailPoint | undefined> {
+    const next = this.prepare(`
+      SELECT cursor FROM message_tail_checkpoint WHERE cursor <= ? AND cursor > ?
+      ORDER BY cursor DESC LIMIT 1
+    `)
+    for (;;) {
+      check()
+      const row = next.get(cursor, newerThan)
+      if (row === undefined) break
+      const position = Number(row['cursor'])
+      try {
+        const point = await this.readPoint(
+          'checkpoint',
+          'cursor',
+          position,
+          check
+        )
+        if (point?.epoch === epoch && point.sequence?.overflow === false)
+          return point
+      } catch (error) {
+        if (!(error instanceof UnreadableMessageTail)) throw error
+      }
+      cursor = position - 1
+      await setImmediate()
+    }
+    return undefined
+  }
+
+  async readCheckpointBefore(
+    message: number,
+    check: () => void
+  ): Promise<MessageTailPoint | undefined> {
+    const row = this.prepare(`
+      SELECT cursor FROM message_tail_checkpoint WHERE messages < ?
+      ORDER BY messages DESC, cursor DESC LIMIT 1
+    `).get(message)
+    return row === undefined
+      ? undefined
+      : this.readPoint('checkpoint', 'cursor', Number(row['cursor']), check)
+  }
+
+  private async readPoint<T extends MessageTailPoint>(
+    table: 'head' | 'checkpoint',
+    key: 'id' | 'cursor',
+    position: number,
+    check: () => void
+  ): Promise<T | undefined> {
+    const row = this.prepare(
+      `SELECT length(value) AS bytes FROM message_tail_${table} WHERE ${key} = ?`
+    ).get(position)
+    if (row === undefined) return undefined
+    const size = Number(row['bytes'])
+    const block = 128 * 1024
+    const bytes = Buffer.allocUnsafe(size)
+    const version =
+      size > block ? this.db.prepare('PRAGMA data_version') : undefined
+    const before = version?.get()?.['data_version']
+    const part = this.prepare(
+      `SELECT substr(value, ?, ?) AS bytes FROM message_tail_${table} WHERE ${key} = ?`
+    )
+    for (let offset = 0; offset < size; offset += block) {
+      check()
+      const chunk = part.get(offset + 1, block, position)?.['bytes'] as
+        | Uint8Array
+        | undefined
+      if (chunk?.byteLength !== Math.min(block, size - offset))
+        throw new UnreadableMessageTail(
+          'A message checkpoint changed while it was read.'
+        )
+      bytes.set(chunk, offset)
+      if (offset + block < size) await setImmediate()
+    }
+    if (before !== version?.get()?.['data_version'])
+      throw new UnreadableMessageTail(
+        'A legacy checkpoint changed while it was read.'
+      )
+    const decode = (bytes: Uint8Array): unknown => {
+      try {
+        return deserialize(bytes)
+      } catch (cause) {
+        throw new UnreadableMessageTail('Could not decode the message index.', {
+          cause
+        })
+      }
+    }
+    let value = decode(bytes)
+    if (payloadPointer(value)) {
+      const id = value.messageTailPayload
+      const size = Number(
+        this.prepare(`
+        SELECT sum(length(bytes)) AS bytes FROM message_tail_payload WHERE payload = ?
+      `).get(id)?.['bytes']
+      )
+      const payload = Buffer.allocUnsafe(size)
+      const part = this.prepare(`
+        SELECT bytes FROM message_tail_payload WHERE payload = ? AND part = ?
+      `)
+      for (let offset = 0; offset < size; offset += block) {
+        check()
+        const chunk = part.get(id, offset)?.['bytes'] as Uint8Array | undefined
+        if (chunk?.byteLength !== Math.min(block, size - offset))
+          throw new UnreadableMessageTail(
+            'A message checkpoint has missing chunks.'
+          )
+        payload.set(chunk, offset)
+        if (offset + block < size) await setImmediate()
+      }
+      value = decode(payload)
+    }
+    if (!checkpoint(value as T))
+      throw new UnreadableMessageTail('Could not decode the message index.')
+    return value as T
+  }
+
   checkpointBefore(message: number): MessageTailPoint | undefined {
     const row = this.prepare(`
       SELECT value FROM message_tail_checkpoint WHERE messages < ?
@@ -201,8 +331,16 @@ export class MessageTailStore {
   ): T | undefined {
     if (row === undefined) return undefined
     try {
-      const value = deserialize(row['value'] as Uint8Array) as T
-      if (valid(value)) return value
+      let value: unknown = deserialize(row['value'] as Uint8Array)
+      if (payloadPointer(value)) {
+        const parts = this.prepare(`
+          SELECT bytes FROM message_tail_payload WHERE payload = ? ORDER BY part
+        `).all(value.messageTailPayload)
+        value = deserialize(
+          Buffer.concat(parts.map(part => part['bytes'] as Uint8Array))
+        )
+      }
+      if (valid(value as T)) return value as T
     } catch (cause) {
       throw new UnreadableMessageTail('Could not decode the message index.', {
         cause
@@ -243,14 +381,17 @@ export class MessageTailStore {
     this.transaction(() => {
       for (const [table, key] of [
         ['message', 'number'],
-        ['checkpoint', 'cursor']
+        ['checkpoint', 'cursor'],
+        ['payload', 'rowid'],
+        ['payload_ref', 'rowid']
       ]) {
         if (!this.exists(prefix(this.slot) + table)) continue
+        const limit = table === 'payload' ? 4 : trimRows
         const result = this.prepare(
           `DELETE FROM message_tail_${table} WHERE ${key} IN
           (SELECT ${key} FROM message_tail_${table} ORDER BY ${key} LIMIT ?)`
-        ).run(trimRows)
-        more ||= result.changes === trimRows
+        ).run(limit)
+        more ||= result.changes === limit
       }
     })
     return more
@@ -297,19 +438,80 @@ export class MessageTailStore {
     })
   }
 
-  save(head: MessageTailHead, messages: readonly TailMessage[] = []): void {
+  stagePayload(payload: string, part: number, bytes: Uint8Array): void {
+    this.db.exec(
+      this.sql(`
+      CREATE TABLE IF NOT EXISTS message_tail_payload (
+        payload TEXT, part INTEGER, bytes BLOB NOT NULL, PRIMARY KEY (payload, part)
+      );
+      CREATE TABLE IF NOT EXISTS message_tail_payload_ref (
+        cursor INTEGER PRIMARY KEY, payload TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS message_tail_payload_ref_id
+        ON message_tail_payload_ref (payload)
+    `)
+    )
+    this.prepare('INSERT INTO message_tail_payload VALUES (?, ?, ?)').run(
+      payload,
+      part,
+      bytes
+    )
+  }
+
+  discardPayload(payload: string): boolean {
+    if (!this.exists(prefix(this.slot) + 'payload')) return false
+    const removed = this.prepare(`
+      DELETE FROM message_tail_payload WHERE rowid IN (
+        SELECT rowid FROM message_tail_payload WHERE payload = ? AND
+          NOT EXISTS (SELECT 1 FROM message_tail_payload_ref WHERE payload = ?)
+          LIMIT 4
+      )
+    `).run(payload, payload).changes
+    return removed === 4
+  }
+
+  save(
+    head: MessageTailHead,
+    messages: readonly TailMessage[] = [],
+    prepared?: Uint8Array | PayloadPointer
+  ): string | undefined {
+    let retired: string | undefined
     this.transaction(() => {
       this.db.exec(this.sql('DELETE FROM message_tail_open'))
       this.writeMessages(messages)
-      const value = serialize(head)
+      const checkpoint = head.savedCheckpoint === head.cursor && head.cursor > 0
+      const value =
+        prepared instanceof Uint8Array ? prepared : serialize(prepared ?? head)
+      const payload = payloadPointer(prepared)
+        ? prepared.messageTailPayload
+        : undefined
+      if (this.exists(prefix(this.slot) + 'payload_ref')) {
+        const previous = this.prepare(
+          'SELECT payload FROM message_tail_payload_ref WHERE cursor = -1'
+        ).get()
+        retired = previous?.['payload'] as string | undefined
+        const update = (cursor: number) => {
+          if (payload === undefined)
+            this.prepare(
+              'DELETE FROM message_tail_payload_ref WHERE cursor = ?'
+            ).run(cursor)
+          else
+            this.prepare(
+              'INSERT OR REPLACE INTO message_tail_payload_ref VALUES (?, ?)'
+            ).run(cursor, payload)
+        }
+        update(-1)
+        if (checkpoint) update(head.cursor)
+      }
       this.prepare(
         'INSERT OR REPLACE INTO message_tail_head VALUES (1, ?)'
       ).run(value)
-      if (head.savedCheckpoint === head.cursor && head.cursor > 0)
+      if (checkpoint)
         this.prepare(
           'INSERT OR REPLACE INTO message_tail_checkpoint VALUES (?, ?, ?)'
         ).run(head.cursor, head.messages, value)
     })
+    return retired
   }
 
   saveOpen(

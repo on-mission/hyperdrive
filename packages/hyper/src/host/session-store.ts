@@ -339,6 +339,10 @@ export type HistorySummary = {
   start?: SummaryStart
   forkedFrom?: Extract<LogEntry, { type: 'session.forked' }>['from']
   lastCompletedTurn?: string | undefined
+  lastTurnEntry?:
+    | Extract<LogEntry, { type: 'turn.completed' }>
+    | null
+    | undefined
   hasUserMessages?: true
   observedQueue?: ObservedQueue
   leftAtOpen?: LeftAtOpenFold
@@ -559,6 +563,7 @@ export class DurableSessionStore<Body extends JsonValue> {
   private advanceTypeMark?: StatementSync
   private typeTable?: boolean
   private readerCacheWrite?: StatementSync
+  private dataVersionStatement?: StatementSync
   private readonly writeCommandEntry: (key: string, entry: CommandEntry) => void
 
   private constructor(
@@ -2078,6 +2083,11 @@ export class DurableSessionStore<Body extends JsonValue> {
     )
   }
 
+  historyDataVersion(): number {
+    this.dataVersionStatement ??= this.db.prepare('PRAGMA data_version')
+    return Number(this.dataVersionStatement.get()?.['data_version'])
+  }
+
   historyGeneration(): { id: string; rewrite: string | null } {
     const row = this.db
       .prepare('SELECT id, rewrite FROM history_generation')
@@ -2334,13 +2344,16 @@ export class DurableSessionStore<Body extends JsonValue> {
                 summary.openCompactions?.delete(id)
             break
         }
-        if (
-          entry.type === 'turn.completed' &&
-          entry.turnId !== undefined &&
-          summary.quitTurns?.delete(entry.turnId) === true &&
-          (entry.outcome === 'stopped' || entry.outcome === 'failed')
-        )
-          return { ...entry, cutOffAt: entry.at }
+        if (entry.type === 'turn.completed') {
+          const cut =
+            entry.turnId !== undefined &&
+            summary.quitTurns?.delete(entry.turnId) === true &&
+            (entry.outcome === 'stopped' || entry.outcome === 'failed')
+          const completion = cut ? { ...entry, cutOffAt: entry.at } : entry
+          summary.lastTurnEntry =
+            entry.turnId === undefined || change?.seed ? null : completion
+          return completion
+        }
         return entry
       })
       if (
