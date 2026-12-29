@@ -31,7 +31,7 @@ export type MessageTailHead = MessageTailPoint & {
 
 export type MessageTailSeekPoint = Pick<
   MessageTailHead,
-  'cursor' | 'epoch' | 'logic' | 'prefix'
+  'cursor' | 'epoch' | 'logic' | 'prefix' | 'messages'
 > & { complete: boolean }
 
 export type TailMessage = TailPosition & {
@@ -120,6 +120,18 @@ export class MessageTailStore {
     return this.at(this.slot === 0 ? 1 : 0)
   }
 
+  isActive(): boolean {
+    return this.slot === (this.slots()?.['active'] ?? 0)
+  }
+
+  generation(): number {
+    if (!this.exists(`${prefix(this.slot)}generation`)) return 0
+    const row = this.prepare(
+      'SELECT value FROM message_tail_generation WHERE id = 1'
+    ).get()
+    return Number(row?.['value'] ?? 0)
+  }
+
   retired(): MessageTailSlot | undefined {
     const retired = this.slots()?.['retired']
     return retired === 0 || retired === 1 ? retired : undefined
@@ -154,6 +166,23 @@ export class MessageTailStore {
       this.prepare('SELECT 1 FROM message_tail_head WHERE id = 1').get() !==
       undefined
     )
+  }
+
+  seekMetadata(key: number): MessageTailSeekPoint | undefined {
+    if (!this.exists(`${prefix(this.slot)}seek_metadata`)) return undefined
+    const row = this.prepare(`
+      SELECT cursor, epoch, logic, prefix, complete, messages
+      FROM message_tail_seek_metadata WHERE key = ?
+    `).get(key)
+    if (row === undefined) return undefined
+    return {
+      cursor: Number(row['cursor']),
+      ...(typeof row['epoch'] === 'string' ? { epoch: row['epoch'] } : {}),
+      logic: String(row['logic']),
+      prefix: String(row['prefix']),
+      complete: row['complete'] === 1,
+      messages: Number(row['messages'])
+    }
   }
 
   readHead(check: () => void): Promise<MessageTailHead | undefined> {
@@ -287,22 +316,6 @@ export class MessageTailStore {
     return this.decode(row, checkpoint)
   }
 
-  seekMetadata(key: number): MessageTailSeekPoint | undefined {
-    if (!this.exists(prefix(this.slot) + 'seek_metadata')) return undefined
-    const row = this.prepare(`
-      SELECT cursor, epoch, logic, prefix, complete
-      FROM message_tail_seek_metadata WHERE key = ?
-    `).get(key)
-    if (row === undefined) return undefined
-    return {
-      cursor: Number(row['cursor']),
-      epoch: String(row['epoch']),
-      logic: String(row['logic']),
-      prefix: String(row['prefix']),
-      complete: row['complete'] === 1
-    }
-  }
-
   seekCheckpointCursor(limit: number): number | undefined {
     const row = this.prepare(`
       SELECT cursor FROM message_tail_checkpoint WHERE cursor <= ?
@@ -327,12 +340,17 @@ export class MessageTailStore {
     )
   }
 
-  anchor(id: string, type?: MessageType): TailMessage | undefined {
+  anchor(
+    id: string,
+    type?: MessageType,
+    through = Number.MAX_SAFE_INTEGER
+  ): TailMessage | undefined {
     return this.readMessage(
       this.prepare(`
-      SELECT * FROM message_tail_message WHERE id = ? ${type === undefined ? '' : 'AND type = ?'}
+      SELECT * FROM message_tail_message WHERE id = ? AND number <= ?
+      ${type === undefined ? '' : 'AND type = ?'}
       ORDER BY number DESC LIMIT 1
-    `).get(...(type === undefined ? [id] : [id, type]))
+    `).get(...(type === undefined ? [id, through] : [id, through, type]))
     )
   }
 
@@ -340,15 +358,32 @@ export class MessageTailStore {
     side: 'before' | 'after',
     pivot: number,
     offset: number,
-    type?: MessageType
+    type?: MessageType,
+    through = Number.MAX_SAFE_INTEGER
   ): TailMessage | undefined {
     const operator = side === 'before' ? '<' : '>'
     const order = side === 'before' ? 'DESC' : 'ASC'
     return this.readMessage(
       this.prepare(`
-      SELECT * FROM message_tail_message WHERE number ${operator} ? ${type === undefined ? '' : 'AND type = ?'}
+      SELECT * FROM message_tail_message WHERE number ${operator} ? AND number <= ?
+      ${type === undefined ? '' : 'AND type = ?'}
       ORDER BY number ${order} LIMIT 1 OFFSET ?
-    `).get(...(type === undefined ? [pivot, offset] : [pivot, type, offset]))
+    `).get(
+        ...(type === undefined
+          ? [pivot, through, offset]
+          : [pivot, through, type, offset])
+      )
+    )
+  }
+
+  countAfter(pivot: number, through: number, type?: MessageType): number {
+    return Number(
+      this.prepare(`
+      SELECT count(*) AS count FROM message_tail_message
+      WHERE number > ? AND number <= ? ${type === undefined ? '' : 'AND type = ?'}
+    `).get(
+        ...(type === undefined ? [pivot, through] : [pivot, through, type])
+      )?.['count'] ?? 0
     )
   }
 
@@ -395,9 +430,27 @@ export class MessageTailStore {
   }
 
   private invalidateHead(): void {
-    for (const table of ['head', 'open'])
-      if (this.exists(prefix(this.slot) + table))
-        this.db.exec(`DELETE FROM ${prefix(this.slot)}${table}`)
+    const head = this.exists(`${prefix(this.slot)}head`)
+      ? this.prepare('DELETE FROM message_tail_head WHERE id = 1').run()
+      : undefined
+    if (this.exists(`${prefix(this.slot)}open`))
+      this.prepare('DELETE FROM message_tail_open').run()
+    if (head === undefined || head.changes === 0) return
+
+    // Normal advancement leaves the committed prefix intact. Resetting the
+    // slot invalidates any readers that captured its previous prefix.
+    if (!this.exists(`${prefix(this.slot)}generation`))
+      this.db.exec(
+        this.sql(`
+        CREATE TABLE IF NOT EXISTS message_tail_generation (
+          id INTEGER PRIMARY KEY, value INTEGER NOT NULL
+        )
+      `)
+      )
+    this.prepare(`
+      INSERT INTO message_tail_generation VALUES (1, 1)
+      ON CONFLICT(id) DO UPDATE SET value = value + 1
+    `).run()
   }
 
   invalidate(): void {
@@ -408,7 +461,10 @@ export class MessageTailStore {
     this.transaction(() => {
       const active = this.slots()?.['active'] ?? 0
       if (active !== this.slot) return
-      if (this.hasPublished(version)) this.invalidateHead()
+      const published = this.prepare(
+        'SELECT 1 FROM message_tail_open WHERE id = 1 AND version = ?'
+      ).get(version)
+      if (published !== undefined) this.invalidateHead()
     })
   }
 
@@ -523,18 +579,20 @@ export class MessageTailStore {
       this.db.exec(this.sql('DELETE FROM message_tail_open'))
       this.writeMessages(messages)
       const checkpoint = head.savedCheckpoint === head.cursor && head.cursor > 0
-      // Derived metadata is written with the payload and is independent of its encoding.
-      if (!this.exists(prefix(this.slot) + 'seek_metadata'))
+      // Keep the small admission facts beside the checkpoint and publish
+      // them atomically with its payload.
+      if (!this.exists(`${prefix(this.slot)}seek_metadata`))
         this.db.exec(
           this.sql(`
           CREATE TABLE IF NOT EXISTS message_tail_seek_metadata (
             key INTEGER PRIMARY KEY, cursor INTEGER NOT NULL, epoch TEXT,
-            logic TEXT NOT NULL, prefix TEXT NOT NULL, complete INTEGER NOT NULL
+            logic TEXT NOT NULL, prefix TEXT NOT NULL, complete INTEGER NOT NULL,
+            messages INTEGER NOT NULL
           )
         `)
         )
       const saveMetadata = this.prepare(`
-        INSERT OR REPLACE INTO message_tail_seek_metadata VALUES (?, ?, ?, ?, ?, ?)
+        INSERT OR REPLACE INTO message_tail_seek_metadata VALUES (?, ?, ?, ?, ?, ?, ?)
       `)
       const complete =
         head.sequence?.overflow === false &&
@@ -547,7 +605,8 @@ export class MessageTailStore {
           head.epoch ?? null,
           head.logic,
           head.prefix,
-          Number(complete)
+          Number(complete),
+          head.messages
         )
       saveSeekPoint(0)
       if (checkpoint) saveSeekPoint(head.cursor)
