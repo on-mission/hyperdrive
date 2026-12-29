@@ -10,6 +10,7 @@ import type { z } from 'zod'
 import type { ConversationPart } from '../conversation/turns.js'
 import { parseJsonText } from '../events/json.js'
 import { outgoingTextOf } from '../events/outgoing-text.js'
+import type { SequencePosition } from '../events/sequence.js'
 import { type SubscriberDrop, startFields } from '../events/session-types.js'
 import {
   describeFailure,
@@ -41,7 +42,8 @@ import {
   serveResponseSchemas,
   type streamDropSchema,
   type streamEndSchema,
-  type streamFailureSchema
+  type streamFailureSchema,
+  type streamPositionSchema
 } from './wire.js'
 
 export type ServedManager = {
@@ -74,6 +76,7 @@ const statusFor = (kind: FailureKind): number => {
       return 503
     case 'model-unavailable':
     case 'context-too-long':
+    case 'sequence-capacity':
       return 422
     case 'other':
       return 500
@@ -214,6 +217,7 @@ type StreamGate<Line> = {
 type SubscribeLine =
   | ServeResponseMap['subscribe']
   | z.infer<typeof streamDropSchema>
+  | z.infer<typeof streamPositionSchema>
 
 type ReadLine =
   | ConversationPart
@@ -1082,6 +1086,13 @@ const writeSubscribe = async (
     live.stop()
     gate.end()
   }
+  response.on('close', finish)
+  let sentPosition = false
+  const sendPosition = async (position: SequencePosition): Promise<void> => {
+    await stream.ensure()
+    await gate.push({ stream: 'position', ...position })
+    sentPosition = true
+  }
   const [error, stop] = await tryit(() =>
     manager.subscribe(
       {
@@ -1095,6 +1106,7 @@ const writeSubscribe = async (
                 Parameters<SessionManager['subscribe']>[0]['types']
               >
             }),
+        onPosition: sendPosition,
         onDrop: drop => {
           if (live.ended) return
           live.ended = true
@@ -1123,8 +1135,16 @@ const writeSubscribe = async (
     stop()
     return
   }
-  response.on('close', finish)
   await stream.ensure()
+  if (stop.epoch !== undefined && stop.through !== undefined) {
+    if (!sentPosition)
+      await sendPosition({
+        epoch: stop.epoch,
+        through: stop.through,
+        ...(stop.reset === undefined ? {} : { reset: stop.reset })
+      })
+    if (stop.reset) finish()
+  }
 }
 
 // A read streams its entries, one per line, then an end line. A failure
@@ -1198,5 +1218,6 @@ const writeRead = async (
 const dropLine = (drop: SubscriberDrop): z.infer<typeof streamDropSchema> => ({
   stream: 'drop',
   reason: drop.reason,
-  lastEventId: drop.lastEventId
+  lastEventId: drop.lastEventId,
+  ...(drop.lastCursor === undefined ? {} : { lastCursor: drop.lastCursor })
 })

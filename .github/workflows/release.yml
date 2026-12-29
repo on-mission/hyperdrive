@@ -316,7 +316,7 @@ jobs:
     needs: [verify, tag]
     if: needs.verify.outputs.release == 'true'
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 75
     # No reviewers: the environment only names this job for npm trusted publishing.
     environment: npm
     permissions:
@@ -372,10 +372,17 @@ jobs:
               echo "$name@$version already published with the same integrity; skipping."
               continue
             fi
-            npm publish "./$file" --access public --registry "$REGISTRY" --tag latest --ignore-scripts
-            for _ in 1 2 3 4 5 6; do
-              published="$(npm view "$name@$version" dist.integrity --registry "$REGISTRY" 2>/dev/null || true)"
-              [ -n "$published" ] && break; sleep 10
+            # A version npm already has (a re-run started before the registry
+            # showed it) is refused; the integrity check below then decides.
+            if ! npm publish "./$file" --access public --registry "$REGISTRY" --tag latest --ignore-scripts 2> >(tee "$RUNNER_TEMP/publish.err" >&2); then
+              grep -qiE 'previously published|cannot publish over' "$RUNNER_TEMP/publish.err" \
+                || { echo "::error::npm publish failed for $name@$version"; exit 1; }
+              echo "$name@$version is already on npm; checking its integrity."
+            fi
+            # The registry can take minutes to show a new version: wait up to 10.
+            for _ in $(seq 1 40); do
+              published="$(npm view "$name@$version" dist.integrity --registry "$REGISTRY" --prefer-online 2>/dev/null || true)"
+              [ -n "$published" ] && break; sleep 15
             done
             if [ "$published" != "$integrity" ]; then echo "::error::$name@$version published integrity is '${published:-none}', expected $integrity"; exit 1; fi
             echo "Published $name@$version ($integrity)"

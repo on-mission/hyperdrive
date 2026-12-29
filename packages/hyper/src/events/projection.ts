@@ -319,6 +319,39 @@ export type SharedProjectionCheckpoint = {
   usageProviders: Map<string, string>
 }
 
+// A bounded preflight for the optional reader cache. Charge even shared
+// objects each time and reject deep values before recursing further.
+const fitsReaderCheckpoint = (value: unknown): boolean => {
+  let remaining = 512 * 1024
+  const fits = (item: unknown, depth: number): boolean => {
+    remaining -= 32
+    if (typeof item === 'string') remaining -= item.length * 2
+    if (remaining < 0 || depth === 40) return false
+    if (item === null || typeof item !== 'object') return true
+    if (ArrayBuffer.isView(item) || item instanceof ArrayBuffer) {
+      remaining -= item.byteLength
+    } else if (Array.isArray(item)) {
+      if (item.length * 32 > remaining) return false
+      for (const val of item) if (!fits(val, depth + 1)) return false
+    } else if (item instanceof Map) {
+      if (item.size * 64 > remaining) return false
+      for (const [key, val] of item)
+        if (!fits(key, depth + 1) || !fits(val, depth + 1)) return false
+    } else if (item instanceof Set) {
+      if (item.size * 32 > remaining) return false
+      for (const val of item) if (!fits(val, depth + 1)) return false
+    } else {
+      for (const key in item) {
+        if (!Object.hasOwn(item, key)) continue
+        if (!fits(key, depth + 1) || !fits(Reflect.get(item, key), depth + 1))
+          return false
+      }
+    }
+    return remaining >= 0
+  }
+  return fits(value, 0)
+}
+
 export const createSharedProjection = (
   sessionId: string,
   nameModel?: (provider: string, model: string) => NamedModel,
@@ -514,7 +547,22 @@ export const createSharedProjection = (
         state,
         quit,
         usageProviders
-      })
+      }),
+    readerCheckpoint(
+      anchor: SharedEntry
+    ): SharedProjectionCheckpoint | undefined {
+      if (orderApprovals.hasPending()) return undefined
+      const snapshot = {
+        projection,
+        order: { ...order, pending: [] },
+        state,
+        quit,
+        usageProviders
+      }
+      return fitsReaderCheckpoint([snapshot, anchor])
+        ? structuredClone(snapshot)
+        : undefined
+    }
   })
 }
 
@@ -532,6 +580,7 @@ export type Subscription = {
   readonly push: (entries: readonly SharedEntry[]) => void
   readonly close: () => void
   readonly protocolError: () => void
+  readonly drop?: (reason: SubscriberDrop['reason']) => void
   /** With `more`: the next entries of the replay, already after the anchor. */
   readonly appendInitial: (entries: readonly SharedEntry[]) => void
   /** With `more`: the replay is complete; live entries follow. */
@@ -734,6 +783,7 @@ export const subscribeEntries = ({
     push,
     close,
     protocolError: () => drop('protocol'),
+    drop,
     appendInitial,
     finishInitial,
     caughtUp

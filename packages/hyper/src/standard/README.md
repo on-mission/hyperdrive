@@ -1,13 +1,30 @@
-# Standard provider live suite
+# Standard provider tests
 
-From `packages/hyper`, build the package and run the suite under the normal signed-in accounts:
+The offline standard tests use fixtures and stand-ins. From the repository
+root, `pnpm run verify` runs them with the newly built Keeper. To run just
+these tests after building Hyper and Keeper:
+
+```sh
+pnpm --filter ./packages/hyper exec vitest run --maxWorkers=2 src/standard
+```
+
+Use `HYPER_KEEPER_TEST_BINARY` to point offline Vitest at an existing
+Keeper. The [offline cross-release guide](cross-build/README.md) shows
+how to test two built checkouts without provider accounts.
+
+To opt into real provider tests, use signed-in test accounts and name the
+providers to run. From `packages/hyper`:
 
 ```sh
 pnpm run build
-HYPER_STANDARD_LIVE=codex,claude pnpm exec vitest run src/standard
+HYPER_STANDARD_LIVE=codex,claude pnpm exec vitest run --maxWorkers=2 src/standard/standard-live.test.ts
 ```
 
-Build the Rust keeper first. Use `HYPER_KEEPER_BINARY` to point to another build. Vitest's `-t` can run one case, such as `-t 'codex inputs'`.
+In PowerShell, set `$env:HYPER_STANDARD_LIVE = 'codex,claude'` before running
+Vitest and remove it with `Remove-Item Env:HYPER_STANDARD_LIVE` afterward.
+Set `HYPER_KEEPER_BINARY` to override the Keeper for these signed-in cases,
+using the `.exe` path on Windows. Use `-t` to select a single case, and
+`HYPER_STANDARD_RESULTS` to set the JSONL results path.
 
 Add one entry to `providers.ts` with the public provider factory, a small model ID or catalogue pattern, and any fixture setup. Set `standIn: true` on an entry when its factory runs a stand-in so the result lines identify that run. The cases call the public manager and use the provider's `support` to choose capability assertions. All profiles and workspaces are temporary. Claude uses the existing sign-in and the installed SDK, with personal settings excluded so permission hooks leave approvals for the test to answer. Cursor runs with `local.settingSources: []` for the same reason: no personal or project rules, skills, hooks or MCP servers.
 

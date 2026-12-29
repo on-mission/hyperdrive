@@ -62,6 +62,7 @@ import type {
   ResumeHandle,
   SteerOutcome
 } from '../providers/contract.js'
+import { grokProviderId } from '../providers/grok-cli/provider-id.js'
 import type { DeferredCommand } from './commands.js'
 import { carriesMessage, isHeldQueueCommand, isPrompt } from './commands.js'
 import type {
@@ -84,10 +85,18 @@ import {
 } from './message-queue.js'
 import { MessageTailStore } from './message-tail-store.js'
 import type { PumpCommit, PumpStore } from './pump.js'
+import {
+  chunkedRawHistory,
+  literalRawHistory,
+  RawHistoryCodec,
+  rawHistoryWriteBudget
+} from './raw-history-codec.js'
 import { decodeSavedValue, encodeSavedValue } from './saved-value.js'
 import { repairCodexToolPages } from './store-migrations/9-codex-tool-page.js'
 import { repairGrokFinishedTools } from './store-migrations/11-grok-finished-tools.js'
 import { messageTailSchema } from './store-migrations/12-message-tail.js'
+import { rawHistoryChunkSchema } from './store-migrations/13-raw-history-chunks.js'
+import { historyGenerationSchema } from './store-migrations/14-history-generation.js'
 import {
   changedHistoryRepair,
   finishHistoryRepair,
@@ -103,6 +112,7 @@ import {
   storeSession
 } from './store-migrations/index.js'
 import { exists } from './store-migrations/values.js'
+import type { StoreSlice, StoreWork } from './store-work.js'
 
 const legacyConversationEnd =
   '[Conversation context restored. Reply with "Ready." only and do not call any tools until the next message.]'
@@ -160,6 +170,9 @@ export type ReplacementPlan = {
   }
   resume?: ResumeHandle
   result: ReplacementOutcome
+  /** Committed position of the replacement marker, before archive loss. */
+  historyBase?: number
+  sequenceBaseline?: { id: string; rewrite: string | null }
   refusal?: Failure
   step:
     | 'planned'
@@ -423,11 +436,13 @@ const unpack = <T>(row: Record<string, unknown>): T =>
 const decodeHistoryBlob = <T>(
   bytes: Uint8Array,
   part: HistoryDecodeIssue['part'],
-  readable?: (value: unknown) => boolean
+  readable?: (value: unknown) => boolean,
+  decodeBytes?: (bytes: Uint8Array) => Uint8Array
 ):
   | { value: T; issue?: never }
   | { value?: never; issue: HistoryDecodeIssue } => {
   try {
+    bytes = decodeBytes?.(bytes) ?? bytes
     const value = unpack<T>({ value: bytes })
     if (readable !== undefined && !readable(value))
       throw new Error('The saved value has an unreadable shape.')
@@ -514,7 +529,7 @@ const writePortableValues = false
  * store's `PRAGMA user_version`. Raise it with a new step in
  * `store-migrations` whenever a saved shape changes.
  */
-export const sessionStoreVersion = 12
+export const sessionStoreVersion = 14
 
 export class DurableSessionStore<Body extends JsonValue> {
   private currentDefinition: SessionDefinition
@@ -524,6 +539,7 @@ export class DurableSessionStore<Body extends JsonValue> {
   private readonly db: DatabaseSync
   private insertLookup?: StatementSync
   private insertHistory?: StatementSync
+  private rawHistoryCodec?: RawHistoryCodec
   private insertType?: StatementSync
   private advanceTypeMark?: StatementSync
   private typeTable?: boolean
@@ -617,7 +633,10 @@ export class DurableSessionStore<Body extends JsonValue> {
         );
         CREATE INDEX keeper_positions ON history(binding, seq)
           WHERE source = 'keeper';
-        CREATE TABLE history_raw (position INTEGER PRIMARY KEY, value BLOB NOT NULL);
+        CREATE TABLE history_raw (
+          position INTEGER PRIMARY KEY, value BLOB NOT NULL, codec INTEGER NOT NULL DEFAULT 0
+        );
+        ${rawHistoryChunkSchema}
         CREATE TABLE history_lookup (
           kind TEXT NOT NULL, id TEXT NOT NULL, binding TEXT NOT NULL,
           position INTEGER NOT NULL, offset INTEGER NOT NULL DEFAULT -1, detail TEXT,
@@ -642,6 +661,7 @@ export class DurableSessionStore<Body extends JsonValue> {
         ${historyVersionSchema}
         ${historyTypeSchema}
         ${messageTailSchema}
+        ${historyGenerationSchema}
         PRAGMA user_version = ${sessionStoreVersion};
       `)
       db.prepare('INSERT INTO bindings VALUES (?, ?, NULL)').run(
@@ -1248,6 +1268,7 @@ export class DurableSessionStore<Body extends JsonValue> {
       )
       const recorded = new Set<Incarnation>([this.definition.incarnation])
       const seedResumes = new Map<Incarnation, ResumeHandle>()
+      const rawBudget = rawHistoryWriteBudget()
       for (const row of seed) {
         if (!recorded.has(row.incarnation)) {
           saveDefinition.run(row.incarnation, this.encode(row.definition), null)
@@ -1258,7 +1279,7 @@ export class DurableSessionStore<Body extends JsonValue> {
           row.incarnation !== this.definition.incarnation
         )
           seedResumes.set(row.incarnation, row.resume)
-        this.writeHistory('seed', row, null)
+        this.writeHistory('seed', row, null, undefined, rawBudget)
       }
       const saveResume = this.db.prepare(
         'UPDATE bindings SET archived_resume = ? WHERE id = ?'
@@ -1436,10 +1457,19 @@ export class DurableSessionStore<Body extends JsonValue> {
   promoteReplacement(
     plan: ReplacementPlan,
     historyBase: number,
-    hasUserMessages: boolean
+    hasUserMessages: boolean,
+    source: Incarnation
   ): void {
     this.transaction(() => {
-      this.saveReplacement(plan)
+      const prior = this.promotion()
+      if (
+        plan.result.to === prior?.incarnation
+          ? prior?.historyBase !== historyBase
+          : plan.result.from !== source ||
+            historyBase <= (prior?.historyBase ?? 0)
+      )
+        this.rewriteHistoryGeneration()
+      this.saveReplacement({ ...plan, historyBase })
       this.db.exec('DELETE FROM promotion')
       this.db
         .prepare('INSERT INTO promotion VALUES (?, ?, ?)')
@@ -1448,13 +1478,46 @@ export class DurableSessionStore<Body extends JsonValue> {
   }
 
   saveReplacement(plan: ReplacementPlan): void {
-    this.write(() =>
+    const save = () => {
+      const previous = this.db
+        .prepare('SELECT value FROM replacements WHERE id = ?')
+        .get(plan.input.operationId)
+      const prior =
+        previous === undefined ? undefined : unpack<ReplacementPlan>(previous)
+      if (
+        prior?.step === 'committed' &&
+        (plan.step !== 'committed' ||
+          prior.result.to !== plan.result.to ||
+          (plan.historyBase !== undefined &&
+            prior.historyBase !== plan.historyBase) ||
+          !isDeepStrictEqual(prior.definition, plan.definition) ||
+          !isDeepStrictEqual(prior.resume, plan.resume) ||
+          !isDeepStrictEqual(
+            prior.input.historyChange,
+            plan.input.historyChange
+          ))
+      )
+        this.rewriteHistoryGeneration()
       this.db
         .prepare(`
         INSERT INTO replacements VALUES (?, ?) ON CONFLICT(id) DO UPDATE SET value = excluded.value
       `)
-        .run(plan.input.operationId, this.encode(plan))
-    )
+        .run(
+          plan.input.operationId,
+          this.encode({
+            ...plan,
+            ...(prior?.historyBase !== undefined &&
+            plan.historyBase === undefined
+              ? { historyBase: prior.historyBase }
+              : {}),
+            ...(prior?.sequenceBaseline === undefined
+              ? {}
+              : { sequenceBaseline: prior.sequenceBaseline })
+          })
+        )
+    }
+    if (this.db.isTransaction) save()
+    else this.transaction(save)
   }
 
   fork(id: string): { input: unknown; result: ForkOutcome } | undefined {
@@ -1661,6 +1724,15 @@ export class DurableSessionStore<Body extends JsonValue> {
     }
   }
 
+  nextHistoryPosition(after: number, through: number): number | undefined {
+    const row = this.db
+      .prepare(
+        'SELECT position FROM history WHERE position > ? AND position <= ? ORDER BY position LIMIT 1'
+      )
+      .get(after, through)
+    return row === undefined ? undefined : Number(row['position'])
+  }
+
   historyRevision(): number {
     return Number(
       this.db.prepare('SELECT max(position) AS revision FROM history').get()?.[
@@ -1865,12 +1937,13 @@ export class DurableSessionStore<Body extends JsonValue> {
 
   async repairSavedHistory(
     repair: HistoryRepair,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    reportUnreadable?: (position: number) => void
   ): Promise<boolean> {
     const work =
       repair === 'codex-tool-page'
         ? repairCodexToolPages(this.db)
-        : repairGrokFinishedTools(this.db)
+        : repairGrokFinishedTools(this.db, reportUnreadable)
     await runHistoryRepair(work, signal)
     return changedHistoryRepair(this.db, repair)
   }
@@ -1941,7 +2014,11 @@ export class DurableSessionStore<Body extends JsonValue> {
     }
   }
 
-  saveReaderCache(value: ReaderCache, replaceInvalid = false): void {
+  saveReaderCache(
+    value: ReaderCache,
+    replaceInvalid = false,
+    timing?: StoreSlice
+  ): void {
     const state = this.state()
     if (state.forkBase !== undefined && state.resume === undefined) return
     if (this.db.isTransaction)
@@ -1953,7 +2030,11 @@ export class DurableSessionStore<Body extends JsonValue> {
       return
     if (replaceInvalid) {
       const valid = this.readerCache()
-      if (valid !== undefined && valid.tail.position >= value.tail.position)
+      if (
+        valid !== undefined &&
+        valid.epoch === value.epoch &&
+        valid.tail.position >= value.tail.position
+      )
         return
     }
     if (this.readerCacheWrite === undefined) {
@@ -1973,10 +2054,29 @@ export class DurableSessionStore<Body extends JsonValue> {
           OR ? = 1
       `)
     }
+    timing?.phase('openValidate')
+    const bytes = serialize(value)
+    timing?.phase('serialize')
     this.readerCacheWrite.run(
       value.tail.position,
-      serialize(value),
+      bytes,
       Number(replaceInvalid)
+    )
+  }
+
+  historyGeneration(): { id: string; rewrite: string | null } {
+    const row = this.db
+      .prepare('SELECT id, rewrite FROM history_generation')
+      .get()
+    return {
+      id: String(row?.['id']),
+      rewrite: (row?.['rewrite'] ?? null) as string | null
+    }
+  }
+
+  private rewriteHistoryGeneration(): void {
+    this.db.exec(
+      'UPDATE history_generation SET rewrite = lower(hex(randomblob(16)))'
     )
   }
 
@@ -2303,45 +2403,54 @@ export class DurableSessionStore<Body extends JsonValue> {
    * chunk before yielding. A concurrent fill can advance the marker while
    * this one waits. A missing or stalled marker leaves the index unusable.
    */
-  async ensureHistoryTypes(through = this.historyRevision()): Promise<boolean> {
+  async ensureHistoryTypes(
+    through = this.historyRevision(),
+    timing?: StoreWork
+  ): Promise<boolean> {
     if (!this.hasHistoryType()) return false
     for (;;) {
       const from = this.historyTypeMark()
       if (from === undefined) return false
       if (from >= through) return true
       const to = Math.min(from + 2_000, through)
-      this.transaction(() => {
-        const entries = this.historyRange(from, to, true)
-        if (entries.at(-1)?.cursor.entry !== to) return false
-        for (const entry of entries) {
-          const decoded = {
-            providerId: entry.definition.providerId,
-            ...(entry.decodeIssues === undefined
-              ? {}
-              : { decodeIssues: entry.decodeIssues })
-          }
-          if (entry.type === 'batch')
-            this.rememberTypes(entry.cursor.entry, {
-              display: entry.batch.display,
-              raw: entry.batch.raw,
-              ...(entry.batch.starts === undefined
+      const slice = timing?.start()
+      try {
+        this.transaction(() => {
+          const entries = this.historyRange(from, to, true)
+          slice?.phase('historyDecode')
+          if (entries.at(-1)?.cursor.entry !== to) return false
+          for (const entry of entries) {
+            const decoded = {
+              providerId: entry.definition.providerId,
+              ...(entry.decodeIssues === undefined
                 ? {}
-                : { starts: entry.batch.starts }),
-              ...decoded
-            })
-          else
-            this.rememberTypes(entry.cursor.entry, {
-              change: entry.change,
-              ...decoded
-            })
-        }
-        this.db
-          .prepare(
-            'UPDATE history_type_mark SET position = ? WHERE position < ?'
-          )
-          .run(to, to)
-        return true
-      })
+                : { decodeIssues: entry.decodeIssues })
+            }
+            if (entry.type === 'batch')
+              this.rememberTypes(entry.cursor.entry, {
+                display: entry.batch.display,
+                raw: entry.batch.raw,
+                ...(entry.batch.starts === undefined
+                  ? {}
+                  : { starts: entry.batch.starts }),
+                ...decoded
+              })
+            else
+              this.rememberTypes(entry.cursor.entry, {
+                change: entry.change,
+                ...decoded
+              })
+          }
+          this.db
+            .prepare(
+              'UPDATE history_type_mark SET position = ? WHERE position < ?'
+            )
+            .run(to, to)
+          return true
+        })
+      } finally {
+        slice?.end('indexTransaction')
+      }
       if ((this.historyTypeMark() ?? 0) < to) return false
       if (to === through) return true
       await setImmediate()
@@ -2502,7 +2611,9 @@ export class DurableSessionStore<Body extends JsonValue> {
     source: HistorySource,
     row: StoredHistory<Body>,
     seq: Seq | null,
-    messageKey?: string
+    messageKey?: string,
+    rawBudget?: ReturnType<typeof rawHistoryWriteBudget>,
+    timing?: StoreSlice
   ): number {
     const binding = row.incarnation
     let value: LocalHistory<Body>
@@ -2530,17 +2641,47 @@ export class DurableSessionStore<Body extends JsonValue> {
       }
     }
 
-    this.insertHistory ??= this.db.prepare(
-      'INSERT INTO history(binding, source, seq, value) VALUES (?, ?, ?, ?)'
-    )
-    const position = Number(
-      this.insertHistory.run(binding, source, seq, this.encode(value))
-        .lastInsertRowid
-    )
-    if (raw !== undefined)
+    // A new row's raw companion precedes the history insert. Raw inserted
+    // at an existing history position is a rewrite instead.
+    const position = this.historyRevision() + 1
+    if (raw !== undefined) {
+      const bytes = this.encode(raw)
+      const grokToolUpdate =
+        (source === 'keeper' || source === 'seed') &&
+        row.definition.providerId === grokProviderId &&
+        row.type === 'batch' &&
+        row.batch.raw.some(({ frame }) => {
+          const method = fieldsOf(frame)?.['method']
+          if (
+            method !== 'session/update' &&
+            method !== '_x.ai/session/update' &&
+            method !== '_x.ai/session_notification'
+          )
+            return false
+          const params = fieldsOf(fieldsOf(frame)?.['params'])
+          return (
+            fieldsOf(params?.['update'])?.['sessionUpdate'] ===
+            'tool_call_update'
+          )
+        })
+      const manifest = grokToolUpdate
+        ? this.rawCodec.encode(bytes, position, rawBudget)
+        : undefined
       this.db
-        .prepare('INSERT INTO history_raw VALUES (?, ?)')
-        .run(position, this.encode(raw))
+        .prepare(
+          'INSERT INTO history_raw (position, value, codec) VALUES (?, ?, ?)'
+        )
+        .run(
+          position,
+          manifest ?? bytes,
+          manifest === undefined ? literalRawHistory : chunkedRawHistory
+        )
+    }
+    this.insertHistory ??= this.db.prepare(
+      'INSERT INTO history(position, binding, source, seq, value) VALUES (?, ?, ?, ?, ?)'
+    )
+    this.insertHistory.run(position, binding, source, seq, this.encode(value))
+    timing?.phase('historyRows')
 
     const lookupDisplay = (
       event: Record<string, unknown> | undefined,
@@ -2659,6 +2800,7 @@ export class DurableSessionStore<Body extends JsonValue> {
     } else if (messageKey !== undefined) {
       this.lookup('message', messageKey, binding, position)
     }
+    timing?.phase('historyLookup')
     if (row.type === 'batch')
       this.rememberTypes(position, {
         display: row.batch.display,
@@ -3012,9 +3154,20 @@ export class DurableSessionStore<Body extends JsonValue> {
 
   private historyRows(raw: boolean, where: string) {
     return this.db.prepare(
-      `SELECT history.position, history.binding, history.source, history.seq, history.value${raw ? ', history_raw.value AS raw' : ''}
+      `SELECT history.position, history.binding, history.source, history.seq, history.value${raw ? ', history_raw.value AS raw, history_raw.codec AS raw_codec' : ''}
        FROM history ${raw ? 'LEFT JOIN history_raw USING (position)' : ''} ${where}`
     )
+  }
+
+  private get rawCodec(): RawHistoryCodec {
+    this.rawHistoryCodec ??= new RawHistoryCodec(this.db)
+    return this.rawHistoryCodec
+  }
+
+  private decodeRawHistory(bytes: Uint8Array, codec: unknown): Uint8Array {
+    return codec === literalRawHistory
+      ? bytes
+      : this.rawCodec.decode(bytes, codec)
   }
 
   private unpackHistory(
@@ -3052,7 +3205,8 @@ export class DurableSessionStore<Body extends JsonValue> {
                         Object.hasOwn(entry, 'frame') &&
                         typeof entry['at'] === 'number'
                       )
-                    })
+                    }),
+              bytes => this.decodeRawHistory(bytes, row['raw_codec'])
             )
       const decodeIssues = [
         ...(saved.value?.decodeIssues ?? []),
@@ -3166,7 +3320,15 @@ export class DurableSessionStore<Body extends JsonValue> {
     ).iterate(this.definition.incarnation, after)
     return Array.from(rows, row => ({
       ...unpack<Extract<LocalHistory<Body>, { type: 'batch' }>>(row).batch,
-      raw: row['raw'] == null ? [] : unpack({ value: row['raw'] })
+      raw:
+        row['raw'] == null
+          ? []
+          : unpack({
+              value: this.decodeRawHistory(
+                row['raw'] as Uint8Array,
+                row['raw_codec']
+              )
+            })
     }))
   }
 
@@ -3175,11 +3337,16 @@ export class DurableSessionStore<Body extends JsonValue> {
       readonly unconfirmedSteers?: readonly string[]
     },
     bodyVersion: number = this.definition.bodyVersion,
-    withHostTools?: (body: JsonValue, tools: DeclaredToolSet) => JsonValue
+    withHostTools?: (body: JsonValue, tools: DeclaredToolSet) => JsonValue,
+    timing?: StoreWork
   ): Promise<void> {
     const { unconfirmedSteers = [], ...batch } = input
-    this.db.exec('BEGIN IMMEDIATE')
+    const slice = timing?.start()
+    let began = false
     try {
+      this.db.exec('BEGIN IMMEDIATE')
+      began = true
+      slice?.phase('begin')
       const current = this.state()
       if (current.savedSeq !== null && batch.savedSeq <= current.savedSeq)
         throw new Error('Keeper session cursor must advance.')
@@ -3289,7 +3456,16 @@ export class DurableSessionStore<Body extends JsonValue> {
           ends: batch.ends.map(({ body: _body, ...end }) => end)
         }
       }
-      const position = this.writeHistory('keeper', stored, batch.savedSeq)
+      slice?.phase('stateAndBatch')
+      const position = this.writeHistory(
+        'keeper',
+        stored,
+        batch.savedSeq,
+        undefined,
+        undefined,
+        slice
+      )
+      slice?.phase('historyTypes')
       for (const report of batch.hostTools ?? []) {
         const row = this.db
           .prepare('SELECT value FROM commands WHERE key = ?')
@@ -3351,6 +3527,7 @@ export class DurableSessionStore<Body extends JsonValue> {
           }
         }
       }
+      slice?.phase('commandsAndSettings')
       this.advanceHistory(
         1,
         [{ ...stored, cursor: { entry: position, eventIndex: null } }],
@@ -3361,11 +3538,14 @@ export class DurableSessionStore<Body extends JsonValue> {
           : undefined
       )
       for (const id of unconfirmedSteers) this.recordUnconfirmedSteer(id)
+      slice?.phase('historyHead')
       this.finishTransaction('COMMIT')
       this.currentDefinition = definition
     } catch (error) {
-      this.finishTransaction('ROLLBACK')
+      if (began) this.finishTransaction('ROLLBACK')
       throw error
+    } finally {
+      slice?.end('finishTransaction')
     }
   }
 

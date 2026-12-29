@@ -20,6 +20,7 @@ import type {
   TailPosition
 } from '../host/message-tail-store.js'
 import { UnreadableMessageTail } from '../host/message-tail-store.js'
+import type { StoreWork } from '../host/store-work.js'
 
 type Host = Pick<
   ReturnType<typeof createKeeperHost>,
@@ -173,7 +174,12 @@ export const createMessageTail = (
   nameModel: Parameters<typeof createSharedProjection>[1],
   reportRejectedEvent: Parameters<typeof createSharedProjection>[2],
   assertOpen: () => void,
-  report: (message: string, id: SessionId) => void
+  report: (message: string, id: SessionId) => void,
+  timedStoreWork?: (
+    step: string,
+    id: SessionId,
+    incarnation: string | (() => string | undefined)
+  ) => StoreWork
 ) => {
   const pending = new Map<SessionId, Promise<void>>()
   const ready = new Map<SessionId, boolean>()
@@ -191,129 +197,162 @@ export const createMessageTail = (
 
   const prepare = async (view: HistorySnapshot, preparedOnly = false) => {
     const id = view.sessionId
+    const timing = timedStoreWork?.('message-tail', id, view.tail.incarnation)
+    let slice = timing?.start()
     const through = stableThrough(view)
-    const saved = index(id, store => {
-      store.ensure()
-      return store.head()
-    })
-    const valid =
-      saved !== undefined &&
-      saved.logic === indexLogic &&
-      saved.cursor <= through &&
-      saved.prefix === prefixAt(view, saved.cursor)
-    let head: MessageTailHead
-    if (valid) {
-      head = saved
-      const tail = index(id, store => store.open(view.version))
-      if (tail !== undefined) return { head, tail }
-      if (preparedOnly) return null
-      const previous = views.get(id)
-      if (
-        previous !== undefined &&
-        previous.historyRevision < view.historyRevision &&
-        previous.segments.length === view.segments.length &&
-        previous.tail.incarnation === view.tail.incarnation &&
-        prefixAt(previous, previous.historyRevision) ===
-          prefixAt(view, previous.historyRevision)
-      ) {
-        const held = index(id, store => store.open(previous.version))
-        if (held?.held === true) {
-          // Appends with no closure cannot release this hold. Avoid re-reading
-          // its entire suffix on each commit; the durable restart point stays put.
-          let released = false
-          for (const page of pages(view, previous.historyRevision)) {
-            if (page.some(resolvesApproval)) {
-              released = true
-              break
+    try {
+      const saved = index(id, store => {
+        store.ensure()
+        return store.head()
+      })
+      slice?.phase('loadHead')
+      const valid =
+        saved !== undefined &&
+        saved.logic === indexLogic &&
+        saved.cursor <= through &&
+        saved.prefix === prefixAt(view, saved.cursor)
+      let head: MessageTailHead
+      if (valid) {
+        head = saved
+        const tail = index(id, store => store.open(view.version))
+        slice?.phase('loadOpenTail')
+        if (tail !== undefined) return { head, tail }
+        if (preparedOnly) return null
+        const previous = views.get(id)
+        if (
+          previous !== undefined &&
+          previous.historyRevision < view.historyRevision &&
+          previous.segments.length === view.segments.length &&
+          previous.tail.incarnation === view.tail.incarnation &&
+          prefixAt(previous, previous.historyRevision) ===
+            prefixAt(view, previous.historyRevision)
+        ) {
+          const held = index(id, store => store.open(previous.version))
+          if (held?.held === true) {
+            // Appends with no closure cannot release this hold. Avoid re-reading
+            // its entire suffix on each commit; the durable restart point stays put.
+            let released = false
+            for (const page of pages(view, previous.historyRevision)) {
+              slice?.phase('loadPage')
+              if (page.some(resolvesApproval)) {
+                released = true
+                break
+              }
+              if ((page.at(-1)?.cursor.entry ?? 0) < view.historyRevision) {
+                slice?.end('checkHold')
+                slice = undefined
+                await setImmediate()
+                slice = timing?.start()
+              }
             }
-            if ((page.at(-1)?.cursor.entry ?? 0) < view.historyRevision)
-              await setImmediate()
+            if (!released) {
+              const tail = { ...held, cursor: view.historyRevision }
+              assertOpen()
+              slice?.phase('checkHold')
+              index(id, store => store.saveOpen(view.version, tail))
+              slice?.phase('saveTail')
+              return { head, tail }
+            }
           }
-          if (!released) {
-            const tail = { ...held, cursor: view.historyRevision }
-            assertOpen()
-            index(id, store => store.saveOpen(view.version, tail))
-            return { head, tail }
-          }
         }
-      }
-    } else {
-      if (preparedOnly) return null
-      head = {
-        ...empty(id),
-        logic: indexLogic,
-        prefix: prefixAt(view, 0),
-        savedCheckpoint: 0
-      }
-      index(id, store => store.save(head, true))
-    }
-
-    const tail: MessageTailPositions = {
-      cursor: head.cursor,
-      entries: head.entries,
-      messages: head.messages,
-      lastByType: new Map(head.lastByType)
-    }
-    const project = createSharedProjection(
-      id,
-      undefined,
-      undefined,
-      undefined,
-      head.checkpoint
-    )
-    const messages: TailMessage[] = []
-    const flush = () => {
-      assertOpen()
-      if (messages.length > 0) index(id, store => store.stage(messages))
-      messages.length = 0
-    }
-    for (const page of pages(view, head.cursor)) {
-      const cursor = page.at(-1)?.cursor.entry
-      if (cursor === undefined) continue
-      tail.cursor = cursor
-      let work = 0
-      // One input row can release several pages of output. Bound the fold
-      // and each index transaction by replayed entries, independently of rows.
-      for (const entry of projectPage(project, view, page)) {
-        if (entry !== undefined) {
-          const message = addEntry(tail, entry)
-          if (message !== undefined) messages.push(message)
-        }
-        if (++work === entryChunk) {
-          flush()
-          work = 0
-          await setImmediate()
-        }
-      }
-      // Pending output lives only in the replay. On restart, pick up from
-      // the last complete page before the hold and replay its saved rows.
-      if (cursor <= through && !project.hasPending()) {
+      } else {
+        if (preparedOnly) return null
         head = {
-          ...tail,
-          lastByType: new Map(tail.lastByType),
+          ...empty(id),
           logic: indexLogic,
-          prefix: prefixAt(view, cursor),
-          savedCheckpoint:
-            cursor - head.savedCheckpoint >= checkpointRows
-              ? cursor
-              : head.savedCheckpoint,
-          checkpoint: project.checkpoint()
+          prefix: prefixAt(view, 0),
+          savedCheckpoint: 0
         }
-        assertOpen()
-        index(id, store => store.save(head, false, messages))
-        messages.length = 0
-      } else if (cursor < view.historyRevision) flush()
-      if (cursor < view.historyRevision) await setImmediate()
-    }
-    assertOpen()
-    index(id, store =>
-      store.saveOpen(
-        view.version,
-        { ...tail, held: project.hasPending() },
-        messages
+        index(id, store => store.save(head, true))
+        slice?.phase('resetIndex')
+      }
+
+      const tail: MessageTailPositions = {
+        cursor: head.cursor,
+        entries: head.entries,
+        messages: head.messages,
+        lastByType: new Map(head.lastByType)
+      }
+      const project = createSharedProjection(
+        id,
+        undefined,
+        undefined,
+        undefined,
+        head.checkpoint
       )
-    )
-    return { head, tail }
+      const messages: TailMessage[] = []
+      const flush = () => {
+        assertOpen()
+        if (messages.length > 0) index(id, store => store.stage(messages))
+        messages.length = 0
+      }
+      slice?.phase('restoreProjection')
+      for (const page of pages(view, head.cursor)) {
+        slice?.phase('loadPage')
+        const cursor = page.at(-1)?.cursor.entry
+        if (cursor === undefined) continue
+        tail.cursor = cursor
+        let work = 0
+        // One input row can release several pages of output. Bound the fold
+        // and each index transaction by replayed entries, independently of rows.
+        for (const entry of projectPage(project, view, page)) {
+          if (entry !== undefined) {
+            const message = addEntry(tail, entry)
+            if (message !== undefined) messages.push(message)
+          }
+          if (++work === entryChunk) {
+            slice?.phase('fold')
+            flush()
+            work = 0
+            slice?.end('stageMessages')
+            slice = undefined
+            await setImmediate()
+            slice = timing?.start()
+          }
+        }
+        slice?.phase('fold')
+        // Pending output lives only in the replay. On restart, pick up from
+        // the last complete page before the hold and replay its saved rows.
+        if (cursor <= through && !project.hasPending()) {
+          head = {
+            ...tail,
+            lastByType: new Map(tail.lastByType),
+            logic: indexLogic,
+            prefix: prefixAt(view, cursor),
+            savedCheckpoint:
+              cursor - head.savedCheckpoint >= checkpointRows
+                ? cursor
+                : head.savedCheckpoint,
+            checkpoint: project.checkpoint()
+          }
+          slice?.phase('cloneCheckpoint')
+          assertOpen()
+          index(id, store => store.save(head, false, messages))
+          messages.length = 0
+        } else if (cursor < view.historyRevision) flush()
+        if (cursor < view.historyRevision) {
+          slice?.end('saveCheckpoint')
+          slice = undefined
+          await setImmediate()
+          slice = timing?.start()
+        } else {
+          slice?.phase('saveCheckpoint')
+        }
+      }
+      assertOpen()
+      index(id, store =>
+        store.saveOpen(
+          view.version,
+          { ...tail, held: project.hasPending() },
+          messages
+        )
+      )
+      slice?.phase('saveTail')
+      return { head, tail }
+    } finally {
+      slice?.end('tailBookkeeping')
+      timing?.finish()
+    }
   }
 
   const serial = <T>(id: SessionId, work: () => Promise<T>): Promise<T> => {
@@ -340,17 +379,30 @@ export const createMessageTail = (
     }
     void serial(id, async () => {
       assertOpen()
-      if (!ready.has(id))
-        ready.set(
-          id,
-          index(id, store => store.hasHead())
-        )
-      if (ready.get(id) !== true) return
+      let view: HistorySnapshot
       const previous = views.get(id)
-      const view =
-        (previous === undefined
-          ? undefined
-          : host.extendHistorySnapshot(previous)) ?? host.historySnapshot(id)
+      const timing = timedStoreWork?.(
+        'message-tail-snapshot',
+        id,
+        () => view?.tail.incarnation ?? previous?.tail.incarnation
+      )
+      const slice = timing?.start()
+      try {
+        if (!ready.has(id))
+          ready.set(
+            id,
+            index(id, store => store.hasHead())
+          )
+        slice?.phase('checkIndex')
+        if (ready.get(id) !== true) return
+        view =
+          (previous === undefined
+            ? undefined
+            : host.extendHistorySnapshot(previous)) ?? host.historySnapshot(id)
+      } finally {
+        slice?.end('snapshot')
+        timing?.finish()
+      }
       if (view.version === previous?.version) return
       await prepare(view)
       views.set(id, view)

@@ -4,7 +4,7 @@ A Rust Keeper owns each running agent process and its record. It starts the harn
 
 The TypeScript host holds one data-folder lock and a lease on each attached Keeper. An attach acquires a later lease and replays the record before publishing live events. An older lease cannot write to the agent after ownership changes. The host stores session history and the position through which it has applied the record.
 
-Past-incarnation stores are immutable while the host is open. Hyper owns any repairs to these stores and invalidates cached views when it repairs them. Close and reopen the host around any external archive change, including replacing or removing an archive file.
+Past-incarnation stores are immutable while the host is open. Hyper owns any repairs to these stores and invalidates cached views and sequence epochs when it repairs them. Close and reopen the host around any external archive change, including replacing or removing an archive file.
 
 ## Stop, close and detach
 

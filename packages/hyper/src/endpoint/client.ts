@@ -14,6 +14,7 @@ import {
   parseJsonText
 } from '../events/json.js'
 import { rawEntrySchema } from '../events/schema.js'
+import type { SequencePosition } from '../events/sequence.js'
 import type { HistoryVersion } from '../events/values.js'
 import { failureFromFields, HyperFailure, unreachable } from '../failure.js'
 import type { SessionManager } from '../manager/index.js'
@@ -56,7 +57,8 @@ import {
   serveSuccessSchema,
   streamDropSchema,
   streamEndSchema,
-  streamFailureSchema
+  streamFailureSchema,
+  streamPositionSchema
 } from './wire.js'
 
 type Reply = {
@@ -1372,6 +1374,15 @@ export const connectSessionManager = async (options: {
             settle(null, {
               older: end.data.older,
               newer: end.data.newer,
+              ...(end.data.epoch === undefined
+                ? {}
+                : { epoch: end.data.epoch }),
+              ...(end.data.through === undefined
+                ? {}
+                : { through: end.data.through }),
+              ...(end.data.reset === undefined
+                ? {}
+                : { reset: end.data.reset }),
               ...(end.data.historyVersion === undefined
                 ? {}
                 : { historyVersion: end.data.historyVersion })
@@ -1413,18 +1424,31 @@ export const connectSessionManager = async (options: {
     },
     async subscribe(input: SubscribeInput, listener) {
       const cursor: { lastEventId: string | null; dropped: boolean } = {
-        lastEventId: input.after,
+        lastEventId: typeof input.after === 'string' ? input.after : null,
         dropped: false
       }
       const fail = (
         reason: SubscriberDrop['reason'],
-        lastEventId: string | null
+        lastEventId: string | null,
+        lastCursor?: SubscriberDrop['lastCursor']
       ): void => {
         if (cursor.dropped) return
         cursor.dropped = true
-        input.onDrop?.({ reason, lastEventId })
+        try {
+          input.onDrop?.({
+            reason,
+            lastEventId,
+            ...(lastCursor === undefined ? {} : { lastCursor })
+          })
+        } catch {}
       }
-      return startStream(
+      const sequenced = input.after !== null && typeof input.after === 'object'
+      const position = Promise.withResolvers<SequencePosition | undefined>()
+      let lastCursor: SubscriberDrop['lastCursor'] = sequenced
+        ? null
+        : undefined
+      let epoch: string | undefined
+      const stop = await startStream(
         {
           operation: 'subscribe',
           sessionId: input.sessionId,
@@ -1434,9 +1458,33 @@ export const connectSessionManager = async (options: {
         },
         async (value, stop) => {
           if (cursor.dropped) return
+          const admitted = streamPositionSchema.safeParse(value)
+          if (admitted.success) {
+            const { stream: _, ...result } = admitted.data
+            epoch = result.epoch
+            position.resolve(result)
+            const [error] = await tryit(async () =>
+              input.onPosition?.(result)
+            )()
+            if (error !== undefined) {
+              fail('listener-failed', cursor.lastEventId, lastCursor)
+              stop()
+              return
+            }
+            if (result.reset) {
+              cursor.dropped = true
+              stop()
+            }
+            return
+          }
           const drop = streamDropSchema.safeParse(value)
           if (drop.success) {
-            fail(drop.data.reason, drop.data.lastEventId ?? cursor.lastEventId)
+            position.resolve(undefined)
+            fail(
+              drop.data.reason,
+              drop.data.lastEventId ?? cursor.lastEventId,
+              drop.data.lastCursor
+            )
             stop()
             return
           }
@@ -1446,17 +1494,26 @@ export const connectSessionManager = async (options: {
             : unreadableStreamEntry(input.sessionId, value, parsed.error.issues)
           const [error] = await tryit(async () => listener(decoded.entry))()
           if (error !== undefined) {
-            fail('listener-failed', cursor.lastEventId)
+            position.resolve(undefined)
+            fail('listener-failed', cursor.lastEventId, lastCursor)
             stop()
             return
           }
           if (decoded.serverId !== undefined)
             cursor.lastEventId = decoded.serverId
+          if (
+            epoch !== undefined &&
+            'seq' in decoded.entry &&
+            decoded.entry.seq !== undefined
+          )
+            lastCursor = { epoch, seq: decoded.entry.seq }
         },
         reason => {
-          fail(reason, cursor.lastEventId)
+          position.resolve(undefined)
+          fail(reason, cursor.lastEventId, lastCursor)
         }
       )
+      return sequenced ? Object.assign(stop, await position.promise) : stop
     },
     async stopEverything({ signal } = {}) {
       await call(

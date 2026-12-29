@@ -1,0 +1,715 @@
+import { rmSync } from 'node:fs'
+import { mkdtemp, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
+import { expect, onTestFinished, test, vi } from 'vitest'
+import { connectSessionManager } from '../../endpoint/client.js'
+import { serveSessionManager } from '../../endpoint/server.js'
+import { makeEntry } from '../../events/projection.js'
+import type { SharedEntry } from '../../events/schema.js'
+import {
+  entrySequence,
+  rowEndSequence,
+  sequenceStride
+} from '../../events/sequence.js'
+import type { SubscriberDrop } from '../../events/session-types.js'
+import type { JsonValue } from '../../events/values.js'
+import { createSessionFiles } from '../../host/files/session-files.js'
+import { createSessionHistory } from '../../host/files/session-history.js'
+import * as keeperHost from '../../host/host.js'
+import { DurableSessionStore } from '../../host/session-store.js'
+import type { Incarnation } from '../../keeper/record.js'
+import { incarnation, sessionId } from '../../test/fake-keeper.js'
+import { fixtureDefinition } from '../../test/fake-provider.js'
+import { createTestSessionManager } from '../../test/session-manager.js'
+import type { SessionManager } from '../types.js'
+
+const fixture = async (beforeOpen?: (root: string) => void) => {
+  const root = await mkdtemp(join(tmpdir(), 'hyper-seq-'))
+  onTestFinished(() => rm(root, { recursive: true, force: true }))
+  const path = join(root, 'sessions', sessionId)
+  const store = DurableSessionStore.create(
+    path,
+    fixtureDefinition(sessionId, incarnation, {}, { hash: '', tools: [] })
+  )
+  try {
+    const change = (id: string, fields: object) =>
+      makeEntry(sessionId, fields, id, 1) as unknown as JsonValue
+    store.appendHistory('entries', [
+      change('first', { type: 'message.user', text: 'first', steer: false }),
+      change('notice', { type: 'notice', message: 'between messages' }),
+      change('second', { type: 'message.user', text: 'second', steer: false }),
+      change('third', { type: 'message.user', text: 'third', steer: false })
+    ])
+  } finally {
+    store.close()
+  }
+  beforeOpen?.(root)
+  const manager = await createTestSessionManager({
+    dataDirectory: root,
+    socketRoot: root,
+    keeperBinary: '/nonexistent',
+    providers: []
+  })
+  onTestFinished(() => manager.close())
+  return { root, manager, path }
+}
+
+const read = async (
+  manager: Pick<SessionManager, 'read'>,
+  input: Omit<Parameters<SessionManager['read']>[0], 'sessionId'> = {}
+) => {
+  const entries: SharedEntry[] = []
+  const result = await manager.read({ sessionId, ...input }, entry => {
+    entries.push(entry)
+  })
+  return { ...result, entries }
+}
+
+test('sequence suffixes share canonical positions and indexed reads omit sequence metadata', async () => {
+  const { manager } = await fixture()
+  const full = await read(manager, { raw: true })
+  const epoch = full.epoch
+  if (epoch === undefined || full.through === undefined)
+    throw Error('No sequence metadata')
+  expect(full.entries.map(entry => entry.seq)).toEqual(
+    [1, 2, 3, 4].map(row => row * sequenceStride)
+  )
+  expect(full.through).toBe(5 * sequenceStride - 1)
+  for (const seq of [
+    0,
+    ...full.entries.map(entry => entry.seq ?? 0),
+    full.through
+  ]) {
+    const suffix = await read(manager, { after: { epoch, seq } })
+    expect(suffix.entries).toEqual(
+      full.entries.filter(entry => (entry.seq ?? 0) > seq)
+    )
+    expect(suffix.through).toBe(full.through)
+  }
+  const typed = await read(manager, { types: ['notice'] })
+  expect(typed.entries).toEqual(
+    full.entries
+      .filter(entry => entry.type === 'notice')
+      .map(({ seq: _, ...entry }) => entry)
+  )
+  const before = await read(manager, { before: 'third', messages: 1 })
+  expect(before.entries).toEqual(
+    full.entries.slice(1, 3).map(({ seq: _, ...entry }) => entry)
+  )
+  expect(before.through).toBeUndefined()
+  expect(typed.epoch).toBeUndefined()
+  const page = await read(manager, { after: { epoch, seq: 0 }, messages: 1 })
+  expect(page.entries).toEqual(full.entries.slice(0, 1))
+  expect(page.through).toBe(rowEndSequence(1))
+  expect(
+    await read(manager, { after: { epoch, seq: full.through + 1 } })
+  ).toMatchObject({
+    epoch,
+    through: full.through,
+    reset: true,
+    entries: []
+  })
+})
+
+test('served reads and subscriptions preserve sequence positions and reset', async () => {
+  const { root, manager } = await fixture()
+  const server = await serveSessionManager(manager)
+  try {
+    const client = await connectSessionManager({ dataDirectory: root })
+    const local = await read(manager)
+    const remote = await read(client)
+    expect(remote).toEqual(local)
+    if (local.epoch === undefined || local.through === undefined)
+      throw Error('No sequence metadata')
+    const after = { epoch: local.epoch, seq: local.entries[0]?.seq ?? 0 }
+    const observed: SharedEntry[] = []
+    const stop = await client.subscribe({ sessionId, after }, entry => {
+      observed.push(entry)
+    })
+    try {
+      expect(stop.epoch).toBe(local.epoch)
+      expect(stop.through).toBe(local.through)
+      await expect.poll(() => observed).toEqual(local.entries.slice(1))
+    } finally {
+      stop()
+    }
+    const stale = { epoch: 'stale', seq: 0 }
+    expect(await read(client, { after: stale })).toMatchObject({
+      reset: true,
+      entries: []
+    })
+    const reset = await client.subscribe({ sessionId, after: stale }, () => {
+      throw Error('A reset must not deliver an entry')
+    })
+    expect(reset.reset).toBe(true)
+    expect(reset.epoch).toBe(local.epoch)
+    expect(reset.through).toBe(local.through)
+    reset()
+  } finally {
+    await server.close()
+  }
+})
+
+test('getSession warms its sequence head once and extends it after an append', async () => {
+  const { manager, path } = await fixture()
+  const lastSeq = async () => {
+    const view = await manager.getSession({ sessionId })
+    return 'lastSeq' in view ? view.lastSeq : undefined
+  }
+  expect(await lastSeq()).toBeNull()
+  await expect.poll(lastSeq).toBe(4 * sequenceStride)
+  const store = DurableSessionStore.open(path)
+  try {
+    store.appendHistory('appended', [
+      makeEntry(
+        sessionId,
+        { type: 'notice', message: 'next' },
+        'next',
+        2
+      ) as JsonValue
+    ])
+  } finally {
+    store.close()
+  }
+  await expect.poll(lastSeq).toBe(5 * sequenceStride)
+})
+
+const promotedFixture = (root: string) => {
+  const files = createSessionFiles({ sessionsRoot: join(root, 'sessions') })
+  const history = createSessionHistory(files)
+  const archived = 'archived' as Incarnation
+  const active = 'active' as Incarnation
+  for (const [from, to] of [
+    [incarnation, archived],
+    [archived, active]
+  ] as const) {
+    const before = history.snapshot(sessionId)
+    const definition = { ...before.definition, incarnation: to }
+    const store = DurableSessionStore.create(
+      files.incarnation(sessionId, to),
+      definition
+    )
+    try {
+      store.appendHistory(to, [
+        makeEntry(
+          sessionId,
+          { type: 'notice', message: to },
+          to,
+          2
+        ) as JsonValue
+      ])
+    } finally {
+      store.close()
+    }
+    files.withIndex(sessionId, index =>
+      files.promoteReplacement(
+        index,
+        {
+          input: {
+            sessionId,
+            operationId: to,
+            expected: {
+              incarnation: from,
+              historyRevision: before.historyRevision
+            },
+            mode: { kind: 'fresh' },
+            historyChange: { kind: 'replacement' }
+          },
+          definition,
+          result: { from, to, status: 'confirmed' },
+          step: 'committed'
+        },
+        before.historyRevision + 1,
+        false
+      )
+    )
+  }
+  return { files, history, archived }
+}
+
+test('archive loss warms the effective sequence head once and preserves the warm fast path', async () => {
+  const openHost = keeperHost.createKeeperHost
+  let pageReads = 0
+  let cacheReads = 0
+  const spy = vi
+    .spyOn(keeperHost, 'createKeeperHost')
+    .mockImplementation(options => {
+      const host = openHost(options)
+      return {
+        ...host,
+        historyPages(...args) {
+          pageReads++
+          return host.historyPages(...args)
+        },
+        readReaderCache(...args) {
+          cacheReads++
+          return host.readReaderCache(...args)
+        }
+      }
+    })
+  onTestFinished(() => spy.mockRestore())
+  let priorEpoch: string | undefined
+  const { manager } = await fixture(root => {
+    const { files, history, archived } = promotedFixture(root)
+    priorEpoch = history.epoch(sessionId)
+    rmSync(files.incarnation(sessionId, archived), { recursive: true })
+  })
+  const view = () => manager.getSession({ sessionId })
+  expect(await view()).toMatchObject({ lastSeq: null })
+  await expect
+    .poll(view)
+    .toMatchObject({ lastSeq: 6 * sequenceStride, lastEntryId: 'active' })
+  expect(await view()).not.toMatchObject({ epoch: priorEpoch })
+  const pages = pageReads
+  const caches = cacheReads
+  expect(await view()).toMatchObject({ lastSeq: 6 * sequenceStride })
+  expect(pageReads).toBe(pages)
+  expect(cacheReads).toBe(caches)
+  const full = await read(manager)
+  expect(await view()).toMatchObject({
+    epoch: full.epoch,
+    lastSeq: full.entries.at(-1)?.seq
+  })
+})
+
+test('retired rows beyond their own promotion cutoffs do not move the sequence head', async () => {
+  let epoch: string | undefined
+  const { manager } = await fixture(root => {
+    const { files, history, archived } = promotedFixture(root)
+    epoch = history.epoch(sessionId)
+    for (const path of [
+      files.root(sessionId),
+      files.incarnation(sessionId, archived)
+    ]) {
+      const retired = DurableSessionStore.open(path)
+      try {
+        retired.appendHistory('late-retired-row', [
+          makeEntry(
+            sessionId,
+            { type: 'notice', message: 'late' },
+            'late',
+            3
+          ) as JsonValue
+        ])
+      } finally {
+        retired.close()
+      }
+    }
+    const snapshot = history.snapshot(sessionId)
+    expect(snapshot.segments.map(({ base, last }) => ({ base, last }))).toEqual(
+      [
+        { base: 0, last: 4 },
+        { base: 5, last: 1 },
+        { base: 7, last: 1 }
+      ]
+    )
+    expect(history.sequenceHead(sessionId)).toEqual({
+      epoch,
+      tail: snapshot.tail
+    })
+  })
+  const full = await read(manager)
+  expect(full.epoch).toBe(epoch)
+  expect(full.through).toBe(rowEndSequence(8))
+  expect(full.entries.map(entry => entry.id)).not.toContain('late')
+  expect(full.entries.find(entry => entry.id === 'archived')?.seq).toBe(
+    6 * sequenceStride
+  )
+  expect(full.entries.at(-1)).toMatchObject({
+    id: 'active',
+    seq: 8 * sequenceStride
+  })
+  expect(await manager.getSession({ sessionId })).toMatchObject({
+    epoch,
+    lastSeq: 8 * sequenceStride,
+    lastEntryId: 'active'
+  })
+})
+
+test('a subscription stops before the next delivery when its generation changes', async () => {
+  const { manager, path } = await fixture()
+  const full = await read(manager)
+  const epoch = full.epoch
+  if (epoch === undefined) throw Error('No conversation epoch')
+  expect(await manager.getSession({ sessionId })).toMatchObject({
+    epoch,
+    lastSeq: full.entries.at(-1)?.seq
+  })
+  const entered = Promise.withResolvers<void>()
+  const release = Promise.withResolvers<void>()
+  const dropped = Promise.withResolvers<SubscriberDrop>()
+  const received: SharedEntry[] = []
+  const stop = await manager.subscribe(
+    { sessionId, after: { epoch, seq: 0 }, onDrop: dropped.resolve },
+    async entry => {
+      received.push(entry)
+      entered.resolve()
+      await release.promise
+    }
+  )
+  try {
+    await entered.promise
+    const db = new DatabaseSync(join(path, 'session.sqlite'))
+    try {
+      db.exec('UPDATE history SET value = value WHERE position = 1')
+    } finally {
+      db.close()
+    }
+    release.resolve()
+    expect(await dropped.promise).toMatchObject({
+      reason: 'epoch-changed',
+      lastCursor: { epoch, seq: full.entries[0]?.seq },
+      lastEventId: full.entries[0]?.id
+    })
+    expect(received).toEqual(full.entries.slice(0, 1))
+    const reset = await read(manager, {
+      after: { epoch, seq: full.entries[0]?.seq ?? 0 }
+    })
+    expect(reset).toMatchObject({ reset: true, entries: [] })
+    expect(reset.epoch).not.toBe(epoch)
+  } finally {
+    release.resolve()
+    stop()
+  }
+})
+
+test('appending a row leaves existing sequence positions and the epoch intact', async () => {
+  const { manager, path } = await fixture()
+  const before = await read(manager)
+  const store = DurableSessionStore.open(path)
+  try {
+    store.appendHistory('more', [
+      makeEntry(
+        sessionId,
+        { type: 'notice', message: 'appended' },
+        'appended',
+        2
+      ) as unknown as JsonValue
+    ])
+  } finally {
+    store.close()
+  }
+  const after = await read(manager)
+  expect(after.epoch).toBe(before.epoch)
+  expect(after.entries.slice(0, -1)).toEqual(before.entries)
+  expect(after.entries.at(-1)?.seq).toBe(5 * sequenceStride)
+})
+
+test('sequence slots and rows end at safe-integer capacity', () => {
+  const lastRow = Math.floor(Number.MAX_SAFE_INTEGER / sequenceStride)
+  expect(rowEndSequence(lastRow)).toBe(Number.MAX_SAFE_INTEGER)
+  expect(rowEndSequence(lastRow + 1)).toBeUndefined()
+  expect(entrySequence(1, sequenceStride)).toBeUndefined()
+})
+
+test('a page cut inside a batch resumes after its last covered entry', async () => {
+  const { manager, path } = await fixture()
+  const store = DurableSessionStore.open(path)
+  try {
+    await store.commit({
+      savedSeq: 1,
+      activeTurnId: null,
+      resume: undefined,
+      starts: [],
+      ends: [],
+      raw: [],
+      display: ['batch-a', 'batch-b'].map(id => ({
+        type: 'event',
+        key: id as import('../../keeper/record.js').SourceKey,
+        event: { type: 'message.user', text: id, steer: false, at: 2 }
+      }))
+    })
+  } finally {
+    store.close()
+  }
+  const full = await read(manager)
+  const epoch = full.epoch
+  if (epoch === undefined) throw Error('No conversation epoch')
+  const page = await read(manager, {
+    after: { epoch, seq: rowEndSequence(4) ?? 0 },
+    messages: 1
+  })
+  expect(page.entries).toHaveLength(1)
+  expect(page.through).toBe(page.entries[0]?.seq)
+  expect(
+    (await read(manager, { after: { epoch, seq: page.through ?? 0 } })).entries
+  ).toEqual(full.entries.slice(-1))
+})
+
+test('an empty row beyond sequence capacity leaves ID-based reads available', async () => {
+  const { manager, path } = await fixture()
+  const store = DurableSessionStore.open(path)
+  try {
+    store.appendHistory('hidden', [{ kind: 'quit-turn', turnId: 'unused' }])
+  } finally {
+    store.close()
+  }
+  const db = new DatabaseSync(join(path, 'session.sqlite'))
+  try {
+    db.prepare('UPDATE history SET position = ? WHERE position = 5').run(
+      Math.floor(Number.MAX_SAFE_INTEGER / sequenceStride) + 1
+    )
+  } finally {
+    db.close()
+  }
+  await expect(manager.getSession({ sessionId })).rejects.toMatchObject({
+    kind: 'sequence-capacity'
+  })
+  await expect(read(manager)).rejects.toMatchObject({
+    kind: 'sequence-capacity'
+  })
+  await expect(
+    read(manager, { after: { epoch: 'previous', seq: 0 } })
+  ).rejects.toMatchObject({ kind: 'sequence-capacity' })
+  await expect(
+    manager.subscribe(
+      { sessionId, after: { epoch: 'previous', seq: 0 } },
+      () => {}
+    )
+  ).rejects.toMatchObject({ kind: 'sequence-capacity' })
+  const legacy = await read(manager, { after: 'second' })
+  expect(legacy.entries.map(entry => entry.id)).toEqual(['third'])
+})
+
+test('a new epoch subscriber cannot inherit an old live fold', async () => {
+  const { vi } = await import('vitest')
+  const keeperHost = await import('../../host/host.js')
+  const { decodeSavedValue, encodeSavedValue } = await import(
+    '../../host/saved-value.js'
+  )
+  const openHost = keeperHost.createKeeperHost
+  let notify: (() => void) | undefined
+  const spy = vi
+    .spyOn(keeperHost, 'createKeeperHost')
+    .mockImplementation(options => {
+      notify = () => options.onSteer?.(sessionId)
+      return openHost(options)
+    })
+  onTestFinished(() => spy.mockRestore())
+  const { manager, path } = await fixture()
+  const finish = (id: string) =>
+    makeEntry(
+      sessionId,
+      {
+        type: 'compaction.finished',
+        attemptId: 'one-compaction',
+        turnId: null,
+        outcome: 'completed',
+        message: null
+      },
+      id,
+      2
+    ) as JsonValue
+  const append = (id: string, entries: JsonValue[]) => {
+    const store = DurableSessionStore.open(path)
+    try {
+      store.appendHistory(id, entries)
+    } finally {
+      store.close()
+    }
+  }
+  append('old', [finish('old')])
+  const firstView = await read(manager)
+  if (firstView.epoch === undefined || firstView.through === undefined)
+    throw Error('Missing initial sequence position')
+  const stopOld = await manager.subscribe(
+    {
+      sessionId,
+      after: { epoch: firstView.epoch, seq: firstView.through }
+    },
+    () => {}
+  )
+  onTestFinished(stopOld)
+  const db = new DatabaseSync(join(path, 'session.sqlite'))
+  try {
+    const row = db.prepare('SELECT value FROM history WHERE position = 5').get()
+    if (row === undefined) throw Error('Missing old compaction row')
+    const old = decodeSavedValue(row['value'] as Uint8Array) as {
+      change: unknown
+    }
+    db.prepare('UPDATE history SET value = ? WHERE position = 5').run(
+      encodeSavedValue({
+        ...old,
+        change: makeEntry(
+          sessionId,
+          { type: 'notice', message: 'rewritten' },
+          'rewrite',
+          2
+        )
+      })
+    )
+  } finally {
+    db.close()
+  }
+  const nextView = await read(manager)
+  if (nextView.epoch === undefined || nextView.through === undefined)
+    throw Error('Missing rewritten sequence position')
+  expect(nextView.epoch).not.toBe(firstView.epoch)
+  expect(nextView.entries.at(-1)?.id).toBe('rewrite')
+  const received: SharedEntry[] = []
+  const stopNew = await manager.subscribe(
+    {
+      sessionId,
+      after: { epoch: nextView.epoch, seq: nextView.through }
+    },
+    entry => {
+      received.push(entry)
+    }
+  )
+  onTestFinished(stopNew)
+  append('new', [
+    finish('new'),
+    makeEntry(
+      sessionId,
+      { type: 'notice', message: 'barrier' },
+      'barrier',
+      3
+    ) as JsonValue
+  ])
+  if (notify === undefined) throw Error('Missing host notification')
+  notify()
+  await expect.poll(() => received.at(-1)?.id).toBe('barrier')
+  const suffix = await read(manager, {
+    after: { epoch: nextView.epoch, seq: nextView.through }
+  })
+  expect(suffix.entries.map(entry => entry.id)).toEqual(['new', 'barrier'])
+  expect(received).toEqual(suffix.entries)
+})
+
+test('a served listener receives admission before replay and can fail without hanging', async () => {
+  const { root, manager } = await fixture()
+  const server = await serveSessionManager(manager)
+  try {
+    const client = await connectSessionManager({ dataDirectory: root })
+    const { epoch } = await read(manager)
+    const dropped = Promise.withResolvers<SubscriberDrop>()
+    if (epoch === undefined) throw Error('No sequence metadata')
+    let admitted = false
+    const started = client.subscribe(
+      {
+        sessionId,
+        after: { epoch, seq: 0 },
+        onDrop: dropped.resolve,
+        onPosition(position) {
+          admitted = position.epoch === epoch
+        }
+      },
+      () => {
+        throw new Error('fixture listener failure')
+      }
+    )
+    expect(await dropped.promise).toMatchObject({ reason: 'listener-failed' })
+    const settled = await Promise.race([
+      started.then(
+        () => true,
+        () => true
+      ),
+      new Promise<boolean>(resolve => setTimeout(() => resolve(false), 150))
+    ])
+    expect(settled).toBe(true)
+    expect(admitted).toBe(true)
+  } finally {
+    await server.close()
+  }
+})
+
+test('typed ID suffix does not use an epoch-invalid sequenced checkpoint', async () => {
+  const { decodeSavedValue, encodeSavedValue } = await import(
+    '../../host/saved-value.js'
+  )
+  const { root, manager, path } = await fixture()
+  const finish = (id: string) =>
+    makeEntry(
+      sessionId,
+      {
+        type: 'compaction.finished',
+        attemptId: 'one-compaction',
+        turnId: null,
+        outcome: 'completed',
+        message: null
+      },
+      id,
+      2
+    ) as JsonValue
+  const anchor = makeEntry(
+    sessionId,
+    { type: 'notice', message: 'stable' },
+    'stable',
+    3
+  ) as JsonValue
+  const append = (id: string, entries: JsonValue[]) => {
+    const store = DurableSessionStore.open(path)
+    try {
+      store.appendHistory(id, entries)
+    } finally {
+      store.close()
+    }
+  }
+  append('old', [finish('old'), anchor])
+  const stop = await manager.subscribe({ sessionId, after: null }, () => {})
+  stop()
+  const store = DurableSessionStore.open(path)
+  try {
+    expect(store.readerCache()?.anchor.id).toBe('stable')
+  } finally {
+    store.close()
+  }
+  await manager.close()
+  const db = new DatabaseSync(join(path, 'session.sqlite'))
+  try {
+    const row = db.prepare('SELECT value FROM history WHERE position = 5').get()
+    if (row === undefined) throw Error('Missing compaction row')
+    const old = decodeSavedValue(row['value'] as Uint8Array) as {
+      change: unknown
+    }
+    db.prepare('UPDATE history SET value = ? WHERE position = 5').run(
+      encodeSavedValue({
+        ...old,
+        change: makeEntry(
+          sessionId,
+          { type: 'notice', message: 'rewritten' },
+          'rewrite',
+          2
+        )
+      })
+    )
+  } finally {
+    db.close()
+  }
+  append('new', [finish('new')])
+  const reopened = await createTestSessionManager({
+    dataDirectory: root,
+    socketRoot: root,
+    keeperBinary: '/nonexistent',
+    providers: []
+  })
+  onTestFinished(() => reopened.close())
+  const full = await read(reopened)
+  expect(full.entries.some(entry => entry.id === 'new')).toBe(true)
+  const suffix = await read(reopened, {
+    after: 'stable',
+    types: ['compaction.finished']
+  })
+  expect(suffix.entries.map(entry => entry.id)).toEqual(['new'])
+
+  const stopReopened = await reopened.subscribe(
+    { sessionId, after: null },
+    () => {}
+  )
+  stopReopened()
+  const rewritten = DurableSessionStore.open(path)
+  try {
+    const current = rewritten.readerCache()
+    if (current === undefined) throw Error('Missing rewritten checkpoint')
+    expect(current.epoch).toBe(full.epoch)
+    // Replacement must be possible at the exact same persisted cursor.
+    rewritten.saveReaderCache({ ...current, epoch: 'stale' }, true)
+    expect(rewritten.readerCache()?.epoch).toBe('stale')
+    rewritten.saveReaderCache(current, true)
+    expect(rewritten.readerCache()).toEqual(current)
+  } finally {
+    rewritten.close()
+  }
+})

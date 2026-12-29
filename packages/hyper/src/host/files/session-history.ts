@@ -3,6 +3,10 @@ import { existsSync } from 'node:fs'
 import { join } from 'node:path'
 import { TURN_INDEX_LOGIC } from '../../conversation/turn-index-cache.js'
 import { projectionVersion } from '../../events/projection.js'
+import {
+  sequenceProjectionVersion,
+  sequenceStride
+} from '../../events/sequence.js'
 import type {
   HistoryVersion,
   JsonValue,
@@ -10,14 +14,17 @@ import type {
 } from '../../events/values.js'
 import { HyperFailure } from '../../failure.js'
 import type { Incarnation } from '../../keeper/record.js'
+import type { Diagnostic } from '../../manager/public.js'
 import type { ResumeHandle } from '../../providers/contract.js'
 import type {
   DurableSessionStore,
   HistoryCursor,
   HistoryEntry,
   HistoryTail,
+  ReplacementPlan,
   SessionDefinition
 } from '../session-store.js'
+import { storeWork } from '../store-work.js'
 import type { SessionFiles } from './session-files.js'
 
 /** Rows read from the store at once, and the most a page gathers; fixed internal sizes. */
@@ -56,6 +63,8 @@ export type HistorySnapshot = {
   tail: HistoryTail & { entry: number }
   /** The history version of what this view reads. */
   version: HistoryVersion
+  epoch: string
+  activeRewrite: string | null
   /** Per-store versions for extending a write-side snapshot on the same active store. */
   counters?: readonly string[]
 }
@@ -78,7 +87,37 @@ const historyVersion = (
     .digest('hex')
     .slice(0, 32) as HistoryVersion
 
-export const createSessionHistory = (files: SessionFiles) => {
+const historyEpoch = (generation: readonly unknown[]): string =>
+  createHash('sha256')
+    .update(
+      JSON.stringify([
+        sequenceProjectionVersion,
+        TURN_INDEX_LOGIC,
+        sequenceStride,
+        generation
+      ])
+    )
+    .digest('hex')
+    .slice(0, 32)
+
+const addSegmentGeneration = (
+  generation: unknown[],
+  plan: ReplacementPlan,
+  local: ReturnType<DurableSessionStore<JsonValue>['historyGeneration']>
+): void => {
+  const baseline = plan.sequenceBaseline
+  if (
+    baseline === undefined
+      ? local.rewrite !== null
+      : local.id !== baseline.id || local.rewrite !== baseline.rewrite
+  )
+    generation.push([plan.result.to, local.id, local.rewrite])
+}
+
+export const createSessionHistory = (
+  files: SessionFiles,
+  report?: (diagnostic: Diagnostic) => void
+) => {
   /** What the active store saved after `from`, on the same incarnation. */
   const since = (
     store: ReturnType<SessionFiles['openActive']>['store'],
@@ -86,11 +125,12 @@ export const createSessionHistory = (files: SessionFiles) => {
     from: HistoryTail & { entry: number },
     raw: boolean
   ) => {
-    const entries = store.historySince(from, raw).map((row, index) => ({
+    const base = from.entry - from.position
+    const entries = store.historySince(from, raw).map(row => ({
       ...row,
-      cursor: { entry: from.entry + index + 1, eventIndex: null }
+      cursor: { entry: base + row.cursor.entry, eventIndex: null }
     }))
-    const historyRevision = from.entry + entries.length
+    const historyRevision = base + tail.position
     return {
       entries,
       historyRevision,
@@ -129,96 +169,213 @@ export const createSessionHistory = (files: SessionFiles) => {
     }
   }
 
-  /**
-   * A fixed view of the session's history: the stores to read in order with
-   * each one's last position, taken at once. Rows are append-only and old
-   * incarnation stores are kept, so reading the view later returns the same
-   * rows; anything appended after it is left out.
-   */
+  /** Compute cutoffs in the original chain before compacting missing segments. */
+  const boundedChain = (
+    sessionId: SessionId,
+    index: DurableSessionStore<JsonValue>,
+    active: DurableSessionStore<JsonValue>,
+    promotion: ReturnType<DurableSessionStore<JsonValue>['promotion']>,
+    onSegment?: (
+      store: DurableSessionStore<JsonValue>,
+      base: number,
+      last: number,
+      plan: ReplacementPlan | undefined
+    ) => void
+  ): { epoch: string; base: number } => {
+    const root = index.historyGeneration()
+    const generation: unknown[] = [root.id, root.rewrite]
+    const plans = index.replacements().filter(plan => plan.step === 'committed')
+    const recorded = plans.map(plan =>
+      plan.result.to === promotion?.incarnation
+        ? promotion.historyBase
+        : plan.historyBase
+    )
+    // Recover old bases from the surviving prefix. A missing store prevents
+    // carrying its length forward, but does not erase the preceding bases.
+    // Admission can predate a final flush and supplies no committed cutoff.
+    const fromLengths = (): number[] | undefined => {
+      let next = index.historyRevision() + 1
+      const bases: number[] = []
+      for (const [i, plan] of plans.entries()) {
+        const bound = recorded[i]
+        if (bound !== undefined && bound !== next) return undefined
+        bases.push(next)
+        if (plan.result.to === promotion?.incarnation) return bases
+        if (!files.has(sessionId, plan.result.to)) return bases
+        const retired = files.open(sessionId, plan.result.to)
+        try {
+          next += retired.historyRevision() + 1
+        } finally {
+          retired.close()
+        }
+      }
+      return undefined
+    }
+    const inferred = recorded.some(base => base === undefined)
+      ? fromLengths()
+      : undefined
+    const bases = recorded.map((base, i) => base ?? inferred?.[i])
+    let base = 0
+    const visit = (
+      store: DurableSessionStore<JsonValue>,
+      originalBase: number | undefined,
+      nextBase: number | undefined,
+      plan: ReplacementPlan | undefined
+    ) => {
+      if (plan !== undefined) {
+        addSegmentGeneration(generation, plan, store.historyGeneration())
+        base++
+      }
+      const position = store.historyRevision()
+      const last =
+        nextBase === undefined || originalBase === undefined
+          ? position
+          : Math.min(position, Math.max(0, nextBase - originalBase - 1))
+      onSegment?.(store, base, last, plan)
+      if (store !== active) base += last
+    }
+    visit(index, 0, bases[0], undefined)
+    for (const [i, plan] of plans.entries()) {
+      const incarnation = plan.result.to
+      if (incarnation === promotion?.incarnation) {
+        visit(active, bases[i], bases[i + 1], plan)
+        continue
+      }
+      if (!files.has(sessionId, incarnation)) {
+        generation.push([incarnation, 'missing'])
+        continue
+      }
+      const store = files.open(sessionId, incarnation)
+      try {
+        visit(store, bases[i], bases[i + 1], plan)
+      } finally {
+        store.close()
+      }
+    }
+    return { epoch: historyEpoch(generation), base }
+  }
+
+  /** A fixed view of the bounded history stores and the active tail. */
   const snapshot = (
     sessionId: SessionId,
     through?: number
   ): HistorySnapshot => {
-    const first = files.open(sessionId)
+    const { index, store, promotion, close } = files.openActive(sessionId)
     try {
-      const counters: string[] = [first.historyVersion()]
-      const segments: HistorySegment[] = [
-        {
-          incarnation: undefined,
-          base: 0,
-          last: first.historyRevision(),
-          bindings: first.savedBindings(),
-          seeds: first.seedResumes()
-        }
-      ]
-      let revision = first.historyRevision()
-      const promotion = first.promotion()
-      for (const plan of first.replacements()) {
-        if (plan.step !== 'committed') continue
-        if (
-          plan.result.to !== promotion?.incarnation &&
-          !files.has(sessionId, plan.result.to)
-        )
-          continue
-        const store = files.open(sessionId, plan.result.to)
-        try {
-          counters.push(plan.result.to, store.historyVersion())
-          revision++
+      const counters: string[] = []
+      const segments: HistorySegment[] = []
+      const { base, epoch } = boundedChain(
+        sessionId,
+        index,
+        store,
+        promotion,
+        (segment, start, last, plan) => {
+          if (plan !== undefined) counters.push(plan.result.to)
+          counters.push(segment.historyVersion())
           segments.push({
-            incarnation: plan.result.to,
-            base: revision,
-            last: store.historyRevision(),
-            bindings: store.savedBindings(),
-            seeds: store.seedResumes(),
-            change: {
-              type: 'change',
-              cursor: { entry: revision, eventIndex: null },
-              incarnation: plan.result.to,
-              definition: plan.definition,
-              resume: plan.resume,
-              change: plan.input.historyChange
-            }
+            incarnation: plan?.result.to,
+            base: start,
+            last,
+            bindings: segment.savedBindings(),
+            seeds: segment.seedResumes(),
+            ...(plan === undefined
+              ? {}
+              : {
+                  change: {
+                    type: 'change',
+                    cursor: { entry: start, eventIndex: null },
+                    incarnation: plan.result.to,
+                    definition: plan.definition,
+                    resume: plan.resume,
+                    change: plan.input.historyChange
+                  }
+                })
           })
-          revision += store.historyRevision()
-        } finally {
-          store.close()
         }
-      }
-      const active =
-        promotion === undefined
-          ? first
-          : files.open(sessionId, promotion.incarnation)
-      try {
-        const tail = { ...active.historyTail(), entry: revision }
-        return {
-          sessionId,
-          segments,
-          historyRevision: revision,
-          through,
-          definition: active.definition,
-          resume: active.state().resume,
-          tail,
-          counters,
-          // Every store's counter, the segments they form and the active
-          // store: a replacement, a promotion or any write changes it. The
-          // reader's logic versions are mixed in, so a Hyper whose reads
-          // return something else gives another token.
-          version: historyVersion(counters, revision, tail.incarnation)
-        }
-      } finally {
-        if (active !== first) active.close()
+      )
+      const physical = store.historyTail()
+      const revision = base + physical.position
+      const tail = { ...physical, entry: revision }
+      const cached = epochs.get(sessionId)
+      if (
+        cached !== undefined &&
+        (cached.epoch !== epoch || cached.base !== base)
+      )
+        forgetEpoch(sessionId)
+      return {
+        sessionId,
+        segments,
+        historyRevision: revision,
+        through,
+        definition: store.definition,
+        resume: store.state().resume,
+        tail,
+        counters,
+        epoch,
+        activeRewrite: store.historyGeneration().rewrite,
+        version: historyVersion(counters, revision, tail.incarnation)
       }
     } finally {
-      first.close()
+      close()
     }
   }
+
+  type CachedSequenceChain = {
+    key: string
+    token: symbol | null
+    epoch: string
+    base: number
+  }
+  const epochs = new Map<SessionId, CachedSequenceChain>()
+  const forgetEpoch = (sessionId: SessionId): void => {
+    epochs.delete(sessionId)
+  }
+  const clearEpochs = (): void => epochs.clear()
+
+  /** Check the mutable stores and reuse the effective base of their archive chain. */
+  const sequenceHead = (
+    sessionId: SessionId
+  ): {
+    epoch: string
+    tail: HistorySnapshot['tail']
+  } => {
+    const { index, store, promotion, close } = files.openActive(sessionId)
+    try {
+      const root = index.historyGeneration()
+      const active = promotion?.incarnation
+      const local = store === index ? root : store.historyGeneration()
+      const physical = store.historyTail()
+      const rootRows = store === index ? 0 : index.historyRevision()
+      const key = JSON.stringify([root, active, rootRows, local])
+      const token = files.historyCacheToken(sessionId)
+      const cached = epochs.get(sessionId)
+      if (token !== undefined && cached?.key === key && cached.token === token)
+        return {
+          epoch: cached.epoch,
+          tail: { ...physical, entry: cached.base + physical.position }
+        }
+      forgetEpoch(sessionId)
+      const { epoch, base } = boundedChain(sessionId, index, store, promotion)
+      if (token !== undefined)
+        epochs.set(sessionId, { key, token, epoch, base })
+      return { epoch, tail: { ...physical, entry: base + physical.position } }
+    } finally {
+      close()
+    }
+  }
+  const epoch = (sessionId: SessionId): string => sequenceHead(sessionId).epoch
 
   /** Extend the indexer's view without reopening its immutable predecessors. */
   const extendSnapshot = (
     previous: HistorySnapshot
   ): HistorySnapshot | undefined => {
     const last = previous.segments.at(-1)
-    if (last === undefined || previous.counters === undefined) return undefined
+    if (
+      last === undefined ||
+      previous.counters === undefined ||
+      last.base + last.last !== previous.historyRevision
+    )
+      return undefined
     const { index, store, close } = files.openActive(previous.sessionId)
     try {
       if (
@@ -229,13 +386,19 @@ export const createSessionHistory = (files: SessionFiles) => {
       const root = index.historyVersion()
       if (store !== index && root !== previous.counters[0]) return undefined
       const local = store.historyTail()
+      if (store.historyGeneration().rewrite !== previous.activeRewrite)
+        return undefined
       if (local.position < last.last) return undefined
-      const counters = [...previous.counters]
-      counters[counters.length - 1] =
-        store === index ? root : store.historyVersion()
+      const localVersion = store === index ? root : store.historyVersion()
       const revision = last.base + local.position
+      if (
+        localVersion === previous.counters.at(-1) &&
+        revision === previous.historyRevision
+      )
+        return previous
+      const counters = [...previous.counters]
+      counters[counters.length - 1] = localVersion
       const version = historyVersion(counters, revision, local.incarnation)
-      if (version === previous.version) return previous
       const { resume } = store.snapshotState()
       return {
         ...previous,
@@ -327,12 +490,13 @@ export const createSessionHistory = (files: SessionFiles) => {
           let rows = 0
           while (from < end && rows < pageRows && events < pageEvents) {
             const to = Math.min(from + chunkRows, end)
-            for (const row of store.historyRange(
-              from,
-              to,
-              raw,
-              segment.bindings
-            )) {
+            const chunk = store.historyRange(from, to, raw, segment.bindings)
+            if (chunk.length === 0 && to < end) {
+              const next = store.nextHistoryPosition(to, end)
+              from = next === undefined ? end : next - 1
+              continue
+            }
+            for (const row of chunk) {
               // A freshly decoded row: its cursor becomes the entry number.
               const entry = row as HistoryEntry<JsonValue>
               if (segment.seeds.has(row.cursor.entry))
@@ -408,11 +572,21 @@ export const createSessionHistory = (files: SessionFiles) => {
           segment.incarnation === undefined
             ? files.open(view.sessionId)
             : files.open(view.sessionId, segment.incarnation)
+        const timing = storeWork(
+          report,
+          'typed-backfill',
+          view.sessionId,
+          store.definition.incarnation
+        )
         try {
-          if (!(await store.ensureHistoryTypes(endOf(segment))))
+          if (!(await store.ensureHistoryTypes(endOf(segment), timing)))
             return undefined
         } finally {
-          store.close()
+          try {
+            store.close()
+          } finally {
+            timing?.finish()
+          }
         }
       } catch {
         return undefined
@@ -538,6 +712,10 @@ export const createSessionHistory = (files: SessionFiles) => {
     readLive,
     readLiveNear,
     snapshot,
+    epoch,
+    sequenceHead,
+    forgetEpoch,
+    clearEpochs,
     extendSnapshot,
     pages,
     typedPages,
