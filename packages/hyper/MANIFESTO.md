@@ -125,6 +125,7 @@ Built-in providers get nothing that a stranger's provider can't have.
 - **Never stop an agent nobody asked to stop.** No idle timeouts, and no cleaning up agents that look forgotten.
 - **Never lose a message or send it twice.**
 - **Never make the app's decisions.** We offer abilities and report facts. There are no particular apps in here. "We're worried about a strong hyper library and its key capabilities."
+- **Never build app features on top of conversations,** such as search. What a feature covers depends on what the app shows, and that's the app's call. Hyper gives the consumer fast, bounded reads and positions, so it can build its own.
 
 ## Before you add anything
 
