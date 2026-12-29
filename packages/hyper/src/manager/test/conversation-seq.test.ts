@@ -598,6 +598,87 @@ test('typed raw entry windows restore the saved frame and exclude healthy raw sl
   }
 })
 
+test('typed raw pages decode each source row once and yield between rows', async () => {
+  const { manager, path } = await fixture()
+  const frame = (key: string, text: string) => ({
+    type: 'raw' as const,
+    key: key as SourceKey,
+    at: 10,
+    label: 'vendor',
+    frame: { text }
+  })
+  const store = DurableSessionStore.open(path)
+  try {
+    await store.commit({
+      savedSeq: 1,
+      activeTurnId: null,
+      resume: undefined,
+      display: [],
+      raw: [
+        frame('large-unreturned', 'x'.repeat(1024 * 1024)),
+        ...Array.from({ length: 40 }, (_, i) =>
+          frame(`tiny-${i}`, `frame ${i}`)
+        )
+      ],
+      ends: []
+    })
+    await store.commit({
+      savedSeq: 2,
+      activeTurnId: null,
+      resume: undefined,
+      display: [],
+      raw: [frame('later-frame', 'later')],
+      ends: []
+    })
+  } finally {
+    store.close()
+  }
+
+  const expected = (await read(manager, { raw: true })).entries
+    .filter(entry => entry.type === 'raw')
+    .slice(-41)
+  const input = { entries: 41, types: ['raw'] as const, raw: true }
+  await expect
+    .poll(() => readEntryPage(manager, input))
+    .toMatchObject({
+      ready: true,
+      older: true,
+      entries: expected
+    })
+
+  const historyRange = DurableSessionStore.prototype.historyRange
+  const decoded: number[] = []
+  let yielded = false
+  const range = vi
+    .spyOn(DurableSessionStore.prototype, 'historyRange')
+    .mockImplementation(function (
+      this: DurableSessionStore<JsonValue>,
+      ...args
+    ) {
+      if (args[2] === true) {
+        const [, through] = args
+        if (decoded.length === 0)
+          setImmediate(() => {
+            yielded = true
+          })
+        else if (through !== decoded[0]) expect(yielded).toBe(true)
+        decoded.push(through!)
+      }
+      return historyRange.apply(this, args)
+    })
+  try {
+    const result = await readEntryPage(manager, input)
+    expect(result).toMatchObject({
+      ready: true,
+      older: true,
+      entries: expected
+    })
+    expect(decoded.toSorted((a, b) => a - b)).toEqual([5, 6])
+  } finally {
+    range.mockRestore()
+  }
+})
+
 const observeEndWatch = () => {
   const openHost = keeperHost.createKeeperHost
   let wake: (() => void) | undefined

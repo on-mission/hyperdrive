@@ -3,6 +3,7 @@ import { setImmediate } from 'node:timers/promises'
 import { deserialize, serialize } from 'node:v8'
 import {
   createSharedProjection,
+  eventId,
   fitsProjectionBytes,
   isRawSlot,
   nameUsage,
@@ -1194,8 +1195,7 @@ export const createMessageTail = (
     count: number,
     types: readonly SharedEntry['type'][],
     before: number | undefined,
-    raw: boolean,
-    restoreRaw: (entry: SharedEntry) => SharedEntry
+    raw: boolean
   ) => {
     const through = rowEndSequence(view.historyRevision)
     if (through === undefined) throw sequenceCapacity(view.sessionId)
@@ -1278,6 +1278,52 @@ export const createMessageTail = (
           assertOpen()
         }
       }
+      const rawByRow = new Map<
+        number,
+        { frame: Extract<SharedEntry, { type: 'raw' }>; offset: number }[]
+      >()
+      for (const release of selected) {
+        if (release.mode !== 'raw' || release.value === null) continue
+        const { frame, position, offset } = decodeRelease<{
+          frame: Extract<SharedEntry, { type: 'raw' }>
+          position: number
+          offset: number
+        }>(release.value)
+        const group = rawByRow.get(position)
+        if (group === undefined) rawByRow.set(position, [{ frame, offset }])
+        else group.push({ frame, offset })
+      }
+      const rawEntries = new Map<number, SharedEntry>()
+      for (const [position, references] of rawByRow) {
+        await setImmediate()
+        assertOpen()
+        // Keep just the selected frames. Each source row can be large, and
+        // its frames may be interleaved with releases from other rows.
+        const source = [...pages(view, position - 1, position, true)]
+          .flat()
+          .find(row => row.cursor.entry === position && row.type === 'batch')
+        for (const { frame, offset } of references) {
+          const saved =
+            source?.type === 'batch' ? source.batch.raw[offset] : undefined
+          if (
+            source === undefined ||
+            saved === undefined ||
+            frame.seq === undefined ||
+            eventId(`${source.incarnation}/raw/${saved.key}`) !== frame.id
+          )
+            throw new HyperFailure(
+              'other',
+              'An indexed raw entry could not be read.',
+              { sessionId: view.sessionId }
+            )
+          rawEntries.set(frame.seq, {
+            ...frame,
+            at: saved.at,
+            ...(saved.label === undefined ? {} : { label: saved.label }),
+            frame: saved.frame
+          })
+        }
+      }
       for (const release of selected.reverse()) {
         let entry: SharedEntry | undefined
         if (release.mode === 'replay') {
@@ -1288,19 +1334,9 @@ export const createMessageTail = (
             case 'inline':
               entry = decodeRelease<SharedEntry>(release.value)
               break
-            case 'raw': {
-              const { frame, position, offset } = decodeRelease<{
-                frame: SharedEntry
-                position: number
-                offset: number
-              }>(release.value)
-              entry = restoreRaw(
-                Object.assign(frame, {
-                  [rawSlot]: { row: { position, epoch: view.epoch }, offset }
-                })
-              )
+            case 'raw':
+              entry = rawEntries.get(release.seq)
               break
-            }
             case 'payload': {
               const size = decodeRelease<number>(release.value)
               const bytes = await index.payload(release.seq, size, assertOpen)

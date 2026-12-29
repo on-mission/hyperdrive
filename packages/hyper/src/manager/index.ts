@@ -3587,8 +3587,7 @@ export const createSessionManagerForKeeper = async (
             input.entries,
             input.types,
             before?.seq,
-            input.raw === true,
-            entry => restoreRawSlot(id, entry)
+            input.raw === true
           )
           if (!guard.check())
             throw new HyperFailure(
