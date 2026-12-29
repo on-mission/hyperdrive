@@ -4,6 +4,7 @@ This guide walks through one program, from installing Hyper to handling errors. 
 
 - [Install](#install)
 - [Pick a provider](#pick-a-provider)
+- [Check that it is ready](#check-that-it-is-ready)
 - [Install the Claude or Cursor SDK](#install-the-claude-or-cursor-sdk)
 - [Start a session](#start-a-session)
 - [Stream the reply](#stream-the-reply)
@@ -24,6 +25,8 @@ npm install @on-mission/hyperdrive
 ```
 
 Hyper needs Node.js 24 or later, on macOS, Linux (x64 or arm64) or Windows (x64).
+
+The package is ESM only. Set `"type": "module"` in your `package.json`, which `npm init -y` doesn't do, or name your file `.mts` or `.mjs`.
 
 npm also installs a small program called the Keeper for your system. Hyper starts one beside each agent, and it is what keeps the agent running when your program exits. It is an optional dependency, so don't install with `--omit=optional`.
 
@@ -64,17 +67,25 @@ const manager = await createSessionManager({ dataDirectory, providers })
 
 The data folder holds your sessions and their history. One manager at a time can use it. `clientName` is the name your app gives the agent's vendor.
 
-Ask whether a provider is ready:
+Providers differ in what they can do. [Provider support](../packages/hyper/docs/providers.md) has the details, and `support` on each provider object says the same in code.
+
+## Check that it is ready
+
+Do this before you list models or start a session. On a machine without the agent, those calls throw `not-installed`.
 
 ```ts
-const status = await manager.status({ providerId: 'codex' })
-if (status.status === 'not-installed') console.log('Install the Codex CLI.')
-if (status.status === 'not-signed-in') console.log('Run: codex login')
+const { status } = await manager.status({ providerId: 'codex' })
+if (status === 'not-installed') {
+  const { offer } = await manager.setup({ providerId: 'codex' })
+  console.log(offer.offered ? offer.method.command : offer.reason)
+
+  const install = await manager.install({ providerId: 'codex' })
+  if (install.outcome === 'started') console.log(await install.run.result)
+}
+if (status === 'not-signed-in') console.log('Run: codex login')
 ```
 
-Hyper can also install and sign in for you. `setup()` describes the steps, `install()` runs the install, and `startSignIn()` starts a sign-in. None of them runs unless you call it.
-
-Providers differ in what they can do. [Provider support](../packages/hyper/docs/providers.md) has the details, and `support` on each provider object says the same in code.
+`setup()` describes the steps and changes nothing. `install()` runs the install on this machine, so a real app shows the person the offer first. After an install, ask for the status again: the person may still need to sign in. `startSignIn()` starts a sign-in from your app.
 
 ## Install the Claude or Cursor SDK
 

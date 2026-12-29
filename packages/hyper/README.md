@@ -24,6 +24,12 @@ const manager = await createSessionManager({
   dataDirectory: './hyper-data',
   providers: [codex({ clientName: 'my-app' })]
 })
+const { status } = await manager.status({ providerId: 'codex' })
+if (status === 'not-installed' || status === 'not-signed-in') {
+  await manager.close()
+  throw new Error(`Codex is ${status}.`)
+}
+
 const { models } = await manager.listCatalogue({ providerId: 'codex' })
 const { sessionId } = await manager.startSession({
   provider: 'codex',
@@ -42,7 +48,19 @@ await finished.promise
 await manager.close()
 ```
 
-Save it as `quickstart.ts` in a project with `"type": "module"` and run `node quickstart.ts`.
+Save it as `quickstart.mts` and run `node quickstart.mts`. The package is ESM only: to use a `.ts` or `.js` file instead, set `"type": "module"` in your `package.json`, which `npm init -y` doesn't do.
+
+If Codex is `not-installed` or `not-signed-in`, install or sign in to it first. [Hyper can do both for you](https://github.com/on-mission/hyperdrive/blob/main/docs/getting-started.md#check-that-it-is-ready).
+
+For another agent, import its factory and use its provider id:
+
+| Agent | Import | Provider id |
+| --- | --- | --- |
+| Codex | `codex` | `codex` |
+| Claude Code | `claude` | `claude` |
+| Cursor | `cursor` | `cursor` |
+| Grok CLI | `grok` | `grok-cli` |
+| Antigravity | `antigravity` | `antigravity` |
 
 ## Learn more
 
