@@ -1,5 +1,6 @@
 import { z } from 'zod'
 
+/** What `setHostTools()` takes. */
 export type SetHostToolsInput = {
   sessionId: string
   /** IDs of the tools to make available in this session. */
@@ -16,4 +17,9 @@ export const setHostToolsResultSchema = z.discriminatedUnion('changed', [
   z.object({ changed: z.literal(false), skippedBusy: z.boolean().optional() })
 ])
 
+/**
+ * Whether the tools changed, and when the change applies.
+ *
+ * @useDeclaredType
+ */
 export type SetHostToolsResult = z.infer<typeof setHostToolsResultSchema>

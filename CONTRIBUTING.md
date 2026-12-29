@@ -50,6 +50,31 @@ Use the executable under `keeper/target/<rust-target>/release/` as
 `<keeper-binary>`. Its name is `hyper-keeper.exe` on Windows and
 `hyper-keeper` elsewhere.
 
+## Source layout
+
+Paths below are under `packages/hyper/src/`.
+
+- `events/` defines session events, identifiers, and shared schemas.
+- `platform/` handles processes, executables, filesystem access, and shell environments.
+- `keeper/` connects to the Rust Keeper and decodes its wire protocol and ordered record.
+- `providers/` contains the provider contract, shared services, built-in roster, and harness implementations.
+- `host/` owns agent attachment, replay, session storage, and the command ledger.
+- `conversation/` works with conversation history, forks, summaries, restores, and switches.
+- `usage/` reads and summarizes usage from session history and harness records.
+- `manager/` implements the public session manager, operation routing, and consumer tools.
+- `endpoint/` serves the session API and connects local clients.
+- `standard/` runs the shared provider suite through the public manager.
+- `test/` supplies workspace checks and shared test harnesses.
+
+## Docs
+
+The guides are in `docs/`. `pnpm run docs:check`, which is part of
+`type-check`, type-checks every TypeScript sample in them and in the README,
+and checks their links to files. Two things are generated: `docs/api`, from the
+types and their comments, and `packages/hyper/README.md`, the page npm shows,
+from the root README. The check fails when either is out of date. After changing
+a source, run `pnpm run docs:write` and commit the result.
+
 ## How CI runs here
 
 CI on this repository starts no runner until a maintainer has run the checks locally:

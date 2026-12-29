@@ -57,6 +57,7 @@ const createAgent = (
 
 type CursorServices = ReturnType<typeof createCursorServices>
 
+/** Configure the Cursor harness and its optional setup and account services. */
 export const cursor = (
   options: ProviderOptions = { clientName: 'Hyper' }
 ): BuiltInProvider<State, Body> => {

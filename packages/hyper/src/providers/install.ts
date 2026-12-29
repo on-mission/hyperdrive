@@ -53,6 +53,7 @@ export type InstallRun = {
   cancel: () => Promise<void>
 }
 
+/** Whether an install started. `run.result` resolves when it ends. */
 export type InstallStart =
   | { outcome: 'started'; run: InstallRun }
   | ImmediateInstall

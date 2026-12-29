@@ -40,6 +40,9 @@ const summarySchema = z.object({
   current_model_id: z.string().min(1).optional()
 })
 
+/** A subagent's own session, whether started new, resumed or forked. */
+const subagentKinds = new Set(['subagent', 'subagent_resume', 'subagent_fork'])
+
 /** Grok's cost unit: 1e10 ticks per USD. */
 const ticksPerUsd = 1e10
 
@@ -48,7 +51,8 @@ const fingerprint = async (path: string): Promise<string> => {
   const summary = await stat(join(dirname(path), 'summary.json')).catch(
     () => null
   )
-  return `1:${usage.size}:${usage.mtimeMs}:${usage.ctimeMs}/${
+  // Raise the leading number whenever a file's records are derived differently.
+  return `2:${usage.size}:${usage.mtimeMs}:${usage.ctimeMs}/${
     summary === null ? '-' : `${summary.size}:${summary.mtimeMs}`
   }`
 }
@@ -71,7 +75,8 @@ const readSummary = async (folder: string) => {
 export const readGrokUsageFile = async (path: string): Promise<FileRecords> => {
   const folder = dirname(path)
   const summary = await readSummary(folder)
-  if (summary.session_kind === 'subagent') return { records: [], malformed: 0 }
+  if (subagentKinds.has(summary.session_kind ?? ''))
+    return { records: [], malformed: 0 }
   const usage = usageSchema.safeParse(JSON.parse(await readFile(path, 'utf8')))
   if (!usage.success) return { records: [], malformed: 1 }
   const sessionId = usage.data.sessionId ?? basename(folder)
