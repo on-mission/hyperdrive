@@ -234,7 +234,12 @@ export const createSessionHistory = (
           ? first
           : files.open(sessionId, promotion.incarnation)
       try {
-        const tail = { ...active.historyTail(), entry: revision }
+        const physical = active.historyTail()
+        // Rows beyond the committed promotion boundary in a predecessor
+        // are not part of the active conversation.
+        const committed = (promotion?.historyBase ?? 0) + physical.position
+        const effective = Math.min(revision, committed)
+        const tail = { ...physical, entry: effective }
         const epoch = historyEpoch(generation)
         const cached = epochs.get(sessionId)
         if (cached !== undefined && cached.epoch !== epoch)
@@ -242,8 +247,11 @@ export const createSessionHistory = (
         return {
           sessionId,
           segments,
-          historyRevision: revision,
-          through,
+          historyRevision: effective,
+          through:
+            effective === revision
+              ? through
+              : Math.min(through ?? effective, effective),
           definition: active.definition,
           resume: active.state().resume,
           tail,
@@ -254,7 +262,7 @@ export const createSessionHistory = (
           // store: a replacement, a promotion or any write changes it. The
           // reader's logic versions are mixed in, so a Hyper whose reads
           // return something else gives another token.
-          version: historyVersion(counters, revision, tail.incarnation)
+          version: historyVersion(counters, effective, tail.incarnation)
         }
       } finally {
         if (active !== first) active.close()
@@ -336,7 +344,12 @@ export const createSessionHistory = (
     previous: HistorySnapshot
   ): HistorySnapshot | undefined => {
     const last = previous.segments.at(-1)
-    if (last === undefined || previous.counters === undefined) return undefined
+    if (
+      last === undefined ||
+      previous.counters === undefined ||
+      last.base + last.last !== previous.historyRevision
+    )
+      return undefined
     const { index, store, close } = files.openActive(previous.sessionId)
     try {
       if (

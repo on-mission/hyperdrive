@@ -3293,7 +3293,7 @@ export const createSessionManagerForKeeper = async (
           cachedHead.view.historyRevision <= view.historyRevision)
       )
         sequenceHeads.set(id, {
-          view: { ...view, through: undefined },
+          view,
           project,
           ...(anchor === undefined ? {} : { anchor }),
           ...(lastCompletedTurn === undefined
