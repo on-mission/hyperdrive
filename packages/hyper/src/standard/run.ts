@@ -3,6 +3,7 @@ import { cp } from 'node:fs/promises'
 import { delimiter, dirname } from 'node:path'
 import { cases } from './cases.js'
 import {
+  beginConversationStage,
   conversations,
   selection,
   toolEvents,
@@ -55,6 +56,10 @@ process.env['PATH'] =
   `${dirname(process.execPath)}${delimiter}${process.env['PATH'] ?? ''}`
 const commands = process.env['HYPER_STANDARD_COMMANDS']
 assert.ok(commands, 'HYPER_STANDARD_COMMANDS names the agent commands folder')
+const prepared =
+  name === 'conversation'
+    ? beginConversationStage('prepare providers')
+    : undefined
 if (side !== 'cleanup') await cp(commands, root, { recursive: true })
 if (side !== 'b' && side !== 'cleanup')
   await Promise.all(
@@ -63,6 +68,7 @@ if (side !== 'b' && side !== 'cleanup')
       await providers[id].prepare?.(root)
     })
   )
+prepared?.()
 
 if (side === 'cleanup') {
   const manager = await open(root, Object.keys(providers), '')

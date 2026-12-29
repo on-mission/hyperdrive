@@ -45,8 +45,19 @@ const remember = (word: string) => `Remember ${word}. Reply with only OK.`
 const recall =
   'Which word did I ask you to remember? Reply with only that word.'
 // wait.mjs is copied into the session folder; `node` is first on the agent's PATH.
+const workloadCommand = (word: string, seconds: number) =>
+  `node wait.mjs ${seconds} DONE-${word}`
 const workload = (word: string, seconds = 20) =>
-  `Run exactly one foreground shell command: node wait.mjs ${seconds} DONE-${word}. Wait in that tool call for the command to finish, then reply with only FINISHED.`
+  `Run exactly one foreground shell command: ${workloadCommand(word, seconds)}. Wait in that tool call for the command to finish, then reply with only FINISHED.`
+
+const isWorkloadCall =
+  (command: string) =>
+  (
+    entry: SharedEntry
+  ): entry is Extract<SharedEntry, { type: 'tool.started' }> =>
+    entry.type === 'tool.started' &&
+    entry.kind === 'command' &&
+    entry.input.includes(command)
 
 // Full: these cases run shell commands (`node wait.mjs`, `node say.mjs`) in
 // the case folder with no one to approve them, and approving mid-run would
@@ -436,6 +447,8 @@ type Saved = {
   word: string
   agent: number
   queued: boolean
+  command: string
+  toolCallId: string
 }
 const barrier = async (manager: SessionManager, kill: boolean) => {
   if (kill) {
@@ -480,10 +493,24 @@ export const handoff = async (
             'shell',
             `Remember ${word}. ${workload(word, seconds)}`
           )
-          await working(manager, sessionId, seconds)
+          const command = workloadCommand(word, seconds)
+          const isWorkload = isWorkloadCall(command)
+          const entries = await until(manager, sessionId, rows =>
+            rows.some(isWorkload)
+          )
+          const shell = entries.find(isWorkload)
+          assert.ok(shell?.turnId, 'The foreground shell did not start')
           const queued =
             scenario === 'queue' || (scenario === 'many' && index % 2 === 0)
-          return { id, sessionId, word, agent, queued } satisfies Saved
+          return {
+            id,
+            sessionId,
+            word,
+            agent,
+            queued,
+            command,
+            toolCallId: shell.toolCallId
+          } satisfies Saved
         })
       )
       assert.ok(
@@ -528,7 +555,8 @@ export const handoff = async (
       assert.notEqual(process.pid, host)
       await Promise.all(
         saved.map(async session => {
-          const { sessionId, word, agent, queued } = session
+          const { sessionId, word, agent, queued, command, toolCallId } =
+            session
           const attached = await manager.getSession({ sessionId })
           assert.equal(attached.process?.pid, agent)
           assert.equal(attached.state, 'working')
@@ -542,6 +570,8 @@ export const handoff = async (
             finished.some(
               entry =>
                 entry.type === 'tool.completed' &&
+                entry.toolCallId === toolCallId &&
+                entry.status === 'completed' &&
                 entry.output.includes(`DONE-${word}`)
             )
           )
@@ -578,13 +608,20 @@ export const handoff = async (
             entries,
             queued ? ['shell', 'queued', 'recall'] : ['shell', 'recall']
           )
-          const started = entries.filter(entry => entry.type === 'tool.started')
-          assert.equal(started.length, 1)
+          const started = entries.filter(isWorkloadCall(command))
           assert.deepEqual(
-            entries
-              .filter(entry => entry.type === 'tool.completed')
-              .map(entry => entry.toolCallId),
-            started.map(entry => entry.toolCallId)
+            started.map(entry => entry.toolCallId),
+            [toolCallId],
+            `${scenario} ${session.id} ${sessionId}: foreground shell starts`
+          )
+          assert.equal(
+            entries.filter(
+              entry =>
+                entry.type === 'tool.completed' &&
+                entry.toolCallId === toolCallId
+            ).length,
+            1,
+            `${scenario} ${sessionId}: foreground shell completions`
           )
           for (const other of saved)
             if (other !== session)
