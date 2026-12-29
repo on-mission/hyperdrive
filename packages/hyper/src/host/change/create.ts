@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto'
-import { rm, stat } from 'node:fs/promises'
+import { stat } from 'node:fs/promises'
 import { join } from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
 import type { JsonValue, SessionId } from '../../events/values.js'
@@ -258,7 +258,7 @@ export const createSessionFactory = ({
             sessionId,
             initialFork === undefined ? 'active' : 'candidate'
           )
-          await rm(directory, { recursive: true, force: true })
+          await files.removeSessionFiles(sessionId)
           removeSessionView(directory)
         }
         throw error

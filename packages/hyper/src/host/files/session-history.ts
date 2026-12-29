@@ -392,52 +392,64 @@ export const createSessionHistory = (
   /** Pin the mutable SQLite handles. WAL changes trigger a generation check. */
   const guardEpoch = (sessionId: SessionId, expected: string) => {
     let pinned = files.openActive(sessionId)
-    let token = files.historyCacheToken(sessionId)
-    const versions = () => {
-      const root = pinned.index.historyDataVersion()
-      return [
-        root,
-        pinned.store === pinned.index ? root : pinned.store.historyDataVersion()
-      ] as const
-    }
-    const generation = () => {
-      const root = pinned.index.historyGeneration()
-      const active =
-        pinned.store === pinned.index ? root : pinned.store.historyGeneration()
-      return JSON.stringify([root, active])
-    }
-    let [rootVersion, activeVersion] = versions()
-    let savedGeneration = generation()
-    let current = epoch(sessionId) === expected
-    return {
-      check() {
-        if (!current) return false
-        const nextToken = files.historyCacheToken(sessionId)
-        if (nextToken === undefined) return false
-        const [root, active] = versions()
-        if (
-          nextToken === token &&
-          root === rootVersion &&
-          active === activeVersion
-        )
-          return true
-        const nextGeneration = generation()
-        if (nextToken !== token || nextGeneration !== savedGeneration) {
-          current = epoch(sessionId) === expected
-          if (current && nextToken !== token) {
-            const prior = pinned
-            pinned = files.openActive(sessionId)
-            prior.close()
+    const reader = files.pinHistoryReader(sessionId, () => pinned.close())
+    try {
+      let token = files.historyCacheToken(sessionId)
+      const versions = () => {
+        const root = pinned.index.historyDataVersion()
+        return [
+          root,
+          pinned.store === pinned.index
+            ? root
+            : pinned.store.historyDataVersion()
+        ] as const
+      }
+      const generation = () => {
+        const root = pinned.index.historyGeneration()
+        const active =
+          pinned.store === pinned.index
+            ? root
+            : pinned.store.historyGeneration()
+        return JSON.stringify([root, active])
+      }
+      let [rootVersion, activeVersion] = versions()
+      let savedGeneration = generation()
+      let current = epoch(sessionId) === expected
+      return {
+        assertOpen: reader.assertOpen,
+        check() {
+          reader.assertOpen()
+          if (!current) return false
+          const nextToken = files.historyCacheToken(sessionId)
+          if (nextToken === undefined) return false
+          const [root, active] = versions()
+          if (
+            nextToken === token &&
+            root === rootVersion &&
+            active === activeVersion
+          )
+            return true
+          const nextGeneration = generation()
+          if (nextToken !== token || nextGeneration !== savedGeneration) {
+            current = epoch(sessionId) === expected
+            if (current && nextToken !== token) {
+              const prior = pinned
+              pinned = files.openActive(sessionId)
+              prior.close()
+            }
+            token = nextToken
+            savedGeneration = generation()
           }
-          token = nextToken
-          savedGeneration = generation()
-        }
-        const versionsNow = versions()
-        rootVersion = versionsNow[0]
-        activeVersion = versionsNow[1]
-        return current
-      },
-      close: () => pinned.close()
+          const versionsNow = versions()
+          rootVersion = versionsNow[0]
+          activeVersion = versionsNow[1]
+          return current
+        },
+        close: reader.close
+      }
+    } catch (error) {
+      reader.close()
+      throw error
     }
   }
 
@@ -504,8 +516,9 @@ export const createSessionHistory = (
   }
 
   /**
-   * The snapshot's rows in log order, a page at a time. Each page is read and
-   * decoded only when it is reached, from a store opened for that page alone.
+   * The snapshot's rows in log order, a page at a time. Reuse one store
+   * connection per segment. Each page is materialized before yielding, so
+   * no SQLite statement or transaction stays active between pages.
    */
   function* historyPages(
     view: HistorySnapshot,
@@ -548,16 +561,24 @@ export const createSessionHistory = (
               after.entry - segment.base - (after.eventIndex === null ? 0 : 1)
             )
       if (start >= end) continue
-      for (let from = start; from < end; ) {
-        // A deleted session ends the read before another page is opened.
-        if (!existsSync(join(files.root(view.sessionId), 'session.sqlite')))
-          throw new HyperFailure(
-            'session-not-found',
-            'No session exists with that id.',
-            { sessionId: view.sessionId }
-          )
-        const store = files.open(view.sessionId, segment.incarnation)
-        try {
+      let reader: ReturnType<SessionFiles['pinHistoryReader']> | undefined
+      let store: DurableSessionStore<JsonValue> | undefined
+      try {
+        for (let from = start; from < end; ) {
+          // A deleted session ends the read before another page is opened.
+          if (!existsSync(join(files.root(view.sessionId), 'session.sqlite')))
+            throw new HyperFailure(
+              'session-not-found',
+              'No session exists with that id.',
+              { sessionId: view.sessionId }
+            )
+          if (store === undefined) {
+            const opened = files.open(view.sessionId, segment.incarnation)
+            store = opened
+            reader = files.pinHistoryReader(view.sessionId, () =>
+              opened.close()
+            )
+          }
           // One page: chunks of rows until the page holds enough events.
           let rows = 0
           while (from < end && rows < pageRows && events < pageEvents) {
@@ -594,12 +615,13 @@ export const createSessionHistory = (
             from = next
             if (decodedLegacy) break
           }
-        } finally {
-          store.close()
+          yield pending
+          reader?.assertOpen()
+          pending = []
+          events = 0
         }
-        yield pending
-        pending = []
-        events = 0
+      } finally {
+        reader?.close()
       }
     }
     if (pending.length > 0) yield pending

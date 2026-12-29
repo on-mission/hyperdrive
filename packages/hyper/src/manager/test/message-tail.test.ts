@@ -411,6 +411,51 @@ test('a stale page discards a prefix invalidated during its suffix fold', async 
   expect(watch).toHaveBeenCalledTimes(1)
 })
 
+const assertNoHistoryReadLock = (directory: string): void => {
+  const writer = new DatabaseSync(join(directory, 'session.sqlite'))
+  try {
+    writer.exec('BEGIN EXCLUSIVE; ROLLBACK')
+  } finally {
+    writer.close()
+  }
+}
+
+test('history pages reuse one connection and release SQLite locks while suspended', async () => {
+  const { append, directory, host, view } = fixture()
+  append('messages', data(Array.from({ length: 600 }, (_, i) => message(i))))
+  const snapshot = view()
+  const open = vi.spyOn(DurableSessionStore, 'open')
+  const close = vi.spyOn(DurableSessionStore.prototype, 'close')
+  const pages = host.historyPages(snapshot)
+  try {
+    let pagesRead = 0
+    for (;;) {
+      const page = pages.next()
+      if (page.done) break
+      pagesRead++
+      assertNoHistoryReadLock(directory)
+      await setImmediate()
+    }
+    expect(pagesRead).toBeGreaterThan(5)
+    expect(open).toHaveBeenCalledTimes(1)
+    expect(close).toHaveBeenCalledTimes(1)
+
+    const cancelled = host.historyPages(snapshot)
+    try {
+      expect(cancelled.next().done).toBe(false)
+      assertNoHistoryReadLock(directory)
+    } finally {
+      cancelled.return(undefined)
+    }
+    expect(open).toHaveBeenCalledTimes(2)
+    expect(close).toHaveBeenCalledTimes(2)
+  } finally {
+    pages.return(undefined)
+    close.mockRestore()
+    open.mockRestore()
+  }
+})
+
 test('entry-ID reads use the stable tail checkpoint when the reader cache is cold', async () => {
   const { host, directory, append, reader, view } = fixture()
   append(
@@ -487,29 +532,13 @@ test('entry-ID reads use the stable tail checkpoint when the reader cache is col
   })
   onTestFinished(() => manager.close())
 
-  const open = DurableSessionStore.open
-  const openStores = new Set<DurableSessionStore<JsonValue>>()
-  const watchOpen = vi
-    .spyOn(DurableSessionStore, 'open')
-    .mockImplementation((...args) => {
-      const store = open(...args)
-      const close = store.close.bind(store)
-      openStores.add(store)
-      store.close = () => {
-        close()
-        openStores.delete(store)
-      }
-      return store
-    })
-  onTestFinished(() => watchOpen.mockRestore())
-
   for (const offset of [1, 2, 11]) {
     from.length = 0
     const entries: SharedEntry[] = []
     await manager.read(
       { sessionId, after: expected.at(-offset)!.id, raw: true },
       entry => {
-        expect(openStores.size).toBe(0)
+        if (entries.length === 0) assertNoHistoryReadLock(directory)
         entries.push(entry)
       }
     )
@@ -522,7 +551,7 @@ test('entry-ID reads use the stable tail checkpoint when the reader cache is col
   await manager.read(
     { sessionId, after: expected.at(-11)!.id, types: ['notice'] },
     async entry => {
-      expect(openStores.size).toBe(0)
+      if (typed.length === 0) assertNoHistoryReadLock(directory)
       await setImmediate()
       typed.push(entry)
     }

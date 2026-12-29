@@ -1,5 +1,5 @@
 import { statSync } from 'node:fs'
-import { readdir } from 'node:fs/promises'
+import { readdir, rm } from 'node:fs/promises'
 import { join, relative, sep } from 'node:path'
 import type { JsonValue, SessionId } from '../../events/values.js'
 import { HyperFailure } from '../../failure.js'
@@ -13,6 +13,7 @@ import {
 import type { HistoryRepair } from '../store-migrations/deferred-repair.js'
 
 type Store = DurableSessionStore<JsonValue>
+type HistoryReaderStop = 'deleted' | 'released'
 type PastView = {
   bindings: ReturnType<Store['savedViewBindings']> | undefined
   summary:
@@ -63,13 +64,80 @@ export const createSessionFiles = (options: {
   }
   const incarnation = (id: string, value: Incarnation) =>
     join(root(id), 'incarnations', value)
-  const open = (id: string, value?: Incarnation): Store =>
-    DurableSessionStore.open<JsonValue>(
+  const removing = new Set<string>()
+  const historyReaders = new Map<
+    string,
+    Set<(reason: HistoryReaderStop) => void>
+  >()
+  let historyReadersReleased = false
+  const cancelled = (id: string, reason: HistoryReaderStop): HyperFailure =>
+    new HyperFailure(
+      'cancelled',
+      reason === 'deleted'
+        ? 'The session was deleted during the read.'
+        : 'The session manager has released this folder.',
+      { sessionId: id }
+    )
+  const releaseHistoryReaders = () => {
+    historyReadersReleased = true
+    for (const readers of historyReaders.values())
+      for (const cancel of readers) cancel('released')
+  }
+  const assertAvailable = (id: string) => {
+    if (removing.has(id)) throw cancelled(id, 'deleted')
+  }
+  const open = (id: string, value?: Incarnation): Store => {
+    assertAvailable(id)
+    return DurableSessionStore.open<JsonValue>(
       value === undefined ? root(id) : incarnation(id, value)
     )
+  }
+  const pinHistoryReader = (id: string, close?: () => void) => {
+    if (historyReadersReleased) {
+      close?.()
+      throw cancelled(id, 'released')
+    }
+    assertAvailable(id)
+    const readers =
+      historyReaders.get(id) ?? new Set<(reason: HistoryReaderStop) => void>()
+    let stopped: HistoryReaderStop | undefined
+    let released = false
+    const release = () => {
+      if (released) return
+      released = true
+      readers.delete(cancel)
+      if (readers.size === 0) historyReaders.delete(id)
+      close?.()
+    }
+    const cancel = (reason: HistoryReaderStop) => {
+      stopped = reason
+      release()
+    }
+    readers.add(cancel)
+    historyReaders.set(id, readers)
+    return {
+      assertOpen() {
+        if (stopped !== undefined) throw cancelled(id, stopped)
+      },
+      close: release
+    }
+  }
   const pastViews = new Map<SessionId, Map<string, CachedPastView>>()
   const pastSessions = new Map<SessionId, CachedPastSessionView>()
   const preparing = new Map<SessionId, Promise<void>>()
+  const removeSessionFiles = async (id: SessionId) => {
+    removing.add(id)
+    try {
+      // Windows cannot unlink an open SQLite database. Release idle read
+      // handles before touching the folder and prevent another from opening.
+      for (const cancel of historyReaders.get(id) ?? []) cancel('deleted')
+      // A running repair is a writer and owns its store until it settles.
+      await preparing.get(id)?.catch(() => {})
+      await rm(root(id), { recursive: true, force: true })
+    } finally {
+      removing.delete(id)
+    }
+  }
   const historyInvalidations = new Map<SessionId, symbol>()
   const clearPastViews = (id: SessionId) => {
     historyInvalidations.set(id, Symbol())
@@ -241,6 +309,7 @@ export const createSessionFiles = (options: {
     id: SessionId,
     signal?: AbortSignal
   ): Promise<void> => {
+    assertAvailable(id)
     if (prepared.has(id) || startupRepairs?.has(id) === false)
       return Promise.resolve()
     const pending = preparing.get(id)
@@ -394,6 +463,12 @@ export const createSessionFiles = (options: {
     root,
     incarnation,
     open,
+    pinHistoryReader,
+    releaseHistoryReaders,
+    allowHistoryReaders() {
+      historyReadersReleased = false
+    },
+    removeSessionFiles,
     prepareHistory,
     rememberHistoryRepairs,
     readPastView,

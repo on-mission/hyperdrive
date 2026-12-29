@@ -117,6 +117,7 @@ export const createAllSessions = ({
     onStoreMigration?: (progress: StoreMigrationProgress) => void
   }): Promise<AttachResult> {
     const result = await lifecycle.open(input.lockTimeoutMs, async signal => {
+      files.allowHistoryReaders()
       await mkdir(sessionsRoot, { recursive: true, mode: 0o700 })
       // Holding the host lock and before any agent attaches: older stores are
       // brought up to date. One that fails keeps its version and its session
@@ -238,6 +239,9 @@ export const createAllSessions = ({
           )
       },
       close: () => {
+        // Release suspended readers before the folder lease becomes available
+        // to a successor. Their callbacks can be waiting on this release.
+        files.releaseHistoryReaders()
         for (const live of running) live.dispose()
         roster.clear()
       }

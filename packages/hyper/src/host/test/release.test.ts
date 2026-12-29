@@ -7,8 +7,10 @@ import { createRoster } from '../roster.js'
 
 const fixture = (settled = async () => {}) => {
   const roster = createRoster<LiveAgent>()
+  const releaseHistoryReaders = vi.fn()
   const { release } = createAllSessions({
     roster,
+    files: { releaseHistoryReaders },
     attach: { settled: async () => {} },
     lifecycle: {
       settled,
@@ -38,13 +40,13 @@ const fixture = (settled = async () => {}) => {
     roster.set(id, live as never)
     return { ...pending, ...live }
   }
-  return { roster, release, register }
+  return { roster, release, register, releaseHistoryReaders }
 }
 
 test('release aborts and disposes an agent registered during tracked startup', async () => {
   const waitingForStart = Promise.withResolvers<void>()
   const startup = Promise.withResolvers<void>()
-  const { release, register, roster } = fixture(() => {
+  const { release, register, roster, releaseHistoryReaders } = fixture(() => {
     waitingForStart.resolve()
     return startup.promise
   })
@@ -57,11 +59,12 @@ test('release aborts and disposes an agent registered during tracked startup', a
   late.resolve(null)
   await done
   expect(late.dispose).toHaveBeenCalledOnce()
+  expect(releaseHistoryReaders).toHaveBeenCalledOnce()
   expect(roster.all()).toEqual([])
 })
 
 test('release lets the other pump finish flushing when one pump rejects', async () => {
-  const { release, register, roster } = fixture()
+  const { release, register, roster, releaseHistoryReaders } = fixture()
   const failed = register(sessionId)
   const flushing = register('flushing' as SessionId)
   const failure = Error('pump failed')
@@ -74,10 +77,12 @@ test('release lets the other pump finish flushing when one pump rejects', async 
   // Give release a turn to observe the rejection while the other pump waits.
   await new Promise<void>(resolve => setImmediate(resolve))
   expect(rejected).not.toHaveBeenCalled()
+  expect(releaseHistoryReaders).not.toHaveBeenCalled()
   expect(flushing.dispose).not.toHaveBeenCalled()
 
   flushing.resolve(null)
   await expect(done).rejects.toBe(failure)
+  expect(releaseHistoryReaders).toHaveBeenCalledOnce()
   expect(failed.dispose).toHaveBeenCalledOnce()
   expect(flushing.dispose).toHaveBeenCalledOnce()
   expect(roster.all()).toEqual([])

@@ -45,6 +45,10 @@ import type {
 import { UnreadableMessageTail } from '../host/message-tail-store.js'
 import { encodeSavedValue } from '../host/saved-value.js'
 import type { StoreWork } from '../host/store-work.js'
+import {
+  createHistoryJobScheduler,
+  retryHistoryJob
+} from './history-job-scheduler.js'
 
 type Host = Pick<
   ReturnType<typeof createKeeperHost>,
@@ -69,9 +73,6 @@ type Direction = {
 
 const checkpointRows = 256
 const freshnessRows = 2 * checkpointRows
-const idlePublishMs = 250
-const retryStartMs = 50
-const retryMaxMs = 2000
 export const maxEntrySeekRows = 2 * checkpointRows + pageRows
 const entryChunk = 128
 const inlineReleaseBytes = 4 * 1024
@@ -266,46 +267,16 @@ export const createMessageTail = (
     if (closed) throw new Error('The message tail is closed.')
     assertReadable()
   }
-  const pending = new Map<SessionId, Promise<void>>()
-  const busy = new Map<string, number>()
-  const idle = new Map<string, ReturnType<typeof Promise.withResolvers<void>>>()
-  const priority = new Set<SessionId>()
   const seen = new Set<SessionId>()
   const releaseRequests = new Set<SessionId>()
-  let scheduled = false
-  let running = false
-  const stale = Symbol('stale message tail')
-  const parked = Symbol('foreground history work')
-  const quietAt = new Map<SessionId, number>()
-  const quietTimers = new Map<SessionId, ReturnType<typeof setTimeout>>()
-  const retryTimers = new Map<SessionId, ReturnType<typeof setTimeout>>()
-  const retryDelay = new Map<SessionId, number>()
-
-  const foreground = (id: string) => {
-    busy.set(id, (busy.get(id) ?? 0) + 1)
-    return () => {
-      const remaining = (busy.get(id) ?? 1) - 1
-      if (remaining > 0) busy.set(id, remaining)
-      else {
-        busy.delete(id)
-        idle.get(id)?.resolve()
-        idle.delete(id)
-        schedule()
-      }
-    }
-  }
-
-  const waitUntilIdle = async (id: string) => {
-    while (busy.has(id)) {
-      assertOpen()
-      const signal = idle.get(id) ?? Promise.withResolvers<void>()
-      idle.set(id, signal)
-      await signal.promise
-    }
-    assertOpen()
-  }
+  const jobs = createHistoryJobScheduler({
+    assertOpen,
+    run: prepareSession,
+    report: (error, id) =>
+      report(`Could not update message tail: ${String(error)}`, id)
+  })
+  const { request, committed, foreground } = jobs
   const views = new Map<SessionId, HistorySnapshot>()
-  const dirty = new Set<SessionId>()
   const invalid = new Map<
     SessionId,
     { slot: MessageTailSlot; version: string }
@@ -449,7 +420,7 @@ export const createMessageTail = (
   const clearRows = async (
     id: SessionId,
     slot: MessageTailSlot,
-    pause = () => waitUntilIdle(id)
+    pause = () => jobs.waitUntilIdle(id)
   ) => {
     await pause()
     while (index(id, store => store.at(slot).clearRows())) {
@@ -460,7 +431,7 @@ export const createMessageTail = (
 
   const cleanRetired = async (
     id: SessionId,
-    pause = () => waitUntilIdle(id)
+    pause = () => jobs.waitUntilIdle(id)
   ) => {
     await pause()
     const retired = index(id, store => store.retired())
@@ -470,11 +441,6 @@ export const createMessageTail = (
     index(id, store => store.at(retired).finishRetirement())
   }
 
-  const jobPause = (id: SessionId) => async () => {
-    assertOpen()
-    if (busy.has(id)) throw parked
-  }
-
   const build = async (
     view: HistorySnapshot,
     background = false,
@@ -482,14 +448,14 @@ export const createMessageTail = (
   ): Promise<boolean> => {
     const id = view.sessionId
     const timing = timedStoreWork?.('message-tail', id, view.tail.incarnation)
-    const publishOpen = () =>
-      onIdle && (!background || Date.now() >= (quietAt.get(id) ?? 0))
-    const wait = background ? jobPause(id) : () => waitUntilIdle(id)
+    const publishOpen = () => onIdle && (!background || jobs.isQuiet(id))
+    const wait = async () =>
+      background ? jobs.check(id) : jobs.waitUntilIdle(id)
     await wait()
     const epoch = host.guardHistoryEpoch(id, view.epoch)
     const check = () => {
       assertOpen()
-      if (!epoch.check()) throw stale
+      if (!epoch.check()) throw retryHistoryJob
     }
     const pause = async () => {
       await wait()
@@ -555,7 +521,7 @@ export const createMessageTail = (
       const { slot, retire, indexReleases } = selection
       const write = <T>(use: (store: MessageTailStore) => T) => {
         check()
-        if (background && busy.has(id)) throw parked
+        if (background) jobs.check(id)
         return index(id, store => use(store.at(slot)))
       }
       if (indexReleases) write(store => store.releases().ensure())
@@ -960,126 +926,44 @@ export const createMessageTail = (
     return run
   }
 
-  const serial = <T>(id: SessionId, work: () => Promise<T>): Promise<T> => {
-    const previous = pending.get(id)
-    const result = previous === undefined ? work() : previous.then(work)
-    const done = result.then(
-      () => {},
-      () => {}
+  async function prepareSession(id: SessionId, priority: boolean) {
+    const previous = views.get(id)
+    const timing = timedStoreWork?.(
+      'message-tail-snapshot',
+      id,
+      () => previous?.tail.incarnation
     )
-    pending.set(id, done)
-    void done.then(() => {
-      if (pending.get(id) !== done) return
-      pending.delete(id)
-      schedule()
-    })
-    return result
-  }
-
-  function schedule(): void {
-    if (closed || scheduled || running || dirty.size === 0) return
-    scheduled = true
-    void setImmediate().then(() => {
-      scheduled = false
-      if (closed) return
-      const available = (id: SessionId) =>
-        !busy.has(id) && !pending.has(id) && !retryTimers.has(id)
-      const id = [...priority, ...dirty].find(available)
-      if (id === undefined) return
-      running = true
-      dirty.delete(id)
-      const cold = priority.delete(id)
-      void serial(id, async () => {
-        assertOpen()
-        const previous = views.get(id)
-        const timing = timedStoreWork?.(
-          'message-tail-snapshot',
-          id,
-          () => previous?.tail.incarnation
-        )
-        const slice = timing?.start()
-        let view: HistorySnapshot
-        try {
-          view =
-            (previous === undefined
-              ? undefined
-              : host.extendHistorySnapshot(previous)) ??
-            host.historySnapshot(id)
-        } finally {
-          slice?.end('snapshot')
-          timing?.finish()
-        }
-        if (
-          (view.version === previous?.version &&
-            !observedSlots.has(id) &&
-            !releaseRequests.has(id)) ||
-          view.historyRevision === 0
-        )
-          return
-        const pause = jobPause(id)
-        const deadline = quietAt.get(id) ?? 0
-        await cleanRetired(id, pause)
-        const needsIdle = await prepare(
-          view,
-          true,
-          cold || Date.now() >= deadline
-        )
-        retryDelay.delete(id)
-        if (needsIdle) {
-          if (!quietTimers.has(id)) {
-            const timer = setTimeout(
-              () => {
-                quietTimers.delete(id)
-                dirty.add(id)
-                schedule()
-              },
-              Math.max(0, (quietAt.get(id) ?? 0) - Date.now())
-            )
-            quietTimers.set(id, timer)
-          }
-          return
-        }
-        views.set(id, view)
-        await cleanRetired(id, pause)
-      })
-        .catch(error => {
-          if (closed) return
-          if (error === parked) dirty.add(id)
-          else if (error === stale) {
-            const delay = retryDelay.get(id) ?? retryStartMs
-            retryDelay.set(id, Math.min(delay * 2, retryMaxMs))
-            const timer = setTimeout(() => {
-              retryTimers.delete(id)
-              dirty.add(id)
-              schedule()
-            }, delay)
-            retryTimers.set(id, timer)
-          } else report(`Could not update message tail: ${String(error)}`, id)
-        })
-        .finally(() => {
-          running = false
-          schedule()
-        })
-    })
-  }
-
-  const request = (id: SessionId): void => {
-    if (closed) return
-    dirty.add(id)
-    schedule()
-  }
-
-  const committed = (id: SessionId): void => {
-    if (closed) return
-    quietAt.set(id, Date.now() + idlePublishMs)
-    request(id)
+    const slice = timing?.start()
+    let view: HistorySnapshot
+    try {
+      view =
+        (previous === undefined
+          ? undefined
+          : host.extendHistorySnapshot(previous)) ?? host.historySnapshot(id)
+    } finally {
+      slice?.end('snapshot')
+      timing?.finish()
+    }
+    if (
+      (view.version === previous?.version &&
+        !observedSlots.has(id) &&
+        !releaseRequests.has(id)) ||
+      view.historyRevision === 0
+    )
+      return undefined
+    const pause = async () => jobs.check(id)
+    await cleanRetired(id, pause)
+    const onIdle = priority || jobs.isQuiet(id)
+    if (await prepare(view, true, onIdle)) return 'idle' as const
+    views.set(id, view)
+    await cleanRetired(id, pause)
+    return undefined
   }
 
   const firstUse = (id: SessionId): void => {
     if (closed || seen.has(id)) return
     seen.add(id)
-    priority.add(id)
-    request(id)
+    request(id, true)
   }
 
   const replayWindow = async (
@@ -1175,8 +1059,7 @@ export const createMessageTail = (
     // deadline or a consumer polling for readiness can prevent publication.
     const alreadyRequested = releaseRequests.has(id)
     releaseRequests.add(id)
-    priority.add(id)
-    if (!alreadyRequested || !pending.has(id)) request(id)
+    if (!alreadyRequested || !jobs.isRunning(id)) request(id, true)
   }
 
   const decodeRelease = <Value>(bytes: Uint8Array): Value => {
@@ -1523,7 +1406,7 @@ export const createMessageTail = (
   }
 
   const read = (view: HistorySnapshot, count: number, direction: Direction) =>
-    serial(view.sessionId, async () => {
+    jobs.serial(view.sessionId, async () => {
       await cleanRetired(view.sessionId)
       await prepare(view)
       const part = await readWindow(view, count, direction)
@@ -1607,18 +1490,11 @@ export const createMessageTail = (
     seekCheckpoint,
     async close() {
       closed = true
-      dirty.clear()
-      priority.clear()
       observedSlots.clear()
       releaseRequests.clear()
-      for (const timers of [quietTimers, retryTimers]) {
-        for (const timer of timers.values()) clearTimeout(timer)
-        timers.clear()
-      }
-      for (const signal of idle.values()) signal.resolve()
-      idle.clear()
+      const finished = jobs.close()
       await activeSaver?.close()
-      await Promise.all(pending.values())
+      await finished
     },
     async readPrepared(
       view: HistorySnapshot,
@@ -1642,16 +1518,9 @@ export const createMessageTail = (
     forget(id: SessionId) {
       seen.delete(id)
       observedSlots.delete(id)
-      quietAt.delete(id)
-      retryDelay.delete(id)
-      for (const timers of [quietTimers, retryTimers]) {
-        clearTimeout(timers.get(id))
-        timers.delete(id)
-      }
+      jobs.forget(id)
       releaseRequests.delete(id)
-      priority.delete(id)
       views.delete(id)
-      dirty.delete(id)
       invalid.delete(id)
     }
   }

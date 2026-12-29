@@ -568,7 +568,8 @@ export const createSessionManagerForKeeper = async (
       { sessionId }
     )
   const unreadable = (sessionId: string, cause: unknown) =>
-    cause instanceof HyperFailure && cause.kind === 'session-not-found'
+    cause instanceof HyperFailure &&
+    (cause.kind === 'session-not-found' || cause.kind === 'cancelled')
       ? cause
       : new HyperFailure('other', 'The session log could not be read.', {
           sessionId,
@@ -737,7 +738,9 @@ export const createSessionManagerForKeeper = async (
           lastEntryId: point.sequence.lastEntryId,
           anchor: undefined
         }
-    } catch {
+    } catch (error) {
+      if (error instanceof HyperFailure && error.kind === 'cancelled')
+        throw error
       // A derived index can be absent or unreadable. The history is authoritative.
     }
     return candidate
@@ -855,7 +858,10 @@ export const createSessionManagerForKeeper = async (
           raw
         )
       } catch (error) {
-        if (error instanceof HyperFailure && error.kind === 'session-not-found')
+        if (
+          error instanceof HyperFailure &&
+          (error.kind === 'session-not-found' || error.kind === 'cancelled')
+        )
           throw error
         return undefined
       }
@@ -922,7 +928,9 @@ export const createSessionManagerForKeeper = async (
       let seek: Awaited<ReturnType<typeof messageTail.seekCheckpoint>>
       try {
         seek = await messageTail.seekCheckpoint(view, after, exact?.tail.entry)
-      } catch {
+      } catch (error) {
+        if (error instanceof HyperFailure && error.kind === 'cancelled')
+          throw error
         // A derived checkpoint can be unavailable or unreadable.
       }
       if (seek !== undefined) {
@@ -2618,10 +2626,27 @@ export const createSessionManagerForKeeper = async (
   const trackRead =
     (read: SessionManager['read']): SessionManager['read'] =>
     async (input, onEntry) => {
+      admitRead()
+      const reader = host.trackHistoryRead(input.sessionId)
       const done = messageTail.foreground(input.sessionId)
+      const checkDelivery = () => {
+        reader.assertOpen()
+        if (phase !== 'open')
+          throw new HyperFailure(
+            'cancelled',
+            'The session manager has released this folder.',
+            { sessionId: input.sessionId }
+          )
+      }
       try {
-        return await read(input, onEntry)
+        const result = await read(input, entry => {
+          checkDelivery()
+          return onEntry(entry)
+        })
+        checkDelivery()
+        return result
       } finally {
+        reader.close()
         done()
       }
     }
@@ -3566,7 +3591,6 @@ export const createSessionManagerForKeeper = async (
       return sessions
     },
     read: trackRead(async (input, onEntry) => {
-      admitRead()
       if (input.entries !== undefined) {
         if (
           !Number.isSafeInteger(input.entries) ||
@@ -3860,18 +3884,30 @@ export const createSessionManagerForKeeper = async (
       })
       const slice = timeSlice()
       const guard = host.guardHistoryEpoch(id, epoch)
-      const deliver = async (entry: Entry) => {
+      const fullRead = cursor === undefined && window === undefined
+      const checkEpoch = () => {
         if (!guard.check())
           throw new HyperFailure(
             'other',
             'The conversation changed during the read.',
             { sessionId: id }
           )
+      }
+      const deliver = async (entry: Entry) => {
+        checkEpoch()
         await onEntry(entry)
       }
       try {
-        for (const entries of pages) {
-          for (const entry of project.iterate({ ...view, entries })) {
+        for (;;) {
+          // A full read can finish delivering a page already materialized
+          // from its snapshot. Check the epoch before reading another page.
+          if (fullRead) checkEpoch()
+          const page = pages.next()
+          if (page.done) break
+          for (const entry of project.iterate({
+            ...view,
+            entries: page.value
+          })) {
             if (entry.seq === undefined) throw sequenceCapacity(id)
             anchor = entry
             if (entry.type === 'turn.completed') lastCompletedTurn = entry
@@ -3891,8 +3927,15 @@ export const createSessionManagerForKeeper = async (
             } else if (
               (cursor === undefined || entry.seq > cursor.seq) &&
               deliversEntry(entry, input)
-            )
-              await deliver(entry)
+            ) {
+              if (fullRead) {
+                const result = onEntry(entry)
+                if (result && typeof result.then === 'function') {
+                  await result
+                  guard.assertOpen()
+                }
+              } else await deliver(entry)
+            }
           }
           await slice()
         }
