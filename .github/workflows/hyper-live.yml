@@ -1,0 +1,298 @@
+name: Hyper live (Linux)
+
+# Hyper's live proof on GitHub-hosted Linux runners, in place of dedicated
+# VMs. This is the `unsigned` lane only: no secret, no sign-in, no
+# GitHub Environment. Every check is one a fresh runner proves with no account.
+#
+# A sentinel, not a gate. It never runs on a pull request, it is not a
+# required check, and a red run blocks nothing: it is investigated. Not every
+# red here is a Hyper defect. The vendor installers are fetched live, so a
+# vendor outage is red too; the step log says which.
+#
+# Dispatch it FROM main, and name the tree to test in `ref`:
+#   gh workflow run hyper-live.yml --ref main -f ref=<branch|tag|sha>
+# The run uses this file as it is on the ref you dispatch on, and
+# workflow_dispatch only fires for a file that exists on the default branch.
+# Dispatching `--ref <feature branch>` would run that branch's copy of this
+# file, which a branch cut before this file landed does not have. So the
+# workflow and its scripts always come from the dispatch commit (`harness/`),
+# and the code under test is a second checkout (`subject/`), pinned to the SHA
+# `preflight` resolved, so all five legs test the same commit even if the
+# branch moves mid-run. `hyper` is built from `subject/` and run from there.
+#
+# The lane's steps and pass criteria are in .github/scripts/hyper-live/unsigned.sh,
+# one subcommand per step. Each leg uploads its evidence (every command, its
+# output and exit code, and results.tsv) as an artifact, and writes a results
+# table to the run summary.
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Branch, tag or full SHA of the tree to test. The workflow itself runs from the ref you dispatch on, which should be main.
+        required: true
+        default: main
+        type: string
+
+# The jobs check out this repo and nothing more. No secret is read anywhere in
+# this file; do not add one. A secret-bearing lane runs only main SHAs, in its
+# own job, behind an Environment, and is a separate change.
+permissions: {}
+
+# One run per tested ref at a time; a second dispatch of the same ref queues.
+concurrency:
+  group: hyper-live-${{ inputs.ref }}
+  cancel-in-progress: false
+
+jobs:
+  preflight:
+    name: Preflight (resolve the ref)
+    # The repository's kill switch stops every job: the others need preflight.
+    if: vars.GLOBAL_ACTIONS_KILL_SWITCH != 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      sha: ${{ steps.resolve.outputs.sha }}
+    steps:
+      # Before the checkout uses it. The value reaches shell only through env.
+      - name: Validate the ref input
+        env:
+          REF: ${{ inputs.ref }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$REF" =~ ^[A-Za-z0-9][A-Za-z0-9._/-]*$ || "$REF" == *..* ]]; then
+            echo "::error::ref must be a branch, tag or SHA (letters, digits, . _ / -). Got: $REF"
+            exit 1
+          fi
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5, same pin as ci.yml
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+          fetch-depth: 1
+          sparse-checkout: |
+            package.json
+            .nvmrc
+            packages/hyper/package.json
+            apps/hyper-cli/package.json
+          sparse-checkout-cone-mode: false
+      - name: Resolve the SHA, and check the tree has Hyper
+        id: resolve
+        env:
+          REF: ${{ inputs.ref }}
+          HARNESS_SHA: ${{ github.sha }}
+          DISPATCH_REF: ${{ github.ref }}
+        run: |
+          set -euo pipefail
+          for f in package.json .nvmrc packages/hyper/package.json apps/hyper-cli/package.json; do
+            [ -f "$f" ] || { echo "::error::$REF has no $f, so it is not a tree this lane can build."; exit 1; }
+          done
+          sha="$(git rev-parse HEAD)"
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          if [ "$DISPATCH_REF" != refs/heads/main ]; then
+            echo "::warning::Dispatched on $DISPATCH_REF, not main: the harness is that ref's copy of this workflow."
+          fi
+          {
+            echo "### hyper-live"
+            echo
+            echo "- Subject: \`$REF\` at \`$sha\`"
+            echo "- Harness: \`$DISPATCH_REF\` at \`$HARNESS_SHA\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  unsigned:
+    name: unsigned (${{ matrix.leg }})
+    needs: preflight
+    strategy:
+      # A distribution- or architecture-specific failure is diagnosed by which
+      # legs passed, so one red leg does not cancel the others.
+      fail-fast: false
+      matrix:
+        include:
+          - leg: ubuntu-22.04
+            runner: ubuntu-22.04
+            container: ''
+            run_as: ''
+          - leg: ubuntu-24.04
+            runner: ubuntu-24.04
+            container: ''
+            run_as: ''
+          # The same digest-pinned image as ci.yml's hyper-linux leg (debian
+          # 12.15, 2026-12-15). The digest is a multi-arch index; its arm64/v8
+          # entry is what the arm leg below pulls. The container runs as root;
+          # run_as drops every project step to uid 1001, created below.
+          - leg: debian-12
+            runner: ubuntu-24.04
+            container: debian:12.15@sha256:1d04200c2ece1d4d75a2a6f8e11ebce7d86a2ae28b34bb2c9cbb3ee9f4953e75
+            run_as: setpriv --reuid=1001 --regid=1001 --init-groups env HOME=/home/hyper USER=hyper LOGNAME=hyper
+          - leg: ubuntu-24.04-arm
+            runner: ubuntu-24.04-arm
+            container: ''
+            run_as: ''
+          - leg: debian-12-arm
+            runner: ubuntu-24.04-arm
+            container: debian:12.15@sha256:1d04200c2ece1d4d75a2a6f8e11ebce7d86a2ae28b34bb2c9cbb3ee9f4953e75
+            run_as: setpriv --reuid=1001 --regid=1001 --init-groups env HOME=/home/hyper USER=hyper LOGNAME=hyper
+    runs-on: ${{ matrix.runner }}
+    # An empty image runs the job on the host VM.
+    container: ${{ matrix.container }}
+    # Hang cap, not a measured budget: one workspace install and build, four
+    # vendor installs with bounded retries, and about two minutes of item 9.
+    # Record each leg's wall clock and its slowest step on the first green run.
+    timeout-minutes: 40
+    permissions:
+      contents: read
+    defaults:
+      run:
+        # Explicit so the Debian container gets bash with -eo pipefail.
+        shell: bash
+    env:
+      # Word-split on purpose: empty on the VMs (the runner user is not root),
+      # a setpriv prefix in the container.
+      RUN_AS: ${{ matrix.run_as }}
+      LEG: ${{ matrix.leg }}
+      SUBJECT_REF: ${{ inputs.ref }}
+      SUBJECT_SHA: ${{ needs.preflight.outputs.sha }}
+      HARNESS_SHA: ${{ github.sha }}
+      # Outside the workspace and writable by the test user on every leg. Not
+      # runner.temp: in a container that context is the host's path.
+      EV: /tmp/hyper-live/evidence
+      WORK: /tmp/hyper-live/work
+    steps:
+      # Before checkout: checkout needs git, or it downloads a tarball with no
+      # .git. curl for the vendor installers, procps for pgrep, xz-utils in
+      # case setup-node unpacks a .tar.xz. Bounded apt retries for mirror flakes.
+      - name: Prepare the Debian container (packages, non-root user)
+        if: matrix.container != ''
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          export DEBIAN_FRONTEND=noninteractive
+          apt-get -o Acquire::Retries=3 update
+          apt-get -o Acquire::Retries=3 install -y --no-install-recommends ca-certificates curl git procps xz-utils
+          git config --system --add safe.directory '*'
+          useradd --create-home --uid 1001 --shell /bin/bash hyper
+      # The harness: this workflow's own commit, scripts only.
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5, same pin as ci.yml
+        with:
+          ref: ${{ github.sha }}
+          path: harness
+          persist-credentials: false
+          fetch-depth: 1
+          sparse-checkout: .github/scripts/hyper-live
+      # The subject: the tree under test, at the SHA preflight resolved.
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5, same pin as ci.yml
+        with:
+          ref: ${{ needs.preflight.outputs.sha }}
+          path: subject
+          persist-credentials: false
+          fetch-depth: 1
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5, same pin as ci.yml
+        with:
+          node-version-file: subject/.nvmrc
+          # setup-node v5 probes a package manager during this step, before
+          # corepack has put pnpm on PATH, and fails the job (see ci.yml).
+          package-manager-cache: false
+      - name: Paths and ownership
+        run: |
+          set -euo pipefail
+          # From $GITHUB_WORKSPACE, not github.workspace: in a container the
+          # context is the host's path.
+          {
+            echo "SUBJECT=$GITHUB_WORKSPACE/subject"
+            echo "HARNESS=$GITHUB_WORKSPACE/harness/.github/scripts/hyper-live"
+          } >> "$GITHUB_ENV"
+          mkdir -p "$EV" "$WORK"
+          if [ -n "$RUN_AS" ]; then
+            chown -R 1001:1001 "$GITHUB_WORKSPACE" /tmp/hyper-live
+          fi
+          [ "$(git -C "$GITHUB_WORKSPACE/subject" rev-parse HEAD)" = "$SUBJECT_SHA" ] || {
+            echo "::error::subject/ is not at $SUBJECT_SHA"; exit 1; }
+      - name: Enable Corepack
+        working-directory: subject
+        run: |
+          set -euo pipefail
+          # Same pin as ci.yml: the exact pnpm from packageManager, or fail.
+          spec="$(node -p "require('./package.json').packageManager || ''")"
+          case "$spec" in
+            pnpm@*) echo "Corepack package manager: $spec" ;;
+            *)
+              echo "::error::package.json packageManager must be pnpm@<version> so the install cannot float. Got: ${spec:-<empty>}"
+              exit 1
+              ;;
+          esac
+          # As root in the container: the shims go next to node, which root
+          # owns there. The test user's corepack fetches pnpm into its own HOME.
+          corepack enable
+
+      # ── The lane. Every check step runs once the build passed, even after an
+      # earlier check failed, so one run reports every failure. ──
+      - name: Build hyper from the subject
+        id: build
+        timeout-minutes: 15
+        run: $RUN_AS bash "$HARNESS/unsigned.sh" build
+      - name: Setup offers, before any vendor tool
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        timeout-minutes: 2
+        run: $RUN_AS bash "$HARNESS/unsigned.sh" setup-offers before
+      - name: Vendor installs (Claude, Codex, Grok, Antigravity)
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        timeout-minutes: 15
+        run: $RUN_AS bash "$HARNESS/unsigned.sh" vendor-installs
+      - name: Setup offers, vendor tools installed
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        timeout-minutes: 2
+        run: $RUN_AS bash "$HARNESS/unsigned.sh" setup-offers after-vendor
+      - name: hyper install claude|cursor --yes (P1)
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        timeout-minutes: 8
+        run: $RUN_AS bash "$HARNESS/unsigned.sh" hyper-installs
+      - name: Status is not-signed-in for all five
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        timeout-minutes: 6
+        run: $RUN_AS bash "$HARNESS/unsigned.sh" status-all
+      - name: The data-folder claim refuses a second holder
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        timeout-minutes: 3
+        run: $RUN_AS bash "$HARNESS/unsigned.sh" claim
+      - name: Item 10b, Cursor sign-in with no browser opener
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        timeout-minutes: 2
+        run: $RUN_AS bash "$HARNESS/unsigned.sh" item10b
+      - name: Nothing Hyper started is left running
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        timeout-minutes: 1
+        run: $RUN_AS bash "$HARNESS/unsigned.sh" leftovers after-hyper
+      # After the leftovers check: the raw runs start agy directly.
+      - name: Item 9, raw half (recorded)
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        timeout-minutes: 6
+        run: $RUN_AS bash "$HARNESS/unsigned.sh" item9-raw
+      - name: Processes left after item 9 (recorded)
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        timeout-minutes: 1
+        run: $RUN_AS bash "$HARNESS/unsigned.sh" leftovers after-item9
+      - name: Host-tool probe type-checks against the subject
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        timeout-minutes: 3
+        run: $RUN_AS bash "$HARNESS/unsigned.sh" probe-typecheck
+
+      - name: Results table
+        if: always()
+        run: |
+          set -euo pipefail
+          if [ -f "${HARNESS:-}/unsigned.sh" ]; then
+            bash "$HARNESS/unsigned.sh" summary >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "The harness was not checked out; no results." >> "$GITHUB_STEP_SUMMARY"
+          fi
+      # An allowlist: only the evidence folder. It holds command output and no
+      # credential; this lane has none.
+      - name: Upload evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: hyper-live-unsigned-${{ matrix.leg }}
+          path: /tmp/hyper-live/evidence
+          if-no-files-found: warn
+          retention-days: 14
