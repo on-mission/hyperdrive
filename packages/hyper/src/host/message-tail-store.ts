@@ -151,8 +151,11 @@ export class MessageTailStore {
     )
   }
 
-  readHead(check: () => void): Promise<MessageTailHead | undefined> {
-    return this.readPoint('head', 'id', 1, check)
+  readHead(
+    check: () => void,
+    beforeChunk?: () => Promise<void>
+  ): Promise<MessageTailHead | undefined> {
+    return this.readPoint('head', 'id', 1, check, beforeChunk)
   }
 
   async checkpointAtOrBefore(
@@ -205,8 +208,10 @@ export class MessageTailStore {
     table: 'head' | 'checkpoint',
     key: 'id' | 'cursor',
     position: number,
-    check: () => void
+    check: () => void,
+    beforeChunk?: () => Promise<void>
   ): Promise<T | undefined> {
+    if (beforeChunk !== undefined) await beforeChunk()
     const row = this.prepare(
       `SELECT length(value) AS bytes FROM message_tail_${table} WHERE ${key} = ?`
     ).get(position)
@@ -221,6 +226,7 @@ export class MessageTailStore {
       `SELECT substr(value, ?, ?) AS bytes FROM message_tail_${table} WHERE ${key} = ?`
     )
     for (let offset = 0; offset < size; offset += block) {
+      if (beforeChunk !== undefined) await beforeChunk()
       check()
       const chunk = part.get(offset + 1, block, position)?.['bytes'] as
         | Uint8Array
@@ -258,6 +264,7 @@ export class MessageTailStore {
         SELECT bytes FROM message_tail_payload WHERE payload = ? AND part = ?
       `)
       for (let offset = 0; offset < size; offset += block) {
+        if (beforeChunk !== undefined) await beforeChunk()
         check()
         const chunk = part.get(id, offset)?.['bytes'] as Uint8Array | undefined
         if (chunk?.byteLength !== Math.min(block, size - offset))

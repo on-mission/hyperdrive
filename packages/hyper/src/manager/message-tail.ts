@@ -283,9 +283,12 @@ export const createMessageTail = (
     saved.cursor <= stableThrough(view) &&
     saved.prefix === prefixAt(view, saved.cursor)
 
-  const readableHead = async (store: MessageTailStore) => {
+  const readableHead = async (
+    store: MessageTailStore,
+    beforeChunk: () => Promise<void>
+  ) => {
     try {
-      return await store.readHead(assertOpen)
+      return await store.readHead(assertOpen, beforeChunk)
     } catch (error) {
       if (!(error instanceof UnreadableMessageTail)) throw error
       return undefined
@@ -349,11 +352,11 @@ export const createMessageTail = (
       slice?.end('selectSlot')
       slice = undefined
       const selection = await host.withRecentReader(id, async store => {
-        const active = await readableHead(store)
+        const active = await readableHead(store, pause)
         if (validHead(view, active)) return { slot: store.slot, saved: active }
         if (!store.hasHead()) return { slot: store.slot, saved: undefined }
         const staged = store.other()
-        const saved = await readableHead(staged)
+        const saved = await readableHead(staged, pause)
         return {
           slot: staged.slot,
           retire: store.slot,
@@ -501,7 +504,7 @@ export const createMessageTail = (
           assertOpen()
           saver ??= createMessageTailSaver()
           activeSaver = saver
-          const bytes = await saver.encode(saved, check)
+          const bytes = await saver.encode(saved, pause)
           await pause()
           const chunk = 128 * 1024
           let value: Uint8Array | { messageTailPayload: string } = bytes

@@ -388,7 +388,31 @@ test('a large checkpoint publishes staged chunks and restores open tool output',
     ])
   )
   const snapshot = view()
-  const part = await reader().read(snapshot, 2, {})
+  const tail = reader()
+  const post = Worker.prototype.postMessage
+  const encoding = Promise.withResolvers<void>()
+  let batches = 0
+  let done: (() => void) | undefined
+  const worker = vi
+    .spyOn(Worker.prototype, 'postMessage')
+    .mockImplementation(function (this: Worker, value, transfer) {
+      post.call(this, value, transfer)
+      if (++batches === 1) {
+        done = tail.foreground(sessionId)
+        encoding.resolve()
+      }
+    })
+  const pending = tail.read(snapshot, 2, {})
+  try {
+    await encoding.promise
+    await setImmediate()
+    expect(batches).toBe(1)
+    expect(state()?.cursor).toBe(0)
+  } finally {
+    done?.()
+    worker.mockRestore()
+  }
+  const part = await pending
   expect(part?.entries.at(-1)?.id).toBe(`m${pageRows - 1}`)
   const output = [...state()!.checkpoint.projection.tools.values()][0]?.output
   expect(output?.length).toBe(1)
