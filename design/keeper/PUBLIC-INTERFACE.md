@@ -656,6 +656,8 @@ An unbounded read whose `types` includes `raw` scans the whole log and filters t
 
 `historyVersion` is an opaque token for a session's history. `getSession()` returns the current one; `read()`, `readConversation()` and the return value of `readTurns()` return the one taken when the read began. It changes with every change to what a read of the session returns: appended entries, rows rewritten in place (a fork's seed, a store migration), and summarize, restore or a switch replacing the conversation. It also changes when a Hyper update changes what reads return for the same history, so a cache does not outlive the reader that made it. Compare two tokens for equality only. A whole read (`read()`, `readConversation()`, or `readTurns()` with no range) is cacheable by this token: keep the result with the token the read returned, and reuse it while `getSession().historyVersion` still equals that token. The token never runs ahead of the read that returned it, so a change during a read shows as a new token on the next check. Through an endpoint whose server predates it, the field is absent: such a read is not cacheable. Store step 8, which adds the counter behind it, changes no saved content.
 
+When the epoch changes during an ordinary full `read()`, Hyper can finish delivering the page already materialized from the pinned snapshot and rejects before fetching the next page.
+
 ### Conversation positions
 
 Each entry from a full read, a sequence-cursor read, or `subscribe` has a `seq`, a safe integer strictly increasing in the order Hyper delivers entries. Positions have gaps. Raw entries, diagnostic entries, and synthesized state entries take positions even when a reader filters them out. All readers see the same position for an entry in the same `epoch`.

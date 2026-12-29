@@ -950,13 +950,14 @@ export const createMessageTail = (
         !releaseRequests.has(id)) ||
       view.historyRevision === 0
     )
-      return
+      return undefined
     const pause = async () => jobs.check(id)
     const onIdle = priority || jobs.isQuiet(id)
     await cleanRetired(id, pause)
     if (await prepare(view, true, onIdle)) return 'idle' as const
     views.set(id, view)
     await cleanRetired(id, pause)
+    return undefined
   }
 
   const firstUse = (id: SessionId): void => {
