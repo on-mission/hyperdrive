@@ -238,8 +238,10 @@ export type ProviderSupport = {
   /**
    * True when the vendor can start a turn on its own, with no prompt from
    * the session manager, and the provider records each one as a
-   * `turn.started` with `startedBy: { kind: 'vendor' }`. False: the manager
-   * refuses such a start. Such a turn is a running turn like any other: a
+   * `turn.started` with `startedBy: { kind: 'vendor' }`. A fact for
+   * consumers, not a check: the manager refuses no such turn. Some vendors
+   * do it only while a run the consumer started is still going (Cursor,
+   * continuing a goal), never from idle. Such a turn is a running turn like any other: a
    * message sent with `queue: false` steers or interrupts it, Stop stops it, and another
    * sender's message is delivered as during any turn.
    */
