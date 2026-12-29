@@ -326,6 +326,7 @@ export const createSessionHistory = (
     token: symbol | null
     epoch: string
     base: number
+    prefix: string[]
   }
   const epochs = new Map<SessionId, CachedSequenceChain>()
   const forgetEpoch = (sessionId: SessionId): void => {
@@ -339,6 +340,7 @@ export const createSessionHistory = (
   ): {
     epoch: string
     tail: HistorySnapshot['tail']
+    version: string
   } => {
     const { index, store, promotion, close } = files.openActive(sessionId)
     try {
@@ -350,16 +352,33 @@ export const createSessionHistory = (
       const key = JSON.stringify([root, active, rootRows, local])
       const token = files.historyCacheToken(sessionId)
       const cached = epochs.get(sessionId)
-      if (token !== undefined && cached?.key === key && cached.token === token)
-        return {
-          epoch: cached.epoch,
-          tail: { ...physical, entry: cached.base + physical.position }
-        }
-      forgetEpoch(sessionId)
-      const { epoch, base } = boundedChain(sessionId, index, store, promotion)
-      if (token !== undefined)
-        epochs.set(sessionId, { key, token, epoch, base })
-      return { epoch, tail: { ...physical, entry: base + physical.position } }
+      let chain = cached
+      if (token === undefined || chain?.key !== key || chain.token !== token) {
+        const prefix: string[] = []
+        const { epoch, base } = boundedChain(
+          sessionId,
+          index,
+          store,
+          promotion,
+          (segment, _start, _last, plan) => {
+            if (plan !== undefined) prefix.push(plan.result.to)
+            if (segment !== store) prefix.push(segment.historyVersion())
+          }
+        )
+        chain = { key, token: token ?? null, epoch, base, prefix }
+        if (token !== undefined) epochs.set(sessionId, chain)
+        else forgetEpoch(sessionId)
+      }
+      const tail = { ...physical, entry: chain.base + physical.position }
+      return {
+        epoch: chain.epoch,
+        tail,
+        version: historyVersion(
+          [...chain.prefix, store.historyVersion()],
+          tail.entry,
+          tail.incarnation
+        )
+      }
     } finally {
       close()
     }

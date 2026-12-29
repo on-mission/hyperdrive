@@ -3446,11 +3446,26 @@ export const createSessionManagerForKeeper = async (
         )
       const id = asId(input.sessionId)
       if (!hasSession(id)) history(input.sessionId)
-      await host.prepareHistory(id)
       const cursor =
         input.after !== null && typeof input.after === 'object'
           ? conversationCursorSchema.parse(input.after)
           : undefined
+
+      if (cursor !== undefined) {
+        const head = host.historySequenceHead(id)
+        const through = rowEndSequence(head.tail.entry)
+        if (through === undefined) throw sequenceCapacity(id)
+        if (cursor.epoch !== head.epoch || cursor.seq > through)
+          return {
+            older: false,
+            newer: false,
+            historyVersion: head.version,
+            epoch: head.epoch,
+            through,
+            reset: true as const
+          }
+      }
+      await host.prepareHistory(id)
       if (
         cursor === undefined &&
         (input.messages !== undefined ||
@@ -3723,16 +3738,14 @@ export const createSessionManagerForKeeper = async (
       const id = asId(input.sessionId)
       if (!hasSession(id)) history(input.sessionId)
       const fromEnd = input.after === 'end'
-      if (!fromEnd) await host.prepareHistory(id)
       const requested =
         input.after !== null && typeof input.after === 'object'
           ? conversationCursorSchema.parse(input.after)
           : undefined
-      const head = fromEnd
-        ? host.historySequenceHead(id)
-        : requested === undefined
-          ? undefined
-          : host.historySnapshot(id)
+      const head =
+        fromEnd || requested !== undefined
+          ? host.historySequenceHead(id)
+          : undefined
       const through =
         head === undefined ? undefined : rowEndSequence(head.tail.entry)
       if (head !== undefined && through === undefined)
@@ -3756,6 +3769,23 @@ export const createSessionManagerForKeeper = async (
         const reset = { ...position, reset: true as const }
         await input.onPosition?.(reset)
         return Object.assign(() => {}, reset)
+      }
+      if (!fromEnd) {
+        await host.prepareHistory(id)
+        if (requested !== undefined) {
+          const prepared = host.historySequenceHead(id)
+          const through = rowEndSequence(prepared.tail.entry)
+          if (through === undefined) throw sequenceCapacity(id)
+          if (requested.epoch !== prepared.epoch || requested.seq > through) {
+            const reset = {
+              epoch: prepared.epoch,
+              through,
+              reset: true as const
+            }
+            await input.onPosition?.(reset)
+            return Object.assign(() => {}, reset)
+          }
+        }
       }
       if (!fromEnd && position !== undefined) await input.onPosition?.(position)
       const after =
