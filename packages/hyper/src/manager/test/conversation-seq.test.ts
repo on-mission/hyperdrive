@@ -15,6 +15,7 @@ import {
   rowEndSequence,
   sequenceStride
 } from '../../events/sequence.js'
+import { createSequencedProjection } from '../../events/sequenced-projection.js'
 import type { SubscriberDrop } from '../../events/session-types.js'
 import type { JsonValue, SessionId } from '../../events/values.js'
 import { createSessionFiles } from '../../host/files/session-files.js'
@@ -92,6 +93,38 @@ const seedReader = (path: string) => {
       },
       true
     )
+  } finally {
+    store.close()
+  }
+}
+
+const seedMessageTail = (path: string) => {
+  const history = createSessionHistory(
+    createSessionFiles({ sessionsRoot: join(path, '..') })
+  )
+  const view = history.snapshot(sessionId)
+  const project = createSequencedProjection(() =>
+    createSharedProjection(sessionId)
+  )
+  let count = 0
+  for (const entries of history.pages(view, { raw: 'slots' }))
+    for (const _ of project.iterate({ ...view, entries })) count++
+  if (project.hasPending()) throw Error('Cannot seed a held message-tail point')
+  const { projection, ...sequence } = project.checkpoint()
+  const store = DurableSessionStore.open(path)
+  try {
+    store.messageTailIndex().save({
+      cursor: view.historyRevision,
+      entries: count,
+      messages: 0,
+      lastByType: new Map(),
+      checkpoint: projection,
+      epoch: view.epoch,
+      sequence,
+      logic: 'fixture',
+      prefix: '',
+      savedCheckpoint: view.historyRevision
+    })
   } finally {
     store.close()
   }
@@ -407,10 +440,15 @@ test.each([
   }
 })
 
-test('an end watch delivers held entries released after its admission row', async () => {
+test.each([
+  'without a checkpoint',
+  'from a message-tail checkpoint'
+] as const)('an end watch delivers held entries released after admission %s', async source => {
   const { publish } = observeEndWatch()
   const { manager, path } = await fixture(root => {
-    const store = DurableSessionStore.open(join(root, 'sessions', sessionId))
+    const path = join(root, 'sessions', sessionId)
+    if (source === 'from a message-tail checkpoint') seedMessageTail(path)
+    const store = DurableSessionStore.open(path)
     try {
       store.appendHistory('hold', [
         makeEntry(
@@ -537,18 +575,22 @@ test('an end watch delivers held entries released after its admission row', asyn
 
 test.each([
   'reader',
+  'message-tail',
   'sequence'
 ] as const)('end-watch priming starts from the newest compatible %s checkpoint', async newest => {
   const { pages, publish } = observeEndWatch()
   const { manager, path } = await fixture()
-  seedReader(path)
+  if (newest === 'message-tail') seedMessageTail(path)
+  else seedReader(path)
   const store = DurableSessionStore.open(path)
   const append = (id: string) =>
     store.appendHistory(id, [
       makeEntry(sessionId, { type: 'notice', message: id }, id, 2) as JsonValue
     ])
   try {
-    expect(store.readerCache()?.tail.entry).toBe(4)
+    expect(store.readerCache()?.tail.entry).toBe(
+      newest === 'message-tail' ? undefined : 4
+    )
     append('between')
     if (newest === 'sequence') await read(manager)
     pages.mockClear()
@@ -559,12 +601,13 @@ test.each([
     try {
       expect(pages).not.toHaveBeenCalled()
       append('after-end')
+      if (newest === 'message-tail') seedMessageTail(path)
       publish()
       await expect.poll(() => received).toEqual(['after-end'])
       const priming = pages.mock.calls.filter(
         ([view, options]) => view?.through === 5 && options?.raw === 'slots'
       )
-      if (newest === 'reader')
+      if (newest !== 'sequence')
         expect(priming.map(([, options]) => options?.after.entry)).toEqual([4])
       else expect(priming).toHaveLength(0)
     } finally {
