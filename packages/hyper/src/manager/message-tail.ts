@@ -935,8 +935,8 @@ export const createMessageTail = (
   async function prepareSession(id: SessionId, priority: boolean) {
     const migration = host.prepareStoreUse?.(id)
     if (migration !== undefined) {
-      await migration
-      jobs.check(id)
+      jobs.parkUntil(id, migration, priority)
+      return undefined
     }
     const previous = views.get(id)
     const timing = timedStoreWork?.(

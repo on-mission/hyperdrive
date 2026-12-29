@@ -96,6 +96,7 @@ export const migrateStoreFile = async (
   const { size } = statSync(path)
   report(size, 0)
   try {
+    authorize()
     if (version < 11) await migrateLegacyStore(directory)
     else DurableSessionStore.open(directory, { migrate: true }).close()
   } finally {

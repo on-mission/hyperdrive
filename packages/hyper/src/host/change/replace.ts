@@ -278,37 +278,41 @@ export const createReplace = ({
     },
     diagnostic?: ChangeDiagnostic
   ): Promise<ReplacementOutcome | { refused: Failure }> {
+    const busy = () => ({
+      refused: failure('session-busy', 'The replacement is busy.').failure
+    })
     if (lifecycle.phase() !== 'live' || gates.isChanging(input.sessionId))
-      return {
-        refused: failure('session-busy', 'The replacement is busy.').failure
-      }
-    const root = files.root(input.sessionId)
-    const preparation = files.prepareStoreUse(
-      input.sessionId,
-      lifecycle.hostSignal()
-    )
-    if (preparation !== undefined) await preparation
-    const index = files.openDirectory(root)
+      return busy()
     gates.startChange(input.sessionId)
     try {
-      const plan = index
-        .replacements()
-        .find(plan => plan.input.operationId === input.operationId)
-      if (plan?.refusal !== undefined) {
-        if (plan.step !== 'abandoned') await abandonReplacement(index, plan)
-        return { refused: plan.refusal }
-      }
-      if (plan === undefined || plan.step === 'abandoned')
-        return {
-          refused: failure(
-            'replacement-unavailable',
-            'No pending replacement matches the operation.'
-          ).failure
+      const preparation = files.prepareStoreUse(
+        input.sessionId,
+        lifecycle.hostSignal()
+      )
+      if (preparation !== undefined) await preparation
+      if (lifecycle.phase() !== 'live') return busy()
+      const index = files.open(input.sessionId)
+      try {
+        const plan = index
+          .replacements()
+          .find(plan => plan.input.operationId === input.operationId)
+        if (plan?.refusal !== undefined) {
+          if (plan.step !== 'abandoned') await abandonReplacement(index, plan)
+          return { refused: plan.refusal }
         }
-      return await trackReplacement(index, plan, diagnostic)
+        if (plan === undefined || plan.step === 'abandoned')
+          return {
+            refused: failure(
+              'replacement-unavailable',
+              'No pending replacement matches the operation.'
+            ).failure
+          }
+        return await trackReplacement(index, plan, diagnostic)
+      } finally {
+        index.close()
+      }
     } finally {
       gates.endChange(input.sessionId)
-      index.close()
     }
   }
 

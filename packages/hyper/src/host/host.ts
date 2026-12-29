@@ -78,6 +78,8 @@ export const createKeeperHost = (options: KeeperHostOptions) => {
   const files = createSessionFiles({
     sessionsRoot,
     ownsFolder: lifecycle.ownsFolder,
+    releasing: () => lifecycle.phase() === 'releasing',
+    trackPreparation: lifecycle.track,
     ...(options.report === undefined
       ? {}
       : { report: (message: string) => options.report?.({ message }) })
@@ -277,11 +279,9 @@ export const createKeeperHost = (options: KeeperHostOptions) => {
     return attach === undefined ? work : AbortSignal.any([attach, work])
   }
   const prepareStoreViews = (sessionId: SessionId) =>
-    lifecycle.track(files.prepareArchives(sessionId, migrationSignal()))
-  const prepareStoreUse = (sessionId: SessionId) => {
-    const preparation = files.prepareStoreUse(sessionId, migrationSignal())
-    return preparation === undefined ? undefined : lifecycle.track(preparation)
-  }
+    files.prepareArchives(sessionId, migrationSignal())
+  const prepareStoreUse = (sessionId: SessionId) =>
+    files.prepareStoreUse(sessionId, migrationSignal())
   const prepareHistory = (sessionId: SessionId) =>
     lifecycle.track(
       (async () => {

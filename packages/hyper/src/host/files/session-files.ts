@@ -63,6 +63,8 @@ export const isSessionId = (id: string): boolean =>
 export const createSessionFiles = (options: {
   sessionsRoot: string
   ownsFolder?: () => boolean
+  releasing?: () => boolean
+  trackPreparation?: <T>(work: Promise<T>) => Promise<T>
   report?: (message: string) => void
 }) => {
   const root = (id: string): string => {
@@ -322,52 +324,65 @@ export const createSessionFiles = (options: {
   const prepareStores = (
     id: SessionId,
     signal?: AbortSignal,
-    activeOnly = false
+    activeOnly = false,
+    candidate?: Incarnation
   ): Promise<readonly string[]> => {
-    assertAvailable(id)
+    const check = () => {
+      signal?.throwIfAborted()
+      assertAvailable(id)
+      if (options.releasing?.()) throw cancelled(id, 'released')
+    }
+    check()
     const cache = activeOnly ? attachedPaths : archivePaths
+    const candidatePath =
+      candidate === undefined ? undefined : incarnation(id, candidate)
     const ready = cache.get(id)
-    if (ready !== undefined) return Promise.resolve(ready)
+    if (
+      ready !== undefined &&
+      (candidatePath === undefined || discovered.has(candidatePath))
+    )
+      return Promise.resolve(ready)
     const pending = migrating.get(id)
     if (pending !== undefined)
-      return pending.then(() => prepareStores(id, signal, activeOnly))
-    const scan = async (): Promise<readonly string[]> => {
-      const check = () => {
-        signal?.throwIfAborted()
-        assertAvailable(id)
-      }
-      const authorize = () => {
-        if (options.ownsFolder?.() !== true) throw cancelled(id, 'released')
-      }
-      const prepare = async (directory: string) => {
-        if (discovered.has(directory)) return
-        await setImmediate()
+      return pending.then(() =>
+        prepareStores(id, signal, activeOnly, candidate)
+      )
+    const authorize = () => {
+      check()
+      if (options.ownsFolder?.() !== true) throw cancelled(id, 'released')
+    }
+    const prepare = async (directory: string) => {
+      check()
+      if (discovered.has(directory)) return
+      await setImmediate()
+      check()
+      try {
+        await migrateStoreFile(directory, authorize, reportMigration)
         check()
+        const store = openDirectory(directory)
         try {
-          await migrateStoreFile(directory, authorize, reportMigration)
-          const store = openDirectory(directory)
-          try {
-            discovered.set(directory, store.pendingHistoryRepairs())
-          } finally {
-            store.close()
-          }
-        } catch (cause) {
-          check()
-          if (cause instanceof HyperFailure && cause.kind === 'cancelled')
-            throw cause
-          throw new HyperFailure(
-            'store-migration-failed',
-            storeOpenFailure(cause).failure.message,
-            { sessionId: id, cause }
-          )
+          discovered.set(directory, store.pendingHistoryRepairs())
+        } finally {
+          store.close()
         }
+      } catch (cause) {
         check()
+        if (cause instanceof HyperFailure && cause.kind === 'cancelled')
+          throw cause
+        throw new HyperFailure(
+          'store-migration-failed',
+          storeOpenFailure(cause).failure.message,
+          { sessionId: id, cause }
+        )
       }
+    }
+    const scan = async (): Promise<readonly string[]> => {
       check()
       const token = historyInvalidations.get(id)
       const directory = root(id)
       const paths = [directory]
       await prepare(directory)
+      check()
       const layout = withIndex(id, index => {
         const active = index.promotion()?.incarnation
         const committed =
@@ -393,6 +408,8 @@ export const createSessionFiles = (options: {
         await prepare(directory)
         paths.push(directory)
       }
+      if (candidatePath !== undefined) await prepare(candidatePath)
+      check()
       if (token !== historyInvalidations.get(id)) {
         await setImmediate()
         return scan()
@@ -401,9 +418,12 @@ export const createSessionFiles = (options: {
         archivePaths.set(id, paths)
       return paths
     }
-    const work = Promise.resolve()
+    // Track the owner of the migration before any file work can start.
+    // Release joins this promise even when its caller has been cancelled.
+    const pendingWork = Promise.resolve()
       .then(scan)
       .finally(() => migrating.delete(id))
+    const work = options.trackPreparation?.(pendingWork) ?? pendingWork
     migrating.set(id, work)
     return work
   }

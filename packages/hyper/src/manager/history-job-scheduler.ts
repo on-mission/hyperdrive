@@ -26,6 +26,7 @@ export const createHistoryJobScheduler = ({
   let scheduled = false
   let running = false
   const pending = new Map<SessionId, Promise<void>>()
+  const prerequisites = new Map<SessionId, Promise<unknown>>()
   const busy = new Map<string, number>()
   const idle = new Map<string, ReturnType<typeof Promise.withResolvers<void>>>()
   const dirty = new Set<SessionId>()
@@ -96,7 +97,10 @@ export const createHistoryJobScheduler = ({
       scheduled = false
       if (closed) return
       const available = (id: SessionId) =>
-        !busy.has(id) && !pending.has(id) && !retryTimers.has(id)
+        !busy.has(id) &&
+        !pending.has(id) &&
+        !retryTimers.has(id) &&
+        !prerequisites.has(id)
       const id = [...priority, ...dirty].find(available)
       if (id === undefined) return
       running = true
@@ -153,6 +157,22 @@ export const createHistoryJobScheduler = ({
       assertOpen()
       if (busy.has(id)) throw parked
     },
+    parkUntil(id: SessionId, work: Promise<unknown>, urgent: boolean) {
+      prerequisites.set(id, work)
+      void work.then(
+        () => {
+          if (prerequisites.get(id) !== work) return
+          prerequisites.delete(id)
+          request(id, urgent)
+        },
+        error => {
+          if (prerequisites.get(id) !== work) return
+          prerequisites.delete(id)
+          report(error, id)
+          schedule()
+        }
+      )
+    },
     isRunning: (id: SessionId) => pending.has(id),
     isQuiet: (id: SessionId) => Date.now() >= (quietAt.get(id) ?? 0),
     committed(id: SessionId) {
@@ -161,6 +181,7 @@ export const createHistoryJobScheduler = ({
       request(id)
     },
     forget(id: SessionId) {
+      prerequisites.delete(id)
       quietAt.delete(id)
       retryDelay.delete(id)
       for (const timers of [quietTimers, retryTimers]) {
@@ -172,6 +193,7 @@ export const createHistoryJobScheduler = ({
     },
     async close() {
       closed = true
+      prerequisites.clear()
       dirty.clear()
       priority.clear()
       for (const timers of [quietTimers, retryTimers]) {

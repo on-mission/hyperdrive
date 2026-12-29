@@ -85,6 +85,13 @@ export const createCarryOutReplacement = ({
     const exists = (
       await stat(join(directory, 'session.sqlite')).catch(() => null)
     )?.isFile()
+    if (exists) {
+      const signal = lifecycle.signal()
+      await files.prepareStores(sessionId, signal, true, plan.result.to)
+      signal.throwIfAborted()
+      if (lifecycle.phase() !== 'live')
+        throw new HyperFailure('cancelled', 'The host is releasing the folder.')
+    }
     const store = exists
       ? files.openDirectory(directory)
       : DurableSessionStore.create<JsonValue>(directory, plan.definition)
@@ -308,9 +315,18 @@ export const createCarryOutReplacement = ({
     const signal = lifecycle.signal()
     const pending = (async () => {
       const finish = (attempt: ReplacementPlan) =>
-        finishReplacement(index, attempt, diagnostic).catch(error => ({
-          refused: replacementRefusal('replacement-unavailable', error)
-        }))
+        finishReplacement(index, attempt, diagnostic).catch(error => {
+          // A failed upgrade leaves the saved candidate recoverable. Refusing
+          // the replacement here would abandon it and stop its Keeper.
+          if (
+            error instanceof HyperFailure &&
+            error.kind === 'store-migration-failed'
+          )
+            throw error
+          return {
+            refused: replacementRefusal('replacement-unavailable', error)
+          }
+        })
       let result = await finish(plan)
       if (
         'refused' in result &&

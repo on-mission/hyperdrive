@@ -972,6 +972,59 @@ test('checkpoint preparation coalesces commits, pauses for active history work, 
   expect(current.historyRevision - state()!.cursor).toBeLessThanOrEqual(512)
 })
 
+test('freshness parks a session waiting for migration while another session publishes', async () => {
+  const { append, files, host, reader, view } = fixture()
+  const other = 'migration-neighbour' as SessionId
+  const otherDirectory = files.root(other)
+  DurableSessionStore.create(
+    otherDirectory,
+    fixtureDefinition(other, incarnation, {}, { hash: '', tools: [] })
+  ).close()
+  append('first', data([message(0)]))
+  append(
+    'other',
+    data([
+      makeEntry(
+        other,
+        { type: 'message.user', text: 'other', steer: false },
+        'm-other',
+        1
+      )
+    ]),
+    otherDirectory
+  )
+  const loading = Promise.withResolvers<void>()
+  const ready = Promise.withResolvers<void>()
+  let migrating = true
+  const prepare = vi.spyOn(host, 'prepareStoreUse').mockImplementation(id => {
+    if (!migrating || id !== sessionId) return undefined
+    loading.resolve()
+    return ready.promise
+  })
+  const tail = reader()
+  const published = (id: SessionId, version: string) =>
+    host.withRecent(
+      id,
+      store => store.messageTailIndex().open(version)?.messages
+    )
+  try {
+    const current = view()
+    const neighbour = host.historySnapshot(other)
+    tail.firstUse(sessionId)
+    await loading.promise
+    tail.firstUse(other)
+    await expect.poll(() => published(other, neighbour.version)).toBe(1)
+    expect(published(sessionId, current.version)).toBeUndefined()
+    migrating = false
+    ready.resolve()
+    await expect.poll(() => published(sessionId, current.version)).toBe(1)
+  } finally {
+    ready.resolve()
+    await tail.close()
+    prepare.mockRestore()
+  }
+})
+
 test('sub-point commits coalesce until the session goes idle', async () => {
   const { append, host, reader, view } = fixture()
   append('seed', data(Array.from({ length: 64 }, (_, i) => message(i))))
