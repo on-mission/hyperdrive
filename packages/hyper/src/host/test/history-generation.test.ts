@@ -2,7 +2,7 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
-import { expect, onTestFinished, test } from 'vitest'
+import { expect, onTestFinished, test, vi } from 'vitest'
 import { makeEntry } from '../../events/projection.js'
 import type { JsonValue } from '../../events/values.js'
 import type { Incarnation, SourceKey } from '../../keeper/record.js'
@@ -12,6 +12,7 @@ import { createSessionFiles } from '../files/session-files.js'
 import { createSessionHistory } from '../files/session-history.js'
 import { DurableSessionStore } from '../session-store.js'
 import { historyGeneration } from '../store-migrations/14-history-generation.js'
+import { deferHistoryRepair } from '../store-migrations/deferred-repair.js'
 
 test('a history generation changes on rewrites and stays stable on appends', () => {
   const db = new DatabaseSync(':memory:')
@@ -55,7 +56,7 @@ test('a history generation changes on rewrites and stays stable on appends', () 
   }
 })
 
-test('ordinary promotions preserve the cached epoch, and an archived rewrite or loss invalidates it', async () => {
+test('an archived Hyper repair invalidates the warm epoch before it returns to the host', async () => {
   const root = mkdtempSync(join(tmpdir(), 'hyper-history-generation-'))
   onTestFinished(() => rmSync(root, { recursive: true, force: true }))
   const files = createSessionFiles({ sessionsRoot: root })
@@ -80,10 +81,33 @@ test('ordinary promotions preserve the cached epoch, and an archived rewrite or 
   const promote = (from: Incarnation, to: Incarnation) => {
     const current = history.snapshot(sessionId)
     const definition = { ...current.definition, incarnation: to }
-    DurableSessionStore.create(
+    const candidate = DurableSessionStore.create(
       files.incarnation(sessionId, to),
-      definition
-    ).close()
+      { ...definition, providerId: 'codex' }
+    )
+    try {
+      if (to === 'archived')
+        candidate.appendHistory('old-page', [
+          makeEntry(sessionId, {
+            type: 'tool.started',
+            turnId: 'turn',
+            toolCallId: 'tool',
+            name: 'probe/show_card',
+            kind: 'mcp',
+            input: '{}'
+          }) as JsonValue,
+          makeEntry(sessionId, {
+            type: 'tool.completed',
+            turnId: 'turn',
+            toolCallId: 'tool',
+            output: 'Card',
+            status: 'completed',
+            resources: [{ uri: 'ui://card' }]
+          }) as JsonValue
+        ])
+    } finally {
+      candidate.close()
+    }
     files.withIndex(sessionId, index =>
       files.promoteReplacement(
         index,
@@ -120,22 +144,37 @@ test('ordinary promotions preserve the cached epoch, and an archived rewrite or 
   const folder = files.incarnation(sessionId, archived)
   const db = new DatabaseSync(join(folder, 'session.sqlite'))
   try {
-    db.exec(
-      "INSERT INTO history_raw VALUES (1, X'00', 0); UPDATE history_raw SET value = X'01'"
-    )
+    deferHistoryRepair(db, 'codex-tool-page', 2)
   } finally {
     db.close()
   }
-  await expect.poll(() => history.epoch(sessionId)).not.toBe(initial)
+  let observed: string | undefined
+  const repair = DurableSessionStore.prototype.repairSavedHistory
+  const spy = vi
+    .spyOn(DurableSessionStore.prototype, 'repairSavedHistory')
+    .mockImplementation(async function (
+      this: DurableSessionStore<JsonValue>,
+      ...args
+    ) {
+      const changed = await repair.apply(this, args)
+      if (changed) observed = history.epoch(sessionId)
+      return changed
+    })
+  onTestFinished(() => spy.mockRestore())
+  await files.prepareHistory(sessionId)
   const rewritten = history.snapshot(sessionId).epoch
   expect(rewritten).not.toBe(initial)
+  expect(observed).toBe(rewritten)
   expect(history.epoch(sessionId)).toBe(rewritten)
+
   rmSync(folder, { recursive: true })
-  await expect.poll(() => history.epoch(sessionId)).not.toBe(rewritten)
-  const missing = history.snapshot(sessionId).epoch
+  const reopened = createSessionHistory(
+    createSessionFiles({ sessionsRoot: root })
+  )
+  const missing = reopened.epoch(sessionId)
   expect(missing).not.toBe(rewritten)
   expect(missing).not.toBe(initial)
-  expect(history.epoch(sessionId)).toBe(missing)
+  expect(missing).toBe(reopened.snapshot(sessionId).epoch)
 })
 
 test('commit, local diagnostics and seeding append their raw companions without an epoch change', async () => {
