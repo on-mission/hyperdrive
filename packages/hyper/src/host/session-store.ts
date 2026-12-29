@@ -539,6 +539,19 @@ const table = <Entry>(
 // Serialize brief contention with readers in other processes. There is one
 // host writer, and store transactions never span an await.
 const storeBusyTimeoutMs = 1_000
+// Keep the rollback journal between commits instead of creating and
+// deleting it each time: the same durability, without a file create and
+// unlink per commit, which file indexers on macOS watch and can stall.
+const openStoreFile = (file: string): DatabaseSync => {
+  const db = new DatabaseSync(file, { timeout: storeBusyTimeoutMs })
+  try {
+    db.exec('PRAGMA journal_mode = PERSIST')
+  } catch (error) {
+    db.close()
+    throw error
+  }
+  return db
+}
 // Values are written in V8's format. Reads take both it and the portable
 // format, which marks each value itself; writing portable values would be a
 // store step of its own.
@@ -634,9 +647,7 @@ export class DurableSessionStore<Body extends JsonValue> {
     definition: SessionDefinition
   ): DurableSessionStore<Body> {
     mkdirSync(directory, { recursive: true, mode: 0o700 })
-    const db = new DatabaseSync(join(directory, 'session.sqlite'), {
-      timeout: storeBusyTimeoutMs
-    })
+    const db = openStoreFile(join(directory, 'session.sqlite'))
     try {
       db.exec(`
         BEGIN;
@@ -715,9 +726,7 @@ export class DurableSessionStore<Body extends JsonValue> {
   ): DurableSessionStore<Body> {
     const file = join(directory, 'session.sqlite')
     statSync(file)
-    const db = new DatabaseSync(file, {
-      timeout: storeBusyTimeoutMs
-    })
+    const db = openStoreFile(file)
     try {
       const found = Number(
         db.prepare('PRAGMA user_version').get()?.['user_version']
