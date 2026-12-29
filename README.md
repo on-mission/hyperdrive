@@ -1,6 +1,6 @@
 # Hyper
 
-Hyper runs coding-agent sessions across providers. The TypeScript manager uses the Rust Keeper to own agent processes and record their work. See the [Hyper package](packages/hyper/README.md) for the API and the `hyper` command in `apps/hyper-cli`.
+Hyper runs coding-agent sessions across providers. The TypeScript manager uses the Rust Keeper to own agent processes and record their work. See the [Hyper package](packages/hyper/README.md) for the API and the `hyper` command in `apps/hyper-cli`, and [Provider support](packages/hyper/docs/providers.md) for what works with each harness.
 
 Install with `npm install @on-mission/hyperdrive`.
 
