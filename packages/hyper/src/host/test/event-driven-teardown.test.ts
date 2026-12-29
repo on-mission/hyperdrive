@@ -279,14 +279,18 @@ test('a write in flight at a stop gets its real receipt', async () => {
   const written = Promise.withResolvers<void>()
   const answer = Promise.withResolvers<void>()
   cleanup.push(async () => answer.resolve())
-  const { host } = await attach(port => ({
+  let closed: Promise<never>
+  const attached = await attach(port => ({
     write: async (...args: Parameters<KeeperPort['write']>) => {
       const receipt = await port.write(...args)
       written.resolve()
-      await answer.promise
+      // Closing the client cuts off a reply that has not come yet.
+      await Promise.race([answer.promise, closed])
       return receipt
     }
   }))
+  const { host } = attached
+  closed = attached.closed
   const sent = host.send({
     sessionId,
     id: 'prompt',
