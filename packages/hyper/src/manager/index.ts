@@ -677,10 +677,17 @@ export const createSessionManagerForKeeper = async (
       const point = host.withRecent(view.sessionId, root => {
         const store = root.messageTailIndex()
         if (!store.hasHead()) return undefined
-        const head = store.head()
-        return head !== undefined && head.cursor <= through
+        let head: ReturnType<typeof store.head>
+        try {
+          head = store.head()
+        } catch (error) {
+          if (!(error instanceof UnreadableMessageTail)) throw error
+        }
+        return head?.epoch === view.epoch &&
+          head.sequence?.overflow === false &&
+          head.cursor <= through
           ? head
-          : store.checkpointAtOrBefore(through)
+          : store.checkpointAtOrBefore(through, view.epoch, candidate?.row ?? 0)
       })
       if (
         point?.epoch === view.epoch &&
@@ -725,7 +732,8 @@ export const createSessionManagerForKeeper = async (
     let savedCache: ReturnType<KeeperHost['readReaderCache']>
     let view: ReturnType<KeeperHost['historySnapshot']>
     try {
-      savedCache = host.readReaderCache(id)
+      if (input.afterSequence === undefined)
+        savedCache = host.readReaderCache(id)
       if (input.canonical === false && !input.live) {
         const snapshot = host.sessionSnapshot({ sessionId: id })
         view = host.historySnapshot(id, snapshot.expected.historyRevision)

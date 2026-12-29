@@ -150,12 +150,25 @@ export class MessageTailStore {
     )
   }
 
-  checkpointAtOrBefore(cursor: number): MessageTailPoint | undefined {
-    const row = this.prepare(`
-      SELECT value FROM message_tail_checkpoint WHERE cursor <= ?
-      ORDER BY cursor DESC LIMIT 1
-    `).get(cursor)
-    return this.decode(row, checkpoint)
+  checkpointAtOrBefore(
+    cursor: number,
+    epoch: string,
+    newerThan: number
+  ): MessageTailPoint | undefined {
+    const rows = this.prepare(`
+      SELECT value FROM message_tail_checkpoint WHERE cursor <= ? AND cursor > ?
+      ORDER BY cursor DESC
+    `).iterate(cursor, newerThan)
+    for (const row of rows) {
+      try {
+        const point = this.decode<MessageTailPoint>(row, checkpoint)
+        if (point?.epoch === epoch && point.sequence?.overflow === false)
+          return point
+      } catch (error) {
+        if (!(error instanceof UnreadableMessageTail)) throw error
+      }
+    }
+    return undefined
   }
 
   checkpointBefore(message: number): MessageTailPoint | undefined {
