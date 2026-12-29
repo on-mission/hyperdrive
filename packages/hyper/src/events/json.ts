@@ -31,4 +31,10 @@ export const jsonObjectSchema = z.record(z.string(), jsonValueSchema)
 export const harnessOptionsSchema = z
   .record(z.string(), z.record(z.string(), jsonValueSchema).readonly())
   .readonly()
+/**
+ * Native options for each harness, keyed by provider id. Each harness gets
+ * its own entry as given.
+ *
+ * @useDeclaredType
+ */
 export type HarnessOptions = z.infer<typeof harnessOptionsSchema>

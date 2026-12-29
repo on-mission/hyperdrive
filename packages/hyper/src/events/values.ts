@@ -6,6 +6,7 @@ export type SessionEventInput = {
   readonly at?: number
   readonly [field: string]: unknown
 }
+/** Any JSON value. */
 export type JsonValue =
   | null
   | boolean
@@ -13,6 +14,7 @@ export type JsonValue =
   | string
   | JsonValue[]
   | { [key: string]: JsonValue }
+/** A Hyper session id. */
 export type SessionId = string & { readonly __brand: 'SessionId' }
 /**
  * An opaque token for a session's history as a read saw it. It changes with
@@ -35,6 +37,7 @@ export type Failure = {
   readonly detail?: JsonValue
 }
 
+/** The app's tools a session has, as the provider hands them to the harness. */
 export type DeclaredToolSet = {
   /** The consumer’s server name when the harness uses MCP. */
   readonly name?: string

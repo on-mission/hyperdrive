@@ -29,6 +29,11 @@ export const mcpServerSchema = z.object({
   env: z.record(z.string(), z.string()).nullable()
 })
 
+/**
+ * An MCP server to give the harness.
+ *
+ * @useDeclaredType
+ */
 export type McpServer = z.infer<typeof mcpServerSchema>
 
 export const vendorHelperChoiceSchema = z.enum(['leave', 'off'])
@@ -40,6 +45,11 @@ export const vendorToolsSchema = z.strictObject({
   // Ask the harness to turn off its memory; ordinary file tools and instruction files stay.
   memory: z.enum(['leave', 'off']).optional()
 })
+/**
+ * Which of the harness's own tools to leave on.
+ *
+ * @useDeclaredType
+ */
 export type VendorTools = z.input<typeof vendorToolsSchema>
 
 export const sessionStateNameSchema = z.enum([
@@ -94,6 +104,11 @@ export const sessionViewSchema = z.object({
     .nullable()
 })
 
+/**
+ * A session's current state.
+ *
+ * @useDeclaredType
+ */
 export type SessionView = z.infer<typeof sessionViewSchema>
 
 export const unreadableSessionSchema = z.object({
@@ -108,6 +123,7 @@ export const unreadableSessionSchema = z.object({
 
 type UnreadableSessionFields = z.infer<typeof unreadableSessionSchema>
 
+/** A session whose store could not be opened. */
 export type UnreadableSession = UnreadableSessionFields & {
   [K in Exclude<keyof SessionView, keyof UnreadableSessionFields>]?: never
 }
@@ -153,6 +169,11 @@ export const changeSelectionInputSchema = z.object({
     .optional()
 })
 
+/**
+ * What `changeSelection()` takes.
+ *
+ * @useDeclaredType
+ */
 export type ChangeSelectionInput = z.infer<typeof changeSelectionInputSchema>
 
 /**
@@ -165,6 +186,11 @@ export const forkSessionInputSchema = z.object({
   ephemeral: z.boolean().optional()
 })
 
+/**
+ * What `forkSession()` takes.
+ *
+ * @useDeclaredType
+ */
 export type ForkSessionInput = z.infer<typeof forkSessionInputSchema>
 
 /** The forked session, and whether its vendor keeps it only for now. */
@@ -173,13 +199,28 @@ export const forkSessionResultSchema = z.object({
   ephemeral: z.boolean()
 })
 
+/**
+ * The forked session.
+ *
+ * @useDeclaredType
+ */
 export type ForkSessionResult = z.infer<typeof forkSessionResultSchema>
 
 export const deleteSessionInputSchema = z.object({
   sessionId: identifierSchema
 })
 
+/**
+ * What `deleteSession()` takes.
+ *
+ * @useDeclaredType
+ */
 export type DeleteSessionInput = z.infer<typeof deleteSessionInputSchema>
+/**
+ * What `startSession()` takes.
+ *
+ * @useDeclaredType
+ */
 export type StartSessionInput = z.infer<typeof startSessionInputSchema>
 
 /** Checks the start fields that arrive without types, such as over the wire. */

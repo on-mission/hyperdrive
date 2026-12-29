@@ -179,6 +179,11 @@ export const providerSetupSchema = z
     }
   })
 
+/**
+ * How to install a harness and sign in to it.
+ *
+ * @useDeclaredType
+ */
 export type SetupInfo = z.infer<typeof providerSetupSchema>
 
 /** Present unavailable built-in lanes without steps that Hyper cannot run. */
@@ -203,6 +208,11 @@ export const resolvedProviderSetupSchema = providerSetupSchema.safeExtend({
   offer: installOfferSchema
 })
 
+/**
+ * A provider's setup, with the install offer for this machine.
+ *
+ * @useDeclaredType
+ */
 export type ResolvedProviderSetup = z.infer<typeof resolvedProviderSetupSchema>
 
 export const installEventSchema = z.discriminatedUnion('type', [
@@ -219,6 +229,11 @@ export const installEventSchema = z.discriminatedUnion('type', [
   z.object({ type: z.literal('checking') })
 ])
 
+/**
+ * Progress of an install.
+ *
+ * @useDeclaredType
+ */
 export type InstallEvent = z.infer<typeof installEventSchema>
 
 export const installResultSchema = z.union([
@@ -255,6 +270,11 @@ export const installResultSchema = z.union([
   z.object({ outcome: z.literal('cancelled') })
 ])
 
+/**
+ * How an install ended.
+ *
+ * @useDeclaredType
+ */
 export type InstallResult = z.infer<typeof installResultSchema>
 
 export const immediateInstallSchema = z.union([
@@ -271,6 +291,7 @@ export type ImmediateInstall = z.infer<typeof immediateInstallSchema>
 
 export type { InstallRun, InstallStart } from './install.js'
 
+/** Which sign-in lane to start, and its inputs. */
 export type SignInRequest = {
   lane?: string
   inputs?: Record<string, string>

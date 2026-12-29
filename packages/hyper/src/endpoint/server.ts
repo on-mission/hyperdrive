@@ -48,6 +48,7 @@ import {
   type streamPositionSchema
 } from './wire.js'
 
+/** A running server. `close()` stops serving. */
 export type ServedManager = {
   port: number
   endpointFile: string
@@ -327,6 +328,7 @@ const listen = (server: ReturnType<typeof createServer>): Promise<void> =>
     })
   })
 
+/** Serves a session manager to other processes on this machine. */
 export const serveSessionManager = async (
   manager: SessionManager,
   options: {

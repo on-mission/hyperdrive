@@ -38,6 +38,7 @@ export const signInLinkSchema = z.discriminatedUnion('next', [
 
 export type SignInLink = z.infer<typeof signInLinkSchema>
 
+/** A sign-in that has started. `finished` resolves when it ends. */
 export type SignIn =
   | (Extract<SignInLink, { url: string }> & {
       finished: Promise<SignInOutcome>
@@ -101,6 +102,7 @@ export type LimitsEvidence =
   | { kind: 'not-installed' }
   | { kind: 'not-reported' }
 
+/** A provider's account operations. */
 export type ProviderAccount<Method extends string> = {
   /** A complete decision for every sign-in method the provider recognizes. */
   methods: Record<Method, 'supported' | 'unsupported'>
@@ -115,6 +117,7 @@ export type ProviderAccount<Method extends string> = {
   limits: ((signal: AbortSignal) => Promise<LimitsEvidence>) | null
 }
 
+/** How a provider lists its models. */
 export type ProviderModels = {
   catalogue: (options: {
     refresh?: boolean
@@ -140,6 +143,7 @@ export type QuestionSupport =
       readonly text: boolean
     }
 
+/** Whether the harness can carry on a cut-off turn, by how that turn ended. */
 export type ContinueTurnSupport =
   | false
   | {
@@ -171,6 +175,7 @@ export type GoalSupport =
       readonly tokenBudget: boolean
     }
 
+/** What a provider says its harness can do. Every field is required. */
 export type ProviderSupport = {
   /**
    * Native option paths reserved by Hyper; absent when no carrier exists.
@@ -358,9 +363,16 @@ export type ProviderSupport = {
   }
 }
 
+/** Options for a built-in provider. */
 export type ProviderOptions = {
+  /** The harness's executable, instead of the one Hyper finds. */
   executable?: string
+  /** The harness's home folder, where the harness allows another one. */
   home?: string
+  /**
+   * Where the provider keeps its own files. Claude and Cursor install their
+   * vendor's SDK here. Use the session manager's data folder.
+   */
   dataDirectory?: string
   /** The app using Hyper, named to the vendor. */
   clientName: string

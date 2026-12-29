@@ -75,6 +75,11 @@ export const conversationItemSchema = z.discriminatedUnion('kind', [
     collapsedTurnIds: z.array(TurnId.schema)
   })
 ])
+/**
+ * One item of a conversation as `readConversation()` returns it.
+ *
+ * @useDeclaredType
+ */
 export type ConversationItem = z.infer<typeof conversationItemSchema>
 
 /** Saved entry types that produce each kind of conversation item. */

@@ -1,5 +1,10 @@
-// What a provider author builds with: `@on-mission/hyperdrive/provider`.
-// An app that uses Hyper needs only the root entry.
+/**
+ * Everything exported from `@on-mission/hyperdrive/provider`: what a provider
+ * author builds with. An app that uses Hyper needs only
+ * `@on-mission/hyperdrive`.
+ *
+ * @module hyperdrive-provider
+ */
 
 import type { ConnectionId } from './keeper/record.js'
 

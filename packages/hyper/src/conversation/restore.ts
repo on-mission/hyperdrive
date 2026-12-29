@@ -32,6 +32,11 @@ import {
 } from './turns.js'
 import { finishWork, finishWorkInSlices, sliceWork } from './work.js'
 
+/**
+ * What `restoreTo()` takes.
+ *
+ * @useDeclaredType
+ */
 export type RestoreInput = Omit<CommandRequestData['restore'], 'target'> & {
   sessionId: string
   commandId?: string

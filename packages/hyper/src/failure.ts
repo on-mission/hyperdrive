@@ -24,7 +24,13 @@ export const failureKindSchema = z.enum([
   'other'
 ])
 
+/**
+ * What went wrong, in terms shared by every provider.
+ *
+ * @useDeclaredType
+ */
 export type FailureKind = z.infer<typeof failureKindSchema>
+/** The capability an `unsupported-by-provider` failure names. */
 export type FailureCapability =
   | keyof ProviderSupport
   | 'commands.withoutSession'
@@ -78,6 +84,11 @@ export const hyperRefusalSchema = z.enum([
   'turn-running'
 ])
 
+/**
+ * A refusal to tell apart from others of the same kind.
+ *
+ * @useDeclaredType
+ */
 export type HyperRefusal = z.infer<typeof hyperRefusalSchema>
 
 export const failureDataSchema = z.object({
@@ -110,6 +121,11 @@ export const failureDataSchema = z.object({
   raw: jsonValueSchema.optional()
 })
 
+/**
+ * A failure's fields. `raw` is the harness's original error.
+ *
+ * @useDeclaredType
+ */
 export type FailureData = z.infer<typeof failureDataSchema>
 
 type FailureOptions = Omit<Partial<FailureData>, 'message' | 'kind'> & {
@@ -117,6 +133,10 @@ type FailureOptions = Omit<Partial<FailureData>, 'message' | 'kind'> & {
   refusal?: HyperRefusal | undefined
 }
 
+/**
+ * The error every Hyper call throws. `raw` is the harness's original error,
+ * when there is one.
+ */
 export class HyperFailure extends Error {
   readonly kind: FailureKind
   readonly refusal: HyperRefusal | undefined

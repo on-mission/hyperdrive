@@ -1,0 +1,20 @@
+{
+  "$schema": "https://typedoc.org/schema.json",
+  "name": "Hyperdrive API",
+  "plugin": ["typedoc-plugin-markdown"],
+  "entryPoints": [
+    "src/index.ts",
+    "src/provider.ts",
+    "src/providers/registry.ts",
+    "docs/referenced-types.ts"
+  ],
+  "tsconfig": "tsconfig.docs.json",
+  "out": "../../docs/api",
+  "readme": "none",
+  "excludeInternal": true,
+  "disableSources": true,
+  "sort": ["alphabetical"],
+  "validation": {
+    "notExported": false
+  }
+}

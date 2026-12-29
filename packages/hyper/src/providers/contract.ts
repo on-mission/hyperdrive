@@ -144,6 +144,7 @@ export type BuiltInProvider<
   close(): Promise<void>
 }
 
+/** A provider of any harness. */
 export type AnyProvider = Provider
 /** Provider author's contract: every known method needs a decision. */
 export type StrictProvider<
@@ -197,6 +198,7 @@ export const findProvider = (
   return found
 }
 
+/** A provider's install steps. */
 export interface ProviderSetup {
   /** Read the install offer without installing the harness. */
   read(
@@ -208,6 +210,7 @@ export interface ProviderSetup {
   cancelInstall?(input: { runId: string }): Promise<void>
 }
 
+/** How to launch a harness and speak to it. */
 export interface ProviderAgent<State, Body extends JsonValue> {
   /** Check that requested settings can be encoded before a session changes. */
   checkSettings?(input: {
@@ -289,6 +292,7 @@ export interface EndRunningWork extends Encoded {
   ended(entry: RecordEntry): boolean
 }
 
+/** The harness's answer to a settings change. */
 export type SettingsResult =
   | { readonly kind: 'applied'; readonly reported: SessionSettings }
   | {
@@ -308,6 +312,7 @@ export type ForkSupport = {
   readonly ephemeral: boolean
 }
 
+/** Where to fork a conversation. */
 export type ForkPoint =
   | { readonly kind: 'latest' }
   | {
@@ -373,6 +378,7 @@ export type ResumeHandle = {
 // ---------------------------------------------------------------------------
 // Listening and deciding: the fold
 
+/** Reads the record and says what happened. */
 export interface Fold<
   State,
   Body extends JsonValue,
@@ -476,6 +482,7 @@ export interface FoldContext {
 
 export type SteerOutcome = 'accepted' | 'missed'
 
+/** One thing a fold reports or asks Hyper to do. */
 export type FoldOutput<Body extends JsonValue> =
   | {
       readonly type: 'host-tools-result'
@@ -745,6 +752,7 @@ export type ApprovalAnswer =
 
 export type ReplyDisposition = 'accepted' | 'rejected' | 'cancelled' | 'late'
 
+/** What the agent is waiting for. */
 export type OpenRequest =
   | {
       readonly kind: 'approval'
@@ -791,6 +799,7 @@ export interface RequestOrigin {
 // ---------------------------------------------------------------------------
 // Talking: the driver (commands that come from the user or the app)
 
+/** Turns commands into the harness's bytes. */
 export interface Driver<State, Action extends EncodedAction = Encoded> {
   /**
    * True: a pending handoff arrives beside a single prompt as its `context`,
@@ -851,8 +860,10 @@ export type HostToolResult = {
   readonly images?: HostToolImage[]
 }
 
+/** How a harness takes several messages in one request. */
 export type QueuedPromptFormat = 'content-blocks'
 
+/** One message of a batch. */
 export type PromptMessage = {
   readonly messageId: string
   readonly text: string
@@ -860,12 +871,14 @@ export type PromptMessage = {
   readonly role?: MessageRole
 }
 
+/** Two or more messages sent in one request. */
 export type PromptBatch<Message = PromptMessage> = readonly [
   Message,
   Message,
   ...Message[]
 ]
 
+/** One thing Hyper asks a driver to encode. */
 export type Command =
   | {
       readonly type: 'prompt-batch'

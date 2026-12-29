@@ -1,5 +1,12 @@
+/**
+ * Everything exported from `@on-mission/hyperdrive`.
+ *
+ * @module hyperdrive
+ */
+
 import compat from '../compat.json' with { type: 'json' }
 
+/** The Keeper protocol version of this release. */
 export const releaseCompat: {
   readonly keeper: number
 } = compat

@@ -27,6 +27,11 @@ import { TurnId } from './turn-id.js'
 
 /** The role a message has for the model. Absent in a record means 'user'. */
 export const messageRoleSchema = z.enum(['user', 'system', 'assistant'])
+/**
+ * The role a message has for the model.
+ *
+ * @useDeclaredType
+ */
 export type MessageRole = z.infer<typeof messageRoleSchema>
 /**
  * The roles a record writes, under its key `kind`: 'user' is its absence. The
@@ -40,6 +45,11 @@ export const turnOutcomeSchema = z.enum([
   'stopped',
   'failed'
 ])
+/**
+ * How a turn ended.
+ *
+ * @useDeclaredType
+ */
 export type TurnOutcome = z.infer<typeof turnOutcomeSchema>
 
 export type { FailureKind } from '../failure.js'
@@ -48,6 +58,11 @@ const turnFailureSchema = failureDataSchema.extend({
   message: z.string().min(1)
 })
 
+/**
+ * Why a turn failed.
+ *
+ * @useDeclaredType
+ */
 export type TurnFailure = z.infer<typeof turnFailureSchema>
 
 const vendorIdentifier = /^[A-Za-z][A-Za-z0-9_-]{0,39}$/
@@ -277,6 +292,12 @@ export const toolPageSchema = z.discriminatedUnion('kind', [
   })
 ])
 
+/**
+ * A page a tool call declared: a resource to read with `readResource()`, or
+ * a web link.
+ *
+ * @useDeclaredType
+ */
 export type ToolPage = z.infer<typeof toolPageSchema>
 
 const searchHitSchema = z.object({
@@ -319,6 +340,11 @@ const planStepSchema = z.object({
   priority: z.enum(['high', 'medium', 'low']).exactOptional()
 })
 
+/**
+ * An image in a conversation: a path, a link or base64 data.
+ *
+ * @useDeclaredType
+ */
 export type ImageRef = z.infer<typeof imageRefSchema>
 export type Citation = z.infer<typeof citationSchema>
 export type Resource = z.infer<typeof resourceSchema>
@@ -604,6 +630,11 @@ export const turnCauseSchema = z.strictObject({
   ])
 })
 
+/**
+ * Why the harness started a turn by itself.
+ *
+ * @useDeclaredType
+ */
 export type TurnCause = z.infer<typeof turnCauseSchema>
 
 export const turnStartedBySchema = z.discriminatedUnion('kind', [
@@ -688,7 +719,14 @@ export const heldWorkSchema = z.discriminatedUnion('kind', [
   })
 ])
 
+/**
+ * Work the harness holds outside the current turn: a running task, a
+ * schedule or a queued message.
+ *
+ * @useDeclaredType
+ */
 export type HeldWork = z.infer<typeof heldWorkSchema>
+/** The kinds of held work. */
 export type HeldWorkKind = HeldWork['kind']
 
 const workChangedSchema = z.object({
@@ -1002,6 +1040,11 @@ export const questionOptionSchema = z.object({
   preview: z.string().exactOptional()
 })
 
+/**
+ * One choice a question offers.
+ *
+ * @useDeclaredType
+ */
 export type QuestionOption = z.infer<typeof questionOptionSchema>
 
 /**
@@ -1024,6 +1067,11 @@ export const askedQuestionSchema = z.object({
   secret: z.literal(true).exactOptional()
 })
 
+/**
+ * One question of an ask.
+ *
+ * @useDeclaredType
+ */
 export type AskedQuestion = z.infer<typeof askedQuestionSchema>
 
 /**
@@ -1039,6 +1087,12 @@ export const questionSchema = z.object({
   request: jsonValueSchema
 })
 
+/**
+ * The agent asks one or more questions. Answer them together with
+ * `answerQuestion()`.
+ *
+ * @useDeclaredType
+ */
 export type QuestionAsked = z.infer<typeof questionSchema>
 
 /**
@@ -1053,6 +1107,11 @@ export const questionAnswerSchema = z.union([
   z.object({ options: z.never().exactOptional(), text: z.string() })
 ])
 
+/**
+ * The answer to one question: labels of its options, typed text, or both.
+ *
+ * @useDeclaredType
+ */
 export type QuestionAnswer = z.infer<typeof questionAnswerSchema>
 
 /** Answers keyed by `AskedQuestion.id`. */
@@ -1061,6 +1120,11 @@ export const questionAnswersSchema = z.record(
   questionAnswerSchema
 )
 
+/**
+ * Answers keyed by `AskedQuestion.id`.
+ *
+ * @useDeclaredType
+ */
 export type QuestionAnswers = z.infer<typeof questionAnswersSchema>
 
 const questionAnsweredFields = {
@@ -1137,6 +1201,11 @@ const approvalSubjectSchema = z.discriminatedUnion('kind', [
   z.object({ kind: z.literal('other'), title: nonEmptyText })
 ])
 
+/**
+ * What an approval is about, in a readable form.
+ *
+ * @useDeclaredType
+ */
 export type ApprovalSubject = z.infer<typeof approvalSubjectSchema>
 
 const approvalChoiceBase = {
@@ -1226,6 +1295,12 @@ export const approvalRequestedSchema = z
     }
   })
 
+/**
+ * The agent asks for permission. Answer with `answerApproval()` and the id
+ * of one of `choices`. `request` is the harness's original request.
+ *
+ * @useDeclaredType
+ */
 export type ApprovalRequested = z.infer<typeof approvalRequestedSchema>
 
 /** How an approval closed: the one list the event, the answer and the wire share. */
@@ -1331,6 +1406,11 @@ const approvalResolvedSchema = z.discriminatedUnion('outcome', [
   approvalWithdrawnSchema
 ])
 
+/**
+ * An approval closed, and how.
+ *
+ * @useDeclaredType
+ */
 export type ApprovalResolved = z.infer<typeof approvalResolvedSchema>
 
 const errorFields = {
@@ -1352,13 +1432,20 @@ const errorEntrySchema = z.object({
 })
 
 // A plain word to the user, about the session rather than a turn. It
-// changes no state and is never a failure.
+// changes no state and is never a failure. `kind` is Hyper's word,
+// `vendorKind` the harness's own (its kind or update name). `errors` is the
+// harness's list of what went wrong, one string each, unchanged. Each is
+// absent when not given.
+// An older reader refuses a `kind` it does not know but ignores a new field,
+// so new facts go in optional fields.
 const noticeSchema = z.object({
   ...envelope,
   type: z.literal('notice'),
   kind: z
     .enum(['turn-summary', 'conversation-summary', 'goal-not-met'])
     .optional(),
+  vendorKind: z.string().exactOptional(),
+  errors: z.array(z.string()).exactOptional(),
   message: z.string().min(1)
 })
 
@@ -1380,6 +1467,11 @@ export const goalSchema = z.object({
   raw: jsonValueSchema
 })
 
+/**
+ * A standing objective the harness keeps working toward.
+ *
+ * @useDeclaredType
+ */
 export type Goal = z.infer<typeof goalSchema>
 
 /**
@@ -1649,6 +1741,11 @@ export const accountLimitWindowSchema = z.object({
   fetchedAt: instantSchema
 })
 
+/**
+ * One limit of a plan and how much of it is used.
+ *
+ * @useDeclaredType
+ */
 export type AccountLimitWindow = z.infer<typeof accountLimitWindowSchema>
 
 export const accountCreditsSchema = z.object({
@@ -1666,6 +1763,11 @@ export const accountLimitsSchema = z.object({
   raw: jsonValueSchema.nullable().default(null)
 })
 
+/**
+ * An account's plan limits, as the vendor reports them.
+ *
+ * @useDeclaredType
+ */
 export type AccountLimits = z.infer<typeof accountLimitsSchema>
 
 /** The `limits` event: an `AccountLimits` body on the standard envelope. */
@@ -1699,11 +1801,21 @@ export const sendRouteSchema = z.enum([
   'started'
 ])
 
+/**
+ * What is known about a message when `send()` returns.
+ *
+ * @useDeclaredType
+ */
 export type SendRoute = z.infer<typeof sendRouteSchema>
 
 /** Whether a stop interrupted an open turn, or found none. */
 export const stopResultSchema = z.enum(['stopped', 'idle'])
 
+/**
+ * Whether `stop()` interrupted a turn, or found none.
+ *
+ * @useDeclaredType
+ */
 export type StopResult = z.infer<typeof stopResultSchema>
 
 /**
@@ -1712,11 +1824,21 @@ export type StopResult = z.infer<typeof stopResultSchema>
  */
 export const continueTurnResultSchema = z.enum(['handed-over', 'started'])
 
+/**
+ * What is known when `continueTurn()` resolves.
+ *
+ * @useDeclaredType
+ */
 export type ContinueTurnResult = z.infer<typeof continueTurnResultSchema>
 
 /** Whether releaseQueue cleared a held queue, or found none. */
 export const releaseQueueResultSchema = z.enum(['released', 'idle'])
 
+/**
+ * Whether `releaseQueue()` released held messages, or found none.
+ *
+ * @useDeclaredType
+ */
 export type ReleaseQueueResult = z.infer<typeof releaseQueueResultSchema>
 
 /**
@@ -1727,6 +1849,11 @@ export const answerResultSchema = z.object({
   outcome: z.enum(['answered', 'declined'])
 })
 
+/**
+ * What `answerQuestion()` and `declineQuestion()` return.
+ *
+ * @useDeclaredType
+ */
 export type AnswerResult = z.infer<typeof answerResultSchema>
 
 /** How one `compact()` ended, as its `compaction.finished` says. */
@@ -1739,7 +1866,13 @@ export const compactResultSchema = z.object({
   message: z.string().nullable()
 })
 
+/**
+ * How one `compact()` ended.
+ *
+ * @useDeclaredType
+ */
 export type CompactResult = z.infer<typeof compactResultSchema>
+/** What `compact()` takes. */
 export type CompactInput = {
   sessionId: string
   /** What to keep or focus on, passed to the harness as given. */
@@ -1758,6 +1891,11 @@ export const goalResultSchema = z.object({
   turnId: z.string().min(1).nullable()
 })
 
+/**
+ * What a goal call returns once the harness has taken it.
+ *
+ * @useDeclaredType
+ */
 export type GoalResult = z.infer<typeof goalResultSchema>
 
 /** A goal call, as the command log and the provider carry it. */
@@ -1772,6 +1910,11 @@ export const goalActionSchema = z.discriminatedUnion('action', [
   z.object({ action: z.literal('clear') })
 ])
 
+/**
+ * A goal call, as a provider receives it.
+ *
+ * @useDeclaredType
+ */
 export type GoalAction = z.infer<typeof goalActionSchema>
 
 /** What a command that was done returned: a send's route, a stop's result. */
@@ -1806,6 +1949,11 @@ export const summarizeResultSchema = sessionCompactedSchema
   })
   .extend({ direction: summarySideSchema, bindingId: identifierSchema })
 
+/**
+ * What `summarize()` returns.
+ *
+ * @useDeclaredType
+ */
 export type SummarizeResult = z.infer<typeof summarizeResultSchema>
 
 /** What `restoreTo` returns, and the settled `restore` command's result. */
@@ -1822,6 +1970,11 @@ export const restoreResultSchema = sessionRestoredSchema
   })
   .extend({ bindingId: identifierSchema })
 
+/**
+ * What `restoreTo()` returns.
+ *
+ * @useDeclaredType
+ */
 export type RestoreResult = z.infer<typeof restoreResultSchema>
 
 /**

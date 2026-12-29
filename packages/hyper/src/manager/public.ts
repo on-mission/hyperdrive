@@ -10,6 +10,7 @@ import type { HostTool, HostTools } from './tools.js'
 
 export type { HostToolCall, HostToolCallOf, HostTools } from './tools.js'
 
+/** A message about Hyper's own work, for your logs. */
 export type Diagnostic = {
   message: string
   sessionId?: string
@@ -17,8 +18,11 @@ export type Diagnostic = {
   error?: unknown
 }
 
+/** What `createSessionManager()` takes. */
 export type SessionManagerOptions<Tools extends readonly HostTool[]> = {
+  /** Where sessions and their history are saved. */
   dataDirectory: string
+  /** The providers sessions can use, built in or your own. */
   providers: readonly Provider[]
   /**
    * Told of a problem no call returns, such as a cache that could not be
@@ -49,6 +53,11 @@ export type SessionManagerOptions<Tools extends readonly HostTool[]> = {
   onStoreMigration?: (progress: StoreMigrationProgress) => void
 }
 
+/**
+ * Opens a data folder and returns its session manager. Finds agents still
+ * running there. Starts no agent and no work. One manager at a time can hold
+ * a folder.
+ */
 export const createSessionManager = async <
   const Tools extends readonly HostTool[]
 >(

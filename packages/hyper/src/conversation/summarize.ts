@@ -79,6 +79,11 @@ export type SummarizerHook =
 
 type SummaryPoint = SummarizeData['target']
 
+/**
+ * What `summarize()` takes.
+ *
+ * @useDeclaredType
+ */
 export type SummarizeInput = Omit<
   SummarizeData,
   'direction' | 'target' | 'summarizer' | 'prompt'
@@ -650,6 +655,7 @@ const generateSummary = async (
   return { summary, expected, summaryUsage }
 }
 
+/** What `summarizeRange()` takes. */
 export type SummarizeRangeInput = {
   sessionId: string
   signal?: AbortSignal
@@ -667,6 +673,11 @@ export const summarizeRangeResultSchema = z.union([
   z.object({ text: z.string() }),
   z.object({ text: z.null(), reason: z.string(), failure: failureDataSchema })
 ])
+/**
+ * The summary, or why there is none.
+ *
+ * @useDeclaredType
+ */
 export type SummarizeRangeResult = z.infer<typeof summarizeRangeResultSchema>
 
 /** Keep the harness failure when a handoff can proceed without a summary. */

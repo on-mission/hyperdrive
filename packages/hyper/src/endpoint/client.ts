@@ -33,6 +33,7 @@ import type {
   InstallStart
 } from '../providers/setup.js'
 
+/** A session manager reached from another process. */
 export type ServedSessionManager = Omit<
   SessionManager,
   'detach' | 'startSignIn' | 'close' | 'dataDirectory'
@@ -436,6 +437,7 @@ const post = (
     req.end(payload)
   })
 
+/** Connects to the manager another process serves for this data folder. */
 export const connectSessionManager = async (options: {
   dataDirectory: string
 }): Promise<ServedSessionManager> => {

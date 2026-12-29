@@ -26,6 +26,7 @@ export const inTurnRange = (
       ? turns.has(item.turnId)
       : turnless(position)
 
+/** One item of a turn in a `CompactionSlice`. */
 export type CompactionTurnItem =
   | {
       type: 'user_message'
@@ -60,6 +61,7 @@ export type CompactionTurnItem =
       context?: string
     }
 
+/** The turns a summarizer function is given. */
 export type CompactionSlice = {
   sessionId: string
   direction: 'above' | 'below'
