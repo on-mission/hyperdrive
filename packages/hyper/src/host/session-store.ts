@@ -339,7 +339,10 @@ export type HistorySummary = {
   start?: SummaryStart
   forkedFrom?: Extract<LogEntry, { type: 'session.forked' }>['from']
   lastCompletedTurn?: string | undefined
-  lastTurnEntry?: Extract<LogEntry, { type: 'turn.completed' }> | undefined
+  lastTurnEntry?:
+    | Extract<LogEntry, { type: 'turn.completed' }>
+    | null
+    | undefined
   hasUserMessages?: true
   observedQueue?: ObservedQueue
   leftAtOpen?: LeftAtOpenFold
@@ -2348,7 +2351,7 @@ export class DurableSessionStore<Body extends JsonValue> {
             (entry.outcome === 'stopped' || entry.outcome === 'failed')
           const completion = cut ? { ...entry, cutOffAt: entry.at } : entry
           summary.lastTurnEntry =
-            entry.turnId === undefined ? undefined : completion
+            entry.turnId === undefined || change?.seed ? null : completion
           return completion
         }
         return entry

@@ -3295,11 +3295,11 @@ export const createSessionManagerForKeeper = async (
       if (position?.overflow) throw sequenceCapacity(id)
       let turn:
         | (NonNullable<ReturnType<KeeperHost['lastTurn']>> & { seq?: number })
-        | undefined = snapshot.summary.lastTurnEntry
+        | undefined = snapshot.summary.lastTurnEntry ?? undefined
       // Older summaries saved only the turn ID. The fallback looks up the
       // indexed completion and its optional quit marker, excluding raw data.
       if (
-        turn === undefined &&
+        snapshot.summary.lastTurnEntry === undefined &&
         snapshot.summary.lastCompletedTurn !== undefined
       ) {
         try {
