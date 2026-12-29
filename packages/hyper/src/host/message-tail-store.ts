@@ -262,11 +262,12 @@ export class MessageTailStore {
         ['payload_ref', 'rowid']
       ]) {
         if (!this.exists(prefix(this.slot) + table)) continue
+        const limit = table === 'payload' ? 4 : trimRows
         const result = this.prepare(
           `DELETE FROM message_tail_${table} WHERE ${key} IN
           (SELECT ${key} FROM message_tail_${table} ORDER BY ${key} LIMIT ?)`
-        ).run(trimRows)
-        more ||= result.changes === trimRows
+        ).run(limit)
+        more ||= result.changes === limit
       }
     })
     return more

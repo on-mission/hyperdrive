@@ -208,15 +208,14 @@ test('a large checkpoint publishes staged chunks and restores open tool output',
         turnId: 'turn',
         text
       }),
-      message(0),
-      message(1)
+      ...Array.from({ length: pageRows }, (_, index) => message(index))
     ])
   )
   const part = await reader().read(view(), 2, {})
-  expect(part?.entries.map(entry => entry.id)).toContain('m0')
-  expect([...state()!.checkpoint.projection.tools.values()][0]?.output).toEqual(
-    [text]
-  )
+  expect(part?.entries.at(-1)?.id).toBe(`m${pageRows - 1}`)
+  const output = [...state()!.checkpoint.projection.tools.values()][0]?.output
+  expect(output?.length).toBe(1)
+  expect(output?.[0] === text).toBe(true)
   const db = new DatabaseSync(join(directory, 'session.sqlite'), {
     readOnly: true
   })
