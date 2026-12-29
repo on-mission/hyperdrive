@@ -51,6 +51,6 @@ const provider = {
 const options = { dataDirectory, keeperBinary, providers: [provider] }
 for (const shutdown of [method, 'close'] as const) {
   const manager = await createSessionManager(options)
-  await manager.listCatalogue({ providerId: provider.id })
+  await manager.listCatalogue({ provider: provider.id })
   await manager[shutdown]()
 }

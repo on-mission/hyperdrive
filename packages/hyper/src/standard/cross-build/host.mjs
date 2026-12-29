@@ -182,7 +182,7 @@ const ofType = (items, type) => items.filter(item => item.type === type)
 const end = count =>
   wait(rows => ofType(rows, 'turn.completed').length >= count)
 const send = (commandId, text) =>
-  manager.send({ queue: false, ...session, commandId, text })
+  manager.send({ queue: false, ...session, commandId, text, prompt: text })
 // Limits entries the older host in the middle passed on without their credits.
 const creditsDropped = new Set()
 const stable = entries =>
@@ -242,6 +242,7 @@ try {
         model,
         folder: root,
         text: 'first',
+        prompt: 'first',
         commandId: 'first',
         hostTools: [],
         mcpServers: [
@@ -303,6 +304,7 @@ try {
         model,
         folder: root,
         text: 'first',
+        prompt: 'first',
         commandId: 'first',
         hostTools: ['cross_echo']
       })
@@ -349,6 +351,7 @@ try {
         model,
         folder: root,
         text: 'first',
+        prompt: 'first',
         commandId: 'first',
         hostTools: ['cross_echo']
       })
@@ -474,6 +477,7 @@ try {
         model,
         folder: root,
         text: 'first',
+        prompt: 'first',
         commandId: 'first',
         hostTools: ['cross_echo']
       })
@@ -529,6 +533,7 @@ try {
       model,
       folder: root,
       text: 'first',
+      prompt: 'first',
       commandId: 'first',
       hostTools: ['cross_echo']
     })

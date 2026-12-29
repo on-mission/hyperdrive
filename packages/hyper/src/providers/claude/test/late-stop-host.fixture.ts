@@ -45,7 +45,7 @@ try {
       model: 'claude-haiku-5-5',
       folder: root,
       commandId: 'first',
-      text: 'first'
+      prompt: 'first'
     })
     for (
       let i = 0;
@@ -57,7 +57,7 @@ try {
       .send({
         ...session,
         commandId: 'follow',
-        text: 'follow',
+        prompt: 'follow',
         queue: false
       })
       .catch(() => undefined)

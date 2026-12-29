@@ -113,7 +113,7 @@ test.skipIf(
         model: 'grok-4.7-build',
         settings: { permission: 'supervised', effort: 'low' },
         hostTools: ['first_word'],
-        text: 'Call the first_word tool. Reply with the exact tool output.'
+        prompt: 'Call the first_word tool. Reply with the exact tool output.'
       })
       const read = async () => {
         const entries: SharedEntry[] = []
@@ -171,7 +171,7 @@ test.skipIf(
         queue: false,
         sessionId,
         commandId: 'second',
-        text: `Call the second_word tool. Reply with ${wordA} and the exact tool output.`
+        prompt: `Call the second_word tool. Reply with ${wordA} and the exact tool output.`
       })
       await finish(2)
       const secondText = (await read())

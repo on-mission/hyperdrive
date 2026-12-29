@@ -88,13 +88,13 @@ if (role === 'a') {
     provider: 'codex',
     model: 'fixture-model',
     folder: root,
-    text: ''
+    prompt: ''
   })
   await manager.send({
     queue: false,
     ...session,
     commandId: 'prompt',
-    text: 'hello'
+    prompt: 'hello'
   })
 }
 process.send?.({ type: 'ready' })

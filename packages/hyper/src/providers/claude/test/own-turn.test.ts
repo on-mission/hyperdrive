@@ -52,7 +52,7 @@ test.skipIf(keeperBinary === null)(
         settings: {},
         folder: root,
         commandId: 'first',
-        text: 'hi'
+        prompt: 'hi'
       })
       const read = async () => {
         const rows: SharedEntry[] = []
@@ -166,7 +166,7 @@ test.skipIf(keeperBinary === null).each(['stop'] as const)(
         settings: {},
         folder: root,
         commandId: 'first',
-        text: 'hi'
+        prompt: 'hi'
       })
       const read = async () => {
         const rows: SharedEntry[] = []
@@ -186,7 +186,7 @@ test.skipIf(keeperBinary === null).each(['stop'] as const)(
         queue: false,
         ...session,
         commandId: 'second',
-        text: 'hi again'
+        prompt: 'hi again'
       })
       await waitFor(async () =>
         expect(

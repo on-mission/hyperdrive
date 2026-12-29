@@ -67,7 +67,7 @@ test.skipIf(keeper === null).each(['running', 'gone'] as const)(
         provider: 'codex',
         model: 'gpt-6-luna',
         folder: root,
-        text: 'hi',
+        prompt: 'hi',
         harnessOptions: {
           codex: { review_model: 'A' },
           claude: { maxTurns: 3 }
@@ -114,7 +114,7 @@ test.skipIf(keeper === null).each(['running', 'gone'] as const)(
         handoff: 'history'
       })
       if (status === 'gone')
-        await manager.send({ queue: false, sessionId, text: 'continue' })
+        await manager.send({ queue: false, sessionId, prompt: 'continue' })
       await vi.waitFor(async () =>
         expect(JSON.parse(await readFile(frames, 'utf8'))).toMatchObject({
           maxTurns: 5

@@ -126,7 +126,7 @@ test.skipIf(keeperBinary === null)(
         provider: 'codex',
         model: 'fixture',
         folder: root,
-        text: 'first',
+        prompt: 'first',
         commandId: 'first'
       })
       await vi.waitFor(
@@ -139,7 +139,7 @@ test.skipIf(keeperBinary === null)(
       const input = {
         ...session,
         commandId: 'picture',
-        text: '',
+        prompt: '',
         images: [{ path }],
         queue: false
       }
@@ -183,7 +183,7 @@ test.skipIf(keeperBinary === null)(
         manager.send({
           queue: false,
           ...session,
-          text: '',
+          prompt: '',
           images: [{ path: path + '-missing' }],
           commandId: 'missing'
         })
@@ -211,14 +211,14 @@ test.skipIf(keeperBinary === null)(
         provider: 'codex',
         model: 'fixture',
         folder: root,
-        text: 'first',
+        prompt: 'first',
         commandId: 'first'
       })
       const path = join(root, 'queued.png')
       await writeFile(path, 'queued image')
       const message = {
         ...session,
-        text: '',
+        prompt: '',
         images: [{ path }],
         queue: true,
         commandId: 'agent-image'
@@ -243,7 +243,7 @@ test.skipIf(keeperBinary === null)(
       await manager.send({
         queue: false,
         ...session,
-        text: 'wake',
+        prompt: 'wake',
         commandId: 'wake'
       })
       await vi.waitFor(
@@ -293,7 +293,7 @@ test.skipIf(keeperBinary === null)(
           provider: 'codex',
           model: 'fixture',
           folder: root,
-          text: '',
+          prompt: '',
           images: [{ data: 'eA==', mediaType: 'image/png' }]
         })
       ).rejects.toMatchObject({
@@ -322,7 +322,7 @@ test.skipIf(keeperBinary === null)(
         provider: 'codex',
         model: 'fixture',
         folder: root,
-        text: 'first',
+        prompt: 'first',
         commandId: 'first'
       })
       await vi.waitFor(
@@ -334,7 +334,7 @@ test.skipIf(keeperBinary === null)(
       )
       const message = {
         ...session,
-        text: '',
+        prompt: '',
         images: [{ data: 'aGVsbG8=', mediaType: 'image/png' }],
         queue: true,
         commandId: 'busy-image'
@@ -350,7 +350,7 @@ test.skipIf(keeperBinary === null)(
       await manager.send({
         queue: false,
         ...session,
-        text: 'wake',
+        prompt: 'wake',
         commandId: 'wake'
       })
       await vi.waitFor(
@@ -390,7 +390,7 @@ test.skipIf(keeperBinary === null)(
         provider: 'codex',
         model: 'fixture',
         folder: root,
-        text: '',
+        prompt: '',
         commandId: 'first',
         images: [{ data: 'aGVsbG8=', mediaType: 'image/png' }]
       }
@@ -426,7 +426,7 @@ test.skipIf(keeperBinary === null)(
         provider: 'codex',
         model: 'fixture',
         folder: root,
-        text: 'first',
+        prompt: 'first',
         commandId: 'first'
       })
       await vi.waitFor(
@@ -441,7 +441,7 @@ test.skipIf(keeperBinary === null)(
         await manager.send({
           queue: false,
           ...session,
-          text: 'look',
+          prompt: 'look',
           images,
           commandId: 'steer-image'
         })
@@ -495,7 +495,7 @@ test.skipIf(keeperBinary === null)(
         provider: 'codex',
         model: 'fixture',
         folder: root,
-        text: 'first',
+        prompt: 'first',
         commandId: 'first'
       })
       await vi.waitFor(
@@ -522,7 +522,7 @@ test.skipIf(keeperBinary === null)(
       const sending = manager.send({
         queue: false,
         ...session,
-        text: '',
+        prompt: '',
         images: [{ data: 'eA==', mediaType: 'image/png' }],
         commandId: 'act-now-image'
       })

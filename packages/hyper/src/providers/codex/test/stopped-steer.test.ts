@@ -90,7 +90,7 @@ test.skipIf(binary === null)(
         provider: 'codex',
         model: 'fixture',
         folder: root,
-        text: 'first',
+        prompt: 'first',
         commandId: 'first'
       })
       await vi.waitFor(async () =>
@@ -101,7 +101,7 @@ test.skipIf(binary === null)(
           queue: false,
           ...session,
           commandId: 'steer',
-          text: 'steer'
+          prompt: 'steer'
         })
       ).resolves.toBe('steered')
       await expect(
@@ -196,7 +196,7 @@ test.skipIf(binary === null)(
         provider: 'codex',
         model: 'fixture',
         folder: root,
-        text: 'first',
+        prompt: 'first',
         commandId: 'first'
       })
       await vi.waitFor(async () =>
@@ -206,7 +206,7 @@ test.skipIf(binary === null)(
         queue: false,
         ...session,
         commandId: 'steer',
-        text: 'steer'
+        prompt: 'steer'
       })
       steer.catch(() => {})
       await vi.waitFor(async () =>

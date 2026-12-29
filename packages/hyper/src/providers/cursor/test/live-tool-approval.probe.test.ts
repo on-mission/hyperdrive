@@ -157,7 +157,7 @@ test.skipIf(process.env['HYPER_CURSOR_LIVE'] !== '1' || keeperBinary === null)(
         model,
         settings: { permission: 'accept-edits' },
         commandId: createId(),
-        text: `Run exactly one shell command that writes ${allowMarker} into ${allowFile} (use printf). Reply ALLOW_DONE only.`
+        prompt: `Run exactly one shell command that writes ${allowMarker} into ${allowFile} (use printf). Reply ALLOW_DONE only.`
       })
       const allowApprovalId = await waitForShellApproval(
         manager,
@@ -182,7 +182,7 @@ test.skipIf(process.env['HYPER_CURSOR_LIVE'] !== '1' || keeperBinary === null)(
         model,
         settings: { permission: 'accept-edits' },
         commandId: createId(),
-        text: `Run exactly one shell command that writes ${denyMarker} into ${denyFile}. Reply DENY_DONE only.`
+        prompt: `Run exactly one shell command that writes ${denyMarker} into ${denyFile}. Reply DENY_DONE only.`
       })
       const denyApprovalId = await waitForShellApproval(
         manager,
@@ -206,7 +206,7 @@ test.skipIf(process.env['HYPER_CURSOR_LIVE'] !== '1' || keeperBinary === null)(
         model,
         settings: { permission: 'accept-edits' },
         commandId: createId(),
-        text: `Run exactly one shell command that writes ${stopMarker} into ${stopFile} (use printf). Reply STOP_PENDING only.`
+        prompt: `Run exactly one shell command that writes ${stopMarker} into ${stopFile} (use printf). Reply STOP_PENDING only.`
       })
       const stopApprovalId = await waitForShellApproval(
         manager,
@@ -247,7 +247,7 @@ test.skipIf(process.env['HYPER_CURSOR_LIVE'] !== '1' || keeperBinary === null)(
         model,
         settings: { permission: 'accept-edits' },
         commandId: createId(),
-        text: `Run exactly one shell command that writes ${detachMarker} into ${detachFile} (use printf). Reply DETACH_PENDING only.`
+        prompt: `Run exactly one shell command that writes ${detachMarker} into ${detachFile} (use printf). Reply DETACH_PENDING only.`
       })
       const detachApprovalId = await waitForShellApproval(
         manager,

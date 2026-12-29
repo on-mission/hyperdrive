@@ -86,7 +86,7 @@ test.skipIf(root === undefined || keeperBinary === null)(
               queue: false,
               ...session,
               commandId: 'act-now-running',
-              text: 'act-now during T'
+              prompt: 'act-now during T'
             })
           ).resolves.toBe('steered')
           expect(
@@ -164,7 +164,7 @@ test.skipIf(root === undefined || keeperBinary === null)(
             manager.send({
               ...session,
               commandId: 'wake',
-              text: 'new agent message',
+              prompt: 'new agent message',
               queue: true
             })
           ).resolves.toBe('queued')
@@ -219,7 +219,7 @@ test.skipIf(root === undefined || keeperBinary === null)(
         manager.send({
           ...session,
           commandId: 'agent-one',
-          text: 'agent one',
+          prompt: 'agent one',
           queue: true
         })
       ).resolves.toBe('queued')
@@ -228,7 +228,7 @@ test.skipIf(root === undefined || keeperBinary === null)(
           queue: false,
           ...session,
           commandId: 'act-now',
-          text: 'next act-now'
+          prompt: 'next act-now'
         })
       ).resolves.toBe('started')
       await vi.waitFor(

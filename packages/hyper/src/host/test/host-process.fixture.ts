@@ -220,7 +220,7 @@ if (role.startsWith('public-')) {
     model: 'fake-model',
     folder: directory,
     commandId: 'first',
-    text: 'before'
+    prompt: 'before'
   })
   const deadAgent = role === 'public-dead-agent'
   const waitForStart = async (session: { sessionId: string }) => {
@@ -245,7 +245,7 @@ if (role.startsWith('public-')) {
       model: 'fake-model',
       folder: directory,
       commandId: 'companion',
-      text: 'trim-block'
+      prompt: 'trim-block'
     })
     await waitForStart(companion)
   }
@@ -253,7 +253,7 @@ if (role.startsWith('public-')) {
     await manager.send({
       ...session,
       commandId: 'waiting',
-      text: 'report',
+      prompt: 'report',
       queue: true
     })
   }

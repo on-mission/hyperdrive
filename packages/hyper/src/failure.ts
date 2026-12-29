@@ -47,7 +47,7 @@ const capabilities = {
   approvalNotes: true,
   toolImages: true,
   toolUi: true,
-  messageKinds: true,
+  messageRoles: true,
   commandsFromText: true,
   compaction: true,
   vendorTools: true,
@@ -93,7 +93,13 @@ export const failureDataSchema = z.object({
    */
   limit: z.string().min(1).optional(),
   vendorCode: z.union([z.string(), z.number()]).nullable().optional(),
-  capability: capabilitySchema.optional(),
+  capability: z
+    .union([
+      capabilitySchema,
+      // A failure saved before the rename.
+      z.literal('messageKinds').transform(() => 'messageRoles' as const)
+    ])
+    .optional(),
   refusal: hyperRefusalSchema.optional().catch(undefined),
   /** Hyper cannot say whether the message arrived. Do not send it as a new message; repeating with the same command id never delivers it twice. */
   delivery: z.literal('unknown').optional(),

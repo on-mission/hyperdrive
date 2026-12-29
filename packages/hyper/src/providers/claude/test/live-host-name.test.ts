@@ -53,7 +53,7 @@ test.skipIf(process.env['HYPER_CLAUDE_LIVE'] !== '1')(
         settings: { permission: 'full' },
         folder: root,
         hostTools: ['echo'],
-        text: 'Call the echo tool with word papaya and then say its result.'
+        prompt: 'Call the echo tool with word papaya and then say its result.'
       })
       const entries: SharedEntry[] = []
       await vi.waitFor(

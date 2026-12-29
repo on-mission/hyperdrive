@@ -75,7 +75,7 @@ test.skipIf(binary === null).each([true, false])(
         model: 'fixture-model',
         folder: root,
         commandId: 'first',
-        text: 'first'
+        prompt: 'first'
       })
       await waitFor(async () =>
         expect((await manager.getSession(session)).activeTurnId).not.toBeNull()
@@ -83,7 +83,7 @@ test.skipIf(binary === null).each([true, false])(
       const sending = manager.send({
         ...session,
         commandId: 'follow',
-        text: 'follow',
+        prompt: 'follow',
         queue: false
       })
       void sending.catch(() => undefined)

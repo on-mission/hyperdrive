@@ -2,6 +2,14 @@
 
 All notable changes to `@on-mission/hyperdrive` and its Keeper packages. The project follows [Semantic Versioning](https://semver.org); while on 0.x, a breaking change raises the minor version.
 
+## Unreleased
+
+Breaking changes to names. Saved sessions are unchanged and need no migration.
+
+- `startSession()`, `send()` and `ask()` take `prompt` instead of `text`.
+- Every call that took `providerId` takes `provider`.
+- A message's role is `role` everywhere: on `send()` and `startSession()` (was `kind`), on `message.user` and `message.queued` entries (was `kind`), on conversation messages (was `messageKind`), and on the prompts a provider receives (was `kind`). `support.messageKinds` is `support.messageRoles`, and `support.images.kinds` is `support.images.roles`.
+
 ## 0.1.1
 
 - Restoring a long conversation no longer blocks the host: history is read once, in time-sliced pages, and the handoff text is built only when a fresh restore needs it.

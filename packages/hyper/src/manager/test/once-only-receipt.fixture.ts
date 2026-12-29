@@ -81,13 +81,13 @@ if (role === 'a') {
     provider: 'codex',
     model: 'fixture-model',
     folder: root,
-    text: ''
+    prompt: ''
   })
   await manager.send({
     queue: false,
     ...session,
     commandId: 'original',
-    text: 'hello'
+    prompt: 'hello'
   })
   throw new Error('The receipt gate did not stop the first host')
 }
@@ -109,7 +109,7 @@ try {
     queue: false,
     ...session,
     commandId: 'second',
-    text: 'second'
+    prompt: 'second'
   })
   await waitTurns(2)
   await manager.summarize({
@@ -124,7 +124,7 @@ try {
     queue: false,
     ...session,
     commandId: 'original',
-    text: 'hello'
+    prompt: 'hello'
   })
   process.send?.({ type: 'done', result })
 } finally {

@@ -82,7 +82,7 @@ const fs=require('node:fs');const rl=require('node:readline').createInterface({i
         provider: 'codex',
         model: 'fixture',
         folder: root,
-        text: ''
+        prompt: ''
       })
       await writeFile(join(root, 'start-goal'), '')
       await vi.waitFor(async () =>

@@ -102,7 +102,7 @@ test.skipIf(binary === null).each(['listed', 'unlisted'] as const)(
         provider: 'codex',
         model: modelId,
         folder: root,
-        text: 'first',
+        prompt: 'first',
         commandId: 'first',
         settings: { permission: 'supervised' }
       })
@@ -122,7 +122,7 @@ test.skipIf(binary === null).each(['listed', 'unlisted'] as const)(
       await manager.send({
         queue: false,
         ...session,
-        text: 'second',
+        prompt: 'second',
         commandId: 'second'
       })
       await waitTurn(2)
@@ -134,7 +134,7 @@ test.skipIf(binary === null).each(['listed', 'unlisted'] as const)(
       await manager.send({
         queue: false,
         ...session,
-        text: 'third',
+        prompt: 'third',
         commandId: 'third'
       })
       await waitTurn(3)

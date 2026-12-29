@@ -575,7 +575,7 @@ export const claudeSupport = {
     text: true
   },
   approvalNotes: true,
-  messageKinds: ['user'],
+  messageRoles: ['user'],
   compaction: { instructions: true, whileTurnRuns: 'waits' },
   goals: {
     setStartsTurn: true,

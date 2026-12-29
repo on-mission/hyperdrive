@@ -83,7 +83,7 @@ const fs=require('node:fs'),rl=require('node:readline').createInterface({input:p
         provider: 'codex',
         model: 'fixture',
         folder: root,
-        text: 'fixture',
+        prompt: 'fixture',
         commandId: 'first'
       })
       await vi.waitFor(async () =>
@@ -118,7 +118,7 @@ const fs=require('node:fs'),rl=require('node:readline').createInterface({input:p
             queue: false,
             ...session,
             commandId: 'answer',
-            text: 'BLUE'
+            prompt: 'BLUE'
           })
         ).resolves.toBe('answered')
         await vi.waitFor(async () =>

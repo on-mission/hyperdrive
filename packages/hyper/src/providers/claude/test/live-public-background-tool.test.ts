@@ -59,7 +59,8 @@ test.skipIf(process.env['HYPER_CLAUDE_LIVE'] !== '1')(
         settings: { permission: 'full' },
         folder: root,
         hostTools: ['secret_word'],
-        text: 'Use Agent with run_in_background true. Tell the helper to run `sleep 12` with Bash, then call the secret_word tool and report its exact result. Immediately say done without waiting.'
+        prompt:
+          'Use Agent with run_in_background true. Tell the helper to run `sleep 12` with Bash, then call the secret_word tool and report its exact result. Immediately say done without waiting.'
       })
       const read = async () => {
         const entries: SharedEntry[] = []

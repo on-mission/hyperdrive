@@ -44,7 +44,7 @@ test.skipIf(keeperBinary === null)(
         settings: { permission: 'full' },
         folder: root
       }
-      await manager.startSession({ ...input, commandId: 'first', text: 'hi' })
+      await manager.startSession({ ...input, commandId: 'first', prompt: 'hi' })
       await vi.waitFor(async () => {
         const entries: SharedEntry[] = []
         await manager.read({ sessionId: input.sessionId }, entry => {
@@ -59,7 +59,7 @@ test.skipIf(keeperBinary === null)(
         manager.startSession({
           ...input,
           commandId: 'second',
-          text: 'hi again'
+          prompt: 'hi again'
         })
       ).rejects.toThrow('Claude refused to resume this session.')
     } finally {
@@ -104,12 +104,12 @@ test.skipIf(keeperBinary === null)(
         settings: { permission: 'full' },
         folder: root
       }
-      await manager.startSession({ ...input, commandId: 'first', text: 'hi' })
+      await manager.startSession({ ...input, commandId: 'first', prompt: 'hi' })
       expect(
         await manager.send({
           sessionId: 'ready',
           commandId: 'queued',
-          text: 'queued',
+          prompt: 'queued',
           queue: true
         })
       ).toBe('queued')

@@ -72,7 +72,7 @@ test.skipIf(process.env['HYPER_CURSOR_LIVE'] !== '1' || keeperBinary === null)(
           model,
           settings: { permission },
           commandId: createId(),
-          text: `Run exactly one shell command that writes ${label} into ${proofFile} (use printf). Reply ${label}_ONLY.`
+          prompt: `Run exactly one shell command that writes ${label} into ${proofFile} (use printf). Reply ${label}_ONLY.`
         })
         if (permission === 'accept-edits') {
           await vi.waitFor(

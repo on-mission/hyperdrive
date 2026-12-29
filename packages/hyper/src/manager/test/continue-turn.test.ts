@@ -110,7 +110,7 @@ test.skipIf(binary === null)(
         provider: 'codex',
         model: 'fixture',
         folder: root,
-        text: 'work',
+        prompt: 'work',
         commandId: 'work'
       })
       await vi.waitFor(async () =>
@@ -124,7 +124,7 @@ test.skipIf(binary === null)(
         await manager.send({
           ...session,
           commandId: 'waiting',
-          text: 'waiting'
+          prompt: 'waiting'
         })
       ).toBe('queued')
       expect(await manager.stop({ ...session, commandId: 'stop' })).toBe(

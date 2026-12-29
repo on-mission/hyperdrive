@@ -84,7 +84,7 @@ test.skipIf(archive === undefined || keeperBinary === null)(
         model: 'composer-2.5',
         folder: root,
         hostTools: ['old'],
-        text: 'first',
+        prompt: 'first',
         commandId: 'first'
       })
       await vi.waitFor(async () =>
@@ -114,7 +114,7 @@ test.skipIf(archive === undefined || keeperBinary === null)(
         providers: [provider(oldCursor.cursor, root)]
       })
       expect((await old!.getSession(session)).hostTools).toEqual(['new'])
-      await old!.send({ ...session, commandId: 'next', text: 'next' })
+      await old!.send({ ...session, commandId: 'next', prompt: 'next' })
       await vi.waitFor(async () =>
         expect(
           JSON.parse(await readFile(join(root, 'next'), 'utf8'))[0].name

@@ -23,10 +23,10 @@ import type {
   CompactResult,
   ContinueTurnResult,
   GoalResult,
+  PublicEntry,
   ReleaseQueueResult,
   RestoreResult,
   SendRoute,
-  SharedEntry,
   StopResult,
   SummarizeResult
 } from '../events/schema.js'
@@ -85,7 +85,7 @@ export type SubscribeInput = {
    * Only entries of these types. The same list `read` takes. Live entries
    * are filtered the same way.
    */
-  types?: readonly SharedEntry['type'][]
+  types?: readonly PublicEntry['type'][]
   /** Called with sequence admission metadata before any entries. */
   onPosition?: (position: SequencePosition) => void | Promise<void>
   onDrop?: (drop: SubscriberDrop) => void
@@ -104,32 +104,32 @@ export type StopWait = { signal?: AbortSignal }
 
 export type SessionManager = {
   setup: (input: {
-    providerId: string
+    provider: string
     signal?: AbortSignal
   }) => Promise<ResolvedProviderSetup>
   install: (input: {
-    providerId: string
+    provider: string
     signal?: AbortSignal
   }) => Promise<InstallStart>
-  cancelInstall: (input: { providerId: string; runId: string }) => Promise<void>
+  cancelInstall: (input: { provider: string; runId: string }) => Promise<void>
   checkForUpdate: (input: {
-    providerId: string
+    provider: string
     signal?: AbortSignal
   }) => Promise<ProviderUpdate | null>
   status: (input: {
-    providerId: string
+    provider: string
     signal?: AbortSignal
   }) => Promise<ProviderStatus>
   startSignIn: (
-    input: SignInRequest & { providerId: string; signal?: AbortSignal }
+    input: SignInRequest & { provider: string; signal?: AbortSignal }
   ) => Promise<SignIn>
   submitSignIn: (input: {
-    providerId: string
+    provider: string
     inputs: Record<string, string>
     signal?: AbortSignal
   }) => Promise<void>
   listCatalogue: (input: {
-    providerId: string
+    provider: string
     refresh?: boolean
     signal?: AbortSignal
   }) => Promise<Catalogue>
@@ -145,7 +145,7 @@ export type SessionManager = {
   }) => Promise<UsageHistory>
   /** The plan's limits, read now; null means there are no plan limits to report. */
   planLimits: (input: {
-    providerId: string
+    provider: string
     signal?: AbortSignal
   }) => Promise<AccountLimits | null>
   /**
@@ -153,7 +153,7 @@ export type SessionManager = {
    * copy. With `sessionId`: the session's list. A harness that only
    * announces its list to a running session (Grok, Antigravity) needs the
    * session's agent, which is started if it isn't running; no turn starts.
-   * With `providerId` and `folder`: a folder's list with no session, where
+   * With `provider` and `folder`: a folder's list with no session, where
    * `support.commands.withoutSession` is true. Throws
    * `unsupported-by-provider` with capability `commands` when the provider
    * lists nothing, and `commands.withoutSession` when it cannot list
@@ -274,7 +274,7 @@ export type SessionManager = {
     /** The history version taken when the read began (see readTurns). */
     historyVersion?: HistoryVersion
   }>
-  ask: (input: { sessionId: string; text: string }) => Promise<string>
+  ask: (input: { sessionId: string; prompt: string }) => Promise<string>
   /**
    * Moves the session to another provider. It is refused, with nothing
    * changed, until the switch is logged; once it is, it resolves. A handoff
@@ -455,7 +455,7 @@ export type SessionManager = {
         lastSeq?: number | null
         epoch?: string
         lastEntryId: string | null
-        lastTurn: Extract<SharedEntry, { type: 'turn.completed' }> | null
+        lastTurn: Extract<PublicEntry, { type: 'turn.completed' }> | null
       })
   >
   listSessions: () => Promise<readonly SessionListEntry[]>
@@ -475,17 +475,17 @@ export type SessionManager = {
           before?: string
           messages?: number
           entries?: never
-          types?: readonly SharedEntry['type'][]
+          types?: readonly PublicEntry['type'][]
         }
       | {
           entries: number
           before?: ConversationCursor
-          types: readonly [SharedEntry['type'], ...SharedEntry['type'][]]
+          types: readonly [PublicEntry['type'], ...PublicEntry['type'][]]
           messages?: never
           after?: never
         }
     ),
-    onEntry: (entry: SharedEntry) => void | Promise<void>
+    onEntry: (entry: PublicEntry) => void | Promise<void>
   ) => Promise<
     {
       older: boolean
@@ -498,7 +498,7 @@ export type SessionManager = {
   >
   subscribe: (
     input: SubscribeInput,
-    listener: (entry: SharedEntry) => void | Promise<void>
+    listener: (entry: PublicEntry) => void | Promise<void>
   ) => Promise<SubscriptionStop>
   stopEverything: (options?: StopWait) => Promise<void>
   readonly dataDirectory: string

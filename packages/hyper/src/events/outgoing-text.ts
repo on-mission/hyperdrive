@@ -1,6 +1,6 @@
 import { z } from 'zod'
 import type { JsonObject } from './json.js'
-import type { MessageKind } from './schema.js'
+import type { MessageRole } from './schema.js'
 
 export const imageInputSchema = z.union([
   z.strictObject({
@@ -18,7 +18,7 @@ export type OutgoingText = {
   /** Opaque consumer data, kept as given. */
   metadata?: JsonObject
   /** Only a role other than 'user' is kept; absent means 'user'. */
-  kind?: Exclude<MessageKind, 'user'>
+  kind?: Exclude<MessageRole, 'user'>
 }
 
 /** A message's text, images, metadata and role, without the defaults. */
@@ -26,7 +26,7 @@ export const outgoingTextOf = (input: {
   text: string
   images?: readonly ImageInput[] | undefined
   metadata?: JsonObject | undefined
-  kind?: MessageKind | undefined
+  kind?: MessageRole | undefined
 }): OutgoingText => ({
   text: input.text,
   ...(input.images === undefined ? {} : { images: input.images }),

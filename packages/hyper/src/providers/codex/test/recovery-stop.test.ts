@@ -107,7 +107,7 @@ test
         model: 'gpt-6.1-terra',
         settings: { permission: 'supervised' },
         folder: root,
-        text: '',
+        prompt: '',
         commandId: 'initial'
       })
       if (scenario === 'ordinary')
@@ -116,7 +116,7 @@ test
         ...session,
         commandId: 'prompt',
         queue: true,
-        text: 'hello'
+        prompt: 'hello'
       })
       await vi.waitFor(() => stat(join(root, 'recovery-waiting')), {
         timeout: 15000
@@ -185,14 +185,14 @@ test.skipIf(keeperBinary === null).each(['missing', 'restored'] as const)(
         model: 'gpt-6.1-terra',
         settings: { permission: 'supervised' },
         folder: root,
-        text: '',
+        prompt: '',
         commandId: 'initial'
       })
       await manager.send({
         ...session,
         commandId: 'first',
         queue: true,
-        text: 'first'
+        prompt: 'first'
       })
       await vi.waitFor(() => stat(join(root, 'recovery-waiting')), {
         timeout: 15000
@@ -229,7 +229,7 @@ test.skipIf(keeperBinary === null).each(['missing', 'restored'] as const)(
       const second = {
         ...session,
         commandId: 'second',
-        text: 'second',
+        prompt: 'second',
         queue: false
       }
       if (scenario === 'missing') {

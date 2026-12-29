@@ -105,16 +105,16 @@ test.skipIf(binary === null)(
         provider: 'codex',
         model: 'fixture',
         folder: root,
-        text: 'work',
+        prompt: 'work',
         commandId: 'work'
       })
       await vi.waitFor(async () =>
         expect((await manager.getSession(session)).activeTurnId).not.toBeNull()
       )
       for (const text of ['one', 'two'])
-        expect(await manager.send({ ...session, commandId: text, text })).toBe(
-          'queued'
-        )
+        expect(
+          await manager.send({ ...session, commandId: text, prompt: text })
+        ).toBe('queued')
       await writeFile(join(root, 'release'), '')
       await vi.waitFor(async () =>
         expect(await failedTurns()).toMatchObject([

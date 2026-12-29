@@ -110,7 +110,7 @@ test.skipIf(binary === null).each(['intent', 'written'] as const)(
         provider: 'codex',
         model: 'fixture',
         folder: root,
-        text: 'first',
+        prompt: 'first',
         commandId: 'first'
       })
       await vi.waitFor(
@@ -124,7 +124,7 @@ test.skipIf(binary === null).each(['intent', 'written'] as const)(
       const message = {
         ...session,
         commandId: 'answer',
-        text: 'YES',
+        prompt: 'YES',
         queue: false
       }
       const first = settled(manager.send(message))
@@ -253,7 +253,7 @@ test.skipIf(process.env['HYPER_RECOVER_ROOT'] === undefined || binary === null)(
           queue: false,
           ...session,
           commandId: 'answer',
-          text: 'YES'
+          prompt: 'YES'
         })
       )
       const after = await count(root)
@@ -284,7 +284,7 @@ test.skipIf(process.env['HYPER_RECOVER_ROOT'] === undefined || binary === null)(
                   queue: false,
                   ...session,
                   commandId: 'answer',
-                  text: 'YES'
+                  prompt: 'YES'
                 })
               )
             ).toEqual({ status: 'resolved', value: 'answered' }),

@@ -97,7 +97,7 @@ rl.on('line',line=>{const x=JSON.parse(line);if(x.kind==='start')say({kind:'star
         model: 'claude-haiku-5-5',
         folder: root,
         commandId: 'first',
-        text: 'first'
+        prompt: 'first'
       })
       await vi.waitFor(async () =>
         expect((await manager.getSession(session)).activeTurnId).not.toBeNull()
@@ -107,7 +107,7 @@ rl.on('line',line=>{const x=JSON.parse(line);if(x.kind==='start')say({kind:'star
       const sending = manager.send({
         ...session,
         commandId: 'follow',
-        text: 'follow',
+        prompt: 'follow',
         queue: false
       })
       void sending.catch(() => undefined)
@@ -180,7 +180,7 @@ rl.on('line',line=>{const x=JSON.parse(line);if(x.kind==='start')say({kind:'star
           manager.send({
             ...session,
             commandId: 'follow2',
-            text: 'follow2',
+            prompt: 'follow2',
             queue: true
           })
         ).resolves.toBe('queued')
@@ -206,7 +206,7 @@ rl.on('line',line=>{const x=JSON.parse(line);if(x.kind==='start')say({kind:'star
             queue: false,
             ...session,
             commandId: 'follow',
-            text: 'follow'
+            prompt: 'follow'
           })
         ).toBe('started')
       )

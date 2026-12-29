@@ -34,7 +34,7 @@ const start = async (
     provider: id,
     folder: root,
     ...(await select(manager, id)),
-    text: ''
+    prompt: ''
   })
   await processes(manager, session.sessionId)
   return session
@@ -47,7 +47,7 @@ export const selection = async (root: string, id: string) => {
     await manager.send({
       queue: false,
       ...session,
-      text: 'Reply with only OK.'
+      prompt: 'Reply with only OK.'
     })
     await turns(manager, session.sessionId, 1)
     const initial = await manager.getSession(session)
@@ -142,7 +142,8 @@ export const toolEvents = async (root: string, id: string) => {
     await manager.send({
       queue: false,
       ...session,
-      text: 'Use your file editing tool to create note.txt containing exactly JUNIPER. Then use a shell tool to run node say.mjs --file note.txt.'
+      prompt:
+        'Use your file editing tool to create note.txt containing exactly JUNIPER. Then use a shell tool to run node say.mjs --file note.txt.'
     })
     const entries = await turns(manager, session.sessionId, 1)
     assert.equal(
@@ -192,7 +193,8 @@ export const turnDiff = async (root: string, id: string) => {
     await manager.send({
       queue: false,
       ...session,
-      text: 'Use your file editing tool, not a shell command, to do two things: change ALDER to BIRCH in seed.txt, and create added.txt containing exactly CEDAR.'
+      prompt:
+        'Use your file editing tool, not a shell command, to do two things: change ALDER to BIRCH in seed.txt, and create added.txt containing exactly CEDAR.'
     })
     const entries = await turns(manager, session.sessionId, 1)
     assert.equal(
@@ -267,7 +269,7 @@ export const conversations = async (
     assert.match(
       await manager.ask({
         ...session,
-        text: 'What was the first word? Reply with only that word.'
+        prompt: 'What was the first word? Reply with only that word.'
       }),
       /MAPLE/i
     )

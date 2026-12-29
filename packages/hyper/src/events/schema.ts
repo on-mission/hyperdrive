@@ -26,10 +26,13 @@ import { planKinds } from './plan-id.js'
 import { TurnId } from './turn-id.js'
 
 /** The role a message has for the model. Absent in a record means 'user'. */
-export const messageKindSchema = z.enum(['user', 'system', 'assistant'])
-export type MessageKind = z.infer<typeof messageKindSchema>
-/** The roles a record writes: 'user' is the absence of a kind. */
-const writtenKindSchema = z.enum(['system', 'assistant'])
+export const messageRoleSchema = z.enum(['user', 'system', 'assistant'])
+export type MessageRole = z.infer<typeof messageRoleSchema>
+/**
+ * The roles a record writes, under its key `kind`: 'user' is its absence. The
+ * public API calls the same field `role` (see `public-entry.ts`).
+ */
+const writtenRoleSchema = z.enum(['system', 'assistant'])
 
 export const turnOutcomeSchema = z.enum([
   'completed',
@@ -810,7 +813,7 @@ const messageUserSchema = z.object({
   /** The message was sent, but its arrival has not been confirmed. */
   unconfirmed: z.literal(true).exactOptional(),
   metadata: jsonObjectSchema.exactOptional(),
-  kind: writtenKindSchema.exactOptional(),
+  kind: writtenRoleSchema.exactOptional(),
   messageId: identifierSchema.exactOptional(),
   images: z.array(imageRefSchema).exactOptional(),
   sentBy: messageSentBySchema.exactOptional()
@@ -824,7 +827,7 @@ const messageQueuedSchema = z.object({
   text: z.string(),
   images: z.array(imageInputSchema).exactOptional(),
   metadata: jsonObjectSchema.exactOptional(),
-  kind: writtenKindSchema.exactOptional()
+  kind: writtenRoleSchema.exactOptional()
 })
 
 const messageResolvedSchema = z.discriminatedUnion('outcome', [
@@ -2176,7 +2179,7 @@ const commandEntrySchema = z.discriminatedUnion('state', [
       text: z.string(),
       images: z.array(imageInputSchema).exactOptional(),
       metadata: jsonObjectSchema.exactOptional(),
-      kind: writtenKindSchema.exactOptional(),
+      kind: writtenRoleSchema.exactOptional(),
       /** The queued path was taken. */
       queue: z.boolean().exactOptional()
     }),
@@ -2508,6 +2511,31 @@ export const writeEventSchema = z.discriminatedUnion('type', [
   workEndedSchema
 ])
 
+const publicMessageUserSchema = messageUserSchema
+  .omit({ kind: true })
+  .extend({ role: writtenRoleSchema.exactOptional() })
+const publicMessageQueuedSchema = messageQueuedSchema
+  .omit({ kind: true })
+  .extend({ role: writtenRoleSchema.exactOptional() })
+const publicSchemaFor = (schema: (typeof entrySchemas)[number]) =>
+  schema === messageUserSchema
+    ? publicMessageUserSchema
+    : schema === messageQueuedSchema
+      ? publicMessageQueuedSchema
+      : schema
+const [firstEntrySchema, ...remainingEntrySchemas] = entrySchemas
+
+/** An entry as `read()` and `subscribe()` give it, and the endpoint sends it. */
+export const publicEntrySchema = z
+  .discriminatedUnion('type', [
+    publicSchemaFor(firstEntrySchema),
+    ...remainingEntrySchemas.map(publicSchemaFor),
+    rawEntrySchema
+  ])
+  .and(
+    z.object({ seq: z.number().int().nonnegative().exactOptional() })
+  ) as unknown as z.ZodType<PublicEntry>
+
 export const sharedEntrySchema = z
   .discriminatedUnion('type', [...entrySchemas, rawEntrySchema])
   .and(z.object({ seq: z.number().int().nonnegative().exactOptional() }))
@@ -2540,7 +2568,15 @@ export const isEvent = (entry: LogEntry) =>
   entry.type !== 'message.released' &&
   entry.type !== 'raw'
 export type RawEntry = z.infer<typeof rawEntrySchema>
+/** An entry inside Hyper, under the keys the store writes. */
 export type SharedEntry = z.infer<typeof sharedEntrySchema>
+type WithRole<Entry> = Entry extends {
+  type: 'message.user' | 'message.queued'
+}
+  ? Omit<Entry, 'kind'> & { role?: Exclude<MessageRole, 'user'> }
+  : Entry
+/** An entry as consumers get it: a message's stored `kind` is its `role`. */
+export type PublicEntry = WithRole<SharedEntry>
 export type LogEntry = z.infer<typeof logEntrySchema>
 
 /** `Omit` applied to each member of a union, so the arms stay apart. */

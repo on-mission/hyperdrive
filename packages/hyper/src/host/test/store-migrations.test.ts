@@ -157,7 +157,7 @@ test('a store saved by the previous release is brought up to date at open, witho
         manager.send({
           ...session,
           commandId,
-          text,
+          prompt: text,
           metadata: { from: { kind: 'system' } }
         })
       ).resolves.toBeDefined()
@@ -512,7 +512,7 @@ test.skipIf(keeperBinary === null)(
         model: 'fake-model',
         folder: base,
         commandId: 'hold-turn',
-        text: 'hold'
+        prompt: 'hold'
       })
       await vi.waitFor(async () =>
         expect((await first.getSession(session)).state).toBe('working')
@@ -574,7 +574,7 @@ test.skipIf(keeperBinary === null)(
         model: 'fake-model',
         folder: base,
         commandId: 'opening',
-        text: 'hold'
+        prompt: 'hold'
       })
       await vi.waitFor(async () =>
         expect((await first.getSession(session)).state).toBe('working')
@@ -583,7 +583,7 @@ test.skipIf(keeperBinary === null)(
         first.send({
           ...session,
           commandId: 'held-message',
-          text: 'body',
+          prompt: 'body',
           queue: true
         })
       ).resolves.toBe('queued')
@@ -694,7 +694,7 @@ test.skipIf(keeperBinary === null)(
         provider: options.providers[0]!.id,
         model: 'fake-model',
         folder: base,
-        text: 'hold'
+        prompt: 'hold'
       })
       await first.detach()
       const [path] = storePaths(dataDirectory)
@@ -736,7 +736,7 @@ test.skipIf(keeperBinary === null)(
       model: 'fake-model',
       folder: base,
       commandId: 'opening',
-      text: 'hello'
+      prompt: 'hello'
     })
     await vi.waitFor(async () =>
       expect((await first.getSession(session)).state).toBe('idle')
@@ -798,7 +798,7 @@ test.skipIf(keeperBinary === null)(
       expect(results).toEqual([{ restarted: true }, { restarted: true }])
       expect(launch).toHaveBeenCalledTimes(1)
       expect((await second.getSession(session)).failure).toBeNull()
-      await second.send({ ...session, text: 'after restart', queue: false })
+      await second.send({ ...session, prompt: 'after restart', queue: false })
       const reopened = second
       await vi.waitFor(async () => {
         const said: string[] = []
@@ -1893,7 +1893,7 @@ test.skipIf(keeperBinary === null)(
         model: 'fake-model',
         folder: base,
         commandId: 'hold-turn',
-        text: 'hold'
+        prompt: 'hold'
       })
       await vi.waitFor(async () =>
         expect((await first.getSession(session)).state).toBe('working')
@@ -1967,7 +1967,7 @@ test.skipIf(keeperBinary === null)(
         model: 'fake-model',
         folder: base,
         commandId: 'scheduled-turn',
-        text: 'hold-schedule'
+        prompt: 'hold-schedule'
       })
       await vi.waitFor(async () =>
         expect((await first.listWork(session)).work).toMatchObject([

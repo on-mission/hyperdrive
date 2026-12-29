@@ -18,7 +18,7 @@ import {
   forkOriginSchema,
   goalSchema,
   instantSchema,
-  messageKindSchema
+  messageRoleSchema
 } from './schema.js'
 import { TurnId } from './turn-id.js'
 
@@ -129,10 +129,11 @@ const startSessionFields = {
   mcpServers: z.array(mcpServerSchema).readonly().optional(),
   hostTools: z.array(z.string()).readonly().optional(),
   vendorTools: vendorToolsSchema.partial().optional(),
-  kind: messageKindSchema.optional(),
+  role: messageRoleSchema.optional(),
   metadata: jsonObjectSchema.optional(),
   commandId: identifierSchema.optional(),
-  text: z.string(),
+  /** The first message; empty starts the session with none. */
+  prompt: z.string(),
   images: z.array(imageInputSchema).readonly().optional()
 }
 

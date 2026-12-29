@@ -212,7 +212,10 @@ export const conversationMethods = (options: {
       })
   }
   return {
-    ask: input => mutating(input.sessionId, () => ask(host, input)),
+    ask: input =>
+      mutating(input.sessionId, () =>
+        ask(host, { sessionId: input.sessionId, text: input.prompt })
+      ),
     forkSession: input =>
       mutating(input.sessionId, async () => {
         await ensureAgent(input.sessionId)

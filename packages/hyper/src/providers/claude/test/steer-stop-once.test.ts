@@ -60,7 +60,7 @@ rl.on('line',line=>{const x=JSON.parse(line);
         model: 'claude-haiku-5-5',
         folder: root,
         commandId: 'first',
-        text: 'first'
+        prompt: 'first'
       })
       await vi.waitFor(async () =>
         expect((await manager.getSession(session)).activeTurnId).not.toBeNull()
@@ -68,7 +68,7 @@ rl.on('line',line=>{const x=JSON.parse(line);
       const sending = manager.send({
         ...session,
         commandId: 'report',
-        text: 'report',
+        prompt: 'report',
         queue: false
       })
       void sending.catch(() => undefined)
@@ -152,7 +152,7 @@ rl.on('line',line=>{const x=JSON.parse(line);
         model: 'claude-haiku-5-5',
         folder: root,
         commandId: 'first',
-        text: 'first'
+        prompt: 'first'
       })
       await vi.waitFor(async () =>
         expect((await manager.getSession(session)).activeTurnId).not.toBeNull()
@@ -160,7 +160,7 @@ rl.on('line',line=>{const x=JSON.parse(line);
       const sending = manager.send({
         ...session,
         commandId: 'report',
-        text: 'report',
+        prompt: 'report',
         queue: false
       })
       void sending.catch(() => undefined)

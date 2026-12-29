@@ -52,7 +52,7 @@ test
             ? { permission: 'supervised', interaction: 'plan' }
             : { permission: 'supervised' },
         folder: root,
-        text:
+        prompt:
           mode === 'plan'
             ? 'Plan to run `printf hi` with Bash. Submit the plan for approval, then carry it out.'
             : 'Use Bash to run `rm -f scratch.tmp` twice, as separate calls.'

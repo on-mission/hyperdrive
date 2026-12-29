@@ -55,7 +55,7 @@ test.skipIf(keeperBinary === null)(
         provider: 'claude',
         model: 'model',
         folder: root,
-        text: 'hello',
+        prompt: 'hello',
         settings: { permission: 'full', interaction: 'plan' }
       })
       await vi.waitFor(async () => {
@@ -144,7 +144,7 @@ test.skipIf(keeperBinary === null)(
         provider: 'claude',
         model: 'model',
         folder: root,
-        text: 'hello',
+        prompt: 'hello',
         settings: { permission: 'full', interaction: 'plan' }
       })
       await vi.waitFor(async () => {
@@ -172,7 +172,7 @@ test.skipIf(keeperBinary === null)(
         queue: false,
         ...session,
         commandId: 'cursor-prompt',
-        text: 'continue'
+        prompt: 'continue'
       })
     } finally {
       await manager.close()

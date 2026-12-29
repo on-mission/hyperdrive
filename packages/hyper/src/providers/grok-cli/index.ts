@@ -49,7 +49,7 @@ const support = {
     text: true
   },
   approvalNotes: true,
-  messageKinds: ['user'],
+  messageRoles: ['user'],
   compaction: { instructions: true, whileTurnRuns: 'joins' },
   goals: {
     setStartsTurn: true,

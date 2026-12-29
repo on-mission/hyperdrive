@@ -215,7 +215,7 @@ export const codexSupport = {
       'developer_instructions' // the session's appended prompt
     ]
   },
-  images: { steer: true, paths: true, kinds: ['user'] },
+  images: { steer: true, paths: true, roles: ['user'] },
   toolImages: { hostTools: true },
   toolUi: { readResource: true, callTool: true },
   handoff: { deliver: true, inlineContext: false },
@@ -249,7 +249,7 @@ export const codexSupport = {
     text: true
   },
   approvalNotes: false,
-  messageKinds: ['user', 'system'],
+  messageRoles: ['user', 'system'],
   compaction: { instructions: false, whileTurnRuns: 'refused' },
   goals: {
     setStartsTurn: false,

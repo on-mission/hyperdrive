@@ -71,7 +71,7 @@ test.skipIf(keeperBinary === null)(
           model: 'grok-4.7',
           settings: { permission: 'accept-edits' },
           commandId: createId(),
-          text: 'setup'
+          prompt: 'setup'
         })
         await vi.waitFor(
           async () => {
@@ -110,7 +110,7 @@ test.skipIf(keeperBinary === null)(
           queue: false,
           sessionId,
           commandId: createId(),
-          text: 'Reply DONE.'
+          prompt: 'Reply DONE.'
         })
         await vi.waitFor(
           async () => {

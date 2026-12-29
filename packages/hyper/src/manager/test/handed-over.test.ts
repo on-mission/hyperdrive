@@ -85,7 +85,7 @@ if(x.method==='turn/interrupt'){rpc({});say({method:'turn/completed',params:{thr
     manager.send({
       ...session,
       commandId: 'probe',
-      text: 'hello',
+      prompt: 'hello',
       queue: mode === 'agent'
     })
   try {
@@ -94,7 +94,7 @@ if(x.method==='turn/interrupt'){rpc({});say({method:'turn/completed',params:{thr
       provider: 'codex',
       model: 'fixture',
       folder: root,
-      text: ''
+      prompt: ''
     })
     const first = send().then(
       value => ({ value }),
@@ -128,7 +128,7 @@ if(x.method==='turn/interrupt'){rpc({});say({method:'turn/completed',params:{thr
           queue: false,
           ...session,
           commandId: 'next',
-          text: 'next'
+          prompt: 'next'
         })
         await vi.waitFor(
           async () =>

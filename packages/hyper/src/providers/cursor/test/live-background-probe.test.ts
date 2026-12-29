@@ -107,7 +107,7 @@ test.skipIf(process.env['HYPER_CURSOR_LIVE'] !== '1' || keeperBinary === null)(
         model: 'composer-2.5',
         settings: { permission: 'full' },
         commandId: 'shell-bg',
-        text: `In folder ${folder}: run one shell command only: (sleep 8; echo LATE > ${lateFile}; printf done > ${marker}) & Do not wait for it. Reply with only WAIT.`
+        prompt: `In folder ${folder}: run one shell command only: (sleep 8; echo LATE > ${lateFile}; printf done > ${marker}) & Do not wait for it. Reply with only WAIT.`
       })
       const unsub = await manager.subscribe(
         { ...session, raw: true, after: null },

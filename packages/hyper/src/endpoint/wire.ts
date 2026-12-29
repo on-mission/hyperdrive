@@ -20,12 +20,12 @@ import {
   continueTurnResultSchema,
   goalResultSchema,
   instantSchema,
-  messageKindSchema,
+  messageRoleSchema,
+  publicEntrySchema,
   questionAnswersSchema,
   releaseQueueResultSchema,
   restoreResultSchema,
   sendRouteSchema,
-  sharedEntrySchema,
   stopResultSchema,
   summarizeResultSchema,
   turnCompletedEntrySchema
@@ -149,35 +149,35 @@ export const streamFailureSchema = z.object({
 export const serveRequestSchema = z.discriminatedUnion('operation', [
   z.object({
     operation: z.literal('status'),
-    providerId: identifierSchema
+    provider: identifierSchema
   }),
   z.object({
     operation: z.literal('startSignIn'),
-    providerId: identifierSchema,
+    provider: identifierSchema,
     lane: z.string().min(1).optional(),
     inputs: z.record(z.string(), z.string()).optional()
   }),
   z.object({
     operation: z.literal('submitSignIn'),
-    providerId: identifierSchema,
+    provider: identifierSchema,
     inputs: z.record(z.string(), z.string())
   }),
   z.object({
     operation: z.literal('setup'),
-    providerId: identifierSchema
+    provider: identifierSchema
   }),
   z.object({
     operation: z.literal('install'),
-    providerId: identifierSchema
+    provider: identifierSchema
   }),
   z.object({
     operation: z.literal('cancelInstall'),
-    providerId: identifierSchema,
+    provider: identifierSchema,
     runId: identifierSchema
   }),
   z.object({
     operation: z.literal('listCatalogue'),
-    providerId: identifierSchema,
+    provider: identifierSchema,
     refresh: z.boolean().optional()
   }),
   z.object({
@@ -187,11 +187,11 @@ export const serveRequestSchema = z.discriminatedUnion('operation', [
   }),
   z.object({
     operation: z.literal('checkForUpdate'),
-    providerId: identifierSchema
+    provider: identifierSchema
   }),
   z.object({
     operation: z.literal('planLimits'),
-    providerId: identifierSchema
+    provider: identifierSchema
   }),
   z.object({
     operation: z.literal('listCommands'),
@@ -309,7 +309,7 @@ export const serveRequestSchema = z.discriminatedUnion('operation', [
   z.object({
     operation: z.literal('ask'),
     sessionId: identifierSchema,
-    text: z.string()
+    prompt: z.string()
   }),
   z.object({
     operation: z.literal('switchSession'),
@@ -327,11 +327,11 @@ export const serveRequestSchema = z.discriminatedUnion('operation', [
   z.object({
     operation: z.literal('send'),
     sessionId: identifierSchema,
-    text: z.string(),
+    prompt: z.string(),
     images: z.array(imageInputSchema).readonly().optional(),
     commandId: identifierSchema.optional(),
     metadata: jsonObjectSchema.optional(),
-    kind: messageKindSchema.optional(),
+    role: messageRoleSchema.optional(),
     queue: z.boolean().optional()
   }),
   z.object({
@@ -519,10 +519,10 @@ export const serveResponseSchemas = {
     .readonly(),
   leftAtOpen: z.array(leftAtOpenSchema).readonly(),
   versionsInUse: hyperVersionsSchema,
-  read: sharedEntrySchema,
-  readEntries: sharedEntrySchema,
+  read: publicEntrySchema,
+  readEntries: publicEntrySchema,
   readTurns: conversationPartSchema,
-  subscribe: sharedEntrySchema,
+  subscribe: publicEntrySchema,
   stopEverything: z.null()
 } as const satisfies Record<ServeRequest['operation'], z.ZodType>
 

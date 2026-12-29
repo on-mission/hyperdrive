@@ -69,7 +69,8 @@ try {
     provider: 'codex',
     model: 'fixture',
     folder: root,
-    text: ''
+    text: '',
+    prompt: ''
   })
   const done = Promise.withResolvers()
   const stop = await manager.subscribe({ ...session, after: null }, entry => {
@@ -79,7 +80,8 @@ try {
     queue: false,
     ...session,
     commandId: 'prompt',
-    text: 'fixture'
+    text: 'fixture',
+    prompt: 'fixture'
   })
   await done.promise
   stop()

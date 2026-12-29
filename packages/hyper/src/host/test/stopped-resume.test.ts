@@ -107,7 +107,7 @@ test.skipIf(keeperBinary === null).each([false, true])(
         model: 'fixture',
         folder: directory,
         appendSystemPrompt: 'KEEP',
-        text: 'first',
+        prompt: 'first',
         commandId: 'first'
       })
       await vi.waitFor(async () => expect(await ends()).toEqual(['completed']))
@@ -116,7 +116,7 @@ test.skipIf(keeperBinary === null).each([false, true])(
       const sent = manager.send({
         queue: false,
         ...session,
-        text: 'second',
+        prompt: 'second',
         commandId: 'second'
       })
       if (missing) {
@@ -147,7 +147,7 @@ test.skipIf(keeperBinary === null).each([false, true])(
           manager.send({
             queue: false,
             ...session,
-            text: 'third',
+            prompt: 'third',
             commandId: 'third'
           })
         ).resolves.toBe('queued')

@@ -4,7 +4,7 @@ import type {
   HeldWork,
   HeldWorkKind,
   ImageRef,
-  MessageKind,
+  MessageRole,
   TurnOutcome
 } from '../events/schema.js'
 import type { ResourceRead, ToolCallResult } from '../events/tool-ui.js'
@@ -848,7 +848,7 @@ export type PromptMessage = {
   readonly messageId: string
   readonly text: string
   readonly images?: readonly ImageRef[]
-  readonly kind?: MessageKind
+  readonly role?: MessageRole
 }
 
 export type PromptBatch<Message = PromptMessage> = readonly [
@@ -913,14 +913,14 @@ export type Command =
        */
       readonly context?: string
       /** The message's role. Absent means a user's. */
-      readonly kind?: MessageKind
+      readonly role?: MessageRole
     }
   | {
       readonly type: 'steer'
       readonly images?: readonly ImageRef[]
       readonly text: string
       /** The message's role. Absent means a user's. */
-      readonly kind?: MessageKind
+      readonly role?: MessageRole
     }
   /**
    * Ask the harness to compact its own context, with its own trigger. The

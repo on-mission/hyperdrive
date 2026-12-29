@@ -2,7 +2,7 @@ import { z } from 'zod'
 import type {
   AccountLimits,
   HeldWorkKind,
-  MessageKind
+  MessageRole
 } from '../events/schema.js'
 import type { vendorToolsSchema } from '../events/session-types.js'
 import type { Catalogue } from './catalogue.js'
@@ -189,10 +189,10 @@ export type ProviderSupport = {
     readonly paths?: boolean
     /**
      * The roles whose messages may carry images. Absent means every role in
-     * `messageKinds`. A message of another role with images is refused
+     * `messageRoles`. A message of another role with images is refused
      * before anything is recorded.
      */
-    readonly kinds?: readonly MessageKind[]
+    readonly roles?: readonly MessageRole[]
   }
 
   /**
@@ -314,7 +314,7 @@ export type ProviderSupport = {
    * The roles a message sent to a live session may take, as the harness
    * accepts them. A role not listed is refused before anything is recorded.
    */
-  readonly messageKinds: readonly MessageKind[]
+  readonly messageRoles: readonly MessageRole[]
   /**
    * The harness's own compaction, asked for with `compact()`, or false when
    * the provider can't ask for it. `instructions`: the harness takes a text

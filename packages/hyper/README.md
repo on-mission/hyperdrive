@@ -26,7 +26,7 @@ const manager = await createSessionManager({
   providers: [codex({ clientName: 'Example' })]
 })
 
-const catalogue = await manager.listCatalogue({ providerId: 'codex' })
+const catalogue = await manager.listCatalogue({ provider: 'codex' })
 const model = catalogue.models.find(item => item.recommended) ?? catalogue.models[0]
 if (!model) throw new Error('Codex returned no models.')
 
@@ -34,7 +34,7 @@ const session = await manager.startSession({
   provider: 'codex',
   folder: process.cwd(),
   model: model.id,
-  text: 'Summarize the project.'
+  prompt: 'Summarize the project.'
 })
 
 const unsubscribe = await manager.subscribe(
@@ -45,7 +45,7 @@ const unsubscribe = await manager.subscribe(
 
 Call `unsubscribe()` when you have finished reading events. Use `close()` to stop the agents and release the data folder, or `detach()` to release it while the agents keep running. Open the same folder to reconnect. Opening starts no work. To interrupt one turn, call `stop({ sessionId, commandId })`.
 
-Use `read()` to replay a snapshot or `subscribe()` to replay and follow entries. Pass `raw: true` to include harness frames. Use `send()` for messages (by default a message is queued and starts when no turn is running; `queue: false` acts now: answer, steer or start; `metadata` carries your own data and `kind` the role; any send releases a Stop hold; see `PUBLIC-INTERFACE.md` for the rules), `answerQuestion()` to answer a question by question id, and `answerApproval()` to send the consumer’s approval decision. `readConversation()`, `forkSession()`, `restoreTo()`, `summarize()`, `ask()`, and `switchSession()` work on the same session history.
+Use `read()` to replay a snapshot or `subscribe()` to replay and follow entries. Pass `raw: true` to include harness frames. Use `send()` for messages (by default a message is queued and starts when no turn is running; `queue: false` acts now: answer, steer or start; `metadata` carries your own data and `role` the message's role; any send releases a Stop hold; see `PUBLIC-INTERFACE.md` for the rules), `answerQuestion()` to answer a question by question id, and `answerApproval()` to send the consumer’s approval decision. `readConversation()`, `forkSession()`, `restoreTo()`, `summarize()`, `ask()`, and `switchSession()` work on the same session history.
 
 An unreadable saved entry appears in order even without `raw: true`. It is a `raw` entry with an `issue` and its original value in `frame`. Undecodable bytes are represented as base64. Ordinary harness frames, including any issue discovered only by reading their raw storage, still require `raw: true`. An unreadable indexed receipt, approval, or question fails with a `HyperFailure` carrying its raw value. A malformed question written by an older build without an index is visible in the chronological feed; lookup by its question ID requires an index.
 
@@ -73,11 +73,11 @@ Import the five factories from `@on-mission/hyperdrive`, or enumerate `builtInPr
 
 Pass `clientName` to name your application to the harness. The factory options support a data directory and, where the harness allows them, an executable and home override. The SDK providers use the data directory for their SDK installation.
 
-- `setup({ providerId })` returns the install offer and sign-in lanes. `install()` and `startSignIn()` begin explicit operations. Linux is offered the same install methods as macOS. A lane input marked `when: 'after-link'` is one the vendor asks for once the user has opened the link (a code from the sign-in page): hand it over with `submitSignIn({ providerId, inputs })`, which writes it to the vendor as given, and the vendor decides whether it is right. An input with `choices` takes only one of those values; `startSignIn()` refuses any other.
-- `status({ providerId })` asks the harness for current account information each time. A session call reports its own harness error and a later call tries again. `unsupported-host` means the provider does not run on this machine; it lists this host and the hosts the provider does run on.
-- `listCatalogue({ providerId, refresh: true })` reads the model list and options. Without a refresh the provider may reuse its models until sign-in completes.
-- `planLimits({ providerId })` asks for current plan limits. `usageHistory()` reads usage the harness saved. In a conversation, the latest `usage` entry for a turn replaces the previous one.
-- `listCommands({ sessionId })` returns the slash commands and skills the harness lists, each with the text that runs it in a message; `listCommands({ providerId, folder })` does so before a session exists, where `support.commands.withoutSession` is true.
+- `setup({ provider })` returns the install offer and sign-in lanes. `install()` and `startSignIn()` begin explicit operations. Linux is offered the same install methods as macOS. A lane input marked `when: 'after-link'` is one the vendor asks for once the user has opened the link (a code from the sign-in page): hand it over with `submitSignIn({ provider, inputs })`, which writes it to the vendor as given, and the vendor decides whether it is right. An input with `choices` takes only one of those values; `startSignIn()` refuses any other.
+- `status({ provider })` asks the harness for current account information each time. A session call reports its own harness error and a later call tries again. `unsupported-host` means the provider does not run on this machine; it lists this host and the hosts the provider does run on.
+- `listCatalogue({ provider, refresh: true })` reads the model list and options. Without a refresh the provider may reuse its models until sign-in completes.
+- `planLimits({ provider })` asks for current plan limits. `usageHistory()` reads usage the harness saved. In a conversation, the latest `usage` entry for a turn replaces the previous one.
+- `listCommands({ sessionId })` returns the slash commands and skills the harness lists, each with the text that runs it in a message; `listCommands({ provider, folder })` does so before a session exists, where `support.commands.withoutSession` is true.
 
 An application can supply any plain object that implements `Provider`. See [Building a provider](https://github.com/on-mission/hyperdrive/blob/main/packages/hyper/docs/building-a-provider.md).
 

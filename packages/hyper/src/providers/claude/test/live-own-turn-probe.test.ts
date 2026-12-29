@@ -40,7 +40,7 @@ test.skipIf(process.env['HYPER_CLAUDE_LIVE'] !== '1')(
         model: 'claude-haiku-5-5',
         settings: { permission: 'full' },
         commandId: 'first',
-        text: `Start a background Bash command \`sleep 3; printf READY\` using run_in_background true. Say WAIT immediately. When it finishes, run \`sleep 8; printf WAKEDONE > $join(root, 'marker')\` in foreground and then say WAKEFINISHED.`
+        prompt: `Start a background Bash command \`sleep 3; printf READY\` using run_in_background true. Say WAIT immediately. When it finishes, run \`sleep 8; printf WAKEDONE > $join(root, 'marker')\` in foreground and then say WAKEFINISHED.`
       })
       const unsubscribe = await manager.subscribe(
         { ...session, after: null },

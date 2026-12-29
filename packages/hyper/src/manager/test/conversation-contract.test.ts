@@ -617,7 +617,7 @@ const fixture = async (
       .map(line => JSON.parse(line))
   }
   const turn = async (text: string) => {
-    await manager.send({ queue: false, sessionId, text })
+    await manager.send({ queue: false, sessionId, prompt: text })
     await vi.waitFor(async () => {
       const history = (await manager.readConversation({ sessionId })).turns
       expect(
@@ -632,7 +632,7 @@ const fixture = async (
       provider: 'fake',
       folder: root,
       model: 'fake-model',
-      text: '',
+      prompt: '',
       ...(options.memoryOff ? { vendorTools: { memory: 'off' as const } } : {}),
       ...(options.holdTool
         ? { hostTools: ['test'] }
@@ -1026,7 +1026,7 @@ contractTest('4.4 Fork after a restart, and an ephemeral fork', () =>
       forkedFrom: { ephemeral: true }
     })
     await expect(
-      next.ask({ sessionId: ephemeral.sessionId, text: 'ask' })
+      next.ask({ sessionId: ephemeral.sessionId, prompt: 'ask' })
     ).resolves.toBe('the reply')
   })
 )
@@ -1099,7 +1099,7 @@ const queueBehindStop = async (
   await manager.send({
     queue: false,
     ...parent,
-    text: 'hold this turn',
+    prompt: 'hold this turn',
     commandId: 'hold'
   })
   await vi.waitFor(async () =>
@@ -1107,7 +1107,7 @@ const queueBehindStop = async (
   )
   for (const id of ['waiting-1', 'waiting-2'])
     expect(
-      await manager.send({ ...parent, text: id, commandId: id, queue: true })
+      await manager.send({ ...parent, prompt: id, commandId: id, queue: true })
     ).toBe('queued')
   await manager.stop({ ...parent, commandId: 'stop' })
   await vi.waitFor(async () =>
@@ -1186,7 +1186,7 @@ contractTest(
       await next.send({
         queue: false,
         ...parent,
-        text: 'hold this turn',
+        prompt: 'hold this turn',
         commandId: 'hold-2'
       })
       await vi.waitFor(async () =>
@@ -1195,7 +1195,7 @@ contractTest(
       expect(
         await next.send({
           ...parent,
-          text: 'waiting-3',
+          prompt: 'waiting-3',
           commandId: 'waiting-3',
           queue: true
         })
@@ -1376,15 +1376,15 @@ contractTest(
           const reattached = await reopen('stopped')
           for (let i = 0; i < handoffRefusals; i++) {
             await expect(
-              reattached.ask({ ...parent, text: 'ask' })
+              reattached.ask({ ...parent, prompt: 'ask' })
             ).rejects.toThrow('Fixture declined the handoff.')
             expect(await audit()).toEqual(before)
           }
           await expect(
-            reattached.ask({ ...parent, text: 'ask' })
+            reattached.ask({ ...parent, prompt: 'ask' })
           ).resolves.toBe('the reply')
           await expect(
-            reattached.ask({ ...parent, text: 'ask' })
+            reattached.ask({ ...parent, prompt: 'ask' })
           ).resolves.toBe('the reply')
           expect(
             (await audit()).slice(before.length).map(row => row.command)
@@ -1471,7 +1471,7 @@ contractTest.each(['summary', 'restore', 'caller text'] as const)(
           useLegacyHandoff(directory, saved)
         )
         const before = (await audit()).length
-        await expect(next.ask({ ...parent, text: 'ask' })).resolves.toBe(
+        await expect(next.ask({ ...parent, prompt: 'ask' })).resolves.toBe(
           'the reply'
         )
         expect((await audit()).slice(before).map(row => row.command)).toEqual([
@@ -1512,7 +1512,7 @@ contractTest(
           provider: 'fake',
           model: 'fake-model',
           folder: root,
-          text: ''
+          prompt: ''
         })
         const source = await vi.waitFor(async () => {
           const view = await next.getSession(parent)
@@ -1538,10 +1538,10 @@ contractTest(
         })
 
         for (const session of [child, parent]) {
-          await expect(next.ask({ ...session, text: 'ask' })).resolves.toBe(
+          await expect(next.ask({ ...session, prompt: 'ask' })).resolves.toBe(
             'the reply'
           )
-          await expect(next.ask({ ...session, text: 'ask' })).resolves.toBe(
+          await expect(next.ask({ ...session, prompt: 'ask' })).resolves.toBe(
             'the reply'
           )
         }
@@ -1596,7 +1596,7 @@ contractTest('4.9 readConversation', () =>
 contractTest('4.10 ask', () =>
   fixture(async ({ manager, turn, entries, audit }) => {
     await turn('earlier')
-    await expect(manager.ask({ ...parent, text: 'ask' })).resolves.toBe(
+    await expect(manager.ask({ ...parent, prompt: 'ask' })).resolves.toBe(
       'the reply'
     )
     expect(
@@ -1605,25 +1605,25 @@ contractTest('4.10 ask', () =>
         .map(entry => entry.text)
     ).toEqual(['the earlier reply', 'the reply'])
     await expect(
-      manager.ask({ ...parent, text: 'stop this reply' })
+      manager.ask({ ...parent, prompt: 'stop this reply' })
     ).rejects.toMatchObject({ kind: 'cancelled' })
-    await manager.send({ queue: false, ...parent, text: 'hold this turn' })
+    await manager.send({ queue: false, ...parent, prompt: 'hold this turn' })
     await vi.waitFor(async () =>
       expect((await manager.getSession(parent)).state).toBe('working')
     )
     const before = await audit()
-    await expect(manager.ask({ ...parent, text: 'ask' })).rejects.toMatchObject(
-      {
-        kind: 'other',
-        message: 'An idle session is required.'
-      }
-    )
+    await expect(
+      manager.ask({ ...parent, prompt: 'ask' })
+    ).rejects.toMatchObject({
+      kind: 'other',
+      message: 'An idle session is required.'
+    })
     expect(await audit()).toEqual(before)
     await manager.stop({ ...parent, commandId: 'stop-ask-test' })
     await vi.waitFor(async () =>
       expect((await manager.getSession(parent)).state).toBe('idle')
     )
-    await expect(manager.ask({ ...parent, text: 'ask' })).resolves.toBe(
+    await expect(manager.ask({ ...parent, prompt: 'ask' })).resolves.toBe(
       'the reply'
     )
   })
@@ -1711,7 +1711,7 @@ contractTest('4.12 restoreTo', async () => {
         await reattached.send({
           queue: false,
           ...parent,
-          text: 'after restart'
+          prompt: 'after restart'
         })
         const handoffs = (await entries()).filter(
           entry => entry.type === 'session.handoff'
@@ -1756,7 +1756,7 @@ contractTest(
           provider: 'fake',
           model: 'fake-model',
           folder: root,
-          text: ''
+          prompt: ''
         })
         const read = Promise.withResolvers<void>()
         atRead = () => {
@@ -1826,7 +1826,7 @@ contractTest(
           expect(
             (await entries()).filter(entry => entry.type === 'session.restored')
           ).toContainEqual(expect.objectContaining({ handoff }))
-          await resumed.send({ queue: false, ...parent, text: 'next' })
+          await resumed.send({ queue: false, ...parent, prompt: 'next' })
           await vi.waitFor(async () => {
             const delivered = (await audit()).at(-1)?.command
             expect(delivered?.text).toBe(`${handoff}\n\nnext`)
@@ -1901,7 +1901,7 @@ contractTest.each(
           await manager.send({
             queue: false,
             ...parent,
-            text: 'hold this turn',
+            prompt: 'hold this turn',
             commandId: 'hold'
           })
           await vi.waitFor(async () =>
@@ -1910,7 +1910,7 @@ contractTest.each(
           expect(
             await manager.send({
               ...parent,
-              text: 'waiting',
+              prompt: 'waiting',
               commandId: 'waiting',
               queue: true
             })
@@ -2023,7 +2023,7 @@ contractTest.each(
           }
           await next.send({
             ...child,
-            text: `child message ${i}`,
+            prompt: `child message ${i}`,
             commandId: `child-${i}`
           })
           await vi.waitFor(async () => {
@@ -2394,7 +2394,7 @@ for (const boundary of ['before promotion', 'after promotion'] as const) {
               await manager.send({
                 ...parent,
                 queue: true,
-                text: 'during replacement',
+                prompt: 'during replacement',
                 commandId: 'during-replacement'
               })
             ).toBe('queued')
@@ -2537,7 +2537,7 @@ contractTest(
       await manager.send({
         queue: false,
         ...parent,
-        text: 'hold this turn',
+        prompt: 'hold this turn',
         commandId: 'held-review'
       })
       await vi.waitFor(async () =>
@@ -2625,7 +2625,7 @@ contractTest(
           manager.switchSession({ ...request, fullHandoff: 'different' })
         ).rejects.toThrow('already used for a different request')
         const before = (await audit()).length
-        await manager.ask({ ...parent, text: 'next' })
+        await manager.ask({ ...parent, prompt: 'next' })
         expect((await audit()).slice(before).map(row => row.command)).toEqual([
           { type: 'prompt', text: `${request.fullHandoff}\n\nnext` }
         ])

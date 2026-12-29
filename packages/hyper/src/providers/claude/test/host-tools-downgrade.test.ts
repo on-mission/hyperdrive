@@ -107,7 +107,7 @@ test
         model: 'fake-model',
         folder: root,
         hostTools: ['old'],
-        text: 'hi',
+        prompt: 'hi',
         commandId: 'first'
       })
       await vi.waitFor(async () => {
@@ -139,7 +139,7 @@ test
         scenario === 'completed' ? 'new' : 'old'
       ])
       if (scenario === 'pending') {
-        await old!.send({ ...session, text: 'call-new', commandId: 'second' })
+        await old!.send({ ...session, prompt: 'call-new', commandId: 'second' })
         await vi.waitFor(async () =>
           expect(
             await readFile(join(root, 'callback-result'), 'utf8')
@@ -147,7 +147,7 @@ test
         )
         expect(calls).toEqual([])
       } else {
-        await old!.send({ ...session, text: 'hello', commandId: 'second' })
+        await old!.send({ ...session, prompt: 'hello', commandId: 'second' })
         await vi.waitFor(async () => {
           const entries: SharedEntry[] = []
           await old!.read(session, entry => {
@@ -199,7 +199,7 @@ test.skipIf(keeperBinary === null)(
         model: 'fake-model',
         folder: root,
         hostTools: ['old'],
-        text: 'hi',
+        prompt: 'hi',
         commandId: 'first'
       })
       await vi.waitFor(async () => {

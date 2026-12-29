@@ -9,8 +9,7 @@ import { omit, tryit } from 'radash'
 import type { z } from 'zod'
 import type { ConversationPart } from '../conversation/turns.js'
 import { parseJsonText } from '../events/json.js'
-import { outgoingTextOf } from '../events/outgoing-text.js'
-import type { SharedEntry } from '../events/schema.js'
+import type { PublicEntry } from '../events/schema.js'
 import type { SequencePosition } from '../events/sequence.js'
 import { type SubscriberDrop, startFields } from '../events/session-types.js'
 import {
@@ -466,14 +465,14 @@ const dispatch = async (
       writeSuccess(
         response,
         body.operation,
-        await manager.checkForUpdate({ providerId: body.providerId, signal })
+        await manager.checkForUpdate({ provider: body.provider, signal })
       )
       return
     case 'status':
       writeSuccess(
         response,
         body.operation,
-        await manager.status({ providerId: body.providerId, signal })
+        await manager.status({ provider: body.provider, signal })
       )
       return
     case 'listCatalogue':
@@ -481,7 +480,7 @@ const dispatch = async (
         response,
         body.operation,
         await manager.listCatalogue({
-          providerId: body.providerId,
+          provider: body.provider,
           signal,
           ...(body.refresh === undefined ? {} : { refresh: body.refresh })
         })
@@ -501,7 +500,7 @@ const dispatch = async (
       writeSuccess(
         response,
         body.operation,
-        await manager.planLimits({ providerId: body.providerId, signal })
+        await manager.planLimits({ provider: body.provider, signal })
       )
       return
     case 'readResource':
@@ -609,7 +608,7 @@ const dispatch = async (
           'sessionId' in body.input
             ? { sessionId: body.input.sessionId, signal }
             : {
-                providerId: body.input.providerId,
+                provider: body.input.provider,
                 folder: body.input.folder,
                 signal
               }
@@ -642,13 +641,13 @@ const dispatch = async (
       writeSuccess(response, body.operation, null)
       return
     case 'startSignIn': {
-      const previous = signIns.get(body.providerId)
+      const previous = signIns.get(body.provider)
       previous?.controller.abort()
       const controller = new AbortController()
       const started = (async () => {
         await previous?.done
         return manager.startSignIn({
-          providerId: body.providerId,
+          provider: body.provider,
           signal: controller.signal,
           ...(body.lane === undefined ? {} : { lane: body.lane }),
           ...(body.inputs === undefined ? {} : { inputs: body.inputs })
@@ -663,17 +662,16 @@ const dispatch = async (
             () => undefined
           )
       }
-      signIns.set(body.providerId, entry)
+      signIns.set(body.provider, entry)
       void entry.done.then(() => {
-        if (signIns.get(body.providerId) === entry)
-          signIns.delete(body.providerId)
+        if (signIns.get(body.provider) === entry) signIns.delete(body.provider)
       })
       writeSuccess(response, body.operation, await started)
       return
     }
     case 'submitSignIn':
       await manager.submitSignIn({
-        providerId: body.providerId,
+        provider: body.provider,
         inputs: body.inputs,
         signal
       })
@@ -683,18 +681,18 @@ const dispatch = async (
       writeSuccess(
         response,
         body.operation,
-        await manager.setup({ providerId: body.providerId, signal })
+        await manager.setup({ provider: body.provider, signal })
       )
       return
     case 'cancelInstall':
       await manager.cancelInstall({
-        providerId: body.providerId,
+        provider: body.provider,
         runId: body.runId
       })
       writeSuccess(response, body.operation, null)
       return
     case 'install':
-      await writeInstall(manager, body.providerId, response)
+      await writeInstall(manager, body.provider, response)
       return
     case 'send':
       writeSuccess(
@@ -702,7 +700,10 @@ const dispatch = async (
         body.operation,
         await manager.send({
           sessionId: body.sessionId,
-          ...outgoingTextOf(body),
+          prompt: body.prompt,
+          ...(body.images === undefined ? {} : { images: body.images }),
+          ...(body.metadata === undefined ? {} : { metadata: body.metadata }),
+          ...(body.role === undefined ? {} : { role: body.role }),
           ...(body.commandId === undefined
             ? {}
             : { commandId: body.commandId }),
@@ -1031,7 +1032,7 @@ const writeInstall = async (
     void connection.iterator?.return?.()
     gate.end()
   })
-  const started = await manager.install({ providerId })
+  const started = await manager.install({ provider: providerId })
   if (connection.closed || response.destroyed) {
     if (started.outcome === 'started')
       await started.run.events()[Symbol.asyncIterator]().return?.()
@@ -1190,8 +1191,8 @@ const writeRead = async (
           sessionId: body.sessionId,
           entries: body.entries,
           types: body.types as readonly [
-            SharedEntry['type'],
-            ...SharedEntry['type'][]
+            PublicEntry['type'],
+            ...PublicEntry['type'][]
           ],
           ...(body.before === undefined ? {} : { before: body.before }),
           ...(body.raw === undefined ? {} : { raw: body.raw })

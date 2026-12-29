@@ -30,7 +30,7 @@ test.skipIf(process.env['HYPER_CODEX_LIVE'] !== '1')(
         model: 'gpt-6.1-terra',
         settings: { permission: 'supervised' },
         commandId: 'command',
-        text: `Run exactly this command with elevated permissions: echo hi-${randomUUID()}. Then reply done.`
+        prompt: `Run exactly this command with elevated permissions: echo hi-${randomUUID()}. Then reply done.`
       })
       const events: SharedEntry[] = []
       const unsubscribe = await manager.subscribe(
@@ -104,7 +104,7 @@ test.skipIf(process.env['HYPER_CODEX_LIVE'] !== '1')(
         model: 'gpt-6.1-terra',
         settings: { permission: 'supervised', interaction: 'plan' },
         commandId: 'plan',
-        text: 'Make a one-step plan to say hi.'
+        prompt: 'Make a one-step plan to say hi.'
       })
       const planEvents: SharedEntry[] = []
       const stop = await manager.subscribe(
@@ -130,7 +130,8 @@ test.skipIf(process.env['HYPER_CODEX_LIVE'] !== '1')(
         queue: false,
         sessionId: plan.sessionId,
         commandId: 'after-plan',
-        text: 'Run exactly this shell command: echo PLAN-EXIT-OK. Then reply done.'
+        prompt:
+          'Run exactly this shell command: echo PLAN-EXIT-OK. Then reply done.'
       })
       await vi.waitFor(
         () =>

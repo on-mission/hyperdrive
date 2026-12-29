@@ -100,7 +100,7 @@ const runPrintfTurn = async (
   await manager.send({
     queue: false,
     sessionId,
-    text: `Run exactly one shell command that writes ${marker} into ${proofFile} (use printf). Reply ${marker}_ONLY.`,
+    prompt: `Run exactly one shell command that writes ${marker} into ${proofFile} (use printf). Reply ${marker}_ONLY.`,
     commandId: createId()
   })
   await vi.waitFor(
@@ -154,7 +154,7 @@ test.skipIf(process.env['HYPER_CURSOR_LIVE'] !== '1' || keeperBinary === null)(
         model,
         settings: { permission: 'full' },
         commandId: createId(),
-        text: 'Reply READY_ONLY.'
+        prompt: 'Reply READY_ONLY.'
       })
       await waitIdle(manager, sessionId)
       const pidAfterStart = await agentPid(manager, sessionId)
@@ -188,7 +188,7 @@ test.skipIf(process.env['HYPER_CURSOR_LIVE'] !== '1' || keeperBinary === null)(
       await manager.send({
         queue: false,
         sessionId,
-        text: `Run exactly one shell command that writes PERM_ASK_B into ${askProof} (use printf). Reply PERM_ASK_B_ONLY.`,
+        prompt: `Run exactly one shell command that writes PERM_ASK_B into ${askProof} (use printf). Reply PERM_ASK_B_ONLY.`,
         commandId: createId()
       })
       await vi.waitFor(

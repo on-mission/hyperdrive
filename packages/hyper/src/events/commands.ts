@@ -44,12 +44,10 @@ export type CommandList = { commands: CommandEntry[]; raw: JsonValue }
 /** A session's list, or a folder's list with no session. */
 export const listCommandsInputSchema = z.union([
   z.object({ sessionId: z.string().min(1) }).strict(),
-  z
-    .object({ providerId: z.string().min(1), folder: z.string().min(1) })
-    .strict()
+  z.object({ provider: z.string().min(1), folder: z.string().min(1) }).strict()
 ])
 
 export type ListCommandsInput = (
-  | { sessionId: string; providerId?: never; folder?: never }
-  | { providerId: string; folder: string; sessionId?: never }
+  | { sessionId: string; provider?: never; folder?: never }
+  | { provider: string; folder: string; sessionId?: never }
 ) & { signal?: AbortSignal }

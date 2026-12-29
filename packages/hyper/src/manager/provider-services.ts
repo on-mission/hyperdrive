@@ -158,7 +158,7 @@ export const createProviderServices = (options: {
     }
   }
   const methods: ProviderServiceMethods = {
-    async setup({ providerId, signal }) {
+    async setup({ provider: providerId, signal }) {
       return call(providerId, signal, async current => {
         const provider = await readyProvider(providerId, current)
         return structuredClone(
@@ -166,7 +166,7 @@ export const createProviderServices = (options: {
         )
       })
     },
-    async install({ providerId, signal }) {
+    async install({ provider: providerId, signal }) {
       return call(providerId, signal, async current => {
         const provider = await readyProvider(providerId, current)
         const startedAt = Date.now()
@@ -205,24 +205,24 @@ export const createProviderServices = (options: {
         return start
       })
     },
-    async cancelInstall({ providerId, runId }) {
+    async cancelInstall({ provider: providerId, runId }) {
       const provider = await readyProvider(providerId)
       return requireCapability(provider.setup?.cancelInstall, providerId).call(
         provider.setup,
         { runId }
       )
     },
-    async checkForUpdate({ providerId, signal }) {
+    async checkForUpdate({ provider: providerId, signal }) {
       return call(providerId, signal, async current =>
         checkForUpdate(await readyProvider(providerId, current), current)
       )
     },
-    async status({ providerId, signal }) {
+    async status({ provider: providerId, signal }) {
       return call(providerId, signal, async current =>
         readProviderStatus(await readyProvider(providerId, current), current)
       )
     },
-    async startSignIn({ providerId, lane, inputs, signal }) {
+    async startSignIn({ provider: providerId, lane, inputs, signal }) {
       const signIn = await call(providerId, signal, async current => {
         const { account } = await readyProvider(providerId, current)
         if (current.aborted) throw cancelled(providerId)
@@ -245,7 +245,7 @@ export const createProviderServices = (options: {
       })
       return signIn
     },
-    async submitSignIn({ providerId, inputs, signal }) {
+    async submitSignIn({ provider: providerId, inputs, signal }) {
       return call(providerId, signal, async current => {
         const { account } = await readyProvider(providerId, current)
         if (current.aborted) throw cancelled(providerId)
@@ -255,7 +255,7 @@ export const createProviderServices = (options: {
         )
       })
     },
-    async listCatalogue({ providerId, refresh, signal }) {
+    async listCatalogue({ provider: providerId, refresh, signal }) {
       return call(providerId, signal, async waiter => {
         const { models } = await readyProvider(providerId, waiter)
         if (waiter.aborted) throw cancelled(providerId)
@@ -308,7 +308,7 @@ export const createProviderServices = (options: {
         incomplete: deletedIncomplete || history.incomplete === true
       }
     },
-    async planLimits({ providerId, signal }) {
+    async planLimits({ provider: providerId, signal }) {
       return call(providerId, signal, async current =>
         readProviderLimits(await readyProvider(providerId, current), current)
       )
@@ -317,7 +317,7 @@ export const createProviderServices = (options: {
   const selectionCatalogue = async (providerId: string) =>
     lookup(providerId)?.models?.catalogue === undefined
       ? undefined
-      : methods.listCatalogue({ providerId })
+      : methods.listCatalogue({ provider: providerId })
 
   return {
     methods,

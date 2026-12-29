@@ -103,7 +103,7 @@ test.skipIf(keeperBinary === null)(
         settings: { permission: 'supervised' },
         folder: root,
         hostTools: ['wait'],
-        text: 'call tool',
+        prompt: 'call tool',
         commandId: 'first'
       })
       await called.promise

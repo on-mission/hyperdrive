@@ -145,7 +145,7 @@ export const cursorSupport = {
   limitReset: 'none',
   questions: false,
   approvalNotes: true,
-  messageKinds: ['user'],
+  messageRoles: ['user'],
   compaction: { instructions: false, whileTurnRuns: 'refused' },
   goals: false,
   commandsFromText: false,

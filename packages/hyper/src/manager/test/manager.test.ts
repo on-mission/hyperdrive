@@ -887,7 +887,7 @@ test
       model: 'fake-model',
       folder: base,
       commandId: 'start-repair-fixture',
-      text: ''
+      prompt: ''
     })
     await manager.detach()
     const directory = join(dataDirectory, 'sessions', session.sessionId)
@@ -935,7 +935,7 @@ test
     const send = {
       ...session,
       commandId: 'send-during-repair',
-      text: 'after repair',
+      prompt: 'after repair',
       queue: false
     }
     const promptWrites = () =>
@@ -1057,19 +1057,19 @@ test.skipIf(keeperBinary === null)(
         ...start,
         sessionId: 'blocked',
         commandId: 'start-blocked',
-        text: ''
+        prompt: ''
       })
       const other = await manager.startSession({
         ...start,
         sessionId: 'other',
         commandId: 'start-other',
-        text: 'another session'
+        prompt: 'another session'
       })
       await expect(
         manager.send({
           ...blocked,
           commandId: 'queued',
-          text: 'keeps refusing',
+          prompt: 'keeps refusing',
           queue: true
         })
       ).resolves.toBe('queued')
@@ -1120,7 +1120,7 @@ test.skipIf(keeperBinary === null)(
         provider: bundle.id,
         model: 'fake-model',
         folder: base,
-        text: 'fixture'
+        prompt: 'fixture'
       })
       await vi.waitFor(() => expect(liveId).toBeDefined())
       const error = new Error('original tool error')
@@ -1157,7 +1157,7 @@ test.skipIf(keeperBinary === null)(
         provider: bundle.id,
         model: 'fake-model',
         folder: base,
-        text: ''
+        prompt: ''
       })
       const error = new Error('listener failed')
       const onDrop = vi.fn()
@@ -1189,7 +1189,7 @@ test.skipIf(keeperBinary === null)(
         provider: bundle.id,
         model: 'fake-model',
         folder: base,
-        text: 'exit while detached',
+        prompt: 'exit while detached',
         commandId: 'detached-exit'
       })
       await vi.waitFor(async () =>
@@ -1268,7 +1268,7 @@ test.skipIf(keeperBinary === null)(
         provider: bundle.id,
         model: 'fake-model',
         folder: base,
-        text: 'wait for consumer tool',
+        prompt: 'wait for consumer tool',
         hostTools: ['test']
       })
       const signal = await called.promise
@@ -1312,7 +1312,7 @@ test.skipIf(keeperBinary === null)(
         provider: bundle.id,
         model: 'fake-model',
         folder: base,
-        text: '',
+        prompt: '',
         commandId: 'initial'
       })
       const ends = async () => {
@@ -1329,7 +1329,7 @@ test.skipIf(keeperBinary === null)(
         queue: false,
         ...input,
         commandId: 'first',
-        text: 'first'
+        prompt: 'first'
       })
       await vi.waitFor(async () =>
         expect((await manager.getSession(input)).activeTurnId).toBe('first')
@@ -1344,7 +1344,7 @@ test.skipIf(keeperBinary === null)(
         queue: false,
         ...input,
         commandId: 'quit-turn',
-        text: 'quit-no-reply'
+        prompt: 'quit-no-reply'
       })
       await vi.waitFor(async () =>
         expect((await manager.getSession(input)).activeTurnId).toBe('quit-turn')
@@ -1390,12 +1390,12 @@ test.skipIf(keeperBinary === null)(
         provider: bundle.id,
         model: 'fake-model',
         folder: base,
-        text: ''
+        prompt: ''
       })
       const send = {
         ...input,
         commandId: 'message',
-        text: 'inspect message journal',
+        prompt: 'inspect message journal',
         queue: false,
         metadata: { note: 'A note.' }
       }
@@ -1405,7 +1405,7 @@ test.skipIf(keeperBinary === null)(
         expect(JSON.parse(before)).toEqual([
           expect.objectContaining({
             type: 'message.user',
-            text: send.text,
+            text: send.prompt,
             metadata: send.metadata,
             messageId: send.commandId,
             steer: false
@@ -1438,7 +1438,7 @@ test.skipIf(keeperBinary === null)(
         provider: bundle.id,
         model: 'fake-model',
         folder: base,
-        text: ''
+        prompt: ''
       })
       const entries = async () => {
         const rows: SharedEntry[] = []
@@ -1450,18 +1450,23 @@ test.skipIf(keeperBinary === null)(
       const before = await entries()
       const refusal = {
         kind: 'unsupported-by-provider',
-        capability: 'messageKinds',
+        capability: 'messageRoles',
         provider: bundle.id
       }
       await expect(
-        manager.send({ ...input, commandId: 'role', text: 'x', kind: 'system' })
+        manager.send({
+          ...input,
+          commandId: 'role',
+          prompt: 'x',
+          role: 'system'
+        })
       ).rejects.toMatchObject(refusal)
       await expect(
         manager.send({
           ...input,
           commandId: 'role-now',
-          text: 'x',
-          kind: 'assistant',
+          prompt: 'x',
+          role: 'assistant',
           queue: false
         })
       ).rejects.toMatchObject(refusal)
@@ -1471,8 +1476,8 @@ test.skipIf(keeperBinary === null)(
           model: 'fake-model',
           folder: base,
           sessionId: 'kinds-start',
-          text: 'x',
-          kind: 'system'
+          prompt: 'x',
+          role: 'system'
         })
       ).rejects.toMatchObject(refusal)
       expect(await entries()).toEqual(before)
@@ -1494,7 +1499,7 @@ test.skipIf(keeperBinary === null)(
     const manager = await createSessionManager({
       ...options,
       providers: [
-        { ...bundle, support: { ...bundle.support, messageKinds: ['system'] } }
+        { ...bundle, support: { ...bundle.support, messageRoles: ['system'] } }
       ]
     })
     try {
@@ -1503,18 +1508,18 @@ test.skipIf(keeperBinary === null)(
         provider: bundle.id,
         model: 'fake-model',
         folder: base,
-        text: '',
-        kind: 'system'
+        prompt: '',
+        role: 'system'
       })
       const before: SharedEntry[] = []
       await manager.read(input, entry => {
         before.push(entry)
       })
       await expect(
-        manager.send({ ...input, commandId: 'plain', text: 'hello' })
+        manager.send({ ...input, commandId: 'plain', prompt: 'hello' })
       ).rejects.toMatchObject({
         kind: 'unsupported-by-provider',
-        capability: 'messageKinds'
+        capability: 'messageRoles'
       })
       const after: SharedEntry[] = []
       await manager.read(input, entry => {
@@ -1546,7 +1551,7 @@ test.skipIf(keeperBinary === null)(
         provider: bundle.id,
         model: 'fake-model',
         folder: base,
-        text: ''
+        prompt: ''
       })
       await vi.waitFor(async () =>
         expect(await manager.getSession(input)).toMatchObject({
@@ -1559,7 +1564,7 @@ test.skipIf(keeperBinary === null)(
           ...input,
           queue: true,
           commandId: 'queued',
-          text: 'report'
+          prompt: 'report'
         })
       ).resolves.toBe('queued')
       await expect(
@@ -1567,7 +1572,7 @@ test.skipIf(keeperBinary === null)(
           queue: false,
           ...input,
           commandId: 'act-now',
-          text: 'also this'
+          prompt: 'also this'
         })
       ).resolves.toBe('steered')
       await vi.waitFor(async () => {
@@ -1609,19 +1614,19 @@ test.skipIf(keeperBinary === null)(
         provider: bundle.id,
         model: 'fake-model',
         folder: base,
-        text: ''
+        prompt: ''
       })
       await manager.send({
         ...input,
         commandId: 'opening',
-        text: 'gated opening',
+        prompt: 'gated opening',
         queue: true
       })
       await vi.waitFor(() => stat(join(base, 'agent-opening')))
       await manager.send({
         ...input,
         commandId: 'later',
-        text: 'queue report later',
+        prompt: 'queue report later',
         queue: true
       })
       const stopped = manager.stop({ ...input, commandId: 'stop-opening' })
@@ -1668,12 +1673,12 @@ test.skipIf(keeperBinary === null)(
         provider: bundle.id,
         model: 'fake-model',
         folder: base,
-        text: ''
+        prompt: ''
       })
       const sent = manager.send({
         ...input,
         commandId: 'unsent',
-        text: 'never sent',
+        prompt: 'never sent',
         queue: false
       })
       const stopped = manager.stop({ ...input, commandId: 'stop-unsent' })
@@ -1706,12 +1711,12 @@ test.skipIf(keeperBinary === null)(
         provider: bundle.id,
         model: 'fake-model',
         folder: base,
-        text: ''
+        prompt: ''
       })
       await manager.send({
         ...input,
         commandId: 'written',
-        text: 'gated opening',
+        prompt: 'gated opening',
         queue: false
       })
       await vi.waitFor(() => stat(join(base, 'agent-opening')))
@@ -1719,7 +1724,7 @@ test.skipIf(keeperBinary === null)(
       const behind = manager.send({
         ...input,
         commandId: 'behind',
-        text: 'behind',
+        prompt: 'behind',
         queue: false
       })
       const stopped = manager.stop({ ...input, commandId: 'stop-written' })
@@ -1777,12 +1782,12 @@ test.skipIf(keeperBinary === null)(
         provider: bundle.id,
         model: 'fake-model',
         folder: base,
-        text: ''
+        prompt: ''
       })
       const sent = manager.send({
         ...input,
         commandId: 'unsent',
-        text: 'never sent',
+        prompt: 'never sent',
         queue: false
       })
       void sent.catch(() => undefined)
@@ -1812,12 +1817,12 @@ test.skipIf(keeperBinary === null)(
         provider: bundle.id,
         model: 'fake-model',
         folder: base,
-        text: ''
+        prompt: ''
       })
       const sent = manager.send({
         ...input,
         commandId: 'rejected',
-        text: 'reject opening',
+        prompt: 'reject opening',
         queue: false
       })
       void sent.catch(() => undefined)
@@ -1826,7 +1831,7 @@ test.skipIf(keeperBinary === null)(
         manager.send({
           ...input,
           commandId: 'waiting',
-          text: 'queue report waiting',
+          prompt: 'queue report waiting',
           queue: true
         })
       ).resolves.toBe('queued')
@@ -1866,7 +1871,7 @@ test.skipIf(keeperBinary === null).each(['opened', 'stopped', null] as const)(
         provider: bundle.id,
         model: 'fake-model',
         folder: base,
-        text: 'working',
+        prompt: 'working',
         commandId: 'opening'
       })
       await vi.waitFor(async () =>
@@ -1877,7 +1882,7 @@ test.skipIf(keeperBinary === null).each(['opened', 'stopped', null] as const)(
           manager.send({
             ...session,
             commandId: 'waiting',
-            text: 'queue report waiting',
+            prompt: 'queue report waiting',
             queue: true
           })
         ).resolves.toBe('queued')
@@ -1932,7 +1937,7 @@ test.skipIf(keeperBinary === null)(
         provider: bundle.id,
         model: 'fake-model',
         folder: base,
-        text: 'queue report initial',
+        prompt: 'queue report initial',
         commandId: 'opening'
       })
       await vi.waitFor(async () =>
@@ -1948,7 +1953,7 @@ test.skipIf(keeperBinary === null)(
           manager.send({
             ...session,
             commandId: 'deferred',
-            text: 'queue report deferred',
+            prompt: 'queue report deferred',
             queue: false
           })
         ).resolves.toBe('queued')
@@ -1988,7 +1993,7 @@ test.skipIf(keeperBinary === null)(
         provider: bundle.id,
         model: 'fake-model',
         folder: base,
-        text: 'work',
+        prompt: 'work',
         commandId: 'old-turn'
       })
       await vi.waitFor(async () =>
@@ -1996,7 +2001,7 @@ test.skipIf(keeperBinary === null)(
       )
       const message = {
         ...input,
-        text: 'silent steer',
+        prompt: 'silent steer',
         commandId: 'silent',
         queue: false
       }
@@ -2045,7 +2050,7 @@ test.skipIf(keeperBinary === null)(
         provider: bundle.id,
         model: 'fake-model',
         folder: base,
-        text: ''
+        prompt: ''
       })
       await manager.stopEverything()
       refuse = true
@@ -2061,7 +2066,7 @@ test.skipIf(keeperBinary === null)(
           manager.send({
             ...session,
             commandId: messageId,
-            text: `queue report ${messageId}`,
+            prompt: `queue report ${messageId}`,
             queue: true
           })
         ).resolves.toBe('queued')
@@ -2134,14 +2139,14 @@ test.skipIf(keeperBinary === null).each([
         provider: bundle.id,
         model: 'fake-model',
         folder: base,
-        text: '',
+        prompt: '',
         hostTools: ['fixture']
       })
       await manager.send({
         queue: false,
         ...session,
         commandId: 'opening',
-        text:
+        prompt:
           scenario === 'refused first prompt'
             ? 'reject opening'
             : scenario === 'second act-now'
@@ -2161,7 +2166,7 @@ test.skipIf(keeperBinary === null).each([
         .send({
           ...session,
           commandId: 'second',
-          text: 'queue report follow-up',
+          prompt: 'queue report follow-up',
           queue: scenario === 'queued agent'
         })
         .catch((error: unknown) => {
@@ -2337,7 +2342,7 @@ test
       await manager.startSession({
         ...input,
         commandId: 'first',
-        text: 'remember papaya'
+        prompt: 'remember papaya'
       })
       await vi.waitFor(async () =>
         expect((await manager.getSession(session)).vendorSessionId).toEqual(
@@ -2358,7 +2363,7 @@ test
           queue: false,
           ...session,
           commandId: 'lost-turn',
-          text: 'loses conversation'
+          prompt: 'loses conversation'
         })
         await vi.waitFor(async () =>
           expect(
@@ -2382,7 +2387,7 @@ test
           manager.send({
             ...session,
             commandId: 'queued',
-            text: 'queue report agent',
+            prompt: 'queue report agent',
             queue: true
           })
         ).resolves.toBe('queued')
@@ -2403,18 +2408,18 @@ test
       } else {
         const refused =
           scenario === 'ask'
-            ? manager.ask({ ...session, text: 'absent text' })
+            ? manager.ask({ ...session, prompt: 'absent text' })
             : scenario === 'start'
               ? manager.startSession({
                   ...input,
                   commandId: 'absent',
-                  text: 'absent text'
+                  prompt: 'absent text'
                 })
               : manager.send({
                   queue: false,
                   ...session,
                   commandId: 'absent',
-                  text: 'absent text'
+                  prompt: 'absent text'
                 })
         if (scenario === 'send') {
           await expect(refused).resolves.toBe('queued')
@@ -2465,7 +2470,7 @@ test
           queue: false,
           ...session,
           commandId: 'later',
-          text: 'queue report later'
+          prompt: 'queue report later'
         })
       await vi.waitFor(async () => {
         const entries = await read()
@@ -2542,7 +2547,7 @@ test.skipIf(keeperBinary === null)(
       await manager.startSession({
         ...input,
         commandId: 'lost-turn',
-        text: 'loses conversation'
+        prompt: 'loses conversation'
       })
       await vi.waitFor(async () =>
         expect(
@@ -2554,7 +2559,7 @@ test.skipIf(keeperBinary === null)(
       await expect(
         manager.startSession({
           ...input,
-          text: '',
+          prompt: '',
           vendorTools: { helpers: 'off' }
         })
       ).rejects.toMatchObject({
@@ -2574,7 +2579,7 @@ test.skipIf(keeperBinary === null)(
           queue: false,
           ...input,
           commandId: 'second',
-          text: 'later'
+          prompt: 'later'
         })
       ).resolves.toBe('queued')
       await vi.waitFor(async () => {
@@ -2627,7 +2632,7 @@ test.skipIf(keeperBinary === null)(
         provider: bundle.id,
         model: 'fake-model',
         folder: base,
-        text: 'remember papaya',
+        prompt: 'remember papaya',
         commandId: 'original'
       })
       await vi.waitFor(async () =>
@@ -2640,7 +2645,7 @@ test.skipIf(keeperBinary === null)(
       await manager.send({
         queue: false,
         ...session,
-        text: 'queue report second',
+        prompt: 'queue report second',
         commandId: 'second'
       })
       await vi.waitFor(async () =>
@@ -2662,7 +2667,7 @@ test.skipIf(keeperBinary === null)(
         manager.send({
           queue: false,
           ...session,
-          text: 'remember papaya',
+          prompt: 'remember papaya',
           commandId: 'original'
         })
       ).rejects.toMatchObject({ delivery: 'unknown' })
@@ -2688,7 +2693,7 @@ test.skipIf(keeperBinary === null)(
       model: 'fake-model',
       folder: base,
       commandId: 'first',
-      text: 'initial work'
+      prompt: 'initial work'
     })
     try {
       await vi.waitFor(async () =>
@@ -2713,7 +2718,7 @@ test.skipIf(keeperBinary === null)(
         queue: false,
         ...session,
         commandId: 'later',
-        text: 'working'
+        prompt: 'working'
       })
       await vi.waitFor(async () =>
         expect((await manager.getSession(session)).activeTurnId).toBe('later')
@@ -2794,13 +2799,13 @@ test
         provider: bundle.id,
         model: 'fake-model',
         folder: base,
-        text: ''
+        prompt: ''
       })
       await expect(
         manager.send({
           queue: false,
           ...session,
-          text: 'remember papaya',
+          prompt: 'remember papaya',
           commandId: 'original'
         })
       ).rejects.toThrow('fixture: interrupted after the vendor receipt')
@@ -2814,7 +2819,7 @@ test
       await manager.send({
         queue: false,
         ...session,
-        text: 'queue report second',
+        prompt: 'queue report second',
         commandId: 'second'
       })
       await vi.waitFor(async () =>
@@ -2866,7 +2871,7 @@ test
         await manager.send({
           queue: false,
           ...session,
-          text: 'queue report third',
+          prompt: 'queue report third',
           commandId: 'third'
         })
         await vi.waitFor(async () => {
@@ -2893,7 +2898,7 @@ test
       const retry = manager.send({
         queue: false,
         ...session,
-        text:
+        prompt:
           scenario === 'different' ? 'different content' : 'remember papaya',
         commandId: 'original'
       })
@@ -2979,13 +2984,13 @@ test
         provider: bundle.id,
         model: 'fake-model',
         folder: base,
-        text: ''
+        prompt: ''
       })
       await expect(
         manager.send({
           queue: false,
           ...session,
-          text: 'remember papaya',
+          prompt: 'remember papaya',
           commandId: 'original'
         })
       ).rejects.toThrow('fixture: receipt recorded')
@@ -2999,7 +3004,7 @@ test
       await manager.send({
         queue: false,
         ...session,
-        text: 'queue report second',
+        prompt: 'queue report second',
         commandId: 'second'
       })
       await vi.waitFor(async () =>
@@ -3018,7 +3023,7 @@ test
       await manager.send({
         queue: false,
         ...session,
-        text: 'queue report third',
+        prompt: 'queue report third',
         commandId: 'third'
       })
       await vi.waitFor(async () => {
@@ -3066,7 +3071,7 @@ test
       const retry = manager.send({
         queue: false,
         ...session,
-        text: 'remember papaya',
+        prompt: 'remember papaya',
         commandId: 'original'
       })
       if (scenario === 'no-intent') {
@@ -3116,7 +3121,7 @@ test
         queue: false,
         ...session,
         commandId: 'fresh',
-        text: 'queue report fresh'
+        prompt: 'queue report fresh'
       })
       await vi.waitFor(async () =>
         expect(
@@ -3180,7 +3185,7 @@ test.skipIf(keeperBinary === null).each([
         provider: bundle.id,
         model: 'fake-model',
         folder: base,
-        text: 'hello'
+        prompt: 'hello'
       })
       const old: SharedEntry[] = []
       await manager.read({ ...session, raw: true }, entry => {
@@ -3275,7 +3280,7 @@ test.skipIf(keeperBinary === null).each([false, true])(
         provider: bundle.id,
         model: 'fake-model',
         folder: base,
-        text: 'hello'
+        prompt: 'hello'
       })
       for (let index = 0; index < 600; index++)
         host?.appendHistory({
@@ -3352,7 +3357,7 @@ const seededManager = async (rows: number) => {
     provider: bundle.id,
     model: 'fake-model',
     folder: base,
-    text: 'queue report seed'
+    prompt: 'queue report seed'
   })
   await vi.waitFor(async () => {
     const view = await manager.getSession(session)
@@ -3399,7 +3404,7 @@ test.skipIf(keeperBinary === null)(
       })
     ])
     try {
-      await manager.send({ ...session, text: 'live now', queue: false })
+      await manager.send({ ...session, prompt: 'live now', queue: false })
       await vi.waitFor(async () => {
         const all = await everything()
         expect(all.length).toBeGreaterThan(601)
@@ -3519,7 +3524,7 @@ test.skipIf(keeperBinary === null).each([false, true])(
     try {
       expect(restart).toBeDefined()
       await restart
-      await manager.send({ ...session, text: 'after restart', queue: false })
+      await manager.send({ ...session, prompt: 'after restart', queue: false })
       await vi.waitFor(async () => {
         const all = await everything()
         expect(received).toEqual(all)
@@ -3582,10 +3587,10 @@ test.skipIf(keeperBinary === null)(
       provider: bundle.id,
       model: 'fake-model',
       folder: base,
-      text: ''
+      prompt: ''
     })
     for (const text of ['queue report first', 'queue report second']) {
-      await manager.send({ ...session, text, queue: false })
+      await manager.send({ ...session, prompt: text, queue: false })
       await vi.waitFor(async () => {
         const turns = (await manager.readConversation(session)).turns
         expect(turns.at(-1)?.outcome).toBe('completed')
@@ -3700,7 +3705,7 @@ test.skipIf(keeperBinary === null)(
       captured.onPage = () => pages++
       await manager.send({
         ...session,
-        text: 'after the backlog',
+        prompt: 'after the backlog',
         queue: false
       })
       await vi.waitFor(() => expect(received).toContain('backlog-499'))
@@ -3754,7 +3759,7 @@ test.skipIf(keeperBinary === null)(
       }
       await manager.send({
         ...session,
-        text: 'after the backlog',
+        prompt: 'after the backlog',
         queue: false
       })
       await vi.waitFor(() => expect(drops).toEqual(['protocol']))
@@ -3763,7 +3768,7 @@ test.skipIf(keeperBinary === null)(
       expect(new Set(received).size).toBe(received.length)
       // Later commits reach a new subscriber, and the ended one gets nothing more.
       const count = received.length
-      await manager.send({ ...session, text: 'later', queue: false })
+      await manager.send({ ...session, prompt: 'later', queue: false })
       const again: string[] = []
       const next = await manager.subscribe(
         { ...session, after: null, raw: true },
@@ -3791,7 +3796,7 @@ test.skipIf(keeperBinary === null).each(['agent', 'act-now'] as const)(
         provider: bundle.id,
         model: 'fake-model',
         folder: base,
-        text: 'working',
+        prompt: 'working',
         commandId: 'initial'
       })
       await vi.waitFor(async () =>
@@ -3804,7 +3809,7 @@ test.skipIf(keeperBinary === null).each(['agent', 'act-now'] as const)(
           manager.send({
             ...session,
             commandId: 'queued',
-            text: 'queue report held',
+            prompt: 'queue report held',
             queue: true
           })
         ).resolves.toBe('queued')
@@ -3814,7 +3819,7 @@ test.skipIf(keeperBinary === null).each(['agent', 'act-now'] as const)(
           manager.send({
             ...session,
             commandId: 'queued',
-            text: 'gated opening',
+            prompt: 'gated opening',
             queue: true
           })
         ).resolves.toBe('queued')
@@ -3824,7 +3829,7 @@ test.skipIf(keeperBinary === null).each(['agent', 'act-now'] as const)(
               .send({
                 ...session,
                 commandId: 'act-now',
-                text: 'gated opening',
+                prompt: 'gated opening',
                 queue: false
               })
               .then(
@@ -3879,7 +3884,7 @@ test.skipIf(keeperBinary === null)(
         provider: bundle.id,
         model: 'fake-model',
         folder: base,
-        text: 'working',
+        prompt: 'working',
         commandId: 'initial'
       })
       await vi.waitFor(async () =>
@@ -3889,7 +3894,7 @@ test.skipIf(keeperBinary === null)(
       await manager.send({
         ...session,
         commandId: 'queued',
-        text: 'gated opening',
+        prompt: 'gated opening',
         queue: true
       })
       await vi.waitFor(() => stat(join(base, 'agent-opening')))
@@ -3931,7 +3936,7 @@ test.skipIf(keeperBinary === null)(
         provider: bundle.id,
         model: 'fake-model',
         folder: base,
-        text: 'remember papaya',
+        prompt: 'remember papaya',
         commandId: 'initial'
       })
       await vi.waitFor(async () =>
@@ -3943,7 +3948,7 @@ test.skipIf(keeperBinary === null)(
         queue: false,
         ...session,
         commandId: 'working',
-        text: 'working'
+        prompt: 'working'
       })
       await vi.waitFor(async () =>
         expect((await manager.getSession(session)).activeTurnId).toBe('working')
@@ -3952,7 +3957,7 @@ test.skipIf(keeperBinary === null)(
       await manager.send({
         ...session,
         commandId: 'queued',
-        text: 'gated opening',
+        prompt: 'gated opening',
         queue: true
       })
       await vi.waitFor(() => stat(join(base, 'agent-opening')))
@@ -3963,7 +3968,7 @@ test.skipIf(keeperBinary === null)(
         queue: false,
         ...session,
         commandId: 'next',
-        text: 'queue report after reopening'
+        prompt: 'queue report after reopening'
       })
       await vi.waitFor(async () => {
         const rows: SharedEntry[] = []
@@ -4026,7 +4031,7 @@ test.skipIf(keeperBinary === null)(
         provider: bundle.id,
         model: 'fake-model',
         folder: base,
-        text: 'finishes on its own',
+        prompt: 'finishes on its own',
         commandId: 'working'
       })
       await vi.waitFor(async () =>
@@ -4079,7 +4084,7 @@ test.skipIf(keeperBinary === null)(
           provider: bundle.id,
           model: 'fake-model',
           folder: base,
-          text: '',
+          prompt: '',
           settings: { temperature: 'high' }
         })
       ).rejects.toThrow('No place for temperature')
@@ -4088,7 +4093,7 @@ test.skipIf(keeperBinary === null)(
         provider: bundle.id,
         model: 'fake-model',
         folder: base,
-        text: '',
+        prompt: '',
         settings: { permission: 'future' }
       })
       await manager.stopEverything()
@@ -4125,7 +4130,7 @@ test.skipIf(keeperBinary === null)(
         provider: bundle.id,
         model: 'fake-model',
         folder: base,
-        text: '',
+        prompt: '',
         settings: { temperature: true }
       })
       expect((await manager.getSession(session)).settings).toMatchObject({
@@ -4147,7 +4152,7 @@ test.skipIf(keeperBinary === null)(
         provider: bundle.id,
         model: 'fake-model',
         folder: base,
-        text: 'work',
+        prompt: 'work',
         settings: { effort: 'high', permission: 'full' }
       })
       const running = await manager.changeSelection({
@@ -4211,7 +4216,7 @@ test.skipIf(keeperBinary === null)(
         ...input,
         vendorTools: { memory: 'off' },
         commandId: 'first',
-        text: 'remember papaya'
+        prompt: 'remember papaya'
       })
       await vi.waitFor(async () =>
         expect((await manager.getSession(session)).vendorSessionId).toEqual(
@@ -4225,13 +4230,13 @@ test.skipIf(keeperBinary === null)(
         manager.startSession({
           ...input,
           vendorTools: { memory: 'leave' },
-          text: ''
+          prompt: ''
         })
       ).rejects.toMatchObject({ kind: 'unsupported-by-provider' })
       await manager.startSession({
         ...input,
         vendorTools: { helpers: 'off' },
-        text: ''
+        prompt: ''
       })
       expect((await manager.getSession(session)).vendorTools).toMatchObject({
         helpers: 'off',
@@ -4243,7 +4248,7 @@ test.skipIf(keeperBinary === null)(
         queue: false,
         ...session,
         commandId: 'second',
-        text: 'again'
+        prompt: 'again'
       })
       await vi.waitFor(() =>
         expect(launches).toEqual([
@@ -4293,7 +4298,7 @@ test
         folder: base,
         vendorTools,
         commandId: 'first',
-        text: 'remember papaya'
+        prompt: 'remember papaya'
       })
       await vi.waitFor(() => expect(launches).toHaveLength(1))
       expect(launches[0]).toEqual({ helpers: 'leave', questions: 'leave' })
@@ -4322,7 +4327,7 @@ test.skipIf(keeperBinary === null)(
           model: 'fake-model',
           folder: base,
           vendorTools: { memory: 'off' },
-          text: 'hello'
+          prompt: 'hello'
         })
       ).rejects.toMatchObject({
         kind: 'unsupported-by-provider',
@@ -4375,7 +4380,7 @@ test.skipIf(keeperBinary === null)(
         provider: bundle.id,
         model: 'fake-model',
         folder: base,
-        text: 'helper tool',
+        prompt: 'helper tool',
         hostTools: ['worker']
       })
       await vi.waitFor(() => expect(calls).toEqual(['worker']))
@@ -4384,7 +4389,7 @@ test.skipIf(keeperBinary === null)(
         provider: bundle.id,
         model: 'fake-model',
         folder: base,
-        text: 'helper tool',
+        prompt: 'helper tool',
         hostTools: []
       })
       await vi.waitFor(async () =>
@@ -4467,7 +4472,7 @@ test.skipIf(keeperBinary === null)(
         model: 'fake-model',
         folder: base,
         commandId: 'opening',
-        text: 'remember papaya',
+        prompt: 'remember papaya',
         hostTools: ['one']
       })
       await vi.waitFor(async () =>
@@ -4483,7 +4488,7 @@ test.skipIf(keeperBinary === null)(
         provider: bundle.id,
         model: 'fake-model',
         folder: base,
-        text: 'remain active',
+        prompt: 'remain active',
         hostTools: ['two']
       })
       await vi.waitFor(async () =>
@@ -4559,7 +4564,7 @@ test
         model: 'fake-model',
         folder: base,
         commandId: 'first',
-        text: 'remember papaya',
+        prompt: 'remember papaya',
         hostTools: ['one']
       })
       await vi.waitFor(async () => {
@@ -4586,7 +4591,7 @@ test
         queue: false,
         ...session,
         commandId: 'next',
-        text: 'queue report after rename failure'
+        prompt: 'queue report after rename failure'
       })
       await vi.waitFor(async () =>
         expect((await manager.readConversation(session)).turns).toHaveLength(2)
@@ -4643,17 +4648,17 @@ test.skipIf(keeperBinary === null)(
         provider: bundle.id,
         model: 'fake-model',
         folder: base,
-        text: ''
+        prompt: ''
       })
       const route = Promise.withResolvers<string>()
       await manager.subscribe({ ...session, after: null }, entry => {
         // Answer in the same tick the question reaches the subscriber.
         if (entry.type === 'question')
           manager
-            .send({ ...session, text: 'yes', queue: false })
+            .send({ ...session, prompt: 'yes', queue: false })
             .then(route.resolve, route.reject)
       })
-      await manager.send({ ...session, text: 'ask in turn', queue: false })
+      await manager.send({ ...session, prompt: 'ask in turn', queue: false })
       expect(await route.promise).toBe('answered')
     } finally {
       await manager.stopEverything()
@@ -4684,7 +4689,7 @@ test.skipIf(keeperBinary === null)(
         provider: bundle.id,
         model: 'fake-model',
         folder: base,
-        text: ''
+        prompt: ''
       })
       const asked = Promise.withResolvers<string>()
       const answered = Promise.withResolvers<SharedEntry>()
@@ -4692,7 +4697,7 @@ test.skipIf(keeperBinary === null)(
         if (entry.type === 'question') asked.resolve(entry.questionId)
         if (entry.type === 'question.answered') answered.resolve(entry)
       })
-      await manager.send({ ...session, text: 'ask three', queue: false })
+      await manager.send({ ...session, prompt: 'ask three', queue: false })
       const questionId = await asked.promise
       const refused = (answers: Record<string, unknown>, id = questionId) =>
         expect(
@@ -4711,7 +4716,7 @@ test.skipIf(keeperBinary === null)(
       await refused({ fruit: { options: ['Apple'] } }, 'another-question')
       // Three questions: a plain message can't answer them.
       await expect(
-        manager.send({ ...session, text: 'Banana', queue: false })
+        manager.send({ ...session, prompt: 'Banana', queue: false })
       ).rejects.toMatchObject({ kind: 'invalid-request' })
       const input = {
         ...session,
@@ -4784,7 +4789,7 @@ test.skipIf(keeperBinary === null)(
         provider: bundle.id,
         model: 'fake-model',
         folder: base,
-        text: ''
+        prompt: ''
       })
       const asked = Promise.withResolvers<string>()
       const answered = Promise.withResolvers<SharedEntry>()
@@ -4792,7 +4797,7 @@ test.skipIf(keeperBinary === null)(
         if (entry.type === 'question') asked.resolve(entry.questionId)
         if (entry.type === 'question.answered') answered.resolve(entry)
       })
-      await manager.send({ ...session, text: 'ask three', queue: false })
+      await manager.send({ ...session, prompt: 'ask three', queue: false })
       const questionId = await asked.promise
       const input = {
         ...session,
@@ -4829,7 +4834,7 @@ test.skipIf(keeperBinary === null)(
       })
       // Nothing is open: a message sent now is a message.
       expect(
-        await manager.send({ ...session, text: 'carry on', queue: false })
+        await manager.send({ ...session, prompt: 'carry on', queue: false })
       ).not.toBe('answered')
     } finally {
       await manager.stopEverything()
@@ -4854,17 +4859,17 @@ test.skipIf(keeperBinary === null)(
         provider: bundle.id,
         model: 'fake-model',
         folder: base,
-        text: ''
+        prompt: ''
       })
       const asked = Promise.withResolvers<string>()
       await manager.subscribe({ ...session, after: null }, entry => {
         if (entry.type === 'question') asked.resolve(entry.questionId)
       })
-      await manager.send({ ...session, text: 'ask in turn', queue: false })
+      await manager.send({ ...session, prompt: 'ask in turn', queue: false })
       const questionId = await asked.promise
       // A message and answerQuestion() at once: only one reaches the harness.
       const results = await Promise.allSettled([
-        manager.send({ ...session, text: 'yes', queue: false }),
+        manager.send({ ...session, prompt: 'yes', queue: false }),
         manager.answerQuestion({
           ...session,
           questionId,
@@ -4888,7 +4893,7 @@ test.skipIf(keeperBinary === null)(
         provider: plain.bundle.id,
         model: 'fake-model',
         folder: plain.base,
-        text: ''
+        prompt: ''
       })
       await expect(
         refusing.answerQuestion({
@@ -4918,7 +4923,7 @@ test.skipIf(keeperBinary === null)(
         provider: bundle.id,
         model: 'fake-model',
         folder: base,
-        text: ''
+        prompt: ''
       })
       const answered = Promise.withResolvers<unknown>()
       let asked = false
@@ -4936,7 +4941,11 @@ test.skipIf(keeperBinary === null)(
             .then(answered.resolve, answered.reject)
         }
       })
-      await manager.send({ ...session, text: 'approve in turn', queue: false })
+      await manager.send({
+        ...session,
+        prompt: 'approve in turn',
+        queue: false
+      })
       await expect(answered.promise).resolves.toEqual({ outcome: 'approved' })
     } finally {
       await manager.stopEverything()
@@ -4955,13 +4964,17 @@ test.skipIf(keeperBinary === null)(
         provider: bundle.id,
         model: 'fake-model',
         folder: base,
-        text: ''
+        prompt: ''
       })
       const asked = Promise.withResolvers<string>()
       await manager.subscribe({ ...session, after: null }, entry => {
         if (entry.type === 'approval.requested') asked.resolve(entry.approvalId)
       })
-      await manager.send({ ...session, text: 'approve in turn', queue: false })
+      await manager.send({
+        ...session,
+        prompt: 'approve in turn',
+        queue: false
+      })
       const approvalId = await asked.promise
       const note = 'rename it instead'
       await expect(
@@ -5011,7 +5024,7 @@ test.skipIf(keeperBinary === null)(
         provider: bundle.id,
         model: 'fake-model',
         folder: base,
-        text: ''
+        prompt: ''
       })
       const settled = Promise.withResolvers<string>()
       let asked = false
@@ -5034,7 +5047,7 @@ test.skipIf(keeperBinary === null)(
       // The approval arrives with the agent's exit, so the pump never opens it.
       await manager.send({
         ...session,
-        text: 'approve then exit',
+        prompt: 'approve then exit',
         queue: false
       })
       expect(await settled.promise).toBe('That approval is no longer open.')
@@ -5118,7 +5131,7 @@ test.skipIf(keeperBinary === null)(
         model: 'fake-model',
         folder: base,
         commandId: 'opening',
-        text: 'remember papaya',
+        prompt: 'remember papaya',
         hostTools: ['two']
       })
       // The opening turn has ended, so its conversation can be resumed.
@@ -5149,7 +5162,7 @@ test.skipIf(keeperBinary === null)(
         provider: bundle.id,
         model: 'fake-model',
         folder: base,
-        text: 'remain active',
+        prompt: 'remain active',
         hostTools: ['two']
       })
       await vi.waitFor(async () =>
@@ -5262,7 +5275,7 @@ test.skipIf(keeperBinary === null)(
         model: 'fake-model',
         folder: base,
         commandId: 'opening',
-        text: 'remember papaya'
+        prompt: 'remember papaya'
       })
       await vi.waitFor(async () =>
         expect((await manager.getSession(session)).state).toBe('idle')

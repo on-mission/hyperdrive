@@ -437,7 +437,7 @@ test.skipIf(keeper === null)(
         model: 'm',
         folder: root,
         hostTools: ['alpha'],
-        text: 'alpha'
+        prompt: 'alpha'
       })
       const beta = await manager.startSession({
         sessionId: 'beta',
@@ -445,7 +445,7 @@ test.skipIf(keeper === null)(
         model: 'm',
         folder: root,
         hostTools: ['beta'],
-        text: 'beta'
+        prompt: 'beta'
       })
       await vi.waitFor(() => expect(calls).toHaveLength(2), { timeout: 15000 })
       expect(
@@ -497,7 +497,7 @@ test.skipIf(keeper === null)(
       await manager.send({
         queue: false,
         ...beta,
-        text: 'beta',
+        prompt: 'beta',
         commandId: 'again'
       })
       await vi.waitFor(
@@ -517,7 +517,7 @@ test.skipIf(keeper === null)(
       await manager.send({
         queue: false,
         ...beta,
-        text: 'alpha',
+        prompt: 'alpha',
         commandId: 'after-relaunch'
       })
       await vi.waitFor(

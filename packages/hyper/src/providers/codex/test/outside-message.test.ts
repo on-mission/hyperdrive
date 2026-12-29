@@ -252,7 +252,7 @@ const fs=require('node:fs');const rl=require('node:readline').createInterface({i
         provider: 'codex',
         model: 'fixture',
         folder: root,
-        text: ''
+        prompt: ''
       })
       await writeFile(join(root, 'queue'), '')
       await vi.waitFor(async () =>

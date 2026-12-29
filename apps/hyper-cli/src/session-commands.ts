@@ -473,7 +473,7 @@ export const runStart = async (args: readonly string[]): Promise<void> => {
   const manager = await connectSessionManager({
     dataDirectory: dataDirectoryArg(values.data)
   })
-  const catalogue = await manager.listCatalogue({ providerId: provider })
+  const catalogue = await manager.listCatalogue({ provider })
   const model =
     values.model ??
     catalogue.defaultModelId ??
@@ -492,7 +492,7 @@ export const runStart = async (args: readonly string[]): Promise<void> => {
     provider,
     folder: expandHome(folder),
     model,
-    text,
+    prompt: text,
     ...(appendSystemPrompt === undefined ? {} : { appendSystemPrompt }),
     ...(mcpServers.length === 0 ? {} : { mcpServers })
   }
@@ -543,7 +543,7 @@ export const runSend = async (args: readonly string[]): Promise<void> => {
   })
   const message = {
     sessionId,
-    text,
+    prompt: text,
     commandId: createId(),
     ...(values.now === true ? { queue: false } : {})
   }

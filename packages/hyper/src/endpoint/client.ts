@@ -422,7 +422,9 @@ const post = (
         new HyperFailure(
           'cancelled',
           'The command was cancelled.',
-          'providerId' in body ? { provider: body.providerId } : {}
+          'provider' in body && body.provider !== undefined
+            ? { provider: body.provider }
+            : {}
         )
       )
     if (signal?.aborted) aborted()
@@ -475,7 +477,7 @@ export const connectSessionManager = async (options: {
   }
 
   const installFrames = (input: {
-    providerId: string
+    provider: string
     signal?: AbortSignal
   }): AsyncIterable<InstallFrame> => {
     return (async function* (): AsyncGenerator<InstallFrame> {
@@ -491,7 +493,7 @@ export const connectSessionManager = async (options: {
         pending?.()
       }
       const stop = await startStream(
-        { operation: 'install', providerId: input.providerId },
+        { operation: 'install', provider: input.provider },
         (value, halt) => {
           const parsed = installFrameSchema.safeParse(value)
           if (!parsed.success) {
@@ -570,14 +572,14 @@ export const connectSessionManager = async (options: {
   const manager: ServedSessionManager = {
     async checkForUpdate(input) {
       return call(
-        { operation: 'checkForUpdate', providerId: input.providerId },
+        { operation: 'checkForUpdate', provider: input.provider },
         serveResponseSchemas.checkForUpdate,
         input.signal
       )
     },
     async status(input) {
       return call(
-        { operation: 'status', providerId: input.providerId },
+        { operation: 'status', provider: input.provider },
         serveResponseSchemas.status,
         input.signal
       )
@@ -586,7 +588,7 @@ export const connectSessionManager = async (options: {
       return call(
         {
           operation: 'startSignIn',
-          providerId: input.providerId,
+          provider: input.provider,
           ...(input.lane === undefined ? {} : { lane: input.lane }),
           ...(input.inputs === undefined ? {} : { inputs: input.inputs })
         },
@@ -598,7 +600,7 @@ export const connectSessionManager = async (options: {
       await call(
         {
           operation: 'submitSignIn',
-          providerId: input.providerId,
+          provider: input.provider,
           inputs: input.inputs
         },
         serveResponseSchemas.submitSignIn,
@@ -607,7 +609,7 @@ export const connectSessionManager = async (options: {
     },
     async setup(input) {
       return call(
-        { operation: 'setup', providerId: input.providerId },
+        { operation: 'setup', provider: input.provider },
         serveResponseSchemas.setup,
         input.signal
       )
@@ -770,7 +772,7 @@ export const connectSessionManager = async (options: {
         const cancellation: { task: Promise<void> | null } = { task: null }
         const onAbort = (): void => {
           cancellation.task = manager.cancelInstall({
-            providerId: input.providerId,
+            provider: input.provider,
             runId: start.runId
           })
           void cancellation.task.catch(() => undefined)
@@ -791,7 +793,7 @@ export const connectSessionManager = async (options: {
           result,
           cancel: () =>
             manager.cancelInstall({
-              providerId: input.providerId,
+              provider: input.provider,
               runId: start.runId
             }),
           events: () => ({
@@ -831,7 +833,7 @@ export const connectSessionManager = async (options: {
       await call(
         {
           operation: 'cancelInstall',
-          providerId: input.providerId,
+          provider: input.provider,
           runId: input.runId
         },
         serveResponseSchemas.cancelInstall
@@ -841,7 +843,7 @@ export const connectSessionManager = async (options: {
       return call(
         {
           operation: 'listCatalogue',
-          providerId: input.providerId,
+          provider: input.provider,
           ...(input.refresh === undefined ? {} : { refresh: input.refresh })
         },
         serveResponseSchemas.listCatalogue,
@@ -860,7 +862,7 @@ export const connectSessionManager = async (options: {
     },
     async planLimits(input) {
       return call(
-        { operation: 'planLimits', providerId: input.providerId },
+        { operation: 'planLimits', provider: input.provider },
         serveResponseSchemas.planLimits,
         input.signal
       )
@@ -871,7 +873,7 @@ export const connectSessionManager = async (options: {
           operation: 'listCommands',
           input:
             input.sessionId === undefined
-              ? { providerId: input.providerId, folder: input.folder }
+              ? { provider: input.provider, folder: input.folder }
               : { sessionId: input.sessionId }
         },
         serveResponseSchemas.listCommands,

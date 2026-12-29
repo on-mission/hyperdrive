@@ -116,7 +116,7 @@ test.skipIf(keeperBinary === null)(
         model: 'grok-4.7',
         settings: { permission: 'not-a-mode' },
         commandId: 'prompt',
-        text: 'Hi'
+        prompt: 'Hi'
       })
       expect(await readFile(log, 'utf8')).toContain(
         '--permission-mode not-a-mode'
@@ -164,7 +164,7 @@ test.skipIf(keeperBinary === null)(
           model: 'not-a-model',
           settings: { permission: 'not-a-mode' },
           commandId: 'prompt',
-          text: 'Hi'
+          prompt: 'Hi'
         })
       ).rejects.toMatchObject({
         message: expect.stringContaining('Invalid params')
@@ -275,13 +275,13 @@ test.skipIf(keeperBinary === null)(
         model: 'grok-4.7',
         settings: { permission: 'full' },
         commandId: 'first',
-        text: 'first'
+        prompt: 'first'
       })
       await manager.send({
         queue: false,
         sessionId: 'early-turn',
         commandId: 'next',
-        text: 'next'
+        prompt: 'next'
       })
       let view = await manager.getSession({ sessionId: 'early-turn' })
       const entries: SharedEntry[] = []
@@ -389,7 +389,7 @@ test.skipIf(keeperBinary === null)(
         folder,
         model: 'grok-4.5',
         commandId: 'empty',
-        text: ''
+        prompt: ''
       })
       await vi.waitFor(async () => {
         expect(await logged(log).catch(() => [] as string[])).toContain(
@@ -401,7 +401,7 @@ test.skipIf(keeperBinary === null)(
       const send = second.send({
         sessionId: 'hold-model',
         commandId: 'next',
-        text: 'Hi'
+        prompt: 'Hi'
       })
       void send.catch(() => {})
       await Promise.race([
@@ -454,7 +454,7 @@ test.skipIf(keeperBinary === null)(
         model: 'grok-4.7',
         settings: { speed: 'fast' },
         commandId: 'first',
-        text: 'Hi'
+        prompt: 'Hi'
       })
       await vi.waitFor(async () => {
         const entries: SharedEntry[] = []

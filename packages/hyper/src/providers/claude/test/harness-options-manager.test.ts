@@ -55,7 +55,7 @@ test.skipIf(keeper === null)(
         provider: 'claude',
         model: 'claude-haiku-5-5',
         folder: root,
-        text: 'hi'
+        prompt: 'hi'
       }
       await expect(
         manager.startSession({

@@ -74,7 +74,7 @@ test.skipIf(keeperBinary === null)(
         provider: original.id,
         model: 'fixture',
         folder: directory,
-        text: 'first',
+        prompt: 'first',
         commandId: 'first'
       })
       await vi.waitFor(async () => {

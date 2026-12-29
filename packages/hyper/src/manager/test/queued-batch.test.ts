@@ -88,7 +88,7 @@ test.skipIf(binary === null)(
         provider: 'codex',
         model: 'fixture',
         folder: root,
-        text: 'warm up',
+        prompt: 'warm up',
         commandId: 'warm'
       })
       const image = { data: 'eA==', mediaType: 'image/png' }
@@ -98,9 +98,9 @@ test.skipIf(binary === null)(
         Parameters<typeof manager.send>[0],
         'sessionId'
       >[] = [
-        { commandId: 'one', text, metadata },
-        { commandId: 'two', text: 'two', images: [image] },
-        { commandId: 'three', text: 'three', kind: 'user' }
+        { commandId: 'one', prompt: text, metadata },
+        { commandId: 'two', prompt: 'two', images: [image] },
+        { commandId: 'three', prompt: 'three', role: 'user' }
       ]
       for (const message of messages)
         expect(await manager.send({ ...session, ...message })).toBe('queued')

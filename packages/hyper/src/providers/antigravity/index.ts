@@ -51,7 +51,7 @@ const support = {
     text: true
   },
   approvalNotes: false,
-  messageKinds: ['user'],
+  messageRoles: ['user'],
   compaction: false,
   goals: false,
   commandsFromText: true,
