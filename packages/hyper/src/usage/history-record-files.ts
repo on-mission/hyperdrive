@@ -1,5 +1,6 @@
 import { readdir, stat } from 'node:fs/promises'
 import { isAbsolute, join, relative, sep } from 'node:path'
+import { setImmediate as nextTurn } from 'node:timers/promises'
 import { parallel } from 'radash'
 import { z } from 'zod'
 import type { JsonValue } from '../events/json.js'
@@ -97,7 +98,7 @@ export const readRecordFiles = async (input: {
   list: () => Promise<FileListing>
   /** Changes whenever the file's records could. */
   fingerprint: (path: string) => Promise<string>
-  read: (path: string) => Promise<FileRecords>
+  read: (path: string, signal: AbortSignal) => Promise<FileRecords>
   since?: number
   signal: AbortSignal
   cache?: HistoryRecordCache
@@ -142,7 +143,14 @@ export const readRecordFiles = async (input: {
     const fingerprints = await parallel(concurrency, listing.files, path =>
       input.fingerprint(path).catch(() => null)
     )
+    // A cached file is checked without a wait, so the loop lets the host's
+    // other work run after about 10 ms.
+    let sliceStart = performance.now()
     for (const [index, path] of listing.files.entries()) {
+      if (performance.now() - sliceStart >= 10) {
+        await nextTurn()
+        sliceStart = performance.now()
+      }
       HistoryCache.throwIfCancelled(input.signal)
       seen.add(path)
       report.files += 1
@@ -161,7 +169,7 @@ export const readRecordFiles = async (input: {
         found = saved.data
       } else {
         try {
-          found = await input.read(path)
+          found = await input.read(path, input.signal)
         } catch {
           HistoryCache.throwIfCancelled(input.signal)
           report.failedFiles += 1
