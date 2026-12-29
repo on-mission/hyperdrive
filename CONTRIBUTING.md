@@ -52,7 +52,7 @@ Use the executable under `keeper/target/<rust-target>/release/` as
 
 CI on this repository starts no runner until a maintainer has run the checks locally:
 
-1. A maintainer reviews the pull request, checks out its head, and runs `scripts/pr-checks.sh --post`. The script runs `pnpm run check` and the Keeper's `cargo test`. If they pass, it posts a comment whose first line is `## PR checks — passed at <sha>`, and re-runs CI runs that stopped at the gate.
+1. A maintainer reviews the pull request, checks out its head, and runs `scripts/pr-checks.sh --post`. The script installs from the frozen lockfile and runs `pnpm run verify`. If it passes, it posts a comment whose first line is `## PR checks — passed at <sha>`, and re-runs CI runs that stopped at the gate.
 2. The maintainer adds the `ci` label. Only people with triage access or more can add labels.
 3. CI's `gate` job checks for that comment at the PR's current head, posted by a login in the `CI_APPROVERS` repository variable. The other jobs wait for the gate. A new push needs a new comment.
 

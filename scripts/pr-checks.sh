@@ -9,14 +9,8 @@
 #                                  on the pull request whose head is HEAD, and
 #                                  re-run CI runs that stopped at the gate
 #
-# What it runs: pnpm install --frozen-lockfile, then pnpm run check (lint,
-# type-check, test, build) without turbo's cache, as CI's `checks` job does;
-# then the Keeper's cargo test, if cargo is on PATH. CI's hyper-linux job adds
-# Hyper's Linux-only tests and mutation runs, which only judge on Linux; they
-# stay in CI.
-#
-# KEEP IN SYNC WITH CI: a check added to ci.yml belongs here too, unless it can
-# only run on Linux.
+# What it runs: pnpm install --frozen-lockfile, then pnpm run verify.
+# CI's hyper-linux job also runs Linux-only checks and mutations.
 #
 # It ends with PASSED or FAILED. Only PASSED is posted. The comment's first
 # line is "## PR checks — passed at <full sha>": the `gate` job in ci.yml,
@@ -54,7 +48,7 @@ fi
 
 LOGS="$(mktemp -d "${TMPDIR:-/tmp}/hyperdrive-pr-checks.XXXXXX")"
 FAILED=""
-RAN="pnpm run check"
+RAN="pnpm run verify"
 NOTES="on $(uname -s); Linux-only tests and mutation runs are CI's hyper-linux job"
 failed() { FAILED="${FAILED:+$FAILED; }$*"; }
 step() { printf '\n── %s\n' "$*"; }
@@ -84,28 +78,13 @@ if [[ "$POST" == true ]]; then
     post_refuse "the head of $REPO#$PR_NUMBER is ${PR_HEAD}, not ${HEAD_SHA}, so CI's gate would not accept the comment"
 fi
 
-step "checks: pnpm install --frozen-lockfile && pnpm run check"
-# TURBO_FORCE: CI starts with no cache, so nothing may be replayed here either.
+step "checks: pnpm install --frozen-lockfile && pnpm run verify"
 if pnpm install --frozen-lockfile > "$LOGS/install.log" 2>&1 &&
-  TURBO_FORCE=true pnpm run check > "$LOGS/check.log" 2>&1; then
+  pnpm run verify > "$LOGS/check.log" 2>&1; then
   echo "✔ checks passed"
 else
   tail -40 "$LOGS/install.log" "$LOGS/check.log" 2>/dev/null || true
   failed "checks (logs: $LOGS)"
-fi
-
-step "keeper: cargo test --locked --manifest-path keeper/Cargo.toml"
-if command -v cargo >/dev/null 2>&1; then
-  if cargo test --locked --manifest-path keeper/Cargo.toml > "$LOGS/cargo.log" 2>&1; then
-    echo "✔ keeper tests passed"
-    RAN="$RAN and the Keeper's cargo test"
-  else
-    tail -40 "$LOGS/cargo.log" || true
-    failed "keeper (log: $LOGS/cargo.log)"
-  fi
-else
-  echo "– cargo is not on PATH: the Keeper's tests did not run"
-  NOTES="$NOTES; cargo was not on PATH, so the Keeper's cargo test did not run"
 fi
 
 echo
