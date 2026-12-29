@@ -42,7 +42,10 @@ import type {
   TailPosition,
   TailRawSlot
 } from '../host/message-tail-store.js'
-import { UnreadableMessageTail } from '../host/message-tail-store.js'
+import {
+  releaseCoverageSlot,
+  UnreadableMessageTail
+} from '../host/message-tail-store.js'
 import { encodeSavedValue } from '../host/saved-value.js'
 import type { StoreWork } from '../host/store-work.js'
 import {
@@ -278,14 +281,31 @@ export const createMessageTail = (
     assertReadable()
   }
   const seen = new Set<SessionId>()
-  const releaseRequests = new Set<SessionId>()
+  const releaseRequests = new Map<
+    SessionId,
+    { epoch: string; revision: number }
+  >()
+  const releaseViews = new Map<SessionId, HistorySnapshot>()
+  const brokenReleases = new Map<
+    SessionId,
+    { version: string; pending: boolean }
+  >()
+  const tailRequested = new Map<SessionId, symbol>()
   const jobs = createHistoryJobScheduler({
     assertOpen,
     run: prepareSession,
     report: (error, id) =>
       report(`Could not update message tail: ${String(error)}`, id)
   })
-  const { request, committed, foreground } = jobs
+  const { foreground } = jobs
+  const request = (id: SessionId, urgent = false) => {
+    tailRequested.set(id, Symbol())
+    jobs.request(id, urgent)
+  }
+  const committed = (id: SessionId) => {
+    tailRequested.set(id, Symbol())
+    jobs.committed(id)
+  }
   const views = new Map<SessionId, HistorySnapshot>()
   const invalid = new Map<
     SessionId,
@@ -454,11 +474,17 @@ export const createMessageTail = (
   const build = async (
     view: HistorySnapshot,
     background = false,
-    onIdle = true
+    onIdle = true,
+    indexReleases = false
   ): Promise<boolean> => {
     const id = view.sessionId
-    const timing = timedStoreWork?.('message-tail', id, view.tail.incarnation)
-    const publishOpen = () => onIdle && (!background || jobs.isQuiet(id))
+    const timing = timedStoreWork?.(
+      indexReleases ? 'typed-release-coverage' : 'message-tail',
+      id,
+      view.tail.incarnation
+    )
+    const publishOpen = () =>
+      indexReleases || (onIdle && (!background || jobs.isQuiet(id)))
     const wait = async () =>
       background ? jobs.check(id) : jobs.waitUntilIdle(id)
     await wait()
@@ -490,6 +516,17 @@ export const createMessageTail = (
       }
       slice = timing?.start()
       index(id, store => {
+        if (indexReleases) {
+          const typed = store.at(releaseCoverageSlot)
+          typed.ensure()
+          typed.releases().ensure()
+          const broken = brokenReleases.get(id)
+          if (broken?.pending === true) {
+            typed.invalidate()
+            broken.pending = false
+          }
+          return
+        }
         store.ensure()
         const broken = invalid.get(id)
         if (broken !== undefined) {
@@ -501,34 +538,33 @@ export const createMessageTail = (
       slice?.end('selectSlot')
       slice = undefined
       const selection = await host.withRecentReader(id, async store => {
-        const indexReleases =
-          releaseRequests.has(id) ||
-          store.releases().through(view.epoch) !== undefined
-        const compatible = (
-          slot: MessageTailStore,
-          point: MessageTailHead | undefined
-        ) =>
-          validHead(view, point) &&
-          (!indexReleases ||
-            (slot.releases().through(view.epoch) ?? -1) >=
-              (rowEndSequence(point.cursor) ?? Infinity))
+        if (indexReleases) {
+          const typed = store.at(releaseCoverageSlot)
+          const saved = await readableHead(typed, pause)
+          return {
+            slot: releaseCoverageSlot,
+            saved:
+              validHead(view, saved) &&
+              (typed.releases().through(view.epoch) ?? -1) >=
+                (rowEndSequence(saved.cursor) ?? Infinity)
+                ? saved
+                : undefined
+          }
+        }
         const active = await readableHead(store, pause)
-        if (compatible(store, active))
-          return { slot: store.slot, saved: active, indexReleases }
-        if (!store.hasHead())
-          return { slot: store.slot, saved: undefined, indexReleases }
+        if (validHead(view, active)) return { slot: store.slot, saved: active }
+        if (!store.hasHead()) return { slot: store.slot, saved: undefined }
         const staged = store.other()
         const saved = await readableHead(staged, pause)
         return {
           slot: staged.slot,
           retire: store.slot,
-          saved: compatible(staged, saved) ? saved : undefined,
-          indexReleases
+          saved: validHead(view, saved) ? saved : undefined
         }
       })
       await pause()
       slice = timing?.start()
-      const { slot, retire, indexReleases } = selection
+      const { slot, retire } = selection
       const write = <T>(use: (store: MessageTailStore) => T) => {
         check()
         if (background) jobs.check(id)
@@ -552,7 +588,6 @@ export const createMessageTail = (
           })
         })
       }
-      if (indexReleases) write(store => store.releases().ensure())
       const covered =
         indexReleases && selection.saved !== undefined
           ? (write(store => store.releases().through(view.epoch)) ?? 0)
@@ -570,7 +605,7 @@ export const createMessageTail = (
         }
       }
       slice?.phase('loadHead')
-      const observed = observedSlots.get(id)
+      const observed = indexReleases ? undefined : observedSlots.get(id)
       const heldLayouts =
         observed?.epoch === view.epoch ? [...observed.layouts.values()] : []
       const finishLayouts = () => {
@@ -581,7 +616,12 @@ export const createMessageTail = (
       if (head !== undefined) {
         const tail = write(store => store.open(view.version))
         slice?.phase('loadOpenTail')
-        if (tail !== undefined && retire === undefined) {
+        if (
+          tail !== undefined &&
+          retire === undefined &&
+          (!indexReleases ||
+            covered >= (rowEndSequence(view.historyRevision) ?? Infinity))
+        ) {
           if (heldLayouts.length === 0) return false
           if (!publishOpen()) return true
           write(store =>
@@ -590,7 +630,7 @@ export const createMessageTail = (
           finishLayouts()
           return false
         }
-        const previous = views.get(id)
+        const previous = (indexReleases ? releaseViews : views).get(id)
         if (
           retire === undefined &&
           previous !== undefined &&
@@ -740,8 +780,10 @@ export const createMessageTail = (
         for (const entry of projectPage(project, view, page, (id, provider) =>
           providers?.set(id, provider)
         )) {
-          const message = addEntry(tail, entry)
-          if (message !== undefined) messages.push(message)
+          if (!indexReleases) {
+            const message = addEntry(tail, entry)
+            if (message !== undefined) messages.push(message)
+          }
           if (indexReleases && entry.seq !== undefined && entry.seq > covered) {
             const release: TailRelease = {
               seq: entry.seq,
@@ -852,7 +894,9 @@ export const createMessageTail = (
           const chunk = 128 * 1024
           let value: Uint8Array | { messageTailPayload: string } = bytes
           if (bytes.byteLength > chunk) {
-            const payload = randomUUID()
+            // A parked release build retries from the same durable point.
+            // Reuse its chunk keys rather than leaving abandoned payloads.
+            const payload = indexReleases ? String(saved.cursor) : randomUUID()
             for (let offset = 0; offset < bytes.byteLength; offset += chunk) {
               assertOpen()
               const writeSlice = timing?.start()
@@ -881,7 +925,7 @@ export const createMessageTail = (
           )
           slice?.end('publishCheckpoint')
           slice = undefined
-          if (retire === undefined) published(saved)
+          if (!indexReleases && retire === undefined) published(saved)
           if (retired !== undefined) {
             for (;;) {
               assertOpen()
@@ -915,7 +959,10 @@ export const createMessageTail = (
       // a complete fold can publish an open tail for this snapshot version.
       if (tail.cursor !== view.historyRevision || !publishOpen()) return true
       assertOpen()
-      while (write(store => store.trimMessages(tail.messages))) {
+      while (
+        !indexReleases &&
+        write(store => store.trimMessages(tail.messages))
+      ) {
         slice?.end('trimMessages')
         slice = undefined
         await yieldPage()
@@ -949,15 +996,18 @@ export const createMessageTail = (
   const prepare = (
     view: HistorySnapshot,
     background = false,
-    onIdle = true
+    onIdle = true,
+    indexReleases = false
   ) => {
-    const run = building.then(() => build(view, background, onIdle))
+    const run = building.then(() =>
+      build(view, background, onIdle, indexReleases)
+    )
     building = run.catch(() => {})
     return run
   }
 
   async function prepareSession(id: SessionId, priority: boolean) {
-    const previous = views.get(id)
+    const previous = views.get(id) ?? releaseViews.get(id)
     const timing = timedStoreWork?.(
       'message-tail-snapshot',
       id,
@@ -974,19 +1024,33 @@ export const createMessageTail = (
       slice?.end('snapshot')
       timing?.finish()
     }
+    const wanted = releaseRequests.get(id)
+    if (wanted?.epoch === view.epoch) {
+      const through = rowEndSequence(wanted.revision)
+      if (through === undefined) throw sequenceCapacity(id)
+      const covered = index(id, store =>
+        store.at(releaseCoverageSlot).releases().through(view.epoch)
+      )
+      const repair = brokenReleases.get(id)?.pending === true
+      if ((covered ?? -1) < through || repair) {
+        await prepare(view, true, true, true)
+        releaseViews.set(id, view)
+      }
+    }
+    const tail = tailRequested.get(id)
+    if (tail === undefined) return undefined
     if (
-      (view.version === previous?.version &&
-        !observedSlots.has(id) &&
-        !releaseRequests.has(id)) ||
-      view.historyRevision === 0
-    )
-      return undefined
-    const pause = async () => jobs.check(id)
-    await cleanRetired(id, pause)
-    const onIdle = priority || jobs.isQuiet(id)
-    if (await prepare(view, true, onIdle)) return 'idle' as const
-    views.set(id, view)
-    await cleanRetired(id, pause)
+      view.historyRevision > 0 &&
+      (view.version !== views.get(id)?.version || observedSlots.has(id))
+    ) {
+      const pause = async () => jobs.check(id)
+      await cleanRetired(id, pause)
+      const onIdle = priority || jobs.isQuiet(id)
+      if (await prepare(view, true, onIdle)) return 'idle' as const
+      views.set(id, view)
+      await cleanRetired(id, pause)
+    }
+    if (tailRequested.get(id) === tail) tailRequested.delete(id)
     return undefined
   }
 
@@ -1094,12 +1158,19 @@ export const createMessageTail = (
     return { entries, older: from > 0, newer, through: covered }
   }
 
-  const requestReleases = (id: SessionId): void => {
-    // An index poll is demand, not a commit. It must not extend the quiet
-    // deadline or a consumer polling for readiness can prevent publication.
-    const alreadyRequested = releaseRequests.has(id)
-    releaseRequests.add(id)
-    if (!alreadyRequested || !jobs.isRunning(id)) request(id, true)
+  const requestReleases = (view: HistorySnapshot): void => {
+    const id = view.sessionId
+    const previous = releaseRequests.get(id)
+    if (
+      previous?.epoch === view.epoch &&
+      previous.revision >= view.historyRevision
+    )
+      return
+    releaseRequests.set(id, {
+      epoch: view.epoch,
+      revision: view.historyRevision
+    })
+    jobs.request(id, true)
   }
 
   const decodeRelease = <Value>(bytes: Uint8Array): Value => {
@@ -1122,9 +1193,10 @@ export const createMessageTail = (
   ) => {
     const through = rowEndSequence(view.historyRevision)
     if (through === undefined) throw sequenceCapacity(view.sessionId)
-    let slot: MessageTailSlot | undefined
-    const reading = host.withRecentReader(view.sessionId, async store => {
-      slot = store.slot
+    const reading = host.withRecentReader(view.sessionId, async active => {
+      const typed = active.at(releaseCoverageSlot)
+      const store =
+        (typed.releases().through(view.epoch) ?? -1) >= through ? typed : active
       const index = store.releases()
       if ((index.through(view.epoch) ?? -1) < through) return undefined
 
@@ -1287,12 +1359,16 @@ export const createMessageTail = (
       return { entries, older, newer }
     })
     return reading.catch(error => {
-      if (!(error instanceof UnreadableMessageTail) || slot === undefined)
-        throw error
-      invalid.set(view.sessionId, { slot, version: view.version })
-      views.delete(view.sessionId)
-      requestReleases(view.sessionId)
-      committed(view.sessionId)
+      if (!(error instanceof UnreadableMessageTail)) throw error
+      // One attempt to replace a damaged derived index for this snapshot.
+      // A corrupt source must not trigger an unending rebuild on each poll.
+      if (brokenReleases.get(view.sessionId)?.version !== view.version) {
+        brokenReleases.set(view.sessionId, {
+          version: view.version,
+          pending: true
+        })
+        releaseRequests.delete(view.sessionId)
+      }
       return undefined
     })
   }
@@ -1554,6 +1630,9 @@ export const createMessageTail = (
       closed = true
       observedSlots.clear()
       releaseRequests.clear()
+      releaseViews.clear()
+      brokenReleases.clear()
+      tailRequested.clear()
       const finished = jobs.close()
       await activeSaver?.close()
       await finished
@@ -1583,6 +1662,9 @@ export const createMessageTail = (
       observedSlots.delete(id)
       jobs.forget(id)
       releaseRequests.delete(id)
+      releaseViews.delete(id)
+      brokenReleases.delete(id)
+      tailRequested.delete(id)
       views.delete(id)
       invalid.delete(id)
     }

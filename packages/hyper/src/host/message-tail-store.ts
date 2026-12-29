@@ -80,9 +80,14 @@ const checkpoint = (value: MessageTailPoint | undefined): boolean =>
           value.sequence.lastSeq <= value.sequence.through)) &&
       typeof value.sequence.overflow === 'boolean'))
 
-export type MessageTailSlot = 0 | 1
-const prefix = (slot: MessageTailSlot) =>
-  slot === 0 ? 'message_tail_' : 'message_tail_next_'
+export const releaseCoverageSlot = 2
+export type MessageTailSlot = 0 | 1 | typeof releaseCoverageSlot
+const prefixes = {
+  0: 'message_tail_',
+  1: 'message_tail_next_',
+  [releaseCoverageSlot]: 'message_tail_typed_'
+} as const
+const prefix = (slot: MessageTailSlot) => prefixes[slot]
 const trimRows = 128
 
 type PayloadPointer = { readonly messageTailPayload: string }
@@ -518,6 +523,7 @@ export class MessageTailStore {
   invalidateForRepair(): void {
     this.invalidateHead()
     this.other().invalidateHead()
+    this.at(releaseCoverageSlot).invalidateHead()
   }
 
   /** Remove at most one batch from each retired or abandoned table. */
@@ -604,11 +610,9 @@ export class MessageTailStore {
         ON message_tail_payload_ref (payload)
     `)
     )
-    this.prepare('INSERT INTO message_tail_payload VALUES (?, ?, ?)').run(
-      payload,
-      part,
-      bytes
-    )
+    this.prepare(
+      'INSERT OR REPLACE INTO message_tail_payload VALUES (?, ?, ?)'
+    ).run(payload, part, bytes)
   }
 
   discardPayload(payload: string): boolean {

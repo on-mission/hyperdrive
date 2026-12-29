@@ -493,6 +493,88 @@ test('typed entry windows warm without walking and page by exclusive position ov
   }
 })
 
+test('typed coverage coalesces polls and resumes without rebuilding the message tail', async () => {
+  const openHost = keeperHost.createKeeperHost
+  const starts: number[] = []
+  const host = vi
+    .spyOn(keeperHost, 'createKeeperHost')
+    .mockImplementation(options => {
+      const host = openHost(options)
+      return {
+        ...host,
+        messageTailPages(view, from, through, raw) {
+          starts.push(from)
+          return host.messageTailPages(view, from, through, raw)
+        }
+      }
+    })
+  onTestFinished(() => host.mockRestore())
+  const { manager, path } = await fixture()
+  const append = (operation: string, start: number, length: number) => {
+    const store = DurableSessionStore.open(path)
+    try {
+      store.appendHistory(
+        operation,
+        Array.from(
+          { length },
+          (_, offset) =>
+            makeEntry(
+              sessionId,
+              { type: 'notice', message: String(start + offset) },
+              `coverage-${start + offset}`,
+              1
+            ) as JsonValue
+        )
+      )
+    } finally {
+      store.close()
+    }
+  }
+  append('history', 0, 640)
+  await read(manager, { messages: 1 })
+  const snapshot = () => {
+    const store = DurableSessionStore.open(path)
+    try {
+      return store.messageTailIndex().seekMetadata(0)
+    } finally {
+      store.close()
+    }
+  }
+  await expect.poll(() => snapshot()?.cursor).toBeGreaterThan(512)
+  const ordinary = snapshot()
+  starts.length = 0
+
+  const input = { types: ['notice'] as const, entries: 1 }
+  await expect(
+    Promise.all(Array.from({ length: 12 }, () => readEntryPage(manager, input)))
+  ).resolves.toEqual(
+    Array.from({ length: 12 }, () =>
+      expect.objectContaining({ ready: false, entries: [] })
+    )
+  )
+  expect(starts).toEqual([])
+  await expect
+    .poll(() => readEntryPage(manager, input))
+    .toMatchObject({
+      ready: true,
+      entries: [{ id: 'coverage-639' }]
+    })
+  expect(starts).toEqual([0])
+  expect(snapshot()).toEqual(ordinary)
+
+  starts.length = 0
+  append('advance', 640, 1)
+  expect(await readEntryPage(manager, input)).toMatchObject({ ready: false })
+  await expect
+    .poll(() => readEntryPage(manager, input))
+    .toMatchObject({
+      ready: true,
+      entries: [{ id: 'coverage-640' }]
+    })
+  expect(starts).toEqual([ordinary?.cursor])
+  expect(snapshot()).toEqual(ordinary)
+})
+
 test('typed entries replay nearby large releases and stage payloads beyond a long hold', async () => {
   const { manager, path } = await fixture()
   const large = 'large'.repeat(1600)
@@ -548,7 +630,7 @@ test('typed entries replay nearby large releases and stage payloads beyond a lon
   })
   try {
     const mode = check.prepare(
-      'SELECT mode FROM message_tail_release WHERE seq = ?'
+      'SELECT mode FROM message_tail_typed_release WHERE seq = ?'
     )
     expect(expected.map(entry => mode.get(entry.seq!)?.['mode'])).toEqual([
       'replay',

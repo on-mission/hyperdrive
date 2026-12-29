@@ -3727,7 +3727,7 @@ export const createSessionManagerForKeeper = async (
               { sessionId: id }
             )
           if (part === undefined) {
-            messageTail.requestReleases(id)
+            messageTail.requestReleases(view)
             return { ...result, ready: false }
           }
           for (const entry of part.entries) {
