@@ -12,18 +12,39 @@ export const roleSchema = z.enum([
   'interaction'
 ])
 
+/**
+ * What an option controls, so an app can place it without knowing the
+ * provider.
+ *
+ * @useDeclaredType
+ */
 export type Role = z.infer<typeof roleSchema>
 
 export const whenSchema = z.enum(['start', 'anytime'])
 
+/**
+ * When an option can be changed.
+ *
+ * @useDeclaredType
+ */
 export type When = z.infer<typeof whenSchema>
 
 export const unsetSchema = z.enum(['omit', 'send-default'])
 
+/**
+ * What happens to an option left unset.
+ *
+ * @useDeclaredType
+ */
 export type Unset = z.infer<typeof unsetSchema>
 
 export const scopeSchema = z.enum(['session', 'server'])
 
+/**
+ * What a change to an option applies to.
+ *
+ * @useDeclaredType
+ */
 export type Scope = z.infer<typeof scopeSchema>
 
 const unavailableSchema = z.object({
@@ -60,6 +81,11 @@ export const choiceSchema = z.object({
   unavailable: unavailableSchema.optional()
 })
 
+/**
+ * One value of a select option.
+ *
+ * @useDeclaredType
+ */
 export type Choice = z.infer<typeof choiceSchema>
 
 export const applySchema = z.object({
@@ -86,6 +112,11 @@ export const selectOptionSchema = z.object({
   default: z.string().min(1).optional()
 })
 
+/**
+ * An option with a fixed list of choices.
+ *
+ * @useDeclaredType
+ */
 export type SelectOption = z.infer<typeof selectOptionSchema>
 
 export const permissionLevelIds = [
@@ -206,6 +237,11 @@ export const booleanOptionSchema = z.object({
   unavailable: unavailableSchema.optional()
 })
 
+/**
+ * An on or off option.
+ *
+ * @useDeclaredType
+ */
 export type BooleanOption = z.infer<typeof booleanOptionSchema>
 
 const selectableDefault = (option: SelectOption): boolean => {
@@ -295,6 +331,11 @@ export const optionSchema = z
     })
   })
 
+/**
+ * One setting a model offers.
+ *
+ * @useDeclaredType
+ */
 export type Option = z.infer<typeof optionSchema>
 
 /** Whether an option's choices each pick an exact vendor model. */
@@ -381,6 +422,11 @@ export const catalogueModelSchema = z
     })
   })
 
+/**
+ * One model a provider lists.
+ *
+ * @useDeclaredType
+ */
 export type CatalogueModel = z.infer<typeof catalogueModelSchema>
 
 export const catalogueSchema = z
@@ -414,6 +460,11 @@ export const catalogueSchema = z
     })
   })
 
+/**
+ * The models a provider lists, with their options.
+ *
+ * @useDeclaredType
+ */
 export type Catalogue = z.infer<typeof catalogueSchema>
 
 /** Option id to a choice id or a boolean. Shared code never reads the keys. */
@@ -427,6 +478,11 @@ export const selectionSchema = z.object({
   settings: settingsSchema.optional()
 })
 
+/**
+ * A model and its settings, by option id.
+ *
+ * @useDeclaredType
+ */
 export type Selection = z.infer<typeof selectionSchema>
 
 /** The stored shape. Parsing it does not produce a `ResolvedSelection`. */

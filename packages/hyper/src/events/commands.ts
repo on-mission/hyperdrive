@@ -27,6 +27,11 @@ export const commandEntrySchema = z.object({
   invoke: z.string().optional()
 })
 
+/**
+ * One command or skill the harness lists.
+ *
+ * @useDeclaredType
+ */
 export type CommandEntry = z.infer<typeof commandEntrySchema>
 
 /**
@@ -39,6 +44,7 @@ export const commandListSchema = z.object({
   raw: jsonValueSchema
 })
 
+/** The harness's commands and skills. `raw` is its original answer. */
 export type CommandList = { commands: CommandEntry[]; raw: JsonValue }
 
 /** A session's list, or a folder's list with no session. */
@@ -49,6 +55,7 @@ export const listCommandsInputSchema = z.union([
     .strict()
 ])
 
+/** What `listCommands()` takes: a session, or a provider and a folder. */
 export type ListCommandsInput = (
   | { sessionId: string; providerId?: never; folder?: never }
   | { providerId: string; folder: string; sessionId?: never }

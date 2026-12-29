@@ -130,13 +130,15 @@ export const cursorSupport = {
   // Cursor takes the session's appended system prompt (`appendSystemPrompt`) inline
   // in front of a new conversation's first prompt.
   handoff: { deliver: true, inlineContext: true },
-  // No fork: Cursor's SDK (1.5.5) has no call to fork or branch an agent,
+  // No fork: Cursor's SDK (1.6.1) has no call to fork or branch an agent,
   // and its checkpoint store reads and writes one agent's own state only.
   // T3 forks Cursor threads by handing history to a fresh session instead.
   fork: { latest: false, throughTurn: false, ephemeral: false },
   hostTools: 'changeable',
-  vendorTurns: false,
-  // Held work: filled in by this provider's own work commit.
+  // Only to continue a goal, inside a run the consumer started.
+  vendorTurns: true,
+  // No held work: the SDK (1.6.1) hides background shells from its stream and
+  // has no call to list or stop them.
   work: false,
   turnDiff: false,
   continueTurn: { afterStop: true, afterFailure: true, afterProcessLoss: true },

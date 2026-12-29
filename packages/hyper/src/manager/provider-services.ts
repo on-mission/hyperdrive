@@ -37,6 +37,10 @@ export type ProviderServiceMethods = Pick<
   | 'planLimits'
 >
 
+/**
+ * Reads a provider's plan limits without a session manager. Null means it
+ * reports none.
+ */
 export const readProviderLimits = async (
   provider: Provider,
   signal: AbortSignal

@@ -41,6 +41,7 @@ export type Projection = {
   tools: ReadonlyMap<string, StoredTool>
 }
 
+/** The projection of a session with no entries. */
 export const emptyProjection = (session: {
   sessionId: string
 }): Projection => ({

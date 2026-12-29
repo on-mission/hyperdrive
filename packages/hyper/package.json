@@ -71,7 +71,9 @@
   },
   "scripts": {
     "build": "node scripts/check-compat.mjs && tsc -p tsconfig.json",
-    "type-check": "tsc -p tsconfig.typecheck.json --noEmit && tsc -p test-mutations/tsconfig.json --noEmit",
+    "type-check": "tsc -p tsconfig.typecheck.json --noEmit && tsc -p test-mutations/tsconfig.json --noEmit && pnpm run docs:check",
+    "docs:check": "node scripts/check-docs.mjs",
+    "docs:write": "node scripts/check-docs.mjs --write",
     "test": "vitest run --passWithNoTests",
     "build:package": "node scripts/check-compat.mjs && node -e \"require('node:fs').rmSync('dist', { recursive: true, force: true })\" && tsc -p tsconfig.build.json",
     "prepack": "pnpm run build:package",
@@ -87,13 +89,15 @@
     "@anthropic-ai/sdk": "1.17.0",
     "esbuild": "0.28.2",
     "tsx": "4.23.1",
+    "typedoc": "0.28.20",
+    "typedoc-plugin-markdown": "4.14.2",
     "typescript": "5.8.3"
   },
   "optionalDependencies": {
     "@on-mission/hyperdrive-keeper-darwin-arm64": "0.1.1",
     "@on-mission/hyperdrive-keeper-darwin-x64": "0.1.1",
-    "@on-mission/hyperdrive-keeper-linux-x64": "0.1.1",
     "@on-mission/hyperdrive-keeper-linux-arm64": "0.1.1",
+    "@on-mission/hyperdrive-keeper-linux-x64": "0.1.1",
     "@on-mission/hyperdrive-keeper-win32-x64": "0.1.1"
   }
 }

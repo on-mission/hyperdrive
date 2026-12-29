@@ -1,3 +1,9 @@
+/**
+ * Everything exported from `@on-mission/hyperdrive/providers`.
+ *
+ * @module hyperdrive-providers
+ */
+
 import { antigravityProvider } from './antigravity/index.js'
 import type { ModelMapping, ModelVariant } from './catalogue.js'
 import { claudeProvider } from './claude/index.js'
@@ -10,6 +16,7 @@ import type { ResolvedProviderSetup } from './setup.js'
 
 export type { ProviderOptions } from './index.js'
 
+/** A built-in provider and how to create it. */
 export type ProviderEntry = {
   readonly id: string
   readonly displayName: string
@@ -20,6 +27,7 @@ export type ProviderEntry = {
   readonly create: (options: ProviderOptions) => BuiltInProvider
 }
 
+/** The built-in providers. */
 export const builtInProviders: readonly (ProviderEntry & {
   readonly versions: { readonly takeover: number; readonly body: number }
 })[] = [

@@ -14,11 +14,22 @@ export const listedWorkSchema = z.object({
   work: heldWorkSchema,
   from: z.enum(['harness', 'record'])
 })
+/**
+ * One item `listWork()` returns, and whether the harness listed it now or it
+ * comes from the session's record.
+ *
+ * @useDeclaredType
+ */
 export type ListedWork = z.infer<typeof listedWorkSchema>
 
 export const listWorkResultSchema = z.object({
   work: z.array(listedWorkSchema)
 })
+/**
+ * What `listWork()` returns.
+ *
+ * @useDeclaredType
+ */
 export type ListWorkResult = z.infer<typeof listWorkResultSchema>
 
 /** A task's output, as the harness gives it. */
@@ -27,10 +38,20 @@ export const workOutputSchema = z.object({
   totalBytes: z.number().int().nonnegative().exactOptional(),
   truncated: z.boolean().exactOptional()
 })
+/**
+ * A task's output, as the harness gives it.
+ *
+ * @useDeclaredType
+ */
 export type WorkOutputResult = z.infer<typeof workOutputSchema>
 
 /** What a work control returns: the harness's own reply, unchanged. */
 export const workReplySchema = z.object({ raw: jsonValueSchema })
+/**
+ * The harness's own reply, unchanged.
+ *
+ * @useDeclaredType
+ */
 export type WorkReply = z.infer<typeof workReplySchema>
 
 export const workIdInputSchema = z.object({

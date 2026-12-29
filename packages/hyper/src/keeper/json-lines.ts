@@ -7,6 +7,7 @@ export type DecoderState = {
   anchor: MessageAnchor | null
 }
 
+/** One decoded line and where it begins in the record. */
 export type JsonLine = {
   readonly anchor: MessageAnchor
   readonly value: unknown
