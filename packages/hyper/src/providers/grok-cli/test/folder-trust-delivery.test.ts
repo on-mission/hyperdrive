@@ -3,13 +3,13 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { expect, inject, test, vi } from 'vitest'
 import { createSessionManager, type SharedEntry } from '../../../index.js'
+import { nodeStandIn } from '../../../test/node-stand-in.js'
 import { grok } from '../index.js'
 
 const keeperBinary = inject('hyperKeeperBinary')
 
 const script = (mode: 'trust' | 'block', requests: string, release: string) =>
-  `#!${process.execPath}
-const { appendFileSync, existsSync } = require('node:fs')
+  `const { appendFileSync, existsSync } = require('node:fs')
 const lines = require('node:readline').createInterface({ input: process.stdin })
 const requests = ${JSON.stringify(requests)}
 const release = ${JSON.stringify(release)}
@@ -110,11 +110,10 @@ test.skipIf(keeperBinary === null)(
   'an open Grok folder-trust approval delivers a queued batch and a single prompt',
   async () => {
     const folder = await mkdtemp(join(tmpdir(), 'hyper-grok-trust-deliver-'))
-    const executable = join(folder, 'grok')
     const requests = join(folder, 'requests.jsonl')
     const release = join(folder, 'release')
-    await writeFile(executable, script('trust', requests, release), {
-      mode: 0o700
+    const executable = nodeStandIn(join(folder, 'grok'), {
+      source: script('trust', requests, release)
     })
     const { models: _models, ...provider } = grok({
       clientName: 'test',
@@ -200,15 +199,10 @@ test.skipIf(keeperBinary === null)(
   'a blocking Grok approval still holds a queued batch',
   async () => {
     const folder = await mkdtemp(join(tmpdir(), 'hyper-grok-trust-hold-'))
-    const executable = join(folder, 'grok')
     const requests = join(folder, 'requests.jsonl')
-    await writeFile(
-      executable,
-      script('block', requests, join(folder, 'release')),
-      {
-        mode: 0o700
-      }
-    )
+    const executable = nodeStandIn(join(folder, 'grok'), {
+      source: script('block', requests, join(folder, 'release'))
+    })
     const { models: _models, ...provider } = grok({
       clientName: 'test',
       dataDirectory: join(folder, 'data'),

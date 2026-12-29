@@ -6,6 +6,7 @@ import type { SessionId } from '../../events/values.js'
 import { FakeKeeper, incarnation, stdio } from '../../test/fake-keeper.js'
 import { fakeProvider, fixtureDefinition } from '../../test/fake-provider.js'
 import { createTestSessionManager } from '../../test/session-manager.js'
+import { testTempRoot } from '../../test/temp-root.js'
 import { createKeeperHost } from '../host.js'
 import { DurableSessionStore } from '../session-store.js'
 
@@ -17,7 +18,7 @@ vi.mock('../../keeper/client.js', async importOriginal => ({
 }))
 
 test('a stuck attach leaves ready sessions usable, failed sessions retryable and detach cancellable', async () => {
-  const directory = await mkdtemp('/tmp/hha-')
+  const directory = await mkdtemp(join(testTempRoot(), 'hha-'))
   const bundle = fakeProvider()
   bundle.agent.driver.encode = () => [
     { connection: stdio, bytes: Buffer.from('input') }
@@ -115,7 +116,7 @@ test('a stuck attach leaves ready sessions usable, failed sessions retryable and
 })
 
 test('an agent message to a ready session is delivered once while another session attaches', async () => {
-  const directory = await mkdtemp('/tmp/hha-agent-')
+  const directory = await mkdtemp(join(testTempRoot(), 'hha-agent-'))
   const provider = fakeProvider()
   provider.agent.driver.encode = () => [
     { connection: stdio, bytes: Buffer.from('agent input') }
@@ -173,7 +174,7 @@ test('an agent message to a ready session is delivered once while another sessio
 })
 
 test('a thrown store-open error is reported by identity during manager attach', async () => {
-  const directory = await mkdtemp('/tmp/hha-error-')
+  const directory = await mkdtemp(join(testTempRoot(), 'hha-error-'))
   const sessionDirectory = join(directory, 'sessions', 'broken')
   await mkdir(sessionDirectory, { recursive: true })
   await writeFile(join(sessionDirectory, 'session.sqlite'), '')

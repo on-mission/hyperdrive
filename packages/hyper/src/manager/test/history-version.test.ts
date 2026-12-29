@@ -8,6 +8,7 @@ import { makeEntry } from '../../events/projection.js'
 import type { JsonValue } from '../../events/values.js'
 import { DurableSessionStore } from '../../host/session-store.js'
 import { createTestSessionManager } from '../../test/session-manager.js'
+import { testTempRoot } from '../../test/temp-root.js'
 
 const fixture = fileURLToPath(
   new URL('../../host/test/fixtures/store-v3', import.meta.url)
@@ -15,7 +16,7 @@ const fixture = fileURLToPath(
 const sessionId = 'fixture-session'
 
 test('every read reports the history version, and any change to the history changes it', async () => {
-  const base = await mkdtemp('/tmp/hyper-history-version-')
+  const base = await mkdtemp(join(testTempRoot(), 'hyper-history-version-'))
   onTestFinished(() => rm(base, { recursive: true, force: true }))
   const dataDirectory = join(base, 'data')
   cpSync(fixture, dataDirectory, { recursive: true })

@@ -1,7 +1,9 @@
 import { execFileSync } from 'node:child_process'
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdtemp, readFile, rm } from 'node:fs/promises'
 import { join } from 'node:path'
 import { expect, test, vi } from 'vitest'
+import { nodeStandIn } from '../../../test/node-stand-in.js'
+import { testTempRoot } from '../../../test/temp-root.js'
 import { createCodexServices } from '../services.js'
 
 vi.mock('../../../usage/history.js', async original => ({
@@ -14,14 +16,11 @@ const threadId = '19a0aa53-8c97-4c47-80ed-19d4b2e04a83'
 test.each([
   'thread/delete'
 ])('close stops a scratch app-server waiting for %s', async blocked => {
-  const root = await mkdtemp('/tmp/hyper-codex-scratch-close-')
-  const executable = join(root, 'codex')
+  const root = await mkdtemp(join(testTempRoot(), 'hyper-codex-scratch-close-'))
   const pidPath = join(root, 'pid')
   const stagePath = join(root, 'stage')
   const transcript = join(root, 'transcript.jsonl')
-  const program =
-    `#!${process.execPath}\n` +
-    String.raw`
+  const program = String.raw`
 const fs = require('node:fs');
 const readline = require('node:readline');
 fs.writeFileSync(PID, String(process.pid));
@@ -36,12 +35,12 @@ readline.createInterface({ input: process.stdin }).on('line', line => {
 });
 setInterval(() => {}, 1000);
 `
-      .replaceAll('PID', JSON.stringify(pidPath))
-      .replaceAll('STAGE', JSON.stringify(stagePath))
-      .replaceAll('BLOCKED', JSON.stringify(blocked))
-      .replaceAll('THREAD', JSON.stringify(threadId))
-      .replaceAll('TRANSCRIPT', JSON.stringify(transcript))
-  await writeFile(executable, program, { mode: 0o755 })
+    .replaceAll('PID', JSON.stringify(pidPath))
+    .replaceAll('STAGE', JSON.stringify(stagePath))
+    .replaceAll('BLOCKED', JSON.stringify(blocked))
+    .replaceAll('THREAD', JSON.stringify(threadId))
+    .replaceAll('TRANSCRIPT', JSON.stringify(transcript))
+  const executable = nodeStandIn(join(root, 'codex'), { source: program })
   const services = createCodexServices({
     clientName: 'test',
     executable,
@@ -63,19 +62,24 @@ setInterval(() => {}, 1000);
       { timeout: 10_000 }
     )
     const pid = Number(await readFile(pidPath, 'utf8'))
-    const identity =
-      process.platform === 'linux'
-        ? await readFile(`/proc/${pid}/cmdline`, 'utf8')
-        : execFileSync(
-            '/bin/ps',
-            ['-p', String(pid), '-o', 'lstart=', '-o', 'command='],
-            { encoding: 'utf8' }
-          )
-    expect(identity).toContain(executable)
+    expect(() => process.kill(pid, 0)).not.toThrow()
+    if (process.platform !== 'win32') {
+      const identity =
+        process.platform === 'linux'
+          ? await readFile(`/proc/${pid}/cmdline`, 'utf8')
+          : execFileSync(
+              '/bin/ps',
+              ['-p', String(pid), '-o', 'lstart=', '-o', 'command='],
+              { encoding: 'utf8' }
+            )
+      expect(identity).toContain(executable)
+    }
     await services.close()
     expect(await settled).toBe('rejected')
-    expect(() => process.kill(pid, 0)).toThrow(
-      expect.objectContaining({ code: 'ESRCH' })
+    await vi.waitFor(() =>
+      expect(() => process.kill(pid, 0)).toThrow(
+        expect.objectContaining({ code: 'ESRCH' })
+      )
     )
   } finally {
     await services.close()

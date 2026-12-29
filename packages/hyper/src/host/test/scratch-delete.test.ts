@@ -10,6 +10,7 @@ import {
   fixtureDefinition,
   line
 } from '../../test/fake-provider.js'
+import { testTempRoot } from '../../test/temp-root.js'
 import { type HistoryRecord, historyRecordReader } from '../../usage/history.js'
 import { createKeeperHost } from '../host.js'
 import { DurableSessionStore } from '../session-store.js'
@@ -28,7 +29,7 @@ const scratchVendorId = 'scratch-vendor'
 type Case = 'source ID' | 'restarted' | 'deleted'
 
 const exercise = async (scenario: Case) => {
-  const directory = await mkdtemp('/tmp/hyper-scratch-delete-')
+  const directory = await mkdtemp(join(testTempRoot(), 'hyper-scratch-delete-'))
   const path = join(directory, 'sessions', scratchId)
   const target = scenario === 'source ID' ? sourceVendorId : scratchVendorId
   const conversations = new Set([sourceVendorId, scratchVendorId])

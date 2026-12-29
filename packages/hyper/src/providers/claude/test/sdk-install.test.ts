@@ -1,10 +1,11 @@
-import { chmodSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, rmSync } from 'node:fs'
 import { cp, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, inject, it, vi } from 'vitest'
 import type * as Platform from '../../../platform/index.js'
+import { nodeStandIn } from '../../../test/node-stand-in.js'
 import { hostShapedStart } from '../../../test/process-start-fixtures.js'
 import { statusOf } from '../../../test/provider-account.js'
 import {
@@ -162,17 +163,16 @@ describe('claude sdk-install', () => {
     const binDir = join(root, 'bin')
     const dataDirectory = join(root, 'data')
     mkdirSync(binDir, { recursive: true })
-    const fakeClaude = join(binDir, 'claude')
-    writeFileSync(
-      fakeClaude,
-      [
-        '#!/bin/sh',
-        'if [ "$1" = "--version" ]; then echo "2.1.337 (Claude Code)"; exit 0; fi',
-        'if [ "$1" = "auth" ] && [ "$2" = "status" ]; then echo \'{"loggedIn":false}\'; exit 1; fi',
-        'exit 0'
-      ].join('\n')
-    )
-    chmodSync(fakeClaude, 0o755)
+    const fakeClaude = nodeStandIn(join(binDir, 'claude'), {
+      source: `
+        const [command, subcommand] = process.argv.slice(2)
+        if (command === '--version') console.log('2.1.337 (Claude Code)')
+        if (command === 'auth' && subcommand === 'status') {
+          console.log(JSON.stringify({ loggedIn: false }))
+          process.exitCode = 1
+        }
+      `
+    })
 
     const provider = createClaudeServices({
       clientName: 'test',

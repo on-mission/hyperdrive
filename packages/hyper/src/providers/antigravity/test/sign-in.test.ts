@@ -1,7 +1,8 @@
-import { chmod, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { expect, onTestFinished, test, vi } from 'vitest'
+import { nodeStandIn } from '../../../test/node-stand-in.js'
 import { createAntigravityServices } from '../services.js'
 
 const standIn = async (mode: string) => {
@@ -10,10 +11,7 @@ const standIn = async (mode: string) => {
     vi.unstubAllEnvs()
   })
   const dir = await mkdtemp(join(tmpdir(), 'hyper-agy-auth-'))
-  onTestFinished(() => rm(dir, { recursive: true, force: true }))
-  const executable = join(dir, 'agy')
-  const script = `#!${process.execPath}
-const readline = require('node:readline');
+  const script = `const readline = require('node:readline');
 const mode = ${JSON.stringify(mode)};
 if (process.argv.includes('--version')) { console.log('1.6.0'); process.exit(0); }
 const send = (id, result) => console.log(JSON.stringify({jsonrpc:'2.0', id, result}));
@@ -35,10 +33,13 @@ readline.createInterface({ input: process.stdin }).on('line', line => {
  }
 });
 `
-  await writeFile(executable, script)
-  await chmod(executable, 0o755)
-  const service = createAntigravityServices({ clientName: 'test', executable })
-  onTestFinished(() => service.close())
+  let service: ReturnType<typeof createAntigravityServices> | undefined
+  onTestFinished(async () => {
+    await service?.close()
+    await rm(dir, { recursive: true, force: true, maxRetries: 5 })
+  })
+  const executable = nodeStandIn(join(dir, 'agy'), { source: script })
+  service = createAntigravityServices({ clientName: 'test', executable })
   return service
 }
 

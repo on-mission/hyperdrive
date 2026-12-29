@@ -20,6 +20,7 @@ import { HyperFailure } from '../../failure.js'
 import type { Incarnation, RequestId, SourceKey } from '../../keeper/record.js'
 import { incarnation, stdio } from '../../test/fake-keeper.js'
 import { fakeProvider } from '../../test/fake-provider.js'
+import { testTempRoot } from '../../test/temp-root.js'
 import { createOpenSteers } from '../agent/open-steers.js'
 import {
   DurableSessionStore,
@@ -266,7 +267,7 @@ test('the durable store reopens cursor, output, settled state and ledger togethe
 })
 
 test('imported batches keep their original entries and definitions across bindings', () => {
-  const directory = mkdtempSync('/tmp/hyper-import-')
+  const directory = mkdtempSync(join(testTempRoot(), 'hyper-import-'))
   const definition = {
     sessionId: 'session' as SessionId,
     providerId: 'fake',
@@ -398,10 +399,11 @@ test('recovering a written prompt is atomic, idempotent, and requires a complete
     incarnation,
     declaredTools: { tools: [], hash: 'empty' }
   }
-  let store = DurableSessionStore.create<{
-    previousTurn: string
-    promptTurns: Record<string, string>
-  }>(directory, definition)
+  type Body = { previousTurn: string; promptTurns: Record<string, string> }
+  let store: DurableSessionStore<Body> | undefined = DurableSessionStore.create(
+    directory,
+    definition
+  )
   try {
     for (const id of ['completed', 'unfinished'])
       await store.ledger.saveCommand({
@@ -436,24 +438,39 @@ test('recovering a written prompt is atomic, idempotent, and requires a complete
     expect(store.recoverPromptStart('unfinished', 'still-running')).toBe(false)
     expect(store.promptStart('unfinished')).toBeUndefined()
     store.close()
+    store = undefined
     const source = new URL('../session-store.ts', import.meta.url).href
-    const crash = spawnSync(process.execPath, [
-      '--import',
-      'tsx',
-      '--input-type=module',
-      '-e',
-      `import { DurableSessionStore } from ${JSON.stringify(source)};
+    const crash = spawnSync(
+      process.execPath,
+      [
+        '--import',
+        'tsx',
+        '--input-type=module',
+        '-e',
+        `import { DurableSessionStore } from ${JSON.stringify(source)};
        const store = DurableSessionStore.open(process.argv[1]);
-       store.lookup = () => process.kill(process.pid, 'SIGKILL');
+       store.lookup = () => {
+         process.stderr.write('before-crash\\n');
+         process.kill(process.pid, 'SIGKILL');
+       };
        store.recoverPromptStart('completed', 'done');`,
-      directory
-    ])
-    expect(crash.signal).toBe('SIGKILL')
+        directory
+      ],
+      { encoding: 'utf8' }
+    )
+    expect(crash.error).toBeUndefined()
+    expect(crash.stderr).toContain('before-crash')
+    if (process.platform === 'win32') {
+      expect(crash.status === 0).toBe(false)
+    } else {
+      expect(crash.signal).toBe('SIGKILL')
+    }
     store = DurableSessionStore.open(directory)
     expect(store.promptStart('completed')).toBeUndefined()
     expect(store.recoverPromptStart('completed', 'done')).toBe(true)
     expect(store.promptStart('completed')).toEqual({ turnId: 'done' })
     store.close()
+    store = undefined
     store = DurableSessionStore.open(directory)
     expect(store.recoverPromptStart('completed', 'done')).toBe(true)
     expect(store.promptStart('completed')).toEqual({ turnId: 'done' })
@@ -462,7 +479,7 @@ test('recovering a written prompt is atomic, idempotent, and requires a complete
       'unfinished'
     ])
   } finally {
-    store.close()
+    store?.close()
     rmSync(directory, { recursive: true, force: true })
   }
 })
@@ -511,7 +528,7 @@ test('a replayed attribution recovers only a written pending prompt against save
 })
 
 test('a damaged raw change retains its envelope through every history reader', () => {
-  const directory = mkdtempSync('/tmp/hyper-raw-change-')
+  const directory = mkdtempSync(join(testTempRoot(), 'hyper-raw-change-'))
   try {
     const store = DurableSessionStore.create(directory, {
       sessionId: 'session' as SessionId,

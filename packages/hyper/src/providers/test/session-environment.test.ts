@@ -42,7 +42,10 @@ const state: {
   liveFolder: string
 } = { root: '', server: null, liveSocket: '', liveFolder: '' }
 
+const windows = process.platform === 'win32'
+
 beforeAll(async () => {
+  if (windows) return
   // Short: a Unix socket path has a length limit (104 bytes on macOS).
   const root = await mkdtemp(join(tmpdir(), 'hyper-pse-'))
   state.root = root
@@ -77,14 +80,15 @@ const ownEnvironment = (values: Record<string, string>): void => {
 }
 
 // A live value is how a vendor reaches the user's keyring.
-test.each(vendors)('$vendor is given a live bus address and runtime folder', ({
-  environment
-}) => {
-  ownEnvironment({
-    [bus]: `unix:path=${state.liveSocket}`,
-    [runtime]: state.liveFolder
-  })
-  const env = environment()
-  expect(env[bus]).toBe(`unix:path=${state.liveSocket}`)
-  expect(env[runtime]).toBe(state.liveFolder)
-})
+test.skipIf(windows).each(vendors)(
+  '$vendor is given a live bus address and runtime folder',
+  ({ environment }) => {
+    ownEnvironment({
+      [bus]: `unix:path=${state.liveSocket}`,
+      [runtime]: state.liveFolder
+    })
+    const env = environment()
+    expect(env[bus]).toBe(`unix:path=${state.liveSocket}`)
+    expect(env[runtime]).toBe(state.liveFolder)
+  }
+)

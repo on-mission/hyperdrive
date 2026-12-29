@@ -47,32 +47,36 @@ const useFreshFakeClock = (): void => {
   vi.useFakeTimers({ now: fakeClock.startsAt })
 }
 
-// On the fixture `/proc` (see `fakeKernel` below), so the pid has the stat
-// a real Linux pid has, on any host.
-test('Linux Stop waits for a pid without its own process group', async () => {
-  pretend('linux')
-  fakeProc.active = true
-  const pid = 1234
-  const kernel = fakeKernel(
-    [{ pid, parent: 1, startTicks: 100, group: 1200 }],
-    (target, signal, own) => {
-      if (signal === 'SIGKILL') own.exit(target)
+// Mocked /proc tests use Linux process-group semantics.
+const nonLinux = process.platform !== 'linux'
+
+test.skipIf(nonLinux)(
+  'Linux Stop waits for a pid without its own process group',
+  async () => {
+    pretend('linux')
+    fakeProc.active = true
+    const pid = 1234
+    const kernel = fakeKernel(
+      [{ pid, parent: 1, startTicks: 100, group: 1200 }],
+      (target, signal, own) => {
+        if (signal === 'SIGKILL') own.exit(target)
+      }
+    )
+    useFreshFakeClock()
+    try {
+      const stopped = stopProcess({ pid, start: null })
+      await vi.advanceTimersByTimeAsync(5_000)
+      await stopped
+      expect(kernel.delivered).toEqual([
+        { target: pid, signal: 'SIGTERM' },
+        { target: pid, signal: 'SIGKILL' }
+      ])
+    } finally {
+      kernel.restore()
+      vi.useRealTimers()
     }
-  )
-  useFreshFakeClock()
-  try {
-    const stopped = stopProcess({ pid, start: null })
-    await vi.advanceTimersByTimeAsync(5_000)
-    await stopped
-    expect(kernel.delivered).toEqual([
-      { target: pid, signal: 'SIGTERM' },
-      { target: pid, signal: 'SIGKILL' }
-    ])
-  } finally {
-    kernel.restore()
-    vi.useRealTimers()
   }
-})
+)
 
 // Off unless a row opts in.
 // `refuse`: nothing runs. `execFile`, callback and promisified alike, fails
@@ -176,29 +180,32 @@ describe('Linux stopProcess against the kernel’s process table', () => {
   // SIGKILL, and the stop ends once the member is gone. Mutation check:
   // `some(…)` → `false` in `linuxGroupRunning`, and the group reads as
   // stopped after SIGTERM with its member still running.
-  test('a group whose leader is a zombie but whose member lives is sent SIGKILL, and stops once the member dies', async () => {
-    pretend('linux')
-    fakeProc.active = true
-    const leader = { pid: 1334, parent: 1, startTicks: 100, group: 1334 }
-    const member = { pid: 1335, parent: 1334, startTicks: 101, group: 1334 }
-    const kernel = fakeKernel([leader, member], (pid, signal, own) => {
-      if (signal === 'SIGTERM' && pid === leader.pid)
-        own.replace(zombie(leader))
-      if (signal === 'SIGKILL' && pid === member.pid) own.exit(member.pid)
-    })
-    useFreshFakeClock()
-    try {
-      const outcome = settle(stopProcess({ pid: leader.pid, start: null }))
-      await vi.advanceTimersByTimeAsync(wholeStopMs)
-      expect(kernel.delivered).toEqual([
-        { target: -leader.pid, signal: 'SIGTERM' },
-        { target: -leader.pid, signal: 'SIGKILL' }
-      ])
-      expect(await outcome).toEqual({ value: undefined })
-    } finally {
-      kernel.restore()
+  test.skipIf(nonLinux)(
+    'a group whose leader is a zombie but whose member lives is sent SIGKILL, and stops once the member dies',
+    async () => {
+      pretend('linux')
+      fakeProc.active = true
+      const leader = { pid: 1334, parent: 1, startTicks: 100, group: 1334 }
+      const member = { pid: 1335, parent: 1334, startTicks: 101, group: 1334 }
+      const kernel = fakeKernel([leader, member], (pid, signal, own) => {
+        if (signal === 'SIGTERM' && pid === leader.pid)
+          own.replace(zombie(leader))
+        if (signal === 'SIGKILL' && pid === member.pid) own.exit(member.pid)
+      })
+      useFreshFakeClock()
+      try {
+        const outcome = settle(stopProcess({ pid: leader.pid, start: null }))
+        await vi.advanceTimersByTimeAsync(wholeStopMs)
+        expect(kernel.delivered).toEqual([
+          { target: -leader.pid, signal: 'SIGTERM' },
+          { target: -leader.pid, signal: 'SIGKILL' }
+        ])
+        expect(await outcome).toEqual({ value: undefined })
+      } finally {
+        kernel.restore()
+      }
     }
-  })
+  )
 })
 
 // Linux hands a pid out again once its process is reaped, and a new process
@@ -212,45 +219,53 @@ describe('Linux stopProcess never signals a process that took the stopped one’
   // reaped and a new group takes the pgid: a leader with other start ticks,
   // and a live member. The walk sees that group alive; it is not the group
   // asked to stop, and the SIGKILL that would follow reaches only it.
-  test('a group replaced while the last check walks `/proc` is stopped, and the replacement is never sent SIGKILL', async () => {
-    pretend('linux')
-    fakeProc.active = true
-    const pgid = 1734
-    const leader = { pid: pgid, parent: 1, startTicks: 100, group: pgid }
-    const member = { pid: 1735, parent: pgid, startTicks: 101, group: pgid }
-    // The old group ignores SIGTERM, so it is still running at the deadline.
-    const kernel = fakeKernel([leader, member], () => undefined)
-    useFreshFakeClock()
-    try {
-      const outcome = settle(
-        stopProcess({ pid: pgid, start: linuxStart(100, fakeBootId) })
-      )
-      // The grace polls every 50 ms: the last poll is at 4 950 ms, the last
-      // check at 5 000 ms. Between them the leader exits (a zombie), and the
-      // walk the last check waits on answers 100 ms late.
-      await vi.advanceTimersByTimeAsync(4_975)
-      kernel.replace(zombie(leader))
-      fakeProc.listingDelayMs = 100
-      await vi.advanceTimersByTimeAsync(50)
-      // Control: the last check read the zombie and its walk is out, with
-      // nothing sent past SIGTERM.
-      expect(fakeProc.listings, 'walks started before the swap').toBe(1)
-      expect(kernel.delivered).toEqual([{ target: -pgid, signal: 'SIGTERM' }])
-      kernel.exit(leader.pid)
-      kernel.exit(member.pid)
-      kernel.replace({ pid: pgid, parent: 1, startTicks: 300, group: pgid })
-      kernel.replace({ pid: 1736, parent: pgid, startTicks: 301, group: pgid })
-      fakeProc.listingDelayMs = 0
-      await vi.advanceTimersByTimeAsync(wholeStopMs)
-      expect(
-        kernel.delivered.filter(entry => entry.signal === 'SIGKILL')
-      ).toEqual([])
-      expect(await outcome).toEqual({ value: undefined })
-    } finally {
-      kernel.restore()
-      await vi.runOnlyPendingTimersAsync()
+  test.skipIf(nonLinux)(
+    'a group replaced while the last check walks `/proc` is stopped, and the replacement is never sent SIGKILL',
+    async () => {
+      pretend('linux')
+      fakeProc.active = true
+      const pgid = 1734
+      const leader = { pid: pgid, parent: 1, startTicks: 100, group: pgid }
+      const member = { pid: 1735, parent: pgid, startTicks: 101, group: pgid }
+      // The old group ignores SIGTERM, so it is still running at the deadline.
+      const kernel = fakeKernel([leader, member], () => undefined)
+      useFreshFakeClock()
+      try {
+        const outcome = settle(
+          stopProcess({ pid: pgid, start: linuxStart(100, fakeBootId) })
+        )
+        // The grace polls every 50 ms: the last poll is at 4 950 ms, the last
+        // check at 5 000 ms. Between them the leader exits (a zombie), and the
+        // walk the last check waits on answers 100 ms late.
+        await vi.advanceTimersByTimeAsync(4_975)
+        kernel.replace(zombie(leader))
+        fakeProc.listingDelayMs = 100
+        await vi.advanceTimersByTimeAsync(50)
+        // Control: the last check read the zombie and its walk is out, with
+        // nothing sent past SIGTERM.
+        expect(fakeProc.listings, 'walks started before the swap').toBe(1)
+        expect(kernel.delivered).toEqual([{ target: -pgid, signal: 'SIGTERM' }])
+        kernel.exit(leader.pid)
+        kernel.exit(member.pid)
+        kernel.replace({ pid: pgid, parent: 1, startTicks: 300, group: pgid })
+        kernel.replace({
+          pid: 1736,
+          parent: pgid,
+          startTicks: 301,
+          group: pgid
+        })
+        fakeProc.listingDelayMs = 0
+        await vi.advanceTimersByTimeAsync(wholeStopMs)
+        expect(
+          kernel.delivered.filter(entry => entry.signal === 'SIGKILL')
+        ).toEqual([])
+        expect(await outcome).toEqual({ value: undefined })
+      } finally {
+        kernel.restore()
+        await vi.runOnlyPendingTimersAsync()
+      }
     }
-  })
+  )
 
   // The caller recorded its process's start when it started it. By the
   // stop, that process is gone and a new one, with other start ticks, holds
@@ -299,7 +314,7 @@ const unreadableCheck = {
     )
   }
 }
-test.each([
+test.for([
   { boot: 'this boot', bootId: fakeBootId, sent: ['SIGTERM'] },
   { boot: 'an earlier boot', bootId: otherBootId, sent: [] },
   {
@@ -318,7 +333,8 @@ test.each([
   bootId,
   unreadable,
   sent
-}) => {
+}, { skip }) => {
+  if (nonLinux && sent.length > 0) skip()
   pretend('linux')
   fakeProc.active = true
   const pid = 2234
@@ -343,44 +359,45 @@ test.each([
   }
 })
 
-test.each([
-  { when: 'between the read and the signal', between: true }
-])('a held child whose exit Node has seen ($when) is sent nothing, though a stranger now holds its pid', async ({
-  between
-}) => {
-  pretend('linux')
-  fakeProc.active = true
-  const pid = 1934
-  const child = { pid, parent: process.pid, startTicks: 100, group: pid }
-  const stranger = { pid, parent: 1, startTicks: 200, group: pid }
-  const kernel = fakeKernel([between ? child : stranger], () => undefined)
-  const exit: { seen: () => void } = { seen: () => undefined }
-  const exited = new Promise<{ status: number | null; signal: null }>(
-    resolve => {
-      exit.seen = () => resolve({ status: 0, signal: null })
-    }
-  )
-  if (between) {
-    fakeProc.afterStatRead = read => {
-      if (read !== pid) return
-      fakeProc.afterStatRead = null
+test
+  .skipIf(nonLinux)
+  .each([{ when: 'between the read and the signal', between: true }])(
+  'a held child whose exit Node has seen ($when) is sent nothing, though a stranger now holds its pid',
+  async ({ between }) => {
+    pretend('linux')
+    fakeProc.active = true
+    const pid = 1934
+    const child = { pid, parent: process.pid, startTicks: 100, group: pid }
+    const stranger = { pid, parent: 1, startTicks: 200, group: pid }
+    const kernel = fakeKernel([between ? child : stranger], () => undefined)
+    const exit: { seen: () => void } = { seen: () => undefined }
+    const exited = new Promise<{ status: number | null; signal: null }>(
+      resolve => {
+        exit.seen = () => resolve({ status: 0, signal: null })
+      }
+    )
+    if (between) {
+      fakeProc.afterStatRead = read => {
+        if (read !== pid) return
+        fakeProc.afterStatRead = null
+        exit.seen()
+        kernel.replace(stranger)
+      }
+    } else {
       exit.seen()
-      kernel.replace(stranger)
+      await exited
     }
-  } else {
-    exit.seen()
-    await exited
+    useFreshFakeClock()
+    try {
+      const outcome = settle(stopProcess({ pid, start: null, exited }))
+      await vi.advanceTimersByTimeAsync(wholeStopMs)
+      expect(kernel.delivered).toEqual([])
+      expect(await outcome).toEqual({ value: undefined })
+      // Control: the start ticks were read, so the exit was what stopped it.
+      expect(fakeProc.statReads.get(pid)).toBeGreaterThanOrEqual(1)
+    } finally {
+      kernel.restore()
+      await vi.runOnlyPendingTimersAsync()
+    }
   }
-  useFreshFakeClock()
-  try {
-    const outcome = settle(stopProcess({ pid, start: null, exited }))
-    await vi.advanceTimersByTimeAsync(wholeStopMs)
-    expect(kernel.delivered).toEqual([])
-    expect(await outcome).toEqual({ value: undefined })
-    // Control: the start ticks were read, so the exit was what stopped it.
-    expect(fakeProc.statReads.get(pid)).toBeGreaterThanOrEqual(1)
-  } finally {
-    kernel.restore()
-    await vi.runOnlyPendingTimersAsync()
-  }
-})
+)

@@ -1,8 +1,10 @@
 import type * as ChildProcessModule from 'node:child_process'
 import type { ChildProcess } from 'node:child_process'
 import { mkdtemp, rename, rm, writeFile } from 'node:fs/promises'
+import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { statusOf } from '../../../test/provider-account.js'
+import { testTempRoot } from '../../../test/temp-root.js'
 import { Catalogue } from '../../catalogue.js'
 import { cursorCatalogue } from '../catalogue.js'
 import { CursorModelId, toSdkSelection } from '../model-id.js'
@@ -36,7 +38,7 @@ afterEach(async () => {
 const provider = async (
   mode: Parameters<typeof writeSdkStandIn>[1] = 'normal'
 ) => {
-  const root = await mkdtemp('/tmp/cursor-test-')
+  const root = await mkdtemp(join(testTempRoot(), 'cursor-test-'))
   roots.push(root)
   const directory = `${root}/providers/cursor`
   await writeSdkStandIn(directory, mode)
@@ -52,7 +54,7 @@ describe('Cursor', { timeout: 20_000 }, () => {
     expect(cursorVersionIssues('1.6.2')).toBeUndefined()
   })
   it('reports the legacy SDK limitation after sign-in', async () => {
-    const root = await mkdtemp('/tmp/cursor-test-')
+    const root = await mkdtemp(join(testTempRoot(), 'cursor-test-'))
     roots.push(root)
     const directory = `${root}/providers/cursor`
     await writeSdkStandIn(directory)

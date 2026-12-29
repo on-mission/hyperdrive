@@ -1,6 +1,7 @@
 import { mkdir, mkdtemp } from 'node:fs/promises'
 import { join } from 'node:path'
 import { afterEach, beforeEach, expect, test, vi } from 'vitest'
+import { testTempRoot } from '../../../test/temp-root.js'
 import { cursor } from '../index.js'
 import { writeSdkStandIn } from './sdk-stand-in.js'
 
@@ -64,7 +65,7 @@ vi.mock('../worker-client.js', async importOriginal => {
 })
 
 const nextProvider = async () => {
-  const root = await mkdtemp('/tmp/cursor-next-catalogue-')
+  const root = await mkdtemp(join(testTempRoot(), 'cursor-next-catalogue-'))
   roots.push(root)
   const directory = join(root, 'providers', 'cursor')
   await mkdir(directory, { recursive: true })

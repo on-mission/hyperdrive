@@ -1,9 +1,10 @@
-import { chmodSync, mkdtempSync, writeFileSync } from 'node:fs'
+import { mkdtempSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { expect, inject, test } from 'vitest'
 import { createSessionManager } from '../../../index.js'
+import { nodeStandIn } from '../../../test/node-stand-in.js'
 import { antigravity } from '../index.js'
 
 /**
@@ -17,12 +18,7 @@ const it = test.skipIf(keeper === null)
 
 it('an answer sent the moment the question is shown is taken', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'antigravity-answer-'))
-  const path = join(dir, 'agy')
-  writeFileSync(
-    path,
-    `#!/bin/sh\nexec '${process.execPath}' '${standIn}' "$@"\n`
-  )
-  chmodSync(path, 0o755)
+  const path = nodeStandIn(join(dir, 'agy'), { entry: standIn })
   const manager = await createSessionManager({
     dataDirectory: dir,
     providers: [antigravity({ clientName: 'Hyper test', executable: path })],
