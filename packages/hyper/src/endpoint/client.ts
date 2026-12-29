@@ -331,6 +331,7 @@ const openLines = (
                 if (parsed.ok) await onLine(parsed.json)
                 else if (
                   body.operation === 'read' ||
+                  body.operation === 'readEntries' ||
                   body.operation === 'subscribe'
                 )
                   await onLine(next)
@@ -1358,15 +1359,26 @@ export const connectSessionManager = async (options: {
         else outcome.reject(error)
       }
       await startStream(
-        {
-          operation: 'read',
-          sessionId: input.sessionId,
-          ...(input.after === undefined ? {} : { after: input.after }),
-          ...(input.before === undefined ? {} : { before: input.before }),
-          ...(input.messages === undefined ? {} : { messages: input.messages }),
-          ...(input.raw === undefined ? {} : { raw: input.raw }),
-          ...(input.types === undefined ? {} : { types: [...input.types] })
-        },
+        input.entries === undefined
+          ? {
+              operation: 'read',
+              sessionId: input.sessionId,
+              ...(input.after === undefined ? {} : { after: input.after }),
+              ...(input.before === undefined ? {} : { before: input.before }),
+              ...(input.messages === undefined
+                ? {}
+                : { messages: input.messages }),
+              ...(input.raw === undefined ? {} : { raw: input.raw }),
+              ...(input.types === undefined ? {} : { types: [...input.types] })
+            }
+          : {
+              operation: 'readEntries',
+              sessionId: input.sessionId,
+              entries: input.entries,
+              types: [...input.types],
+              ...(input.before === undefined ? {} : { before: input.before }),
+              ...(input.raw === undefined ? {} : { raw: input.raw })
+            },
         async (value, stop) => {
           if (outcome.settled) return
           const end = streamEndSchema.safeParse(value)
@@ -1374,6 +1386,9 @@ export const connectSessionManager = async (options: {
             settle(null, {
               older: end.data.older,
               newer: end.data.newer,
+              ...(end.data.ready === undefined
+                ? {}
+                : { ready: end.data.ready }),
               ...(end.data.epoch === undefined
                 ? {}
                 : { epoch: end.data.epoch }),

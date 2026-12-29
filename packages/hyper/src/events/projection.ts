@@ -338,8 +338,11 @@ export type SharedProjectionCheckpoint = {
 
 // A bounded preflight for the optional reader cache. Charge even shared
 // objects each time and reject deep values before recursing further.
-const fitsReaderCheckpoint = (value: unknown): boolean => {
-  let remaining = 512 * 1024
+export const fitsProjectionBytes = (
+  value: unknown,
+  budget: number
+): boolean => {
+  let remaining = budget
   const fits = (item: unknown, depth: number): boolean => {
     remaining -= 32
     if (typeof item === 'string') remaining -= item.length * 2
@@ -369,6 +372,23 @@ const fitsReaderCheckpoint = (value: unknown): boolean => {
   return fits(value, 0)
 }
 
+export const nameUsage = (
+  entry: Extract<SharedEntry, { type: 'usage' }>,
+  provider: string,
+  nameModel: (provider: string, model: string) => NamedModel
+): typeof entry => ({
+  ...entry,
+  modelName: entry.model === null ? null : nameModel(provider, entry.model),
+  ...(entry.byModel === undefined
+    ? {}
+    : {
+        byModel: entry.byModel.map(share => ({
+          ...share,
+          name: nameModel(provider, share.model)
+        }))
+      })
+})
+
 export const createSharedProjection = (
   sessionId: string,
   nameModel?: (provider: string, model: string) => NamedModel,
@@ -393,7 +413,8 @@ export const createSharedProjection = (
   const iterate = function* (
     history: History,
     raw: boolean,
-    observe?: (entries: readonly LogEntry[]) => void
+    observe?: (entries: readonly LogEntry[]) => void,
+    observeUsage?: (id: string, provider: string) => void
   ): Generator<SharedEntry | undefined> {
     const projected = projectHistory(sessionId, history, projection, report)
     observe?.(projected.entries)
@@ -533,23 +554,10 @@ export const createSharedProjection = (
         }
         const provider = usageProviders.get(entry.id)
         usageProviders.delete(entry.id)
-        if (provider === undefined || nameModel === undefined) {
-          yield entry
-          continue
-        }
-        yield {
-          ...entry,
-          modelName:
-            entry.model === null ? null : nameModel(provider, entry.model),
-          ...(entry.byModel === undefined
-            ? {}
-            : {
-                byModel: entry.byModel.map(share => ({
-                  ...share,
-                  name: nameModel(provider, share.model)
-                }))
-              })
-        }
+        if (provider !== undefined) observeUsage?.(entry.id, provider)
+        yield provider === undefined || nameModel === undefined
+          ? entry
+          : nameUsage(entry, provider, nameModel)
       }
     }
     yield* states(named())
@@ -586,7 +594,7 @@ export const createSharedProjection = (
         quit,
         usageProviders
       }
-      return fitsReaderCheckpoint([snapshot, anchor])
+      return fitsProjectionBytes([snapshot, anchor], 512 * 1024)
         ? structuredClone(snapshot)
         : undefined
     }

@@ -1,3 +1,4 @@
+import type { SharedEntry } from '../events/schema.js'
 import { timingSafeEqual } from 'node:crypto'
 import { rm } from 'node:fs/promises'
 import {
@@ -632,6 +633,7 @@ const dispatch = async (
       )
       return
     case 'read':
+    case 'readEntries':
     case 'readTurns':
       await writeRead(manager, body, response)
       return
@@ -1154,7 +1156,7 @@ const writeRead = async (
   manager: SessionManager,
   body: Extract<
     ReturnType<typeof serveRequestSchema.parse>,
-    { operation: 'read' | 'readTurns' }
+    { operation: 'read' | 'readEntries' | 'readTurns' }
   >,
   response: ServerResponse
 ): Promise<void> => {
@@ -1182,6 +1184,20 @@ const writeRead = async (
         await push(next.value)
       }
     }
+    if (body.operation === 'readEntries')
+      return manager.read(
+        {
+          sessionId: body.sessionId,
+          entries: body.entries,
+          types: body.types as readonly [
+            SharedEntry['type'],
+            ...SharedEntry['type'][]
+          ],
+          ...(body.before === undefined ? {} : { before: body.before }),
+          ...(body.raw === undefined ? {} : { raw: body.raw })
+        },
+        push
+      )
     return manager.read(
       {
         sessionId: body.sessionId,

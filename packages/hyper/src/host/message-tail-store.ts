@@ -6,6 +6,12 @@ import { rowEndSequence } from '../events/sequence.js'
 import type { SequencedProjectionCheckpoint } from '../events/sequenced-projection.js'
 import { messageTailSchema } from './store-migrations/12-message-tail.js'
 
+import {
+  MessageTailReleases,
+  type ReleasePublication,
+  type TailRelease
+} from './message-tail-release.js'
+
 export type TailPosition = { page: number; entry: number }
 
 export type MessageTailPositions = {
@@ -113,6 +119,10 @@ export class MessageTailStore {
 
   other(): MessageTailStore {
     return this.at(this.slot === 0 ? 1 : 0)
+  }
+
+  releases(): MessageTailReleases {
+    return new MessageTailReleases(this.db, prefix(this.slot))
   }
 
   retired(): MessageTailSlot | undefined {
@@ -349,6 +359,7 @@ export class MessageTailStore {
   }
 
   private invalidateHead(): void {
+    this.releases().invalidate()
     for (const table of ['head', 'open'])
       if (this.exists(prefix(this.slot) + table))
         this.db.exec(`DELETE FROM ${prefix(this.slot)}${table}`)
@@ -381,11 +392,13 @@ export class MessageTailStore {
       for (const [table, key] of [
         ['message', 'number'],
         ['checkpoint', 'cursor'],
+        ['release', 'seq'],
+        ['release_payload', 'rowid'],
         ['payload', 'rowid'],
         ['payload_ref', 'rowid']
-      ]) {
+      ] as const) {
         if (!this.exists(prefix(this.slot) + table)) continue
-        const limit = table === 'payload' ? 4 : trimRows
+        const limit = table.endsWith('payload') ? 4 : trimRows
         const result = this.prepare(
           `DELETE FROM message_tail_${table} WHERE ${key} IN
           (SELECT ${key} FROM message_tail_${table} ORDER BY ${key} LIMIT ?)`
@@ -429,11 +442,16 @@ export class MessageTailStore {
     }
   }
 
-  stage(messages: readonly TailMessage[]): void {
-    if (messages.length === 0) return
+  stage(
+    messages: readonly TailMessage[],
+    releases: readonly TailRelease[] = []
+  ): void {
+    if (messages.length === 0 && releases.length === 0) return
     this.transaction(() => {
-      this.db.exec(this.sql('DELETE FROM message_tail_open'))
+      if (messages.length > 0)
+        this.db.exec(this.sql('DELETE FROM message_tail_open'))
       this.writeMessages(messages)
+      this.releases().write(releases)
     })
   }
 
@@ -472,12 +490,14 @@ export class MessageTailStore {
   save(
     head: MessageTailHead,
     messages: readonly TailMessage[] = [],
-    prepared?: Uint8Array | PayloadPointer
+    prepared?: Uint8Array | PayloadPointer,
+    releases?: ReleasePublication
   ): string | undefined {
     let retired: string | undefined
     this.transaction(() => {
       this.db.exec(this.sql('DELETE FROM message_tail_open'))
       this.writeMessages(messages)
+      if (releases !== undefined) this.releases().publish(releases)
       const checkpoint = head.savedCheckpoint === head.cursor && head.cursor > 0
       const value =
         prepared instanceof Uint8Array ? prepared : serialize(prepared ?? head)
@@ -517,10 +537,12 @@ export class MessageTailStore {
     version: string,
     tail: OpenMessageTail,
     messages: readonly TailMessage[] = [],
-    retire?: MessageTailSlot
+    retire?: MessageTailSlot,
+    releases?: ReleasePublication
   ): void {
     this.transaction(() => {
       this.writeMessages(messages)
+      if (releases !== undefined) this.releases().publish(releases)
       this.prepare(
         'INSERT OR REPLACE INTO message_tail_open VALUES (1, ?, ?)'
       ).run(version, serialize(tail))
