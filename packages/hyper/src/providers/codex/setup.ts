@@ -3,7 +3,6 @@ import { everyHost } from '../../platform/index.js'
 import {
   describeUnavailableLanes,
   type installMethodSchema,
-  neverAcceptsSecret,
   notYet,
   providerSetupSchema,
   type SetupInfo
@@ -129,7 +128,7 @@ const codexRecipe = {
         ],
         start: {
           startable: false,
-          reason: `${neverAcceptsSecret} ${notUsable}`
+          reason: notUsable
         }
       },
       {

@@ -26,6 +26,8 @@ Breaking changes to behavior.
 
 - A catalogue model has no `recommended` flag: which model to suggest is your app's choice. `defaultModelId` and `vendorDefault` still say which model the vendor starts with. Claude's `defaultModelId` is absent when Claude names no default; it used to fall back to Opus.
 - A model's `description` is the vendor's text as given. It used to be cut to one line, and Antigravity's was dropped when it held a control character.
+- `install()` runs the vendor's installer with your process's whole environment. It used to pass a fixed list of variables, and refused to run when a proxy variable held a password.
+- A provider may offer a sign-in that takes a secret, such as an API key. The input goes to the provider as given.
 
 ## 0.1.1
 

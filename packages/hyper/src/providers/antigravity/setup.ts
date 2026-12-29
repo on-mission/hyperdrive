@@ -3,7 +3,6 @@ import type { HostTarget } from '../../platform/index.js'
 import {
   describeUnavailableLanes,
   type installMethodSchema,
-  neverAcceptsSecret,
   providerSetupSchema,
   type SetupInfo
 } from '../setup.js'
@@ -181,7 +180,7 @@ const antigravityRecipe = {
         ],
         start: {
           startable: false,
-          reason: `${neverAcceptsSecret} ${apiKeyNotUsable}`
+          reason: apiKeyNotUsable
         }
       }
     ]

@@ -3,7 +3,6 @@ import { everyHost } from '../../platform/index.js'
 import {
   describeUnavailableLanes,
   type installMethodSchema,
-  neverAcceptsSecret,
   notYet,
   providerSetupSchema,
   type SetupInfo,
@@ -157,7 +156,7 @@ const claudeRecipe = {
         ],
         start: {
           startable: false,
-          reason: `${neverAcceptsSecret} ${apiKeyNotUsable}`
+          reason: apiKeyNotUsable
         }
       },
       {

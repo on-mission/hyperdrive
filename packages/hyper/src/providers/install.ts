@@ -535,15 +535,7 @@ const beginInstall = async (
     return { outcome: 'not-needed' }
   }
   const method = offer.method
-  const env = { ...installEnvironment(), ...method.env }
-  if (hasCredentialedProxy(env)) {
-    await lock?.release()
-    return {
-      outcome: 'not-offered',
-      reason:
-        'A proxy with a password is set in the environment. Install it yourself.'
-    }
-  }
+  const env = { ...processEnvironmentCopy(), ...method.env }
   await lock?.markSpawning().catch(async error => {
     await lock.abandon()
     throw error
@@ -731,84 +723,3 @@ const joinInstall = async (
   }
   return { outcome: 'started', run: view(live) }
 }
-
-/** Only process essentials and networking settings reach a vendor installer. */
-export const installEnvironment = (): Record<string, string> => {
-  const allowed = new Set([
-    'PATH',
-    'HOME',
-    'USER',
-    'LOGNAME',
-    'SHELL',
-    'TMPDIR',
-    'LANG',
-    'TERM',
-    'HTTP_PROXY',
-    'HTTPS_PROXY',
-    'NO_PROXY',
-    'http_proxy',
-    'https_proxy',
-    'no_proxy',
-    'ALL_PROXY',
-    'all_proxy',
-    'SSL_CERT_FILE',
-    'SSL_CERT_DIR',
-    'NODE_EXTRA_CA_CERTS',
-    'CURL_CA_BUNDLE',
-    'REQUESTS_CA_BUNDLE',
-    'SYSTEMROOT',
-    'WINDIR',
-    'COMSPEC',
-    'PATHEXT',
-    'USERPROFILE',
-    'APPDATA',
-    'LOCALAPPDATA',
-    'PROGRAMDATA',
-    'PROGRAMFILES',
-    'PROGRAMFILES(X86)',
-    'PROGRAMW6432',
-    'TEMP',
-    'TMP',
-    'USERNAME',
-    'USERDOMAIN',
-    'PSMODULEPATH',
-    'HOMEDRIVE',
-    'HOMEPATH',
-    'NUMBER_OF_PROCESSORS',
-    'PROCESSOR_ARCHITECTURE',
-    'OS'
-  ])
-  return Object.fromEntries(
-    Object.entries(processEnvironmentCopy()).filter(
-      ([name]) => allowed.has(name) || name.startsWith('LC_')
-    )
-  )
-}
-
-const proxyNames = [
-  'HTTP_PROXY',
-  'HTTPS_PROXY',
-  'ALL_PROXY',
-  'http_proxy',
-  'https_proxy',
-  'all_proxy'
-]
-
-const hasProxyUserinfo = (value: string): boolean => {
-  try {
-    const parsed = new URL(value)
-    return parsed.username !== '' || parsed.password !== ''
-  } catch {
-    const authority = value
-      .replace(/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//, '')
-      .replace(/^\/\//, '')
-      .split(/[/?#]/, 1)[0]
-    return authority?.includes('@') ?? false
-  }
-}
-
-const hasCredentialedProxy = (env: Readonly<Record<string, string>>): boolean =>
-  proxyNames.some(name => {
-    const value = env[name]
-    return value !== undefined && hasProxyUserinfo(value)
-  })

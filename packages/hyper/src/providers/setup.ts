@@ -10,10 +10,6 @@ import {
   installPlatformSchema
 } from '../platform/index.js'
 
-/** A lane that takes a secret must say this, and may say more after it. */
-export const neverAcceptsSecret =
-  "Hyper never accepts a secret. Use the vendor's own tool."
-
 export const apiKeysComingSoon =
   'Hyper supports subscriptions only for now. API keys are coming soon.'
 
@@ -161,25 +157,6 @@ export const providerSetupSchema = z
           })
         }
       }
-      const secret = lane.inputs.some(input => input.secret)
-      if (secret && lane.start.startable) {
-        ctx.addIssue({
-          code: 'custom',
-          message: neverAcceptsSecret,
-          path: ['signIn', 'lanes', index, 'start']
-        })
-      }
-      if (
-        secret &&
-        !lane.start.startable &&
-        !lane.start.reason.includes(neverAcceptsSecret)
-      ) {
-        ctx.addIssue({
-          code: 'custom',
-          message: neverAcceptsSecret,
-          path: ['signIn', 'lanes', index, 'start', 'reason']
-        })
-      }
     }
     const named = value.signIn.lanes.find(
       lane => lane.id === value.signIn.defaultLane
@@ -320,13 +297,13 @@ export const resolveSignInLane = (
   const inputs = options?.inputs ?? {}
   for (const key of Object.keys(inputs)) {
     const field = lane.inputs.find(item => item.id === key)
-    if (field === undefined || field.secret || field.when === 'after-link') {
+    if (field === undefined || field.when === 'after-link') {
       throw new HyperFailure('invalid-request', inputNotAccepted)
     }
     const value = inputs[key]
     const valid =
       value !== undefined &&
-      !value.startsWith('-') &&
+      (field.secret || !value.startsWith('-')) &&
       (field.type === 'email'
         ? z.email().safeParse(value).success
         : field.type === 'url'
@@ -336,7 +313,7 @@ export const resolveSignInLane = (
     if (!valid) throw new HyperFailure('invalid-request', inputNotAccepted)
   }
   for (const field of lane.inputs) {
-    if (!field.required || field.secret || field.when === 'after-link') continue
+    if (!field.required || field.when === 'after-link') continue
     const value = inputs[field.id]
     if (value === undefined || value.length === 0) {
       throw new HyperFailure('invalid-request', inputRequired)
