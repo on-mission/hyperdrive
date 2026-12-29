@@ -7,6 +7,7 @@ import { eventId, makeEntry } from '../../events/projection.js'
 import type { LogEntry } from '../../events/schema.js'
 import type { createKeeperHost } from '../../host/host.js'
 import type { CommandEntry, CommandResult } from '../../host/ledger.js'
+import { applyQueueEntry, emptyMessageQueue } from '../../host/message-queue.js'
 import type { RequestId } from '../../keeper/record.js'
 import type { QueuedPromptFormat } from '../../providers/contract.js'
 import {
@@ -27,7 +28,11 @@ const setup = (
   receipts = new Map<string, CommandEntry>(),
   pendingSteer?: Promise<CommandResult>,
   /** How long each release takes, so two sends can overlap it. */
-  releasing?: () => Promise<void>
+  releasing?: () => Promise<void>,
+  recovery?: {
+    ensure: () => ReturnType<Host['ensureAgent']>
+    deferred?: (id: string) => CommandResult | undefined
+  }
 ) => {
   const routes: string[] = []
   const batchTurns = new Map<string, string>()
@@ -35,6 +40,7 @@ const setup = (
   let phase: 'open' | 'closed' | 'releasing' = 'open'
   let activeTurnId: string | null = 'turn'
   let historyRevision = 0
+  let agentGone = recovery !== undefined
   let held = false
   let delivery: 'confirmed' | 'handed-over' = 'confirmed'
   const host = {
@@ -68,8 +74,14 @@ const setup = (
     },
     queueHeld: () => held,
     readCommand: async (_session: string, id: string) => ({
-      entry: receipts.get(id) ?? null
+      entry: receipts.get(id) ?? null,
+      deferred: recovery?.deferred?.(id)
     }),
+    async ensureAgent() {
+      const ready = await recovery?.ensure()
+      if (ready !== undefined && 'ok' in ready) agentGone = false
+      return ready
+    },
     wasNotSubmitted: async (_session: string, id: string) =>
       receipts.get(id)?.unsubmitted === true ||
       receipts.get(id)?.result?.delivery === 'not-written' ||
@@ -86,6 +98,7 @@ const setup = (
     },
     sessionSnapshot: () => ({
       activeTurnId,
+      agentGone,
       savedSeq: historyRevision,
       expected: { historyRevision }
     }),
@@ -185,7 +198,7 @@ const setup = (
     handOverOnly() {
       delivery = 'handed-over'
     },
-    quit(next: 'closed' | 'releasing' = 'closed') {
+    quit(next: 'open' | 'closed' | 'releasing' = 'closed') {
       phase = next
     },
     startTurn() {
@@ -223,6 +236,202 @@ const outcomes = (entries: readonly LogEntry[], id: string) =>
       ? [entry.outcome]
       : []
   )
+
+test('a rejected recovery settles the accepted send once', async () => {
+  const ensure = vi.fn(async () => {
+    throw new Error('cannot attach fixture')
+  })
+  const { routing, entries, routes } = setup(
+    false,
+    undefined,
+    [],
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    { ensure }
+  )
+  await expect(
+    routing.send({ ...agentMessage('recovery-failed'), queue: false })
+  ).resolves.toBe('queued')
+  await vi.waitFor(() =>
+    expect(outcomes(entries, 'recovery-failed')).toEqual(['failed'])
+  )
+  expect(entries).toContainEqual(
+    expect.objectContaining({
+      type: 'message.resolved',
+      messageId: 'recovery-failed',
+      failure: expect.objectContaining({
+        kind: 'provider-unavailable',
+        message: expect.stringContaining('cannot attach fixture')
+      })
+    })
+  )
+  expect(ensure).toHaveBeenCalledTimes(1)
+  expect(routes).toEqual([])
+})
+
+test.each([
+  'unsubmitted',
+  'not-written'
+] as const)('Stop during lookup holds a recovered %s send until release', async status => {
+  const id = 'recover-held'
+  const receipts = new Map<string, CommandEntry>([
+    [
+      id,
+      {
+        id,
+        command: { type: 'prompt', text: id },
+        owningTurnId: null,
+        writes: [],
+        ...(status === 'unsubmitted'
+          ? { unsubmitted: true }
+          : { result: { delivery: 'not-written' } })
+      }
+    ]
+  ])
+  let stopOnLookup = true
+  const state = setup(
+    false,
+    undefined,
+    [],
+    undefined,
+    receipts,
+    undefined,
+    undefined,
+    {
+      ensure: async () => ({ ok: true }),
+      deferred: commandId => {
+        if (commandId === id && stopOnLookup) {
+          stopOnLookup = false
+          state.routing.cancelWaitingSends('s')
+          state.routing.hold('s', 'stop')
+        }
+        return undefined
+      }
+    }
+  )
+  state.endTurn()
+  state.handOverOnly()
+  await expect(
+    state.routing.send({ ...agentMessage(id), queue: false })
+  ).resolves.toBe('queued')
+  await vi.waitFor(() =>
+    expect(state.entries).toContainEqual(
+      expect.objectContaining({
+        type: 'message.handover',
+        messageId: id,
+        state: 'missed'
+      })
+    )
+  )
+  expect(state.routes).toEqual([])
+  expect(outcomes(state.entries, id)).toEqual([])
+  await state.routing.releaseQueue({ sessionId: 's', commandId: 'release' })
+  await vi.waitFor(() =>
+    expect(outcomes(state.entries, id)).toEqual(['delivered'])
+  )
+  expect(state.routes).toEqual(['prompt'])
+})
+
+test('a recovered send queued for the next host settles from its eventual receipt', async () => {
+  let receipt: CommandResult | undefined
+  let releaseOnLookup = true
+  const state = setup(
+    false,
+    async input => {
+      expect(input.command.type).toBe('prompt')
+      receipt = { delivery: 'queued' }
+      return receipt
+    },
+    [],
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    {
+      ensure: async () => ({ ok: true }),
+      deferred: id => {
+        if (id === 'recover' && releaseOnLookup) {
+          releaseOnLookup = false
+          state.quit('releasing')
+        }
+        return receipt
+      }
+    }
+  )
+  state.endTurn()
+  state.handOverOnly()
+  await expect(
+    state.routing.send({ ...agentMessage('recover'), queue: false })
+  ).resolves.toBe('queued')
+  await vi.waitFor(() => expect(state.routes).toEqual(['prompt']))
+  expect(outcomes(state.entries, 'recover')).toEqual([])
+  state.quit('open')
+  await state.routing.reopen('s')
+  expect(outcomes(state.entries, 'recover')).toEqual([])
+  receipt = { delivery: 'written' }
+  state.advanceHistory()
+  await vi.waitFor(() =>
+    expect(outcomes(state.entries, 'recover')).toEqual(['delivered'])
+  )
+  expect(state.routes).toEqual(['prompt'])
+})
+
+test('settled direct sends release their intent metadata and queued sends keep it until resolution', () => {
+  const event = (fields: object) => makeEntry('s', fields)
+  const intent = (commandId: string) =>
+    event({
+      type: 'command',
+      command: 'send',
+      state: 'intent',
+      commandId,
+      text: 'send',
+      queue: false
+    })
+  let queue = applyQueueEntry(emptyMessageQueue, intent('direct'))
+  queue = applyQueueEntry(
+    queue,
+    event({
+      type: 'command',
+      command: 'send',
+      state: 'settled',
+      commandId: 'direct',
+      result: 'started'
+    })
+  )
+  expect(queue.intentStops).toEqual({})
+  queue = applyQueueEntry(queue, intent('queued'))
+  queue = applyQueueEntry(
+    queue,
+    event({
+      type: 'message.queued',
+      messageId: 'queued',
+      text: 'send',
+      actNow: true
+    })
+  )
+  queue = applyQueueEntry(
+    queue,
+    event({
+      type: 'command',
+      command: 'send',
+      state: 'settled',
+      commandId: 'queued',
+      result: 'queued'
+    })
+  )
+  expect(queue.intentStops).toEqual({ queued: 0 })
+  queue = applyQueueEntry(
+    queue,
+    event({
+      type: 'message.resolved',
+      messageId: 'queued',
+      outcome: 'delivered'
+    })
+  )
+  expect(queue.intentStops).toEqual({})
+})
 
 test('detach distinguishes an earlier waiting send from a send made during release', async () => {
   const { routing, routes, quit } = setup()
