@@ -395,7 +395,7 @@ test('crash after saving a settled batch keeps the written receipt until the que
           unknownWrite() {}
         },
         signal,
-        saveOnAbort: () => 'buffered'
+        saveOnAbort: 'buffered'
       })
     await run(
       { ...interrupted, ack: earlyAck },

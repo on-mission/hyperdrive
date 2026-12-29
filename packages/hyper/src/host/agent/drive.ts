@@ -1,11 +1,11 @@
 import type { JsonValue, SessionId } from '../../events/values.js'
 import type { Diagnostic } from '../../manager/public.js'
 import type { AnyProvider as Provider } from '../../providers/contract.js'
+import type { CommandInbox } from '../commands.js'
 import type { Failed } from '../failed.js'
 import { type PumpEffects, pump } from '../pump.js'
 import type { PendingHandoff } from '../session-store.js'
 import { slowWork, storeWork } from '../store-work.js'
-import { finishing } from './finishing.js'
 import type { LiveAgent } from './live.js'
 import { startInput } from './start-input.js'
 
@@ -16,6 +16,10 @@ export const drive = async (
   provider: Provider,
   {
     live,
+    keeper = live.keeper,
+    commands = live.commands,
+    saveOnAbort = 'buffered',
+    onInterruptedWrite,
     report,
     socketRoot,
     nodeBinary,
@@ -29,6 +33,10 @@ export const drive = async (
     onExited
   }: {
     live: LiveAgent
+    keeper?: PumpInput['keeper']
+    commands?: CommandInbox
+    saveOnAbort?: PumpInput['saveOnAbort']
+    onInterruptedWrite?: PumpInput['onInterruptedWrite']
     report: ((diagnostic: Diagnostic) => void) | undefined
     socketRoot: string
     nodeBinary: string
@@ -47,7 +55,7 @@ export const drive = async (
   const start = startInput({ provider, store, socketRoot, nodeBinary })
   if ('failure' in start) return start
   // Reattaching within one host tenure still requires a new Keeper lease.
-  const identity = await live.keeper.identify()
+  const identity = await keeper.identify()
   const recoverPromptStarts = (state: unknown) => {
     for (const { commandId, turnId } of agent.recoveredPromptStarts?.(state) ??
       []) {
@@ -61,11 +69,11 @@ export const drive = async (
     }
   }
   const result = await pump({
-    keeper: live.keeper,
+    keeper,
     epoch: Math.max(epoch, identity.maxEpochSeen + 1),
     store: store.pumpStore(),
     ledger: store.ledger,
-    commands: live.commands,
+    commands,
     writeCommandBytes: (id, write) =>
       slowWork(report, 'keeper-write', store.definition.sessionId, write, id),
     queueHeld: live.queueHeld,
@@ -79,8 +87,8 @@ export const drive = async (
     images: provider.support.images,
     start,
     signal: live.controller.signal,
-    saveOnAbort: () =>
-      live.controller.signal.reason === finishing ? 'durable' : 'buffered',
+    saveOnAbort,
+    ...(onInterruptedWrite === undefined ? {} : { onInterruptedWrite }),
     hasPendingHostOperations: () =>
       live.tools.any() || store.hasPendingDeferredCommands(),
     onReady,

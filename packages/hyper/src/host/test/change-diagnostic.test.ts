@@ -26,7 +26,7 @@ test('deletion reports a waiting pump and continues after it settles', async () 
   )
   const done = takeAway('unused', sessionId, 'active', diagnostic)
   expect(live.controller.signal.aborted).toBe(true)
-  expect(lines).toHaveLength(1)
+  expect(lines).toHaveLength(2)
   expect(lines[0]).toMatchObject({
     sessionId,
     message: expect.stringContaining('phase=pump-abort-settle state=start')
@@ -37,9 +37,9 @@ test('deletion reports a waiting pump and continues after it settles', async () 
     lines.map(line => line.message.match(/phase=\S+ state=\S+/)?.[0])
   ).toEqual([
     'phase=pump-abort-settle state=start',
-    'phase=pump-abort-settle state=end',
     'phase=keeper-connect state=start',
-    'phase=keeper-connect state=end'
+    'phase=keeper-connect state=end',
+    'phase=pump-abort-settle state=end'
   ])
   expect(
     lines.every(
@@ -100,9 +100,11 @@ test.each([
   expect(live.dispose).toHaveBeenCalledOnce()
   expect(stop).toHaveBeenCalledWith(keeper, diagnostic, { id: 'fake' }, signal)
   expect(keeper.close).toHaveBeenCalledOnce()
-  expect(lines[1]).toMatchObject({
-    sessionId: incarnation,
-    error,
-    message: expect.stringContaining('phase=pump-abort-settle state=error')
-  })
+  expect(lines).toContainEqual(
+    expect.objectContaining({
+      sessionId: incarnation,
+      error,
+      message: expect.stringContaining('phase=pump-abort-settle state=error')
+    })
+  )
 })

@@ -28,6 +28,7 @@ import {
 } from '../files/pending-handoff.js'
 import type { SessionFiles } from '../files/session-files.js'
 import type { Gates } from '../gates.js'
+import type { CommandResult } from '../ledger.js'
 import type { Lifecycle } from '../lifecycle.js'
 import type { McpOutput, PumpEffects } from '../pump.js'
 import type { Roster, Slot } from '../roster.js'
@@ -54,7 +55,6 @@ export const goalReplyKey = (sessionId: string, commandId: string): string =>
 import { drive } from './drive.js'
 import { createEffects } from './effects.js'
 import { noteProgress } from './ended-or-wait.js'
-import { finishing } from './finishing.js'
 import { createOpenPrompts } from './open-prompts.js'
 import { createOpenSteers } from './open-steers.js'
 import type { KeeperProcesses } from './process.js'
@@ -123,11 +123,14 @@ export type LiveAgent = {
   readonly commands: CommandInbox
   readonly queueHeld: () => boolean
   readonly promptBlocked: () => 'held' | 'hidden' | null
-  /**
-   * Ends the pump. With `finishing`, it first saves everything Keeper has
-   * recorded. Otherwise it lets go at once, and the next attachment replays.
-   */
+  /** Lets go of the Keeper at once. The next attachment replays the rest. */
   readonly controller: AbortController
+  /**
+   * Set before an abort by whoever ends this agent for good: no later
+   * attachment will replay, so everything Keeper has recorded is saved over
+   * this fresh connection. Null when the Keeper is gone.
+   */
+  lastKeeper?: Promise<KeeperClient | null>
   readonly tools: ReturnType<typeof createAppTools>
   readonly requests: Map<RequestId, OpenRequest>
   /** Requests the fold has opened and not closed, before the pump exposes them. */
@@ -264,15 +267,15 @@ export const createAgentRunner = ({
     let pumpError: { error: unknown } | undefined
     // Control EOF releases the lease and interrupts any in-flight reply.
     // The pump still saves its folded input before teardown closes the store.
-    // A finishing pump still needs Keeper: teardown closes the client after it.
-    const abortKeeper = () => {
-      const { reason } = live.controller.signal
-      if (reason !== finishing) cleanup.closeKeeper(reason)
-    }
+    const abortKeeper = () => cleanup.closeKeeper(live.controller.signal.reason)
     live.controller.signal.addEventListener('abort', abortKeeper, {
       once: true
     })
-    live.result = drive(provider, {
+    const interrupted = new Map<
+      string,
+      (result: CommandResult | undefined) => void
+    >()
+    const pumpOptions: Parameters<typeof drive>[1] = {
       socketRoot,
       nodeBinary,
       live,
@@ -323,18 +326,41 @@ export const createAgentRunner = ({
       canDispatchTool: () =>
         lifecycle.phase() !== 'releasing' && !gates.isChanging(sessionId),
       notifyStopWaiters,
+      onInterruptedWrite: (id, settle) => interrupted.set(id, settle),
       effects: createEffects({ live, hooks, notifyStopWaiters })
-    })
+    }
+    // Replays like a reattach would, only to save: the abort already stands.
+    const saveRest = async (): Promise<Failed | null> => {
+      const last = await live.lastKeeper?.catch(() => null)
+      if (last == null) return null
+      return drive(provider, {
+        ...pumpOptions,
+        keeper: last,
+        commands: new CommandInbox(),
+        saveOnAbort: 'durable'
+      })
+    }
+    live.result = drive(provider, pumpOptions)
       .catch(error => {
         if (
           live.controller.signal.aborted &&
           error === live.controller.signal.reason
         )
           return null
+        throw error
+      })
+      .then(result =>
+        result === null && live.controller.signal.aborted ? saveRest() : result
+      )
+      .catch(error => {
         pumpError = { error }
         return failure('pump-failed', String(error))
       })
       .then(async result => {
+        for (const [id, settle] of interrupted) {
+          const saved = await store.ledger.getCommand(id).catch(() => null)
+          settle(saved?.result)
+        }
         try {
           if (publish && result?.failure.code === 'watch-closed') {
             const identity = await keeper.identify().catch(() => null)

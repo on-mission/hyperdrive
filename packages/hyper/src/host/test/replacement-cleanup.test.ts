@@ -205,23 +205,20 @@ test('startup refuses while take-away owns a pump that has not settled', async (
   const port = new FakeKeeper().connect()
   const provider = fakeProvider()
   const roster = createRoster<LiveAgent>()
-  const processes = { connect: vi.fn(async () => null) }
+  // The pump saves the rest over this connection before it settles.
+  const processes = {
+    connect: vi.fn(async () => {
+      withholding.resolve()
+      await withheld.promise
+      return null
+    })
+  }
   const takeAway = createTakeAway({
     processes,
     roster,
     providerFor: () => provider
   } as never)
-  const client = {
-    ...port,
-    identify: async () => {
-      if (stopping !== undefined) {
-        withholding.resolve()
-        await withheld.promise
-      }
-      return port.identify()
-    },
-    close: vi.fn()
-  }
+  const client = { ...port, close: vi.fn() }
   const runner = createAgentRunner({
     hooks: {
       onLive: () => {
@@ -249,7 +246,7 @@ test('startup refuses while take-away owns a pump that has not settled', async (
     })
     await withholding.promise
     expect(closeStore).not.toHaveBeenCalled()
-    expect(client.close).not.toHaveBeenCalled()
+    expect(client.close).toHaveBeenCalledOnce()
     expect(stopping).toBeDefined()
     withheld.resolve()
     await stopping

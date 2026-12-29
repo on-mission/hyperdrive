@@ -44,7 +44,11 @@ test.each([
   const provider = fakeProvider()
   const roster = createRoster<LiveAgent>()
   const takeAway = createTakeAway({
-    processes: { connect: async () => null },
+    processes: {
+      connect: async () => ({ ...keeper.connect(), close() {} }),
+      stop: async () => {}
+    },
+    stopSignals: { wait: (_id: string, stop: () => Promise<void>) => stop() },
     roster,
     providerFor: () => provider
   } as never)
@@ -75,7 +79,7 @@ test.each([
     line({ type: 'event', item: 'before-shutdown', text: 'committed' })
   )
   const port = keeper.connect()
-  const withheld = Promise.withResolvers<void>()
+  const withheld = Promise.withResolvers<never>()
   void withheld.promise.catch(() => undefined)
   const allowCommit = Promise.withResolvers<void>()
   const reachedCommit = Promise.withResolvers<void>()
@@ -89,7 +93,7 @@ test.each([
     identify: () => {
       if (!stallIdentify) return port.identify()
       identifying.resolve()
-      return withheld.promise.then(() => port.identify())
+      return withheld.promise
     },
     close: vi.fn((reason?: unknown) => {
       withheld.reject(reason ?? Error('Keeper control connection closed'))
@@ -129,12 +133,12 @@ test.each([
     const late = keeper.inbound(
       line({ type: 'event', item: 'late', text: 'late' })
     )
-    if (detaching) await clientClosed.promise
-    else expect(client.close).not.toHaveBeenCalled()
-    expect(closeStore).not.toHaveBeenCalled()
-    expect(store.state().savedSeq).toBe(committed)
-    if (waitAt === 'commit') allowCommit.resolve()
-    else if (!detaching) withheld.resolve()
+    await clientClosed.promise
+    if (waitAt === 'commit') {
+      expect(closeStore).not.toHaveBeenCalled()
+      expect(store.state().savedSeq).toBe(committed)
+      allowCommit.resolve()
+    }
     await stopping
     expect(pending).toBeGreaterThan(committed)
     expect(client.close).toHaveBeenCalledOnce()

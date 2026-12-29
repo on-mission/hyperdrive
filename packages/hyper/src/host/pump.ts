@@ -294,7 +294,15 @@ export const pump = async <
    * received; the next attachment replays the rest. `durable`: everything
    * Keeper has recorded, because nothing will attach to this agent again.
    */
-  readonly saveOnAbort?: () => 'buffered' | 'durable'
+  readonly saveOnAbort?: 'buffered' | 'durable'
+  /**
+   * Takes over answering a caller whose write lost its reply to an abort.
+   * `settle` takes the saved result, or undefined when there is none.
+   */
+  readonly onInterruptedWrite?: (
+    id: string,
+    settle: (result: CommandResult | undefined) => void
+  ) => void
   readonly hasPendingHostOperations?: () => boolean
   readonly onExited?: (
     exit: Extract<RecordEntry, { kind: 'exit' }>,
@@ -1541,6 +1549,24 @@ export const pump = async <
       }
     }
 
+    /**
+     * Records what Keeper did with a write whose reply an earlier pump never
+     * got. One it has no record of stays open: no result can be claimed.
+     */
+    const settleInterrupted = async (): Promise<void> => {
+      for (const entry of (await ledger?.commands()) ?? []) {
+        if (
+          entry.unsubmitted !== true &&
+          entry.result === undefined &&
+          entry.writes.every((action, i) => {
+            const id = actionId(entry, i, action)
+            return 'note' in action ? notes.has(id) : deliveries.has(id)
+          })
+        )
+          await recordResult(entry, deliveryOf(entry))
+      }
+    }
+
     const heldByQueue = (command: CommandEntry['command']): boolean =>
       input.queueHeld?.() === true && isHeldQueueCommand(command, requests)
 
@@ -1830,14 +1856,17 @@ export const pump = async <
           if (prior === null && entry.command.type === 'prompt')
             effects.userMessage?.(entry.id)
           if (ended || signal?.aborted) throw new Error('Session is closed.')
-          pendingCommand.resolve(
-            await writeCommand(
-              entry,
-              pendingCommand.stopRequested !== undefined &&
-                prior?.result?.delivery === 'not-written',
-              pendingCommand.stopRequested
-            )
+          const result = await writeCommand(
+            entry,
+            pendingCommand.stopRequested !== undefined &&
+              prior?.result?.delivery === 'not-written',
+            pendingCommand.stopRequested
           )
+          if (result === interruptedWrite && input.onInterruptedWrite)
+            input.onInterruptedWrite(entry.id, settled =>
+              pendingCommand.resolve(settled ?? interruptedWrite)
+            )
+          else pendingCommand.resolve(result)
         } catch (error) {
           commands.releaseAgentWait(pendingCommand)
           pendingCommand.reject(
@@ -2139,13 +2168,15 @@ export const pump = async <
     } catch (error) {
       if (!closing(error)) throw error
     }
-    const save = signal?.aborted ? input.saveOnAbort?.() : undefined
+    const save = signal?.aborted ? input.saveOnAbort : undefined
     if (save !== undefined) {
       ended = false
       try {
         // One sample: output after it belongs to the stop that follows.
-        if (save === 'durable' && agentExit === undefined) await refresh(false)
-        else await foldThrough(durable)
+        if (save === 'durable') {
+          await refresh(false)
+          await settleInterrupted()
+        } else await foldThrough(durable)
       } finally {
         // Keep what is folded even if Keeper fails during the drain.
         await commit()
@@ -2169,7 +2200,9 @@ export const pump = async <
   } finally {
     commands?.close()
     try {
-      await keeper.release(lease)
+      // After an abort, whoever asked for it closes the connection, and that
+      // gives up the lease. A reply here could be one that never comes.
+      if (!signal?.aborted) await keeper.release(lease)
     } catch {
       // Cleanup failure must not replace the pump result or original error.
     } finally {
