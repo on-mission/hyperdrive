@@ -53,7 +53,8 @@ const empty: FileRecords = { records: [], malformed: 0 }
 
 const read = (
   cache: HistoryRecordCache,
-  onRead: (path: string) => Promise<void> = async () => undefined
+  onRead: (path: string) => Promise<void> = async () => undefined,
+  signal: AbortSignal = new AbortController().signal
 ) =>
   readRecordFiles({
     provider: 'demo',
@@ -67,7 +68,7 @@ const read = (
       await onRead(path)
       return empty
     },
-    signal: new AbortController().signal,
+    signal,
     cache
   })
 
@@ -92,4 +93,27 @@ test('a deleted file leaves the cache once the listing completes', async () => {
   const { sources } = await read(cache)
   expect([...kept.keys()]).toEqual([kept1])
   expect(sources[0]).toMatchObject({ files: 1, filesFromCache: 1 })
+})
+
+test('other work runs between cached files, and can cancel the read', async () => {
+  await file('a')
+  await file('b')
+  const { cache } = memoryCache()
+  await read(cache)
+  const stop = new AbortController()
+  const checked: string[] = []
+  const slow: HistoryRecordCache = {
+    ...cache,
+    get: (path, fingerprint) => {
+      checked.push(path)
+      setImmediate(() => stop.abort())
+      const started = performance.now()
+      while (performance.now() - started < 12);
+      return cache.get(path, fingerprint)
+    }
+  }
+  await expect(read(slow, undefined, stop.signal)).rejects.toMatchObject({
+    kind: 'cancelled'
+  })
+  expect(checked).toHaveLength(1)
 })

@@ -121,6 +121,29 @@ test('reads a record per turn, keys fork copies alike and skips subagents', asyn
   expect(again.sources[0]?.filesFromCache).toBe(3)
 })
 
+test('skips resumed and forked subagents: the parent turn holds their usage', async () => {
+  const parentTurn = turn('2026-12-20T10:05:00.000Z', 500)
+  const first = turn('2026-12-20T10:01:00.000Z', 100)
+  const second = turn('2026-12-20T10:03:00.000Z', 200)
+  await session('parent', [parentTurn])
+  await session('helper', [first], { session_kind: 'subagent' })
+  // A resumed subagent's file repeats its source's turns before its own.
+  await session('resumed', [first, second], {
+    session_kind: 'subagent_resume',
+    parent_session_id: 'helper'
+  })
+  await session('forked', [turn('2026-12-20T10:04:00.000Z', 300)], {
+    session_kind: 'subagent_fork',
+    parent_session_id: 'parent'
+  })
+
+  const { records, sources } = await read()
+
+  expect(records.map(record => record.vendorSessionId)).toEqual(['parent'])
+  expect(records[0]?.tokens.input).toBe(500)
+  expect(sources[0]).toMatchObject({ files: 4, malformed: 0 })
+})
+
 test('a missing home reads nothing', async () => {
   await rm(home, { recursive: true })
   const { records, sources } = await read()
