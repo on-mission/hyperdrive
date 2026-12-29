@@ -105,16 +105,35 @@ test('listing ignores deleted session files but reports other stat errors', asyn
 })
 
 test.each([
-  { mode: 'full', input: {}, heldStores: 2 },
+  { mode: 'full', input: {}, heldStores: 2, shutdown: undefined },
   {
     mode: 'typed raw',
     input: { types: ['notice', 'raw'] as const, raw: true },
-    heldStores: 1
+    heldStores: 1,
+    shutdown: undefined
   },
-  { mode: 'message window', input: { messages: 1 }, heldStores: 0 }
+  {
+    mode: 'message window',
+    input: { messages: 1 },
+    heldStores: 0,
+    shutdown: undefined
+  },
+  {
+    mode: 'detach and successor deletion',
+    input: {},
+    heldStores: 2,
+    shutdown: 'detach' as const
+  },
+  {
+    mode: 'close and successor deletion',
+    input: {},
+    heldStores: 2,
+    shutdown: 'close' as const
+  }
 ])('deleting during a $mode callback closes stores and stops delivery', async ({
   input,
-  heldStores
+  heldStores,
+  shutdown
 }) => {
   const root = await mkdtemp(join(tmpdir(), 'hyper-delete-reader-'))
   const directory = join(root, 'sessions', sessionId)
@@ -142,12 +161,15 @@ test.each([
   } finally {
     store.close()
   }
-  const manager = await createTestSessionManager({
-    dataDirectory: root,
-    socketRoot: root,
-    keeperBinary: 'unused',
-    providers: []
-  })
+  const openManager = () =>
+    createTestSessionManager({
+      dataDirectory: root,
+      socketRoot: root,
+      keeperBinary: 'unused',
+      providers: []
+    })
+  const manager = await openManager()
+  let successor: Awaited<ReturnType<typeof openManager>> | undefined
   const open = DurableSessionStore.open
   const handles = new Set<DurableSessionStore<JsonValue>>()
   const watchOpen = vi
@@ -178,7 +200,12 @@ test.each([
         delivered++
         if (delivered !== 1) return
         expect(handles.size).toBeGreaterThanOrEqual(heldStores)
-        await manager.deleteSession({ sessionId })
+        if (shutdown !== undefined) {
+          await manager[shutdown]()
+          expect(handles.size).toBe(0)
+          successor = await openManager()
+        }
+        await (successor ?? manager).deleteSession({ sessionId })
         expect(existsSync(sqlite)).toBe(false)
       })
     ).rejects.toMatchObject({ kind: 'cancelled' })
@@ -188,6 +215,7 @@ test.each([
   } finally {
     fault.beforeRemove = undefined
     watchOpen.mockRestore()
+    await successor?.close()
     await manager.close()
     await rm(root, { recursive: true, force: true })
   }

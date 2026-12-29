@@ -13,6 +13,7 @@ import {
 import type { HistoryRepair } from '../store-migrations/deferred-repair.js'
 
 type Store = DurableSessionStore<JsonValue>
+type HistoryReaderStop = 'deleted' | 'released'
 type PastView = {
   bindings: ReturnType<Store['savedViewBindings']> | undefined
   summary:
@@ -63,13 +64,26 @@ export const createSessionFiles = (options: {
   const incarnation = (id: string, value: Incarnation) =>
     join(root(id), 'incarnations', value)
   const removing = new Set<string>()
-  const historyReaders = new Map<string, Set<() => void>>()
-  const cancelled = (id: string): HyperFailure =>
-    new HyperFailure('cancelled', 'The session was deleted during the read.', {
-      sessionId: id
-    })
+  const historyReaders = new Map<
+    string,
+    Set<(reason: HistoryReaderStop) => void>
+  >()
+  let historyReadersReleased = false
+  const cancelled = (id: string, reason: HistoryReaderStop): HyperFailure =>
+    new HyperFailure(
+      'cancelled',
+      reason === 'deleted'
+        ? 'The session was deleted during the read.'
+        : 'The session manager has released this folder.',
+      { sessionId: id }
+    )
+  const releaseHistoryReaders = () => {
+    historyReadersReleased = true
+    for (const readers of historyReaders.values())
+      for (const cancel of readers) cancel('released')
+  }
   const assertAvailable = (id: string) => {
-    if (removing.has(id)) throw cancelled(id)
+    if (removing.has(id)) throw cancelled(id, 'deleted')
   }
   const open = (id: string, value?: Incarnation): Store => {
     assertAvailable(id)
@@ -78,9 +92,14 @@ export const createSessionFiles = (options: {
     )
   }
   const pinHistoryReader = (id: string, close?: () => void) => {
+    if (historyReadersReleased) {
+      close?.()
+      throw cancelled(id, 'released')
+    }
     assertAvailable(id)
-    const readers = historyReaders.get(id) ?? new Set<() => void>()
-    let invalidated = false
+    const readers =
+      historyReaders.get(id) ?? new Set<(reason: HistoryReaderStop) => void>()
+    let stopped: HistoryReaderStop | undefined
     let released = false
     const release = () => {
       if (released) return
@@ -89,15 +108,15 @@ export const createSessionFiles = (options: {
       if (readers.size === 0) historyReaders.delete(id)
       close?.()
     }
-    const cancel = () => {
-      invalidated = true
+    const cancel = (reason: HistoryReaderStop) => {
+      stopped = reason
       release()
     }
     readers.add(cancel)
     historyReaders.set(id, readers)
     return {
       assertOpen() {
-        if (invalidated) throw cancelled(id)
+        if (stopped !== undefined) throw cancelled(id, stopped)
       },
       close: release
     }
@@ -110,7 +129,7 @@ export const createSessionFiles = (options: {
     try {
       // Windows cannot unlink an open SQLite database. Release idle read
       // handles before touching the folder and prevent another from opening.
-      for (const cancel of historyReaders.get(id) ?? []) cancel()
+      for (const cancel of historyReaders.get(id) ?? []) cancel('deleted')
       // A running repair is a writer and owns its store until it settles.
       await preparing.get(id)?.catch(() => {})
       await rm(root(id), { recursive: true, force: true })
@@ -444,6 +463,10 @@ export const createSessionFiles = (options: {
     incarnation,
     open,
     pinHistoryReader,
+    releaseHistoryReaders,
+    allowHistoryReaders() {
+      historyReadersReleased = false
+    },
     removeSessionFiles,
     prepareHistory,
     rememberHistoryRepairs,
