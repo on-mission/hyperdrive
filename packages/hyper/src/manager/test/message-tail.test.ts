@@ -12,6 +12,7 @@ import {
   makeEntry,
   projectionVersion
 } from '../../events/projection.js'
+import { readerCacheVersion } from '../../events/reader-cache.js'
 import { recentPart } from '../../events/recent.js'
 import type { SharedEntry } from '../../events/schema.js'
 import { rowEndSequence } from '../../events/sequence.js'
@@ -295,6 +296,46 @@ test('entry-ID reads use the stable tail checkpoint when the reader cache is col
   })
   expect(onEntry).not.toHaveBeenCalled()
   expect(from).toEqual([1024, undefined])
+})
+
+test('an exact saved reader anchor seeks beyond the probe cap without a message-tail index', async () => {
+  const { append, directory, host, state, view } = fixture()
+  const cutoff = 1605
+  const rows = Array.from({ length: cutoff + 600 }, (_, i) => message(i))
+  append('prefix', data(rows.slice(0, cutoff)))
+  const saved = view()
+  const project = createSharedProjection(sessionId)
+  let anchor: SharedEntry | undefined
+  for (const entries of host.historyPages(saved, { raw: true }))
+    anchor = project({ ...saved, entries }, true).at(-1) ?? anchor
+  expect(anchor?.id).toBe('m1604')
+  host.writeReaderCache(sessionId, {
+    version: readerCacheVersion,
+    sessionId,
+    tail: saved.tail,
+    anchor: anchor!,
+    epoch: saved.epoch,
+    projection: project.checkpoint()
+  })
+  append('suffix', data(rows.slice(cutoff)))
+  expect(state()).toBeUndefined()
+
+  const manager = await createTestSessionManager({
+    dataDirectory: join(directory, '..', '..'),
+    socketRoot: join(directory, '..', '..'),
+    keeperBinary: '/nonexistent',
+    providers: []
+  })
+  onTestFinished(() => manager.close())
+  const range = vi.spyOn(DurableSessionStore.prototype, 'historyRange')
+  onTestFinished(() => range.mockRestore())
+  const received: string[] = []
+  await manager.read({ sessionId, after: anchor!.id }, entry => {
+    received.push(entry.id)
+  })
+  expect(received).toEqual(rows.slice(cutoff).map(row => row.id))
+  expect(range.mock.calls[0]?.[0]).toBe(cutoff)
+  expect(range.mock.calls.every(([from]) => from >= cutoff)).toBe(true)
 })
 
 test('an indexed ID seeks past the probe cap without decoding the head', async () => {

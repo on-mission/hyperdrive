@@ -821,6 +821,7 @@ export const createSessionManagerForKeeper = async (
       if (
         after === null ||
         (!indexedAnchor &&
+          anchor?.id !== after &&
           (view.through ?? view.historyRevision) - from > maxEntrySeekRows)
       )
         return undefined
