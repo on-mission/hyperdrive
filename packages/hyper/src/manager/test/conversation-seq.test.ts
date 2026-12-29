@@ -988,7 +988,10 @@ test('range production stays off turn reads, stages safely, and retries from the
   await manager.readConversation(narrow)
   expect(stage).not.toHaveBeenCalled()
   let interrupted = false
-  stage.mockImplementation(function (this: DurableSessionStore, ...args) {
+  stage.mockImplementation(function (
+    this: DurableSessionStore<JsonValue>,
+    ...args
+  ) {
     save.apply(this, args)
     if (
       !interrupted &&
