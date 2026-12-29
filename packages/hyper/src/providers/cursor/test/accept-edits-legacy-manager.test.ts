@@ -2,6 +2,7 @@ import { cp, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { expect, inject, test, vi } from 'vitest'
 import { createId } from '../../../events/id.js'
+import type { SharedEntry } from '../../../events/schema.js'
 import { createSessionManager } from '../../../index.js'
 import { testTempRoot } from '../../../test/temp-root.js'
 import { registerCursorKeeperLaunch, workerLaunch } from '../launch.js'
@@ -97,7 +98,7 @@ test.skipIf(keeperBinary === null)(
 )
 
 test.skipIf(keeperBinary === null)(
-  'saved accept-edits session refuses send after cold reopen on SDK 1.5.5 only',
+  'saved accept-edits session reports a failed send after cold reopen on SDK 1.5.5 only',
   async () => {
     if (keeperBinary === null) throw new Error('Keeper unavailable.')
     await withTrimmedEnv(async () => {
@@ -168,15 +169,23 @@ readline.createInterface({ input: process.stdin }).on('line', line => {
           keeperBinary,
           providers: [reopened]
         })
+        const commandId = createId()
         await expect(
-          manager.send({
-            queue: false,
-            sessionId,
-            commandId: createId(),
-            text: 'run'
+          manager.send({ queue: false, sessionId, commandId, text: 'run' })
+        ).resolves.toBe('queued')
+        await vi.waitFor(async () => {
+          const entries: SharedEntry[] = []
+          await manager.read({ sessionId }, entry => {
+            entries.push(entry)
           })
-        ).rejects.toMatchObject({
-          message: expect.stringMatching(/1\.6\.1/)
+          expect(entries).toContainEqual(
+            expect.objectContaining({
+              type: 'message.resolved',
+              messageId: commandId,
+              outcome: 'failed',
+              reason: expect.stringMatching(/1\.6\.1/)
+            })
+          )
         })
         const view = await manager.getSession({ sessionId })
         expect(view.settings?.['permission']).toBe('accept-edits')

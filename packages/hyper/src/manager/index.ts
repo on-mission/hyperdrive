@@ -99,7 +99,7 @@ import type { SendResult } from '../host/send/types.js'
 import type { HistoryRaw } from '../host/session-store.js'
 import type { StoreMigrationProgress } from '../host/store-migrations/stores.js'
 import { storeOpenFailure } from '../host/store-migrations/stores.js'
-import { type StoreSlice, storeWork } from '../host/store-work.js'
+import { type StoreSlice, slowWork, storeWork } from '../host/store-work.js'
 import { timeSlice } from '../host/time-slice.js'
 import type { RequestId } from '../keeper/record.js'
 import { dataFolder } from '../platform/data-folder.js'
@@ -2269,7 +2269,8 @@ export const createSessionManagerForKeeper = async (
   }
   const send = async (
     input: Parameters<SessionManager['send']>[0],
-    generation?: number
+    generation?: number,
+    waitForRecovery = false
   ) => {
     const providerId = host.sessionSnapshot({
       sessionId: asId(input.sessionId)
@@ -2283,9 +2284,14 @@ export const createSessionManagerForKeeper = async (
         kind: input.kind ?? 'user',
         sessionId: input.sessionId
       })
-    const attaching = host.reattachDeferred(asId(input.sessionId))
-    if (attaching !== undefined) await attaching
-    return host.duringWork(() => routing.send(input, generation))
+    return slowWork(
+      options.report,
+      'routing-admission',
+      input.sessionId,
+      () =>
+        host.duringWork(() => routing.send(input, generation, waitForRecovery)),
+      input.commandId
+    )
   }
   for (const sessionId of await ids()) {
     if (unmigrated(sessionId) !== undefined) {
@@ -2725,7 +2731,8 @@ export const createSessionManagerForKeeper = async (
                 : { metadata: input.metadata }),
               ...(input.kind === undefined ? {} : { kind: input.kind })
             },
-            generation
+            generation,
+            true
           )
         return { sessionId }
       })
@@ -4386,12 +4393,22 @@ export const createSessionManagerForKeeper = async (
         previous.result !== undefined
       )
         return previous.result
-      const attaching = host.reattachDeferred(asId(sessionId))
-      if (attaching !== undefined) await attaching
       const key = `${sessionId}/${commandId}`
       const existing = stops.get(key)
       if (existing !== undefined) return existing
       const session = asId(sessionId)
+      const heldRecovery =
+        routing.hasWaitingRecoverySend(sessionId) ||
+        (host.sessionSnapshot({ sessionId: session }).agentGone &&
+          routing.hasWaitingMessages(sessionId))
+      if (heldRecovery) {
+        routing.cancelWaitingSends(sessionId)
+        routing.hold(sessionId, commandId)
+      }
+      const attaching = host.reattachDeferred(session)
+      if (attaching !== undefined) await attaching
+      const joined = stops.get(key)
+      if (joined !== undefined) return joined
       const priorIntent = entries.some(
         entry =>
           entry.type === 'command' &&
@@ -4471,7 +4488,7 @@ export const createSessionManagerForKeeper = async (
         wasOpen || queuedAtStop ? [] : routing.sendsInFlight(sessionId)
       const sendInFlight = inFlight.length > 0
       // Whether this Stop holds the queue; an idle Stop lets go again.
-      let held = false
+      let held = heldRecovery
       if (sendInFlight) {
         noteStopIntent()
         routing.hold(sessionId, commandId)
@@ -4520,7 +4537,8 @@ export const createSessionManagerForKeeper = async (
           snapshot.activeTurnId === null &&
           !wasOpen &&
           !queuedAtStop &&
-          !cancelledSend
+          !cancelledSend &&
+          !heldRecovery
             ? 'idle'
             : 'stopped'
         if (sendInFlight) {
@@ -4529,7 +4547,12 @@ export const createSessionManagerForKeeper = async (
         } else if (outcome === 'stopped' || interruptedOpening) {
           if (!interruptedOpening) routing.cancelWaitingSends(sessionId)
           noteStopIntent()
-          routing.hold(sessionId, commandId, snapshot.activeTurnId ?? undefined)
+          if (!held)
+            routing.hold(
+              sessionId,
+              commandId,
+              snapshot.activeTurnId ?? undefined
+            )
           held = true
         }
         if (snapshot.activeTurnId !== null || queuedAtStop) {

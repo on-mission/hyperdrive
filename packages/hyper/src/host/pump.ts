@@ -28,7 +28,11 @@ import type {
   StartInput
 } from '../providers/contract.js'
 import type { ProviderSupport } from '../providers/index.js'
-import type { CommandInbox, DeferredCommand } from './commands.js'
+import type {
+  CommandInbox,
+  DeferredCommand,
+  PendingCommand
+} from './commands.js'
 import {
   blocksDelivery,
   carriesMessage,
@@ -258,6 +262,10 @@ export const pump = async <
   readonly signal?: AbortSignal
   readonly ledger?: SessionLedger
   readonly commands?: CommandInbox
+  readonly writeCommandBytes?: (
+    id: string,
+    write: () => ReturnType<KeeperPort['write']>
+  ) => ReturnType<KeeperPort['write']>
   readonly deferredCommands?: {
     next(
       idle: boolean,
@@ -1256,9 +1264,17 @@ export const pump = async <
       })
       await through(recorded.seq)
     }
+    const stoppedBeforeWrite = {
+      delivery: 'not-written',
+      refused: {
+        code: 'cancelled',
+        message: 'The message was stopped before it was sent.'
+      }
+    } as const
     const writeCommand = async (
       entry: CommandEntry,
-      retry: boolean
+      retry: boolean,
+      stopRequested?: () => boolean
     ): Promise<CommandResult> => {
       if (
         retry &&
@@ -1385,6 +1401,7 @@ export const pump = async <
       ) {
         await recordInterruptIntent(entry.id, entry.command.reason ?? 'stop')
       }
+      let started = false
       for (const [i, write] of entry.writes.entries()) {
         if (ended || signal?.aborted) throw new Error('Session is closed.')
         const id = actionId(entry, i, write)
@@ -1393,6 +1410,7 @@ export const pump = async <
           break
         }
         if (notes.has(id) || !needsWrite(id)) continue
+        if (!started && stopRequested?.()) return stoppedBeforeWrite
         if ('note' in write) {
           const recorded = await keeper.note(lease, {
             opId: id,
@@ -1411,14 +1429,26 @@ export const pump = async <
         let receipt: Awaited<ReturnType<KeeperPort['write']>>
         try {
           await ledger?.markCommandSubmitted(entry.id)
+          if (!started && stopRequested?.()) {
+            // No bytes reached Keeper. Restore the retryable disposition
+            // without saving this attempt's cancellation as a command refusal.
+            await ledger?.recordCommandResult(entry.id, {
+              delivery: 'not-written'
+            })
+            return stoppedBeforeWrite
+          }
+          started = true
           if (isPrompt(entry.command)) effects.promptSubmitted?.(entry.id)
           if (entry.command.type === 'steer')
             effects.steerSubmitted?.(entry.id, entry.owningTurnId)
-          receipt = await keeper.write(lease, {
-            opId: id,
-            connection: write.connection,
-            bytes: write.bytes
-          })
+          const writeBytes = () =>
+            keeper.write(lease, {
+              opId: id,
+              connection: write.connection,
+              bytes: write.bytes
+            })
+          receipt = await (input.writeCommandBytes?.(entry.id, writeBytes) ??
+            writeBytes())
         } catch (error) {
           if (error instanceof KeeperRefusal) {
             // The fold has read this command's earlier notes and will see
@@ -1499,6 +1529,9 @@ export const pump = async <
       // Drain saved commands in store order before admitting requests.
       for (const entry of await ledger.commands()) {
         if (ended || signal?.aborted) return
+        // An explicit retry carries its Stop check in the inbox. Let that
+        // dispatch own the saved command so replay cannot bypass the check.
+        if (commands.hasCancellableSend(entry.id)) continue
         if (entry.command.type === 'prompt-batch') {
           await writeCommand(entry, true)
           continue
@@ -1513,7 +1546,7 @@ export const pump = async <
           if (delivery !== 'not-written') await recordResult(entry, delivery)
           continue
         }
-        await writeCommand(entry, true)
+        await writeCommand(entry, true, () => heldByQueue(entry.command))
       }
       for (;;) {
         if (ended || signal?.aborted) return
@@ -1531,12 +1564,16 @@ export const pump = async <
               item => !heldByQueue(item.command)
             )
         const dispatchedAt = folded
-        const pendingCommand =
+        const pendingCommand: PendingCommand | undefined =
           deferred === undefined
             ? commands.take(folded)
             : {
                 ...deferred,
+                stopRequested: () => heldByQueue(deferred.command),
                 resolve(result: CommandResult) {
+                  // This attempt never reached Keeper. Leave the durable
+                  // handover pending so queue release can dispatch it.
+                  if (result === stoppedBeforeWrite) return
                   input.deferredCommands?.finish(
                     deferred.id,
                     result,
@@ -1575,6 +1612,16 @@ export const pump = async <
               : command
           if (retryingAgentWait && !commands.hasAgentWait) continue
           if (ended || signal?.aborted) throw new Error('Session is closed.')
+          if (
+            pendingCommand.stopRequested?.() &&
+            (prior === null ||
+              prior.unsubmitted === true ||
+              prior.result?.delivery === 'not-written')
+          ) {
+            commands.releaseAgentWait(pendingCommand)
+            pendingCommand.resolve(stoppedBeforeWrite)
+            continue
+          }
           const promptBlocked = input.promptBlocked?.() ?? null
           if (
             prior === null &&
@@ -1757,7 +1804,14 @@ export const pump = async <
           if (prior === null && entry.command.type === 'prompt')
             effects.userMessage?.(entry.id)
           if (ended || signal?.aborted) throw new Error('Session is closed.')
-          pendingCommand.resolve(await writeCommand(entry, false))
+          pendingCommand.resolve(
+            await writeCommand(
+              entry,
+              pendingCommand.stopRequested !== undefined &&
+                prior?.result?.delivery === 'not-written',
+              pendingCommand.stopRequested
+            )
+          )
         } catch (error) {
           commands.releaseAgentWait(pendingCommand)
           pendingCommand.reject(
