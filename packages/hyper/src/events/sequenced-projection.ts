@@ -25,12 +25,17 @@ export const createSequencedProjection = (
   let through = checkpoint?.through ?? 0
   let lastSeq = checkpoint?.lastSeq ?? null
   let overflow = checkpoint?.overflow ?? false
+  let drainingRow = false
   const iterate = function* (
     history: History,
     observe?: Parameters<Projection['iterate']>[2]
   ): Generator<SharedEntry | SequencedEntry> {
+    if (drainingRow) throw Error('The previous projection row was not drained')
     for (const row of history.entries) {
+      drainingRow = true
       const position = row.cursor.entry
+      const end = entrySequence(position, sequenceStride - 1)
+      if (end === undefined) overflow = true
       let index = 0
       for (const entry of projection.iterate(
         { ...history, entries: [row] },
@@ -46,19 +51,17 @@ export const createSequencedProjection = (
           yield { ...entry, seq }
         }
       }
-      const end = entrySequence(position, sequenceStride - 1)
-      if (end === undefined) overflow = true
-      else through = end
+      if (end !== undefined) through = end
+      drainingRow = false
     }
   }
   return {
     iterate,
     position: () => ({ through, lastSeq, overflow }),
-    checkpoint: (): Checkpoint => ({
-      projection: projection.checkpoint(),
-      through,
-      lastSeq,
-      overflow
-    })
+    checkpoint: (): Checkpoint => {
+      if (drainingRow)
+        throw Error('Cannot checkpoint a partially drained projection row')
+      return { projection: projection.checkpoint(), through, lastSeq, overflow }
+    }
   }
 }

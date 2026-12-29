@@ -405,11 +405,22 @@ export const createSessionFiles = (options: {
       hasUserMessages: boolean
     ) {
       const candidate = open(plan.input.sessionId, plan.result.to)
+      const prior = index.promotion()
       try {
+        let source = index.definition.incarnation
+        if (prior !== undefined) {
+          const predecessor = open(plan.input.sessionId, prior.incarnation)
+          try {
+            source = predecessor.definition.incarnation
+          } finally {
+            predecessor.close()
+          }
+        }
         index.promoteReplacement(
           { ...plan, sequenceBaseline: candidate.historyGeneration() },
           historyBase,
-          hasUserMessages
+          hasUserMessages,
+          source
         )
       } finally {
         candidate.close()

@@ -1455,13 +1455,13 @@ export class DurableSessionStore<Body extends JsonValue> {
   promoteReplacement(
     plan: ReplacementPlan,
     historyBase: number,
-    hasUserMessages: boolean
+    hasUserMessages: boolean,
+    source: Incarnation
   ): void {
     this.transaction(() => {
       const prior = this.promotion()
-      const source = prior?.incarnation ?? this.definition.incarnation
       if (
-        plan.result.to === source
+        plan.result.to === prior?.incarnation
           ? prior?.historyBase !== historyBase
           : plan.result.from !== source ||
             historyBase <= (prior?.historyBase ?? 0)

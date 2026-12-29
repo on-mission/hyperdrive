@@ -152,3 +152,35 @@ test('canonical sequence survives a checkpoint with held approvals and includes 
     overflow: false
   })
 })
+
+test('checkpoints require a drained row and empty overflow rows still exhaust capacity', () => {
+  const entries = rows(lateDecision())
+  const create = () => createSharedProjection('session-1')
+  const projection = createSequencedProjection(create)
+  const meta = {
+    definition,
+    resume: undefined,
+    historyRevision: entries.length
+  }
+  const iterator = projection.iterate({ ...meta, entries })
+  expect(iterator.next().done).toBe(false)
+  expect(() => projection.checkpoint()).toThrow('partially drained')
+  for (const _ of iterator) {
+    /* drain */
+  }
+  expect(() => projection.checkpoint()).not.toThrow()
+
+  const row = entries.find(entry => entry.type === 'batch')
+  if (row?.type !== 'batch') throw Error('No batch in fixture')
+  const empty = {
+    ...row,
+    cursor: {
+      entry: Math.floor(Number.MAX_SAFE_INTEGER / sequenceStride) + 1,
+      eventIndex: null
+    },
+    batch: { ...row.batch, display: [], raw: [] }
+  }
+  const overflow = createSequencedProjection(create)
+  expect([...overflow.iterate({ ...meta, entries: [empty] })]).toEqual([])
+  expect(overflow.position().overflow).toBe(true)
+})

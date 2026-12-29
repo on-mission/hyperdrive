@@ -7,6 +7,7 @@ import { expect, onTestFinished, test, vi } from 'vitest'
 import type { SessionId } from '../../events/values.js'
 import type { Incarnation } from '../../keeper/record.js'
 import { createSessionFiles } from '../files/session-files.js'
+import { createSessionHistory } from '../files/session-history.js'
 import { savedSnapshot, savedViewSnapshot } from '../files/session-snapshot.js'
 import { DurableSessionStore } from '../session-store.js'
 
@@ -14,6 +15,7 @@ test('the promoted view reuses the full archive walk and refreshes after store c
   const directory = mkdtempSync(join(tmpdir(), 'hyper-past-session-view-'))
   onTestFinished(() => rmSync(directory, { recursive: true, force: true }))
   const files = createSessionFiles({ sessionsRoot: directory })
+  const history = createSessionHistory(files)
   const id = 'session' as SessionId
   const root = 'root' as Incarnation
   const archive = 'archive' as Incarnation
@@ -27,6 +29,7 @@ test('the promoted view reuses the full archive walk and refreshes after store c
     declaredTools: { tools: [], hash: 'empty' }
   })
   const promoted = (from: Incarnation, to: Incarnation) => {
+    const { expected: previous } = savedSnapshot(files, id)
     DurableSessionStore.create(
       files.incarnation(id, to),
       definition(to)
@@ -38,7 +41,10 @@ test('the promoted view reuses the full archive walk and refreshes after store c
           input: {
             sessionId: id,
             operationId: to,
-            expected: { incarnation: from, historyRevision: 0 },
+            expected: {
+              incarnation: from,
+              historyRevision: previous.historyRevision
+            },
             mode: { kind: 'fresh' },
             historyChange: null
           },
@@ -46,7 +52,7 @@ test('the promoted view reuses the full archive walk and refreshes after store c
           result: { from, to, status: 'confirmed' },
           step: 'committed'
         },
-        0,
+        previous.historyRevision + 1,
         false
       )
     )
@@ -86,6 +92,7 @@ test('the promoted view reuses the full archive walk and refreshes after store c
   resume(active, 'live')
   writeSummary(active, { seedVendorIds: ['seed', 'repeated', 'live'] })
 
+  const beforePromotion = history.epoch(id)
   const view = () => savedViewSnapshot(files, id, false, undefined)
   const full = savedSnapshot(files, id, true)
   const {
@@ -234,6 +241,7 @@ test('the promoted view reuses the full archive walk and refreshes after store c
   } finally {
     writer.close()
   }
+  expect(history.epoch(id)).toBe(beforePromotion)
 })
 
 test('a narrow archive hit cannot hide a damaged binding from a full snapshot', () => {

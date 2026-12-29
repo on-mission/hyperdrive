@@ -3,7 +3,9 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { expect, onTestFinished, test } from 'vitest'
-import type { Incarnation } from '../../keeper/record.js'
+import { makeEntry } from '../../events/projection.js'
+import type { JsonValue } from '../../events/values.js'
+import type { Incarnation, SourceKey } from '../../keeper/record.js'
 import { incarnation, sessionId } from '../../test/fake-keeper.js'
 import { fixtureDefinition } from '../../test/fake-provider.js'
 import { createSessionFiles } from '../files/session-files.js'
@@ -119,4 +121,55 @@ test('ordinary promotions preserve the epoch, and an archived rewrite or loss ch
   expect(missing).not.toBe(rewritten)
   expect(missing).not.toBe(initial)
   expect(history.epoch(sessionId)).toBe(missing)
+})
+
+test('commit, local diagnostics and seeding append their raw companions without an epoch change', async () => {
+  const directory = mkdtempSync(join(tmpdir(), 'hyper-generation-raw-'))
+  onTestFinished(() => rmSync(directory, { recursive: true, force: true }))
+  const definition = fixtureDefinition(
+    sessionId,
+    incarnation,
+    {},
+    { hash: '', tools: [] }
+  )
+  const store = DurableSessionStore.create<JsonValue>(directory, definition)
+  try {
+    const generation = store.historyGeneration()
+    const raw = {
+      type: 'raw' as const,
+      key: 'frame' as SourceKey,
+      frame: { payload: 'unified' },
+      at: 1
+    }
+    await store.commit({
+      savedSeq: 1,
+      activeTurnId: null,
+      resume: undefined,
+      starts: [],
+      ends: [],
+      display: [],
+      raw: [raw]
+    })
+    expect(store.historyGeneration()).toEqual(generation)
+    const diagnostic = makeEntry(sessionId, {
+      type: 'raw',
+      issue: 'fixture',
+      frame: { payload: 'diagnostic' }
+    }) as unknown as JsonValue
+    store.appendHistory('local-diagnostic', [diagnostic])
+    expect(store.historyGeneration()).toEqual(generation)
+    const original = store.history()
+    store.stageCreation(
+      {
+        providerId: definition.providerId,
+        settings: definition.settings,
+        declaredTools: definition.declaredTools
+      },
+      original
+    )
+    expect(store.historyGeneration()).toEqual(generation)
+    expect(store.history()).toHaveLength(original.length * 2)
+  } finally {
+    store.close()
+  }
 })
