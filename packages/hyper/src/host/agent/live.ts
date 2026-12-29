@@ -539,13 +539,16 @@ export const createAgentRunner = ({
     provider: Provider
     visible: () => boolean
   }): Promise<void> => {
+    // The lease first: a write from an older connection is either in the
+    // record by now or refused, so nothing can land behind the sample.
+    const { maxEpochSeen, protocolVersion } = await keeper.identify()
+    await keeper.acquire(maxEpochSeen + 1, protocolVersion)
     const { durableSeq } = await keeper.identify()
     const save = async (): Promise<Failed | null> => {
       let store = DurableSessionStore.open<JsonValue>(directory)
       try {
-        const { stopped, savedSeq } = store.state()
-        if (stopped || durableSeq === null || durableSeq <= (savedSeq ?? -1))
-          return null
+        const { savedSeq } = store.state()
+        if (durableSeq === null || durableSeq <= (savedSeq ?? -1)) return null
         if (store.pendingHistoryRepairs().includes('grok-finished-tools')) {
           store.close()
           await files.prepareHistory(sessionId, lifecycle.hostSignal())

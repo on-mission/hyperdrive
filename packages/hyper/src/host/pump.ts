@@ -908,7 +908,9 @@ export const pump = async <
           return
         }
         if ('wake' in item || 'command' in item) continue
-        if (item.done && agentExit !== undefined) return
+        // Keeper can record more after the exit, such as how a write ended. A
+        // last save must reach its target, whatever the rows before it say.
+        if (item.done && agentExit !== undefined && abortable) return
         if (item.done)
           throw new PumpRefusal({
             failed: {

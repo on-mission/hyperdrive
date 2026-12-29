@@ -4,7 +4,8 @@ import { join } from 'node:path'
 import { afterEach, expect, test, vi } from 'vitest'
 import type { JsonValue } from '../../events/values.js'
 import { spawnKeeper } from '../../keeper/client.js'
-import type { KeeperPort } from '../../keeper/port.js'
+import type { KeeperPort, Lease } from '../../keeper/port.js'
+import { opId } from '../../keeper/record.js'
 import {
   FakeKeeper,
   incarnation,
@@ -411,6 +412,92 @@ test.each([
   await expect(host.stopAgent({ sessionId })).resolves.toEqual({ ok: true })
   expect(stopKeeper).toHaveBeenCalledOnce()
   expect(texts(session)).toEqual(['first', 'late'])
+})
+
+test('a stop is refused while the rows after an exit are out of reach, and the next one saves them', async () => {
+  const { keeper, attach, session, stopKeeper } = await fixture()
+  const { host } = await attach()
+  const saved = keeper.inbound(
+    line({ type: 'event', item: 'first', text: 'first' })
+  )
+  await vi.waitFor(() =>
+    expect(host.sessionSnapshot({ sessionId }).savedSeq).toBe(saved)
+  )
+  const connect = connectKeeper.getMockImplementation()!
+  connectKeeper.mockImplementation(async () => {
+    keeper.exit()
+    keeper.inbound(line({ type: 'event', item: 'late', text: 'late' }))
+    const port = await connect()
+    return {
+      ...port,
+      // Ends cleanly right after the exit row.
+      async *watch(from: number) {
+        for await (const item of port.watch(from)) {
+          yield item
+          if (item.type === 'entry' && item.entry.kind === 'exit') return
+        }
+      }
+    }
+  })
+  await expect(host.stopAgent({ sessionId })).resolves.toMatchObject({
+    refused: { code: expect.any(String) }
+  })
+  expect(stopKeeper).not.toHaveBeenCalled()
+
+  connectKeeper.mockImplementation(connect)
+  await expect(host.stopAgent({ sessionId })).resolves.toEqual({ ok: true })
+  expect(stopKeeper).toHaveBeenCalledOnce()
+  expect(texts(session)).toEqual(['first', 'late'])
+})
+
+test('a write the old connection lands just before the next stop takes over is saved', async () => {
+  const { keeper, attach, session, stopKeeper } = await fixture()
+  let old: { port: KeeperPort; lease: Lease } | undefined
+  const { host } = await attach(port => ({
+    acquire: async (...args: Parameters<KeeperPort['acquire']>) => {
+      const lease = await port.acquire(...args)
+      old = { port, lease }
+      return lease
+    }
+  }))
+  const saved = keeper.inbound(
+    line({ type: 'event', item: 'first', text: 'first' })
+  )
+  await vi.waitFor(() =>
+    expect(host.sessionSnapshot({ sessionId }).savedSeq).toBe(saved)
+  )
+  const connect = connectKeeper.getMockImplementation()!
+  connectKeeper.mockRejectedValue(new Error('it was lost'))
+  await expect(host.stopAgent({ sessionId })).resolves.toMatchObject({
+    refused: { message: 'it was lost' }
+  })
+
+  let landed: number | undefined
+  connectKeeper.mockImplementation(async () => {
+    const port = await connect()
+    return {
+      ...port,
+      acquire: async (...args: Parameters<KeeperPort['acquire']>) => {
+        landed ??= (
+          await old!.port.write(old!.lease, {
+            connection: stdio,
+            opId: opId.command(incarnation, 'old', 0),
+            bytes: Buffer.from('input')
+          })
+        ).seq
+        return port.acquire(...args)
+      }
+    }
+  })
+  await expect(host.stopAgent({ sessionId })).resolves.toEqual({ ok: true })
+  expect(stopKeeper).toHaveBeenCalledOnce()
+  expect(landed).toBeGreaterThan(saved)
+  const store = DurableSessionStore.open<JsonValue>(session)
+  try {
+    expect(store.state().savedSeq).toBe(landed)
+  } finally {
+    store.close()
+  }
 })
 
 test('deleting after a failed stop saves the late row before the Keeper stops', async () => {
