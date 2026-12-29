@@ -547,7 +547,11 @@ const openStoreFile = (file: string): DatabaseSync => {
   try {
     // Only the default mode changes; a store someone put in WAL stays there.
     const mode = db.prepare('PRAGMA journal_mode').get()?.['journal_mode']
-    if (mode === 'delete') db.exec('PRAGMA journal_mode = PERSIST')
+    if (mode === 'delete')
+      // A large transaction would otherwise leave an equally large journal.
+      db.exec(
+        'PRAGMA journal_mode = PERSIST; PRAGMA journal_size_limit = 1048576'
+      )
   } catch (error) {
     db.close()
     throw error
