@@ -1,4 +1,4 @@
-export const sequenceProjectionVersion = 1
+export const sequenceProjectionVersion = 2
 
 import { z } from 'zod'
 

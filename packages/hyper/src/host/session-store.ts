@@ -170,6 +170,8 @@ export type ReplacementPlan = {
   }
   resume?: ResumeHandle
   result: ReplacementOutcome
+  /** Committed position of the replacement marker, before archive loss. */
+  historyBase?: number
   sequenceBaseline?: { id: string; rewrite: string | null }
   refusal?: Failure
   step:
@@ -1467,7 +1469,7 @@ export class DurableSessionStore<Body extends JsonValue> {
             historyBase <= (prior?.historyBase ?? 0)
       )
         this.rewriteHistoryGeneration()
-      this.saveReplacement(plan)
+      this.saveReplacement({ ...plan, historyBase })
       this.db.exec('DELETE FROM promotion')
       this.db
         .prepare('INSERT INTO promotion VALUES (?, ?, ?)')
@@ -1486,6 +1488,12 @@ export class DurableSessionStore<Body extends JsonValue> {
         prior?.step === 'committed' &&
         (plan.step !== 'committed' ||
           prior.result.to !== plan.result.to ||
+          (plan.historyBase !== undefined &&
+            prior.historyBase !== plan.historyBase) ||
+          (prior.historyBase === undefined &&
+            plan.historyBase === undefined &&
+            prior.input.expected.historyRevision !==
+              plan.input.expected.historyRevision) ||
           !isDeepStrictEqual(prior.definition, plan.definition) ||
           !isDeepStrictEqual(prior.resume, plan.resume) ||
           !isDeepStrictEqual(
@@ -1500,11 +1508,16 @@ export class DurableSessionStore<Body extends JsonValue> {
       `)
         .run(
           plan.input.operationId,
-          this.encode(
-            prior?.sequenceBaseline === undefined
-              ? plan
-              : { ...plan, sequenceBaseline: prior.sequenceBaseline }
-          )
+          this.encode({
+            ...plan,
+            ...(prior?.historyBase !== undefined &&
+            plan.historyBase === undefined
+              ? { historyBase: prior.historyBase }
+              : {}),
+            ...(prior?.sequenceBaseline === undefined
+              ? {}
+              : { sequenceBaseline: prior.sequenceBaseline })
+          })
         )
     }
     if (this.db.isTransaction) save()

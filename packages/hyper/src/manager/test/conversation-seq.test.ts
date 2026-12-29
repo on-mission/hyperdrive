@@ -176,6 +176,59 @@ test('getSession warms its sequence head once and extends it after an append', a
   await expect.poll(lastSeq).toBe(5 * sequenceStride)
 })
 
+const promotedFixture = (root: string) => {
+  const files = createSessionFiles({ sessionsRoot: join(root, 'sessions') })
+  const history = createSessionHistory(files)
+  const archived = 'archived' as Incarnation
+  const active = 'active' as Incarnation
+  for (const [from, to] of [
+    [incarnation, archived],
+    [archived, active]
+  ] as const) {
+    const before = history.snapshot(sessionId)
+    const definition = { ...before.definition, incarnation: to }
+    const store = DurableSessionStore.create(
+      files.incarnation(sessionId, to),
+      definition
+    )
+    try {
+      store.appendHistory(to, [
+        makeEntry(
+          sessionId,
+          { type: 'notice', message: to },
+          to,
+          2
+        ) as JsonValue
+      ])
+    } finally {
+      store.close()
+    }
+    files.withIndex(sessionId, index =>
+      files.promoteReplacement(
+        index,
+        {
+          input: {
+            sessionId,
+            operationId: to,
+            expected: {
+              incarnation: from,
+              historyRevision: before.historyRevision
+            },
+            mode: { kind: 'fresh' },
+            historyChange: { kind: 'replacement' }
+          },
+          definition,
+          result: { from, to, status: 'confirmed' },
+          step: 'committed'
+        },
+        before.historyRevision + 1,
+        false
+      )
+    )
+  }
+  return { files, history, archived }
+}
+
 test('archive loss warms the effective sequence head once and preserves the warm fast path', async () => {
   const openHost = keeperHost.createKeeperHost
   let pageReads = 0
@@ -199,55 +252,7 @@ test('archive loss warms the effective sequence head once and preserves the warm
   onTestFinished(() => spy.mockRestore())
   let priorEpoch: string | undefined
   const { manager } = await fixture(root => {
-    const files = createSessionFiles({ sessionsRoot: join(root, 'sessions') })
-    const history = createSessionHistory(files)
-    const archived = 'archived' as Incarnation
-    const active = 'active' as Incarnation
-    for (const [from, to] of [
-      [incarnation, archived],
-      [archived, active]
-    ] as const) {
-      const before = history.snapshot(sessionId)
-      const definition = { ...before.definition, incarnation: to }
-      const store = DurableSessionStore.create(
-        files.incarnation(sessionId, to),
-        definition
-      )
-      try {
-        store.appendHistory(to, [
-          makeEntry(
-            sessionId,
-            { type: 'notice', message: to },
-            to,
-            2
-          ) as JsonValue
-        ])
-      } finally {
-        store.close()
-      }
-      files.withIndex(sessionId, index =>
-        files.promoteReplacement(
-          index,
-          {
-            input: {
-              sessionId,
-              operationId: to,
-              expected: {
-                incarnation: from,
-                historyRevision: before.historyRevision
-              },
-              mode: { kind: 'fresh' },
-              historyChange: { kind: 'replacement' }
-            },
-            definition,
-            result: { from, to, status: 'confirmed' },
-            step: 'committed'
-          },
-          before.historyRevision + 1,
-          false
-        )
-      )
-    }
+    const { files, history, archived } = promotedFixture(root)
     priorEpoch = history.epoch(sessionId)
     rmSync(files.incarnation(sessionId, archived), { recursive: true })
   })
@@ -266,6 +271,60 @@ test('archive loss warms the effective sequence head once and preserves the warm
   expect(await view()).toMatchObject({
     epoch: full.epoch,
     lastSeq: full.entries.at(-1)?.seq
+  })
+})
+
+test('retired rows beyond their own promotion cutoffs do not move the sequence head', async () => {
+  let epoch: string | undefined
+  const { manager } = await fixture(root => {
+    const { files, history, archived } = promotedFixture(root)
+    epoch = history.epoch(sessionId)
+    for (const path of [
+      files.root(sessionId),
+      files.incarnation(sessionId, archived)
+    ]) {
+      const retired = DurableSessionStore.open(path)
+      try {
+        retired.appendHistory('late-retired-row', [
+          makeEntry(
+            sessionId,
+            { type: 'notice', message: 'late' },
+            'late',
+            3
+          ) as JsonValue
+        ])
+      } finally {
+        retired.close()
+      }
+    }
+    const snapshot = history.snapshot(sessionId)
+    expect(snapshot.segments.map(({ base, last }) => ({ base, last }))).toEqual(
+      [
+        { base: 0, last: 4 },
+        { base: 5, last: 1 },
+        { base: 7, last: 1 }
+      ]
+    )
+    expect(history.sequenceHead(sessionId)).toEqual({
+      epoch,
+      tail: snapshot.tail
+    })
+  })
+  const full = await read(manager)
+  expect(full.epoch).toBe(epoch)
+  expect(full.through).toBe(rowEndSequence(8))
+  expect(full.entries.map(entry => entry.id)).not.toContain('late')
+  expect(full.entries.find(entry => entry.id === 'archived')?.seq).toBe(
+    6 * sequenceStride
+  )
+  expect(full.entries.at(-1)).toMatchObject({
+    id: 'active',
+    seq: 8 * sequenceStride
+  })
+  expect(await manager.getSession({ sessionId })).toMatchObject({
+    epoch,
+    lastSeq: 8 * sequenceStride,
+    lastEntryId: 'active'
   })
 })
 
