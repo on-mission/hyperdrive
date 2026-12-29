@@ -369,7 +369,9 @@ test('tail and type index writes keep the past views warm across session lists',
     ])
     expect(state).not.toHaveBeenCalled()
     expect(revision).not.toHaveBeenCalled()
-    expect(open).not.toHaveBeenCalled()
+    // Attach leaves archived stores alone. The first list loads their view
+    // metadata, and the warm list below must keep it after index writes.
+    expect(open).toHaveBeenCalledWith(archive, expect.anything())
     files.withIndex(sessionId, index =>
       index.messageTailIndex().saveOpen('tail-index-update', {
         cursor: 0,

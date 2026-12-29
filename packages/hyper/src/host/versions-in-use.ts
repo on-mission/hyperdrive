@@ -1,11 +1,9 @@
 import { readdir } from 'node:fs/promises'
-import type { JsonValue } from '../events/values.js'
 import { HyperFailure } from '../failure.js'
 import type { KeeperClient } from '../keeper/client.js'
 import type { AnyProvider as Provider } from '../providers/contract.js'
 import { type HyperVersions, takeoverCompatibility } from '../versions.js'
 import type { SessionFiles } from './files/session-files.js'
-import { DurableSessionStore } from './session-store.js'
 
 export const versionsInUse = async (input: {
   sessionsRoot: string
@@ -47,7 +45,7 @@ export const versionsInUse = async (input: {
       try {
         const identity = await keeper.identify()
         if (identity.child === null) return
-        const store = DurableSessionStore.open<JsonValue>(directory)
+        const store = files.openDirectory(directory)
         try {
           const { providerId, takeoverVersion, incarnation } = store.definition
           if (

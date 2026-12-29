@@ -86,7 +86,7 @@ test('an archived Hyper repair invalidates the warm epoch before it returns to t
       { ...definition, providerId: 'codex' }
     )
     try {
-      if (to === 'archived')
+      if (to === 'archived') {
         candidate.appendHistory('old-page', [
           makeEntry(sessionId, {
             type: 'tool.started',
@@ -105,6 +105,13 @@ test('an archived Hyper repair invalidates the warm epoch before it returns to t
             resources: [{ uri: 'ui://card' }]
           }) as JsonValue
         ])
+        const db = new DatabaseSync(join(candidate.directory, 'session.sqlite'))
+        try {
+          deferHistoryRepair(db, 'codex-tool-page', 2)
+        } finally {
+          db.close()
+        }
+      }
     } finally {
       candidate.close()
     }
@@ -142,12 +149,6 @@ test('an archived Hyper repair invalidates the warm epoch before it returns to t
   expect(archiveOpens).toBe(warmedOpens)
 
   const folder = files.incarnation(sessionId, archived)
-  const db = new DatabaseSync(join(folder, 'session.sqlite'))
-  try {
-    deferHistoryRepair(db, 'codex-tool-page', 2)
-  } finally {
-    db.close()
-  }
   let observed: string | undefined
   const repair = DurableSessionStore.prototype.repairSavedHistory
   const spy = vi

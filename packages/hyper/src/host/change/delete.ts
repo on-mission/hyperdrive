@@ -1,9 +1,8 @@
 import { randomUUID } from 'node:crypto'
 import { stat } from 'node:fs/promises'
-import type { JsonValue, SessionId } from '../../events/values.js'
+import type { SessionId } from '../../events/values.js'
 import { type AgentResult, failure } from '../failed.js'
 import { removeSessionView } from '../files/session-view-updates.js'
-import { DurableSessionStore } from '../session-store.js'
 import type { ChangeContext } from './context.js'
 import { changeDiagnostic } from './diagnostic.js'
 import type { Exclusive } from './exclusively.js'
@@ -99,7 +98,7 @@ export const createDelete = ({
       entered = true
       gate()
       const directory = files.active(input.sessionId)
-      const store = DurableSessionStore.open<JsonValue>(directory)
+      const store = files.openDirectory(directory)
       try {
         const live = roster.get(input.sessionId)
         if (live !== undefined && store.state().activeTurnId !== null) {

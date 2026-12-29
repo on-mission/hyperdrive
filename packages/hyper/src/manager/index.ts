@@ -1985,19 +1985,20 @@ export const createSessionManagerForKeeper = async (
   }
   /** Read every session, leaving out one deleted since the folder was listed. */
   const everySession = async <T>(
-    read: (sessionId: SessionId) => T,
+    read: (sessionId: SessionId) => T | Promise<T>,
     onEnumerated?: () => void
   ): Promise<T[]> => {
     const sessions = await ids()
     onEnumerated?.()
-    return sessions.flatMap(id => {
+    const results: T[] = []
+    for (const id of sessions) {
       try {
-        return [read(id)]
+        results.push(await read(id))
       } catch (error) {
-        if (!hasSession(id)) return []
-        throw error
+        if (hasSession(id)) throw error
       }
-    })
+    }
+    return results
   }
   /** The failure of a session whose store is still at an older version, if it is one. */
   const unmigrated = (sessionId: SessionId) => {
@@ -2015,6 +2016,24 @@ export const createSessionManagerForKeeper = async (
       state: 'failed',
       failure: { code: failure.code, message: failure.message, options: [] }
     })
+  }
+
+  const prepareSessionView = async (id: SessionId) => {
+    const failure = unreadableView(id)
+    if (failure !== undefined) return failure
+    try {
+      await host.prepareStoreViews(id)
+    } catch (error) {
+      admitRead()
+      if (!hasSession(id)) throw error
+      const existing = unreadableView(id)
+      if (existing !== undefined) return existing
+      const detail = storeOpenFailure(error)
+      recordFailure(id, detail.failure, detail)
+      return unreadableView(id)
+    }
+    admitRead()
+    return undefined
   }
 
   const bindingsFor = (sessionId: string) => {
@@ -2064,8 +2083,8 @@ export const createSessionManagerForKeeper = async (
     },
     async bindings() {
       return (
-        await everySession(id =>
-          unmigrated(id) === undefined ? bindingsFor(id) : []
+        await everySession(async id =>
+          (await prepareSessionView(id)) === undefined ? bindingsFor(id) : []
         )
       ).flat()
     }
@@ -3519,6 +3538,10 @@ export const createSessionManagerForKeeper = async (
     async getSession(input) {
       admitRead()
       const id = asId(input.sessionId)
+      if (hasSession(id)) {
+        const unavailable = await prepareSessionView(id)
+        if (unavailable !== undefined) return unavailable
+      }
       const unreadable = unreadableView(id)
       if (unreadable !== undefined) return unreadable
       const view = await getSession(input)
@@ -3622,12 +3645,20 @@ export const createSessionManagerForKeeper = async (
       }
       const started =
         options.report === undefined ? undefined : performance.now()
-      const sessions = host
-        .listSessionIds()
-        .map(
-          id =>
-            unreadableView(id) ?? formatView(id, host.listedSessionSnapshot(id))
-        )
+      const sessions = []
+      for (const id of [...host.listSessionIds()]) {
+        try {
+          let unreadable = unreadableView(id)
+          if (unreadable === undefined && host.sessionListNeedsSeed(id))
+            unreadable = await prepareSessionView(id)
+          sessions.push(
+            unreadable ?? formatView(id, host.listedSessionSnapshot(id))
+          )
+        } catch (error) {
+          // A cold view can yield while a later session is being deleted.
+          if (hasSession(id)) throw error
+        }
+      }
       if (started !== undefined) {
         const total = performance.now() - started
         if (total >= 300)

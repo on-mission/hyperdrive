@@ -1,8 +1,7 @@
-import type { JsonValue, SessionId } from '../../events/values.js'
+import type { SessionId } from '../../events/values.js'
 import type { BeforeResume } from '../../providers/contract.js'
 import { missingResume } from '../agent/missing-resume.js'
 import { type AgentResult, failure } from '../failed.js'
-import { DurableSessionStore } from '../session-store.js'
 import type { AbandonReplacement } from './abandon-replacement.js'
 import type { Attach } from './attach.js'
 import type { ChangeContext } from './context.js'
@@ -77,7 +76,7 @@ export const createEnsure = ({
       if (result.state === 'failed') return { refused: result.detail.failure }
       if (result.state === 'restarting') {
         const root = files.root(sessionId)
-        const index = DurableSessionStore.open<JsonValue>(root)
+        const index = files.openDirectory(root)
         try {
           const plan = index
             .replacements()

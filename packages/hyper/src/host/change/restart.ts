@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import { noSavedConversation } from '../../conversation/history.js'
-import type { Failure, JsonValue, SessionId } from '../../events/values.js'
+import type { Failure, SessionId } from '../../events/values.js'
 import type { Incarnation } from '../../keeper/record.js'
 import type { BeforeResume } from '../../providers/contract.js'
 import { endedOrWait } from '../agent/ended-or-wait.js'
@@ -12,7 +12,7 @@ import {
 } from '../agent/start-input.js'
 import { requestHoldsSession } from '../commands.js'
 import { type AgentResult, failure } from '../failed.js'
-import { DurableSessionStore, type RestartPlan } from '../session-store.js'
+import type { RestartPlan } from '../session-store.js'
 import { slowWork } from '../store-work.js'
 import type { ChangeContext } from './context.js'
 import type { Exclusive } from './exclusively.js'
@@ -59,13 +59,13 @@ export const createRestart = ({
     return change(input.sessionId, async root => {
       if (lifecycle.phase() !== 'attaching')
         await slowWork(hooks.report, 'prepareHistory', input.sessionId, () =>
-          files.prepareHistory(input.sessionId, lifecycle.hostSignal())
+          files.prepareHistory(input.sessionId, lifecycle.hostSignal(), true)
         )
-      const index = DurableSessionStore.open<JsonValue>(root)
+      const index = files.openDirectory(root)
       const promotion = index.promotion()
       const directory = files.active(input.sessionId)
       index.close()
-      const store = DurableSessionStore.open<JsonValue>(directory)
+      const store = files.openDirectory(directory)
       let running = false
       let restarted = false
       try {

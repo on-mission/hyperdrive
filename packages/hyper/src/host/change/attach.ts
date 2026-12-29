@@ -1,6 +1,6 @@
 import type { JsonValue, SessionId } from '../../events/values.js'
 import { type Failed, failure } from '../failed.js'
-import { DurableSessionStore, type RestartPlan } from '../session-store.js'
+import type { DurableSessionStore, RestartPlan } from '../session-store.js'
 import { storeOpenFailure } from '../store-migrations/stores.js'
 import { slowWork } from '../store-work.js'
 import type { AbandonReplacement } from './abandon-replacement.js'
@@ -117,9 +117,9 @@ export const createAttach = (
       try {
         if (lifecycle.phase() !== 'attaching')
           await slowWork(hooks.report, 'prepareHistory', sessionId, () =>
-            files.prepareHistory(sessionId, lifecycle.hostSignal())
+            files.prepareHistory(sessionId, lifecycle.hostSignal(), true)
           )
-        root = DurableSessionStore.open<JsonValue>(directory)
+        root = files.open(sessionId)
         const replacement = root
           .replacements()
           .find(plan => plan.step !== 'committed' && plan.step !== 'abandoned')
@@ -141,10 +141,7 @@ export const createAttach = (
           promotion === undefined
             ? directory
             : files.incarnation(sessionId, promotion.incarnation)
-        store =
-          active === directory
-            ? root
-            : DurableSessionStore.open<JsonValue>(active)
+        store = active === directory ? root : files.openDirectory(active)
         if (store.pendingHistoryRepairs().includes('grok-finished-tools')) {
           // The Keeper can keep running. Restore its saved tool memory on
           // first use, after the repair has made the history and state agree.

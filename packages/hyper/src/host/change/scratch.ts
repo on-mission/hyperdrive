@@ -1,4 +1,4 @@
-import type { JsonValue, SessionId } from '../../events/values.js'
+import type { SessionId } from '../../events/values.js'
 import { describeFailure } from '../../failure.js'
 import { settingsSchema } from '../../providers/catalogue.js'
 import {
@@ -8,10 +8,7 @@ import {
 import { requestHoldsSession } from '../commands.js'
 import { appendDeletedBindings } from '../deleted-sessions.js'
 import { failure } from '../failed.js'
-import {
-  DurableSessionStore,
-  type ScratchDeleteResult
-} from '../session-store.js'
+import { type ScratchDeleteResult } from '../session-store.js'
 import type { ChangeContext } from './context.js'
 import type { TakeAway } from './take-away.js'
 
@@ -42,7 +39,7 @@ export const createScratch = (
       return refused('session-busy', 'The scratch conversation is busy.')
     gates.startChange(scratchId)
     try {
-      const index = DurableSessionStore.open<JsonValue>(files.root(scratchId))
+      const index = files.openDirectory(files.root(scratchId))
       try {
         const owned = index.scratchOwnership()
         if (owned === undefined || owned.operationId !== operationId)

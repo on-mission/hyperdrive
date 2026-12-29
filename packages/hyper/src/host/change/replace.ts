@@ -11,7 +11,7 @@ import { requestHoldsSession } from '../commands.js'
 import { failure } from '../failed.js'
 import { loadLegacyHandoff } from '../files/pending-handoff.js'
 import {
-  DurableSessionStore,
+  type DurableSessionStore,
   type ReplaceConversationInput,
   type ReplacementOutcome,
   type ReplacementPlan
@@ -283,7 +283,7 @@ export const createReplace = ({
         refused: failure('session-busy', 'The replacement is busy.').failure
       }
     const root = files.root(input.sessionId)
-    const index = DurableSessionStore.open<JsonValue>(root)
+    const index = files.openDirectory(root)
     gates.startChange(input.sessionId)
     try {
       const plan = index

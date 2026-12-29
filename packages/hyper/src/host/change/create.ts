@@ -87,7 +87,7 @@ export const createSessionFactory = ({
           await stat(join(directory, 'session.sqlite')).catch(() => null)
         )?.isFile()
       ) {
-        const stored = DurableSessionStore.open<JsonValue>(directory)
+        const stored = files.openDirectory(directory)
         if (
           input.operationId === undefined ||
           !isDeepStrictEqual(stored.creationInput(), input)

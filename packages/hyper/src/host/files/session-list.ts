@@ -109,7 +109,7 @@ export const createSessionList = (
   files: SessionFiles,
   sessionsRoot: string
 ) => {
-  const entries = new Map<SessionId, Entry | HyperFailure>()
+  const entries = new Map<SessionId, Entry | HyperFailure | null>()
   const ordered: SessionId[] = []
   let stop: (() => void) | undefined
   const retries = new Map<SessionId, NodeJS.Immediate>()
@@ -124,7 +124,7 @@ export const createSessionList = (
     }
     return low
   }
-  const put = (id: SessionId, entry: Entry | HyperFailure) => {
+  const put = (id: SessionId, entry: Entry | HyperFailure | null) => {
     if (!entries.has(id)) ordered.splice(search(id), 0, id)
     entries.set(id, entry)
   }
@@ -186,6 +186,7 @@ export const createSessionList = (
           const key = id as SessionId
           const entry = entries.get(key)
           const root = store.directory === files.root(id)
+          if (entry === null) return
           if (entry instanceof HyperFailure) {
             retry(key)
             return
@@ -213,20 +214,31 @@ export const createSessionList = (
       })
     },
     seed(ids: readonly SessionId[]) {
-      for (const id of ids) if (!entries.has(id)) load(id)
+      for (const id of ids) {
+        if (entries.has(id)) continue
+        try {
+          // The first list can prepare archive stores a file at a time.
+          if (files.hasIncarnations(id)) put(id, null)
+          else load(id)
+        } catch (cause) {
+          put(id, unreadable(id, cause))
+        }
+      }
     },
+    needsSeed: (id: SessionId) => entries.get(id) === null,
     ids: () => ordered,
     snapshot(
       id: SessionId,
       held: boolean,
       requests: ReadonlyMap<RequestId, OpenRequest> | undefined
     ) {
+      if (entries.get(id) === null) load(id)
       const entry = entries.get(id)
       if (entry instanceof HyperFailure) {
         retry(id)
         throw entry
       }
-      if (entry === undefined)
+      if (entry == null)
         throw new HyperFailure(
           'session-not-found',
           'No session exists with that id.',

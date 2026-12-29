@@ -193,14 +193,16 @@ test('the promoted view reuses the full archive walk and refreshes after store c
   const repair = Promise.withResolvers<boolean>()
   const pendingRepairs = vi
     .spyOn(DurableSessionStore.prototype, 'pendingHistoryRepairs')
-    .mockReturnValue(['grok-finished-tools'])
+    .mockImplementation(function (this: DurableSessionStore<null>) {
+      return this.directory === path(archive) ? ['grok-finished-tools'] : []
+    })
   const runRepair = vi
     .spyOn(DurableSessionStore.prototype, 'repairSavedHistory')
     .mockReturnValue(repair.promise)
   const finish = vi
     .spyOn(DurableSessionStore.prototype, 'finishHistoryRepair')
     .mockImplementation(() => {})
-  files.rememberHistoryRepairs([path(archive)])
+  files.invalidatePastViews(id)
   const preparing = files.prepareHistory(id)
   try {
     view()
@@ -215,7 +217,7 @@ test('the promoted view reuses the full archive walk and refreshes after store c
   }
   view()
   view()
-  expect(plans).toHaveBeenCalledTimes(6)
+  expect(plans).toHaveBeenCalledTimes(7)
 
   files.invalidatePastViews(id)
   const openArchive = vi.spyOn(files, 'open').mockImplementationOnce(() => {
