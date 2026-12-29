@@ -3836,18 +3836,30 @@ export const createSessionManagerForKeeper = async (
       })
       const slice = timeSlice()
       const guard = host.guardHistoryEpoch(id, epoch)
-      const deliver = async (entry: Entry) => {
+      const fullRead = cursor === undefined && window === undefined
+      const checkEpoch = () => {
         if (!guard.check())
           throw new HyperFailure(
             'other',
             'The conversation changed during the read.',
             { sessionId: id }
           )
+      }
+      const deliver = async (entry: Entry) => {
+        checkEpoch()
         await onEntry(entry)
       }
       try {
-        for (const entries of pages) {
-          for (const entry of project.iterate({ ...view, entries })) {
+        for (;;) {
+          // A full read can finish delivering a page already materialized
+          // from its snapshot. Check the epoch before reading another page.
+          if (fullRead) checkEpoch()
+          const page = pages.next()
+          if (page.done) break
+          for (const entry of project.iterate({
+            ...view,
+            entries: page.value
+          })) {
             if (entry.seq === undefined) throw sequenceCapacity(id)
             anchor = entry
             if (entry.type === 'turn.completed') lastCompletedTurn = entry
@@ -3867,8 +3879,12 @@ export const createSessionManagerForKeeper = async (
             } else if (
               (cursor === undefined || entry.seq > cursor.seq) &&
               deliversEntry(entry, input)
-            )
-              await deliver(entry)
+            ) {
+              if (fullRead) {
+                const result = onEntry(entry)
+                if (result && typeof result.then === 'function') await result
+              } else await deliver(entry)
+            }
           }
           await slice()
         }

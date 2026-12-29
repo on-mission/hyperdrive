@@ -19,7 +19,10 @@ import { createSequencedProjection } from '../../events/sequenced-projection.js'
 import type { SubscriberDrop } from '../../events/session-types.js'
 import type { JsonValue, SessionId } from '../../events/values.js'
 import { createSessionFiles } from '../../host/files/session-files.js'
-import { createSessionHistory } from '../../host/files/session-history.js'
+import {
+  createSessionHistory,
+  pageRows
+} from '../../host/files/session-history.js'
 import * as keeperHost from '../../host/host.js'
 import { DurableSessionStore } from '../../host/session-store.js'
 import type { Incarnation, SourceKey } from '../../keeper/record.js'
@@ -1396,6 +1399,93 @@ test('retired rows beyond their own promotion cutoffs do not move the sequence h
     lastSeq: 8 * sequenceStride,
     lastEntryId: 'active'
   })
+})
+
+test.each([
+  false,
+  true
+])('a rewrite during delivery stops at the correct boundary (position read: %s)', async position => {
+  const { root, manager, path } = await fixture()
+  const store = DurableSessionStore.open(path)
+  try {
+    store.appendHistory(
+      'pages',
+      Array.from(
+        { length: pageRows * 2 },
+        (_, i) =>
+          makeEntry(
+            sessionId,
+            { type: 'notice', message: 'saved' },
+            `row-${i}`,
+            1
+          ) as JsonValue
+      )
+    )
+  } finally {
+    store.close()
+  }
+  const history = createSessionHistory(
+    createSessionFiles({ sessionsRoot: join(root, 'sessions') })
+  )
+  const { epoch } = history.snapshot(sessionId)
+  const seen: SharedEntry[] = []
+  const range = vi.spyOn(DurableSessionStore.prototype, 'historyRange')
+  try {
+    await expect(
+      manager.read(
+        { sessionId, ...(position ? { after: { epoch, seq: 0 } } : {}) },
+        async entry => {
+          seen.push(entry)
+          if (seen.length !== 1) return
+          await Promise.resolve()
+          const db = new DatabaseSync(join(path, 'session.sqlite'))
+          try {
+            db.exec('UPDATE history SET value = value WHERE position = 1')
+          } finally {
+            db.close()
+          }
+        }
+      )
+    ).rejects.toThrow('The conversation changed during the read.')
+    expect(seen).toHaveLength(position ? 1 : pageRows)
+    expect(
+      range.mock.calls.some(
+        ([from, , raw]) => raw === 'slots' && from >= pageRows
+      )
+    ).toBe(false)
+  } finally {
+    range.mockRestore()
+  }
+})
+
+test('a full read checks the epoch per page with a synchronous consumer', async () => {
+  const { manager, path } = await fixture()
+  const store = DurableSessionStore.open(path)
+  try {
+    store.appendHistory(
+      'pages',
+      Array.from(
+        { length: pageRows * 3 },
+        (_, i) =>
+          makeEntry(
+            sessionId,
+            { type: 'notice', message: 'saved' },
+            `row-${i}`,
+            1
+          ) as JsonValue
+      )
+    )
+  } finally {
+    store.close()
+  }
+  const check = vi.spyOn(DurableSessionStore.prototype, 'historyDataVersion')
+  try {
+    const result = await read(manager)
+    expect(result.entries).toHaveLength(pageRows * 3 + 4)
+    expect(check.mock.calls.length).toBeLessThan(20)
+  } finally {
+    check.mockRestore()
+  }
 })
 
 test('a subscription stops before the next delivery when its generation changes', async () => {
