@@ -6,7 +6,8 @@ import {
 import type { SharedEntry } from '../events/schema.js'
 import {
   rowEndSequence,
-  sequenceProjectionVersion
+  sequenceProjectionVersion,
+  sequenceStride
 } from '../events/sequence.js'
 import { createSequencedProjection } from '../events/sequenced-projection.js'
 import { deliversEntry } from '../events/typed-read.js'
@@ -172,9 +173,7 @@ const locate = (
   // consumed entries which follow that message. Start strictly before it.
   const point =
     first === undefined
-      ? last.entry === 0 && input.before === undefined
-        ? head
-        : undefined
+      ? undefined
       : head.messages < first.number
         ? head
         : store.checkpointBefore(first.number)
@@ -507,7 +506,6 @@ export const createMessageTail = (
     view: HistorySnapshot,
     direction: Direction,
     legacy: boolean,
-    held: boolean,
     range: NonNullable<ReturnType<typeof locate>>
   ) => {
     const id = view.sessionId
@@ -554,89 +552,48 @@ export const createMessageTail = (
         )
       return { entries, older: from > 0, newer }
     }
-    const headThrough = rowEndSequence(view.historyRevision)
-    if (headThrough === undefined) throw sequenceCapacity(id)
-    const coversHead = direction.before === undefined && !newer && !held
-    const project = projection(id, point)
+    if (rowEndSequence(view.historyRevision) === undefined)
+      throw sequenceCapacity(id)
     let covered = 0
-    let number = point?.entries ?? 0
-    let reached = last.entry === 0
-    let blocked = false
-    let work = 0
-    const start = point?.cursor ?? 0
-    const boundary = last.entry === 0 ? start : last.page
-    function* windowPages() {
-      yield* pages(view, start, boundary, direction.raw)
-      if (!coversHead || !reached || boundary >= view.historyRevision) return
-      try {
-        yield* pages(view, boundary, view.historyRevision, direction.raw)
-      } catch (error) {
-        blocked = true
-        report(
-          `Could not read trailing message window rows: ${String(error)}`,
-          id
-        )
-      }
-    }
-    if (!reached || coversHead) {
-      window: for (const page of windowPages()) {
-        for (const row of page) {
-          if (row.missingRawSlots === true) {
-            if (!reached) return rawSlotsWarming
-            blocked = true
-            break window
+    let rowEnd = 0
+    if (last.entry > 0) {
+      const project = projection(id, point)
+      let number = point?.entries ?? 0
+      let work = 0
+      window: for (const page of pages(
+        view,
+        point?.cursor ?? 0,
+        last.page,
+        direction.raw
+      )) {
+        if (page.some(row => row.missingRawSlots === true))
+          return rawSlotsWarming
+        for (const entry of projectPage(project, view, page)) {
+          // One look-ahead distinguishes a cut inside this row from a
+          // completed row without advancing the returned position further.
+          if (number === last.entry) break window
+          if (entry.seq === undefined) throw sequenceCapacity(id)
+          number++
+          if (number > from && deliversEntry(entry, direction))
+            entries.push(entry)
+          if (number === last.entry) {
+            covered = entry.seq
+            rowEnd =
+              rowEndSequence(Math.floor(covered / sequenceStride)) ?? covered
           }
-          const damaged = (row.decodeIssues?.length ?? 0) > 0
-          if (reached && damaged) {
-            blocked = true
-            break window
-          }
-          let boundaryAtRowEnd = false
-          for (const entry of projectPage(project, view, [row])) {
-            if (entry.seq === undefined) {
-              if (!reached) throw sequenceCapacity(id)
-              blocked = true
-              break window
-            }
-            if (reached) {
-              boundaryAtRowEnd = false
-              if (!coversHead) break window
-            } else {
-              number++
-              if (number > from && deliversEntry(entry, direction))
-                entries.push(entry)
-              if (number === last.entry) {
-                reached = true
-                covered = entry.seq
-                boundaryAtRowEnd = true
-              }
-            }
-            if (++work === entryChunk) {
-              work = 0
-              await setImmediate()
-            }
-          }
-          if (boundaryAtRowEnd) covered = project.position().through
-          if (reached && !coversHead) break window
-          if (reached && damaged) {
-            blocked = true
-            break window
+          if (++work === entryChunk) {
+            work = 0
+            await setImmediate()
           }
         }
-        await setImmediate()
+        if (number < last.entry) await setImmediate()
       }
+      if (covered === 0)
+        throw new UnreadableMessageTail(
+          'The message boundary is missing from the sequence index.'
+        )
+      covered = Math.max(covered, Math.min(rowEnd, project.position().through))
     }
-    if (!reached)
-      throw new UnreadableMessageTail(
-        'The message boundary is missing from the sequence index.'
-      )
-    if (
-      coversHead &&
-      !blocked &&
-      !project.hasPending() &&
-      project.position().through === headThrough
-    )
-      covered = headThrough
     return { entries, older: from > 0, newer, through: covered }
   }
 
@@ -669,13 +626,7 @@ export const createMessageTail = (
           throw new UnreadableMessageTail(
             'The checkpoint does not match the sequence index.'
           )
-        return {
-          legacy,
-          range,
-          held: tail.held,
-          slot: store.slot,
-          retired: store.retired()
-        }
+        return { legacy, range, slot: store.slot, retired: store.retired() }
       } catch (error) {
         if (error instanceof UnreadableMessageTail) store.invalidate()
         throw error
@@ -683,14 +634,14 @@ export const createMessageTail = (
     })
     if (prepared === null) return null
     ready.set(id, true)
-    const { legacy, range, held, slot, retired } = prepared
+    const { legacy, range, slot, retired } = prepared
     if (retired !== undefined && !pending.has(id))
       void serial(id, () => cleanRetired(id)).catch(error =>
         report(`Could not retire message tail: ${String(error)}`, id)
       )
     if (range === undefined) return undefined
     try {
-      return await replayWindow(view, direction, legacy, held, range)
+      return await replayWindow(view, direction, legacy, range)
     } catch (error) {
       if (error instanceof UnreadableMessageTail) {
         assertOpen()
