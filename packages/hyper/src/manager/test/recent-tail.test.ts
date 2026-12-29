@@ -183,8 +183,16 @@ test('the last message keeps the synthetic completion from an earlier compaction
       () => {},
       () => {}
     )
-    expect(await reader.read(view, 1, {})).toEqual(expected)
-    expect(await reader.read(view, 1, {})).toEqual(expected)
+    for (let pass = 0; pass < 2; pass++) {
+      const part = await reader.read(view, 1, {})
+      if (part == null) throw Error('Missing indexed window')
+      const { entries, through, ...bounds } = part
+      expect({
+        ...bounds,
+        entries: entries.map(({ seq: _, ...entry }) => entry)
+      }).toEqual(expected)
+      expect(Number.isSafeInteger(through)).toBe(true)
+    }
   } finally {
     rmSync(root, { recursive: true, force: true })
   }

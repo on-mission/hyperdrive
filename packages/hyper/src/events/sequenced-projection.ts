@@ -5,7 +5,7 @@ import { entrySequence, sequenceStride } from './sequence.js'
 type Projection = ReturnType<typeof createSharedProjection>
 type History = Parameters<Projection>[0]
 export type SequencedEntry = SharedEntry & { seq: number }
-type Checkpoint = {
+export type SequencedProjectionCheckpoint = {
   projection: ReturnType<Projection['checkpoint']>
   through: number
   lastSeq: number | null
@@ -18,8 +18,10 @@ type Checkpoint = {
  * releases those entries, they take positions in that later row.
  */
 export const createSequencedProjection = (
-  create: (checkpoint?: Checkpoint['projection']) => Projection,
-  checkpoint?: Checkpoint
+  create: (
+    checkpoint?: SequencedProjectionCheckpoint['projection']
+  ) => Projection,
+  checkpoint?: SequencedProjectionCheckpoint
 ) => {
   const projection = create(checkpoint?.projection)
   let through = checkpoint?.through ?? 0
@@ -58,7 +60,8 @@ export const createSequencedProjection = (
   return {
     iterate,
     position: () => ({ through, lastSeq, overflow }),
-    checkpoint: (): Checkpoint => {
+    hasPending: () => projection.hasPending(),
+    checkpoint: (): SequencedProjectionCheckpoint => {
       if (drainingRow)
         throw Error('Cannot checkpoint a partially drained projection row')
       return { projection: projection.checkpoint(), through, lastSeq, overflow }

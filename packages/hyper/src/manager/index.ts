@@ -29,7 +29,7 @@ import {
 } from '../events/projection.js'
 import { recentEntryId } from '../events/read-from.js'
 import { readerCacheVersion } from '../events/reader-cache.js'
-import { recentPart } from '../events/recent.js'
+import { readRecentWindow, recentPart, recentWindow } from '../events/recent.js'
 import type {
   GoalAction,
   GoalResult,
@@ -82,6 +82,7 @@ import {
 } from '../host/message-queue.js'
 import { UnreadableMessageTail } from '../host/message-tail-store.js'
 import type { SendResult } from '../host/send/types.js'
+import type { HistoryRaw } from '../host/session-store.js'
 import type { StoreMigrationProgress } from '../host/store-migrations/stores.js'
 import { storeOpenFailure } from '../host/store-migrations/stores.js'
 import { type StoreSlice, storeWork } from '../host/store-work.js'
@@ -535,37 +536,44 @@ export const createSessionManagerForKeeper = async (
     view: ReturnType<KeeperHost['historySnapshot']>,
     project: ReturnType<typeof createSharedProjection>,
     from: number | undefined,
-    onEntries: (entries: Entry[]) => void | Promise<void>,
+    onEntries: (entries: Entry[]) => false | void | Promise<false | void>,
     observe?: (entries: readonly LogEntry[]) => void,
     types?: readonly Entry['type'][] | undefined,
     indexed?: { value: boolean } | undefined,
     canonical = true,
-    beforeProject?: () => void
+    beforeProject?: () => void,
+    raw: HistoryRaw = true
   ): Promise<Entry | undefined> => {
     // A typed walk is only a whole read. A suffix continues a projection that
     // already saw every row, and an `after` anchor may be a type nobody asked
     // for, so both still read the whole log and filter afterwards.
     const typed =
       types !== undefined && from === undefined
-        ? await host.historyPagesTyped(view, walkTypes(types))
+        ? await host.historyPagesTyped(view, walkTypes(types), raw)
         : undefined
     if (typed !== undefined && indexed !== undefined) indexed.value = true
     const pages =
       typed ??
       host.historyPages(view, {
-        raw: true,
+        raw,
         ...(from === undefined
           ? {}
           : { after: { entry: from, eventIndex: null } })
       })
     const slice = timeSlice()
     let last: Entry | undefined
+    let needsRawSlots = false
     try {
       for (;;) {
         let entries: Entry[]
         try {
           const page = pages.next()
           if (page.done) break
+          if (
+            raw === 'slots' &&
+            page.value.some(row => row.missingRawSlots === true)
+          )
+            needsRawSlots = true
           const history = {
             entries: page.value,
             historyRevision: view.historyRevision,
@@ -585,13 +593,14 @@ export const createSessionManagerForKeeper = async (
           throw unreadable(sessionId, cause)
         }
         last = entries.at(-1) ?? last
-        if (entries.length > 0) await onEntries(entries)
+        if (entries.length > 0 && (await onEntries(entries)) === false) break
         await slice()
       }
     } finally {
       // Ends the walk early too, which closes the store it holds open.
       pages.return(undefined)
     }
+    if (needsRawSlots) prepareReadSlots(view)
     return last
   }
   /** Hands on only the entries after `after`; `found` turns true once it has passed. */
@@ -624,6 +633,7 @@ export const createSessionManagerForKeeper = async (
       after: string | null
       live?: boolean
       canonical?: boolean
+      raw?: boolean
       types?: readonly Entry['type'][]
     },
     onEntries: (entries: Entry[]) => void | Promise<void>
@@ -637,6 +647,7 @@ export const createSessionManagerForKeeper = async (
     const id = asId(sessionId)
     if (!hasSession(id)) history(sessionId)
     const { after } = input
+    const raw = input.raw === false ? 'slots' : true
     let savedCache: ReturnType<KeeperHost['readReaderCache']>
     let view: ReturnType<KeeperHost['historySnapshot']>
     try {
@@ -695,7 +706,9 @@ export const createSessionManagerForKeeper = async (
           undefined,
           undefined,
           undefined,
-          input.canonical
+          input.canonical,
+          undefined,
+          raw
         )
       } catch (error) {
         // An unusable cache is never authoritative; once entries went out, the error stands.
@@ -733,7 +746,9 @@ export const createSessionManagerForKeeper = async (
       undefined,
       input.live === true || input.after !== null ? undefined : input.types,
       indexed,
-      input.canonical
+      input.canonical,
+      undefined,
+      raw
     )
     const tail = view.tail
     if (input.live && savedCache?.epoch === view.epoch)
@@ -1082,7 +1097,7 @@ export const createSessionManagerForKeeper = async (
         let anchor = reuse ? previous.anchor : undefined
         const slice = timeSlice()
         for (const entries of host.historyPages(view, {
-          raw: true,
+          raw: 'slots',
           after: { entry: from, eventIndex: null }
         })) {
           if (phase !== 'open' || !known.has(id)) return
@@ -1499,6 +1514,31 @@ export const createSessionManagerForKeeper = async (
       publishLater(sessionId)
     }
   })
+  const preparingRawSlots = new Set<SessionId>()
+  const prepareReadSlots = (
+    view: ReturnType<KeeperHost['historySnapshot']>
+  ): void => {
+    const id = view.sessionId
+    if (preparingRawSlots.has(id)) return
+    preparingRawSlots.add(id)
+    setImmediate(() => {
+      if (phase !== 'open') {
+        preparingRawSlots.delete(id)
+        return
+      }
+      void host
+        .prepareMessageTailSlots(view, () => {
+          if (phase !== 'open') throw releasedFolder()
+        })
+        .catch(error => {
+          if (phase === 'open')
+            report(`Could not prepare raw slots: ${String(error)}`, {
+              sessionId: id
+            })
+        })
+        .finally(() => preparingRawSlots.delete(id))
+    })
+  }
   const messageTail = createMessageTail(
     host,
     nameModel,
@@ -3021,10 +3061,10 @@ export const createSessionManagerForKeeper = async (
       const { epoch, tail } = host.historySequenceHead(id)
       const revision = tail.entry
       if (rowEndSequence(revision) === undefined) throw sequenceCapacity(id)
-      const head = sequenceHeads.get(id)
+      const saved = sequenceHeads.get(id)
+      const head = saved?.view.epoch === epoch ? saved : undefined
       const current =
-        head?.view.epoch === epoch &&
-        head.view.historyRevision === revision &&
+        head?.view.historyRevision === revision &&
         head.view.tail.incarnation === tail.incarnation
           ? head
           : undefined
@@ -3036,12 +3076,13 @@ export const createSessionManagerForKeeper = async (
       if (snapshot.summary.lastCompletedTurn !== undefined) {
         try {
           turn = host.lastTurn(id, snapshot.summary.lastCompletedTurn)
+          // Appends can move the head without changing a completion's seq.
           if (
             turn !== undefined &&
-            current?.turn?.id === turn.id &&
-            current.turn.seq !== undefined
+            head?.turn?.id === turn.id &&
+            head.turn.seq !== undefined
           )
-            turn = { ...turn, seq: current.turn.seq }
+            turn = { ...turn, seq: head.turn.seq }
         } catch (error) {
           report(`Could not read the last turn: ${String(error)}`)
         }
@@ -3186,22 +3227,36 @@ export const createSessionManagerForKeeper = async (
         const view = host.historySnapshot(id)
         const historyVersion = view.version
         if (indexed.messages !== undefined) {
-          let part: ReturnType<typeof recentPart> | null
+          let part:
+            | (NonNullable<ReturnType<typeof recentPart>> & {
+                through?: number
+              })
+            | null
+            | undefined
+          let warmingRawSlots = false
           try {
-            part = await messageTail.readPrepared(
+            const prepared = await messageTail.readPrepared(
               view,
               indexed.messages,
               indexed
             )
+            if (prepared != null && 'rawSlotsWarming' in prepared) {
+              warmingRawSlots = true
+              part = null
+            } else part = prepared
           } catch (error) {
             if (!(error instanceof UnreadableMessageTail)) throw error
             part = null
           }
-          if (part === null) {
+          if (
+            part === null ||
+            (part !== undefined && part.through === undefined)
+          )
             messageTail.rebuild(id)
+          if (part === null) {
             // Keep using the untyped recent cache while the tail index catches up.
             part =
-              indexed.raw || indexed.types !== undefined
+              indexed.raw || indexed.types !== undefined || warmingRawSlots
                 ? undefined
                 : await readRecent(
                     host,
@@ -3213,22 +3268,31 @@ export const createSessionManagerForKeeper = async (
                     report
                   )
             if (part === undefined) {
-              const entries: Entry[] = []
-              await projectPages(
-                id,
-                view,
-                createSharedProjection(id, nameModel, reportRejectedEvent),
-                undefined,
-                page => {
-                  for (const entry of page)
-                    if (deliversEntry(entry, input)) entries.push(entry)
-                },
-                undefined,
-                indexed.types,
-                undefined,
-                false
+              part = await readRecentWindow<Entry>(
+                indexed.messages,
+                indexed,
+                async consume => {
+                  await projectPages(
+                    id,
+                    view,
+                    createSharedProjection(id, nameModel, reportRejectedEvent),
+                    undefined,
+                    page => {
+                      for (const entry of page)
+                        if (deliversEntry(entry, input) && !consume(entry))
+                          return false
+                      return undefined
+                    },
+                    undefined,
+                    indexed.types,
+                    undefined,
+                    false,
+                    undefined,
+                    indexed.raw === true ? true : 'slots'
+                  )
+                  return true
+                }
               )
-              part = recentPart(entries, indexed.messages, indexed)
             }
           }
           if (part === undefined)
@@ -3238,7 +3302,13 @@ export const createSessionManagerForKeeper = async (
               { sessionId: input.sessionId }
             )
           for (const entry of part.entries) await onEntry(entry)
-          return { older: part.older, newer: part.newer, historyVersion }
+          return {
+            older: part.older,
+            newer: part.newer,
+            historyVersion,
+            epoch: view.epoch,
+            ...(part.through === undefined ? {} : { through: part.through })
+          }
         }
         const after = typeof input.after === 'string' ? input.after : null
         const { found } = await replay(
@@ -3246,6 +3316,7 @@ export const createSessionManagerForKeeper = async (
           {
             after,
             canonical: indexed.types === undefined,
+            raw: indexed.raw === true,
             ...(indexed.types === undefined ? {} : { types: indexed.types })
           },
           async page => {
@@ -3281,28 +3352,50 @@ export const createSessionManagerForKeeper = async (
 
       let lastCompletedTurn: Entry | undefined
       let anchor: Entry | undefined
-      const window: Entry[] = []
-      const lastInRow = new Map<number, number>()
-      const pages = host.historyPages(view, { raw: true })
+      const window =
+        input.messages === undefined
+          ? undefined
+          : recentWindow<Entry>(input.messages, { after: null })
+      let windowLast: number | undefined
+      let lastInWindowRow: number | undefined
+      const pages = host.historyPages(view, {
+        raw: input.raw === true ? true : 'slots'
+      })
       const slice = timeSlice()
+      let needsRawSlots = false
       try {
         for (const entries of pages) {
+          if (entries.some(row => row.missingRawSlots === true))
+            needsRawSlots = true
           for (const entry of project.iterate({ ...view, entries })) {
             if (entry.seq === undefined) throw sequenceCapacity(id)
             anchor = entry
             if (entry.type === 'turn.completed') lastCompletedTurn = entry
-            if (input.messages !== undefined)
-              lastInRow.set(Math.floor(entry.seq / sequenceStride), entry.seq)
-            if (cursor !== undefined && entry.seq <= cursor.seq) continue
-            if (!deliversEntry(entry, input)) continue
-            if (input.messages === undefined) await onEntry(entry)
-            else window.push(entry)
+            if (window !== undefined) {
+              if (
+                (cursor === undefined || entry.seq > cursor.seq) &&
+                deliversEntry(entry, input) &&
+                window.push(entry)
+              )
+                windowLast = entry.seq
+              if (
+                windowLast !== undefined &&
+                Math.floor(windowLast / sequenceStride) ===
+                  Math.floor(entry.seq / sequenceStride)
+              )
+                lastInWindowRow = entry.seq
+            } else if (
+              (cursor === undefined || entry.seq > cursor.seq) &&
+              deliversEntry(entry, input)
+            )
+              await onEntry(entry)
           }
           await slice()
         }
       } finally {
         pages.return(undefined)
       }
+      if (needsRawSlots) prepareReadSlots(view)
       const { through, overflow } = project.position()
       if (overflow) throw sequenceCapacity(id)
       const cachedHead = sequenceHeads.get(id)
@@ -3320,12 +3413,8 @@ export const createSessionManagerForKeeper = async (
             ? {}
             : { turn: lastCompletedTurn })
         })
-      if (input.messages !== undefined) {
-        const part = recentPart(
-          window,
-          input.messages,
-          cursor === undefined ? {} : { after: null }
-        )
+      if (window !== undefined) {
+        const part = window.finish()
         if (part === undefined)
           throw new HyperFailure(
             'invalid-request',
@@ -3337,7 +3426,7 @@ export const createSessionManagerForKeeper = async (
         const row =
           last === undefined ? undefined : Math.floor(last / sequenceStride)
         const pageThrough =
-          row !== undefined && lastInRow.get(row) === last
+          row !== undefined && lastInWindowRow === last
             ? rowEndSequence(row)
             : last
         return {

@@ -22,8 +22,9 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}-${{ (github.event.action != 'labeled' || github.event.label.name == 'ci') && 'run' || github.run_id }}
   cancel-in-progress: true
 
-# Public PR checks: lint, types, offline tests and build, plus the Linux
-# process tests and their mutation checks on three Linux legs. Read-only token.
+# Public PR checks: `pnpm run verify` (scripts/verify.mjs), the same command
+# scripts/pr-checks.sh runs locally, plus `pnpm run verify --linux` (Linux skip
+# guard and mutation checks) on three Linux legs. Read-only token.
 jobs:
   gate:
     name: gate
@@ -66,14 +67,16 @@ jobs:
     # run is this job's wall clock and which step dominates it. No dependency
     # cache until that number exists: a cache key that misses an input ships
     # a stale tree, and --frozen-lockfile on a cold install cannot.
-    timeout-minutes: 20
+    # Verify adds the Keeper's cargo test and a release build to what
+    # `pnpm run check` ran, so the cap is above the old 20.
+    timeout-minutes: 30
     permissions:
       contents: read
     steps:
       - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
         with:
           persist-credentials: false
-          # `pnpm run check` does not read git history.
+          # Verify reads HEAD and the tree's status, not history.
           fetch-depth: 1
       - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
         with:
@@ -99,8 +102,24 @@ jobs:
           corepack enable
       - name: Install
         run: pnpm install --frozen-lockfile
-      - name: "Merge bar: pnpm run check (lint, type-check, test, build)"
-        run: pnpm run check
+      # rust-toolchain.toml pins the compiler; the rustc proxy installs it on
+      # first use (rustup 1.28's `rustup show` no longer does), as in
+      # candidate.yml. Fail if anything else is active.
+      - name: Rust toolchain from rust-toolchain.toml
+        run: |
+          set -euo pipefail
+          rustc --version
+          pinned="$(sed -n 's/^channel *= *"\(.*\)"/\1/p' rust-toolchain.toml)"
+          case "$(rustc --version)" in "rustc $pinned "*) ;; *) echo "::error::rustc is not the pinned $pinned"; exit 1 ;; esac
+      - name: "Merge bar: pnpm run verify (lockfile, lint, type-check, Keeper, build, tests)"
+        run: pnpm run verify --report "$RUNNER_TEMP/verify-report.json"
+      - name: Upload the verify report
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: verify-report-checks
+          path: ${{ runner.temp }}/verify-report.json
+          if-no-files-found: warn
 
   hyper-linux:
     needs: gate
@@ -116,13 +135,11 @@ jobs:
             container: ''
             run_as: ''
             cargo: cargo
-            mutations: false
           - leg: ubuntu-24.04
             runner: ubuntu-24.04
             container: ''
             run_as: ''
             cargo: cargo
-            mutations: true
           # Pinned by digest like the actions: `debian:12` is 12.15 at this
           # digest (2026-12-15). The tag floats across point releases, and a
           # point release must not turn this lane red without a commit.
@@ -137,17 +154,17 @@ jobs:
             run_as: setpriv --reuid=1001 --regid=1001 --init-groups env HOME=/home/hyper USER=hyper LOGNAME=hyper
             # rustup below installs the test user's own toolchain.
             cargo: /home/hyper/.cargo/bin/cargo
-            mutations: false
     runs-on: ${{ matrix.runner }}
     # The whole container value comes from the matrix: an empty string on the
     # Ubuntu legs runs the job on the host VM; the Debian leg's mapping runs
     # it in the pinned image with --init. The `matrix.container != ''` step
     # conditions below hold for both (an object compares unequal to '').
     container: ${{ matrix.container }}
-    # Hang cap, not a measured budget, sized like `checks` (same install plus
-    # one package's tests). Record each leg's wall clock and its slowest step
-    # on the first green run. No dependency cache, for the reason `checks` gives.
-    timeout-minutes: 20
+    # Hang cap, not a measured budget, sized like `checks` (the same verify
+    # plus the skip guard and the mutation runs). Record each leg's wall clock
+    # and its slowest verify step on the first green run. No dependency cache,
+    # for the reason `checks` gives.
+    timeout-minutes: 30
     permissions:
       contents: read
     defaults:
@@ -159,6 +176,7 @@ jobs:
       # Word-split on purpose: empty on the VMs (the runner user is not root),
       # a setpriv prefix in the container.
       RUN_AS: ${{ matrix.run_as }}
+      # Verify runs the Keeper's cargo through $CARGO.
       CARGO: ${{ matrix.cargo }}
       # Outside the workspace and writable by the test user on every leg.
       # Not runner.temp: in a container that context is the host's path.
@@ -182,6 +200,12 @@ jobs:
           # checkout's post step against it, so git must trust it.
           git config --system --add safe.directory "$GITHUB_WORKSPACE"
           useradd --create-home --uid 1001 --shell /bin/bash hyper
+          # One pnpm store for the workspace install and for verify's mutation
+          # checkout, which it clones under /tmp and installs --offline. With
+          # no store-dir, pnpm picks a store per filesystem: the workspace
+          # mount would get its own, and the /tmp install would find an empty
+          # one in HOME.
+          echo "npm_config_store_dir=/home/hyper/.pnpm-store" >> "$GITHUB_ENV"
       - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
         with:
           persist-credentials: false
@@ -215,117 +239,36 @@ jobs:
           corepack enable
       - name: Install
         run: $RUN_AS pnpm install --frozen-lockfile
-      # subpath-exports.test.ts imports Hyper by its own package name, which
-      # resolves through package.json `exports` to dist/. In `checks`, turbo
-      # builds Hyper during type-check, as a dependency of hyper-cli; this
-      # lane runs no turbo task, so a fresh checkout has no dist/. Built once,
-      # as the test user (who owns the workspace in the container), before
-      # the tests and the mutation runs. The mutation patches touch src/ only, and none of
-      # their test files imports dist/. Only Hyper: this lane tests no other
-      # package.
       - name: Install Rust for the test user (Debian leg)
         if: matrix.container != ''
         timeout-minutes: 5
-        run: $RUN_AS sh -c 'curl --proto "=https" --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --no-modify-path'
-      - name: "Keeper: cargo test"
-        run: $RUN_AS "$CARGO" test --locked --manifest-path keeper/Cargo.toml
-      # The Hyper tests below use this binary through HYPER_KEEPER_TEST_BINARY,
-      # so a missing Keeper fails them instead of letting them skip.
-      - name: "Keeper: build the binary the Hyper tests use"
         run: |
           set -euo pipefail
-          $RUN_AS "$CARGO" build --locked --bin hyper-keeper --manifest-path keeper/Cargo.toml
-          test -x keeper/target/debug/hyper-keeper
-      - name: Build Hyper
-        run: $RUN_AS pnpm --filter ./packages/hyper run build
-      - name: Hyper tests (HYPER_LINUX_SUITE=1)
-        id: hyper-test
-        env:
-          HYPER_LINUX_SUITE: '1'
+          $RUN_AS sh -c 'curl --proto "=https" --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --no-modify-path'
+          # Verify calls rustc by name; the test user inherits this PATH.
+          echo /home/hyper/.cargo/bin >> "$GITHUB_PATH"
+      # rust-toolchain.toml pins the compiler; the rustc proxy installs it on
+      # first use, as in `checks`. Fail if anything else is active.
+      - name: Rust toolchain from rust-toolchain.toml
         run: |
           set -euo pipefail
-          uid="$($RUN_AS id -u)"
-          if [ "$uid" = 0 ]; then
-            echo "::error::Hyper's tests would run as root. Its permission tests skip as root, and the skip guard would fail on them."
-            exit 1
-          fi
-          echo "Running as uid $uid on $(. /etc/os-release && echo "$PRETTY_NAME"), kernel $(uname -r)"
-          $RUN_AS mkdir -p "$REPORT_DIR"
-          export HYPER_KEEPER_TEST_BINARY="$GITHUB_WORKSPACE/keeper/target/debug/hyper-keeper"
-          # `exec vitest run`, not the package's `test` script: that passes
-          # --passWithNoTests, which is green when nothing was collected.
-          # Default reporter for the log, JSON for the skip guard.
-          $RUN_AS pnpm --filter ./packages/hyper exec vitest run \
-            --reporter=default --reporter=json --outputFile.json="$REPORT_DIR/hyper.json"
-      # Runs on a red test step too, so a failing run still reports skips.
-      # The rules (which files are Linux-only, what each mode requires) are
-      # at the top of the script.
-      - name: "Skip guard: every Linux-only test ran"
-        if: ${{ !cancelled() && steps.hyper-test.outcome != 'skipped' }}
-        run: node .github/scripts/hyper-linux-skip-guard.mjs "$REPORT_DIR/hyper.json"
-
-      # Mutation checks
-      # manifest.json lists every run and the manifest test checks the list.
-      # run.sh exits 0 when a test catches the change and 1 when it passes.
-      # Exit 2 means the mutation could not run, 3 means source restoration
-      # failed, and 4 means no test ran. The comment-only control expects 1.
-      # A mutation is caught only if its test file passed unmodified in the
-      # main test step.
-      - name: "Mutations: the linux lane (manifest.json), with the control"
-        id: mutations-linux
-        if: ${{ !cancelled() && matrix.mutations && steps.hyper-test.outcome == 'success' }}
-        timeout-minutes: 8
+          $RUN_AS rustc --version
+          pinned="$(sed -n 's/^channel *= *"\(.*\)"/\1/p' rust-toolchain.toml)"
+          case "$($RUN_AS rustc --version)" in "rustc $pinned "*) ;; *) echo "::error::rustc is not the pinned $pinned"; exit 1 ;; esac
+      # scripts/verify.mjs --linux: everything `checks` runs, then the Linux
+      # skip guard (.github/scripts/hyper-linux-skip-guard.mjs) and every
+      # mutation in packages/hyper/test-mutations/manifest.json, with the
+      # control, in a disposable checkout. It refuses root and a checkout
+      # with modified tracked files or untracked Hyper source.
+      - name: "pnpm run verify --linux"
         run: |
           set -euo pipefail
-          uid="$($RUN_AS id -u)"
-          if [ "$uid" = 0 ]; then
-            echo "::error::The mutation runs would run as root. The permission tests in linux-process skip as root."
-            exit 1
-          fi
-          if ! git diff --quiet -- packages/hyper/src; then
-            echo "::error::packages/hyper/src is modified before the mutation runs; a result here would judge the wrong tree."
-            exit 1
-          fi
-          # One row per line: patch, test file, expected exit, NAME=VALUE...
-          # The manifest test pins that no field holds whitespace.
-          # shellcheck disable=SC2016 # JavaScript in single quotes.
-          rows="$(node -e '
-            const { mutations } = JSON.parse(require("node:fs").readFileSync(process.argv[1], "utf8"))
-            for (const m of mutations)
-              console.log([m.patch, m.test, m.expect, ...Object.entries(m.env).map(([k, v]) => `${k}=${v}`)].join(" "))
-          ' packages/hyper/test-mutations/manifest.json)"
-          if [ -z "$rows" ]; then
-            echo "::error::manifest.json lists no mutations."
-            exit 1
-          fi
-          failed=0
-          while read -r patch file expect envs; do
-            rc=0
-            echo "::group::run.sh $patch $file $envs (expect $expect)"
-            # shellcheck disable=SC2086 # envs is NAME=VALUE words.
-            $RUN_AS packages/hyper/test-mutations/run.sh "$patch" "$file" $envs </dev/null || rc=$?
-            echo "::endgroup::"
-            case "$rc:$expect" in
-              0:0) echo "Caught: $patch" ;;
-              1:1) echo "Control not caught, as expected: $patch" ;;
-              1:0) echo "::error::NOT caught: every test in $file passed under $patch."; failed=1 ;;
-              0:1) echo "::error::Control CAUGHT: $patch changes no behaviour, yet a test in $file failed. run.sh's \"caught\" cannot be trusted on this run."; failed=1 ;;
-              2:*) echo "::error::$patch was not run (exit 2): it does not apply to this tree, the workspace's vitest is missing, or run.sh was called wrongly. run.sh's message above says which."; failed=1 ;;
-              # Stop: a later run would apply its patch to a mutated tree.
-              3:*) echo "::error::run.sh could not restore the tree after $patch (exit 3). Stopping."; exit 1 ;;
-              4:*) echo "::error::$patch was not judged: no test in $file ran (exit 4)."; failed=1 ;;
-              *) echo "::error::run.sh exited $rc on $patch."; failed=1 ;;
-            esac
-          done <<< "$rows"
-          exit "$failed"
-      # run.sh restores and checksums each patched file; this checks the
-      # whole source folder independently, so a restore failure that run.sh
-      # missed still fails the job.
-      - name: "Mutations: Hyper's source is unchanged"
-        if: ${{ !cancelled() && steps.mutations-linux.outcome != 'skipped' }}
-        run: |
-          set -euo pipefail
-          if ! git diff --exit-code -- packages/hyper/src; then
-            echo "::error::The mutation runs left packages/hyper/src modified (diff above)."
-            exit 1
-          fi
+          echo "Running as uid $($RUN_AS id -u) on $(. /etc/os-release && echo "$PRETTY_NAME"), kernel $(uname -r)"
+          $RUN_AS pnpm run verify --linux --report "$REPORT_DIR/verify.json"
+      - name: Upload the verify report
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: verify-report-${{ matrix.leg }}
+          path: ${{ env.REPORT_DIR }}/verify.json
+          if-no-files-found: warn

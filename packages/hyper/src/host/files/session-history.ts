@@ -20,6 +20,7 @@ import type {
   DurableSessionStore,
   HistoryCursor,
   HistoryEntry,
+  HistoryRaw,
   HistoryTail,
   ReplacementPlan,
   SessionDefinition
@@ -123,7 +124,7 @@ export const createSessionHistory = (
     store: ReturnType<SessionFiles['openActive']>['store'],
     tail: HistoryTail,
     from: HistoryTail & { entry: number },
-    raw: boolean
+    raw: HistoryRaw
   ) => {
     const base = from.entry - from.position
     const entries = store.historySince(from, raw).map(row => ({
@@ -433,7 +434,7 @@ export const createSessionHistory = (
    */
   function* pages(
     view: HistorySnapshot,
-    options: { raw?: boolean; after?: HistoryCursor } = {}
+    options: { raw?: HistoryRaw; after?: HistoryCursor } = {}
   ): Generator<HistoryEntry<JsonValue>[]> {
     const { after } = options
     const raw = options.raw ?? true
@@ -537,7 +538,7 @@ export const createSessionHistory = (
     sessionId: SessionId,
     from: HistoryTail & { entry: number },
     maxRows: number,
-    raw = true
+    raw: HistoryRaw = true
   ): ReturnType<typeof readLive> | undefined => {
     const { store, close } = files.openActive(sessionId)
     try {
@@ -560,7 +561,8 @@ export const createSessionHistory = (
    */
   const typedPages = async (
     view: HistorySnapshot,
-    types: readonly string[]
+    types: readonly string[],
+    raw: HistoryRaw = true
   ): Promise<Generator<HistoryEntry<JsonValue>[]> | undefined> => {
     if (types.includes('raw')) return undefined
     const limit = view.through ?? Infinity
@@ -592,13 +594,14 @@ export const createSessionHistory = (
         return undefined
       }
     }
-    return walkTyped(view, types, endOf)
+    return walkTyped(view, types, endOf, raw)
   }
 
   function* walkTyped(
     view: HistorySnapshot,
     types: readonly string[],
-    endOf: (segment: HistorySegment) => number
+    endOf: (segment: HistorySegment) => number,
+    raw: HistoryRaw
   ): Generator<HistoryEntry<JsonValue>[]> {
     const limit = view.through ?? Infinity
     let pending: HistoryEntry<JsonValue>[] = []
@@ -634,7 +637,7 @@ export const createSessionHistory = (
         for (let index = 0; index < positions.length; ) {
           const slice = positions.slice(index, index + pageRows)
           index += slice.length
-          for (const row of store.historyAt(slice, true, segment.bindings)) {
+          for (const row of store.historyAt(slice, raw, segment.bindings)) {
             const entry = row as HistoryEntry<JsonValue>
             if (segment.seeds.has(row.cursor.entry))
               entry.resume = segment.seeds.get(row.cursor.entry)
@@ -650,6 +653,39 @@ export const createSessionHistory = (
         store.close()
       }
       yield* yieldPending()
+    }
+  }
+
+  const preparedRawSlots = new WeakSet<HistorySegment>()
+  const rawSlotWork = new Map<SessionId, Promise<void>>()
+  const prepareRawSlots = async (
+    view: HistorySnapshot,
+    assertOpen: () => void
+  ): Promise<void> => {
+    const id = view.sessionId
+    for (;;) {
+      const pending = rawSlotWork.get(id)
+      if (pending === undefined) break
+      await pending
+    }
+    const work = (async () => {
+      for (const segment of view.segments) {
+        if (preparedRawSlots.has(segment)) continue
+        assertOpen()
+        const store = files.open(id, segment.incarnation)
+        try {
+          if (await store.prepareRawSlots(segment.last, assertOpen))
+            preparedRawSlots.add(segment)
+        } finally {
+          store.close()
+        }
+      }
+    })()
+    rawSlotWork.set(id, work)
+    try {
+      await work
+    } finally {
+      rawSlotWork.delete(id)
     }
   }
 
@@ -719,6 +755,7 @@ export const createSessionHistory = (
     extendSnapshot,
     pages,
     typedPages,
+    prepareRawSlots,
     append,
     confirmedMessage
   }

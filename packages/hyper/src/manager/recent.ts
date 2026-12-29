@@ -1,5 +1,9 @@
 import { createSharedProjection } from '../events/projection.js'
-import { isMessage, type RecentSection, recentPart } from '../events/recent.js'
+import {
+  isMessage,
+  type RecentSection,
+  readRecentWindow
+} from '../events/recent.js'
 import type { SharedEntry } from '../events/schema.js'
 import type { HistorySnapshot } from '../host/files/session-history.js'
 import type { createKeeperHost } from '../host/host.js'
@@ -7,6 +11,7 @@ import { timeSlice } from '../host/time-slice.js'
 
 type Host = ReturnType<typeof createKeeperHost>
 type Rows = ReturnType<Host['readHistory']>['entries']
+const recentBuildRows = 2048
 
 export const readRecent = async (
   host: Host,
@@ -17,7 +22,7 @@ export const readRecent = async (
   reportRejectedEvent: Parameters<typeof createSharedProjection>[2],
   report: (message: string) => void,
   sectionSize = 128,
-  sectionRows = 2048
+  sectionRows = recentBuildRows
 ) => {
   const { sessionId } = view
   // A section ends after `sectionSize` messages, or sooner once `sectionRows`
@@ -68,6 +73,9 @@ export const readRecent = async (
     saved.latest !== undefined && saved.latest.position <= revision
       ? saved.latest
       : undefined
+  // A cold long scan is served by the streaming fallback while the message
+  // index prepares. Keep the legacy cache for short builds and warm reads.
+  if (revision - (latest?.position ?? 0) > recentBuildRows) return undefined
   const reset = latest === undefined
   const project = createSharedProjection(
     sessionId,
@@ -80,15 +88,15 @@ export const readRecent = async (
   let total = latest?.count ?? 0
   let ids: string[] = []
   let rowsSince = 0
-  let open: SharedEntry[] = []
+  let open = false
   for await (const chunk of chunks(latest?.position, revision)) {
     const rows = chunk.entries
     const entries = project(chunk, false)
     if (damaged(rows, entries) || project.hasPendingIssue()) return undefined
-    open.push(...entries)
+    open ||= entries.length > 0
     ids.push(...entries.filter(isMessage).map(entry => entry.id))
     rowsSince += rows.length
-    if (due(ids.length, rowsSince)) {
+    if (due(ids.length, rowsSince) && !project.hasPending()) {
       total += ids.length
       sections.push({
         count: total,
@@ -98,7 +106,7 @@ export const readRecent = async (
       })
       ids = []
       rowsSince = 0
-      open = []
+      open = false
     }
   }
   total += ids.length
@@ -146,52 +154,60 @@ export const readRecent = async (
   const through = last?.position ?? revision
   // A span longer than `sectionRows`, saved by an older reader, gains the
   // sections it lacks as it is projected, so the next page read is short.
-  const portionProject = createSharedProjection(
-    sessionId,
-    nameModel,
-    reportRejectedEvent,
-    undefined,
-    first?.checkpoint
-  )
   const refine = through - (first?.position ?? 0) > sectionRows
   const refined: RecentSection[] = []
-  const entries: SharedEntry[] = []
-  let numbered = first?.count ?? 0
-  let pending: string[] = []
-  let pendingRows = 0
-  for await (const chunk of chunks(first?.position, through)) {
-    const rows = chunk.entries
-    const projected = portionProject(chunk, false)
-    if (damaged(rows, projected)) return undefined
-    for (const entry of projected) entries.push(entry)
-    if (!refine) continue
-    pending.push(...projected.filter(isMessage).map(entry => entry.id))
-    pendingRows += rows.length
-    if (due(pending.length, pendingRows)) {
-      numbered += pending.length
-      refined.push({
-        count: numbered,
-        position: rows.at(-1)!.cursor.entry,
-        checkpoint: portionProject.checkpoint(),
-        ids: pending
-      })
-      pending = []
-      pendingRows = 0
+  let canSave = false
+  let firstWalk = true
+  const part = await readRecentWindow<SharedEntry>(
+    count,
+    direction,
+    async consume => {
+      const portionProject = createSharedProjection(
+        sessionId,
+        nameModel,
+        reportRejectedEvent,
+        undefined,
+        first?.checkpoint
+      )
+      const refineThisWalk = firstWalk && refine
+      firstWalk = false
+      let numbered = first?.count ?? 0
+      let pending: string[] = []
+      let pendingRows = 0
+      for await (const chunk of chunks(first?.position, through)) {
+        const rows = chunk.entries
+        const projected = portionProject(chunk, false)
+        if (damaged(rows, projected)) return false
+        for (const entry of projected) if (!consume(entry)) return true
+        if (!refineThisWalk) continue
+        pending.push(...projected.filter(isMessage).map(entry => entry.id))
+        pendingRows += rows.length
+        if (due(pending.length, pendingRows) && !portionProject.hasPending()) {
+          numbered += pending.length
+          refined.push({
+            count: numbered,
+            position: rows.at(-1)!.cursor.entry,
+            checkpoint: portionProject.checkpoint(),
+            ids: pending
+          })
+          pending = []
+          pendingRows = 0
+        }
+      }
+      if (refineThisWalk) canSave = !portionProject.hasPendingIssue()
+      return true
     }
-  }
-  if (refined.length > 0 && !portionProject.hasPendingIssue())
+  )
+  if (canSave && refined.length > 0)
     try {
       host.withRecent(sessionId, store => store.saveRecent(refined, false))
     } catch (error) {
       report(`Could not save recent reader states: ${String(error)}`)
     }
-  const part = recentPart(entries, count, direction)
   if (part === undefined) return undefined
   return {
     entries: part.entries,
     older: part.older || (first?.count ?? 0) > 0,
-    newer:
-      part.newer ||
-      (last !== undefined && (last.count < total || open.length > 0))
+    newer: part.newer || (last !== undefined && (last.count < total || open))
   }
 }
