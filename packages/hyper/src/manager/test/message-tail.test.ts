@@ -20,7 +20,10 @@ import type { JsonValue } from '../../events/values.js'
 import { createSessionFiles } from '../../host/files/session-files.js'
 import { pageRows } from '../../host/files/session-history.js'
 import * as keeperHost from '../../host/host.js'
-import { MessageTailStore } from '../../host/message-tail-store.js'
+import {
+  MessageTailStore,
+  UnreadableMessageTail
+} from '../../host/message-tail-store.js'
 import { decodeSavedValue, encodeSavedValue } from '../../host/saved-value.js'
 import { DurableSessionStore } from '../../host/session-store.js'
 import {
@@ -1007,6 +1010,102 @@ test('the message index follows a fork seed and then a replacement', async () =>
   expect(view().epoch).not.toBe(previousEpoch)
 })
 
+test('an unprepared display window preserves corruption diagnostics and their bytes', async () => {
+  const { directory, append, full } = fixture()
+  append(
+    'messages',
+    data([
+      ...Array.from({ length: 300 }, (_, i) => message(i)),
+      item('diagnostic', {
+        type: 'raw',
+        issue: 'bad row',
+        frame: { useful: true }
+      }),
+      item('final-notice', { type: 'notice', message: 'trailer' })
+    ])
+  )
+  const store = DurableSessionStore.open<JsonValue>(directory)
+  try {
+    await store.commit({
+      savedSeq: 0,
+      activeTurnId: null,
+      resume: undefined,
+      display: [],
+      raw: [
+        {
+          type: 'raw',
+          key: 'damaged-raw' as SourceKey,
+          at: 1,
+          frame: 'original'
+        }
+      ],
+      ends: []
+    })
+  } finally {
+    store.close()
+  }
+  const bytes = Buffer.from('bad raw BLOB')
+  const db = new DatabaseSync(join(directory, 'session.sqlite'))
+  try {
+    db.prepare(
+      'UPDATE history_raw SET value = ? WHERE position = (SELECT MAX(position) FROM history)'
+    ).run(bytes)
+  } finally {
+    db.close()
+  }
+  const baseline = full()
+  // Keep preparation out of the way so each assertion exercises the cold
+  // fallback. A typed selection bypasses the optional recent cache.
+  const originalOpen = keeperHost.createKeeperHost
+  const hook = vi
+    .spyOn(keeperHost, 'createKeeperHost')
+    .mockImplementation(options => {
+      const opened = originalOpen(options)
+      return {
+        ...opened,
+        withRecent() {
+          throw new UnreadableMessageTail('fixture: index unavailable')
+        }
+      }
+    })
+  onTestFinished(() => hook.mockRestore())
+  const manager = await createTestSessionManager({
+    dataDirectory: join(directory, '..', '..'),
+    socketRoot: join(directory, '..', '..'),
+    keeperBinary: 'unused',
+    providers: []
+  })
+  try {
+    const entries: SharedEntry[] = []
+    const selection = {
+      types: ['message.user', 'text.completed', 'raw', 'notice']
+    } as const
+    const result = await manager.read(
+      { sessionId, messages: 3, ...selection },
+      entry => {
+        entries.push(entry)
+      }
+    )
+    const expected = recentPart(
+      baseline.filter(entry => deliversEntry(entry, selection)),
+      3,
+      {}
+    )!
+    expect({ entries, older: result.older, newer: result.newer }).toEqual(
+      expected
+    )
+    expect(entries).toContainEqual(
+      expect.objectContaining({
+        type: 'raw',
+        issue: expect.any(String),
+        frame: { encoding: 'base64', bytes: bytes.toString('base64') }
+      })
+    )
+  } finally {
+    await manager.close()
+  }
+})
+
 test('warm display windows preserve raw slots without decoding vendor payloads', async () => {
   const { directory, host, append, reader, view } = fixture()
   append('user', data([message(0)]))
@@ -1143,7 +1242,9 @@ test('a legacy warm window leaves raw decoding to resumable preparation', async 
   )
   try {
     const tail = reader()
-    expect(await tail.readPrepared(snapshot, 2, {})).toBeNull()
+    expect(await tail.readPrepared(snapshot, 2, {})).toEqual({
+      rawSlotsWarming: true
+    })
     expect(decode).not.toHaveBeenCalled()
     expect(await tail.read(snapshot, 2, {})).toMatchObject({
       entries: [{ id: 'm0' }, { id: 'm1' }],

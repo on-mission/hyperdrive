@@ -54,6 +54,7 @@ const legacyIndexLogic = `${projectionVersion}:2`
 const indexLogic = `${legacyIndexLogic}:seq:${sequenceProjectionVersion}`
 const coldMessageWindowRows = 2048
 const vendorRaw = 'vendor-raw'
+const rawSlotsWarming = { rawSlotsWarming: true } as const
 
 // Full pages are immutable once written. Re-project the active store's last
 // partial page so an appended approval closure sees the same page as a full read.
@@ -528,7 +529,8 @@ export const createMessageTail = (
         last.page,
         direction.raw
       )) {
-        if (page.some(row => row.missingRawSlots === true)) return null
+        if (page.some(row => row.missingRawSlots === true))
+          return rawSlotsWarming
         for (const entry of project.iterate({ ...view, entries: page }, true)) {
           if (number === last.entry) break legacyWindow
           if (
@@ -564,7 +566,8 @@ export const createMessageTail = (
         last.page,
         direction.raw
       )) {
-        if (page.some(row => row.missingRawSlots === true)) return null
+        if (page.some(row => row.missingRawSlots === true))
+          return rawSlotsWarming
         for (const entry of projectPage(project, view, page)) {
           // One look-ahead distinguishes a cut inside this row from a
           // completed row without advancing the returned position further.
@@ -655,7 +658,7 @@ export const createMessageTail = (
       const part = await readWindow(view, count, direction)
       views.set(view.sessionId, view)
       await cleanRetired(view.sessionId)
-      return part
+      return part != null && 'rawSlotsWarming' in part ? null : part
     })
 
   return {

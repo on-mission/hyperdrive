@@ -29,7 +29,7 @@ import {
 } from '../events/projection.js'
 import { recentEntryId } from '../events/read-from.js'
 import { readerCacheVersion } from '../events/reader-cache.js'
-import { recentPart } from '../events/recent.js'
+import { readRecentWindow, recentPart, recentWindow } from '../events/recent.js'
 import type {
   GoalAction,
   GoalResult,
@@ -536,7 +536,7 @@ export const createSessionManagerForKeeper = async (
     view: ReturnType<KeeperHost['historySnapshot']>,
     project: ReturnType<typeof createSharedProjection>,
     from: number | undefined,
-    onEntries: (entries: Entry[]) => void | Promise<void>,
+    onEntries: (entries: Entry[]) => false | void | Promise<false | void>,
     observe?: (entries: readonly LogEntry[]) => void,
     types?: readonly Entry['type'][] | undefined,
     indexed?: { value: boolean } | undefined,
@@ -593,7 +593,7 @@ export const createSessionManagerForKeeper = async (
           throw unreadable(sessionId, cause)
         }
         last = entries.at(-1) ?? last
-        if (entries.length > 0) await onEntries(entries)
+        if (entries.length > 0 && (await onEntries(entries)) === false) break
         await slice()
       }
     } finally {
@@ -3233,12 +3233,17 @@ export const createSessionManagerForKeeper = async (
               })
             | null
             | undefined
+          let warmingRawSlots = false
           try {
-            part = await messageTail.readPrepared(
+            const prepared = await messageTail.readPrepared(
               view,
               indexed.messages,
               indexed
             )
+            if (prepared != null && 'rawSlotsWarming' in prepared) {
+              warmingRawSlots = true
+              part = null
+            } else part = prepared
           } catch (error) {
             if (!(error instanceof UnreadableMessageTail)) throw error
             part = null
@@ -3263,24 +3268,35 @@ export const createSessionManagerForKeeper = async (
                     report
                   )
             if (part === undefined) {
-              const entries: Entry[] = []
-              await projectPages(
-                id,
-                view,
-                createSharedProjection(id, nameModel, reportRejectedEvent),
-                undefined,
-                page => {
-                  for (const entry of page)
-                    if (deliversEntry(entry, input)) entries.push(entry)
-                },
-                undefined,
-                indexed.types,
-                undefined,
-                false,
-                undefined,
-                indexed.raw === true ? true : 'display'
+              part = await readRecentWindow<Entry>(
+                indexed.messages,
+                indexed,
+                async consume => {
+                  await projectPages(
+                    id,
+                    view,
+                    createSharedProjection(id, nameModel, reportRejectedEvent),
+                    undefined,
+                    page => {
+                      for (const entry of page)
+                        if (deliversEntry(entry, input) && !consume(entry))
+                          return false
+                      return undefined
+                    },
+                    undefined,
+                    indexed.types,
+                    undefined,
+                    false,
+                    undefined,
+                    indexed.raw === true
+                      ? true
+                      : warmingRawSlots
+                        ? 'display'
+                        : 'slots'
+                  )
+                  return true
+                }
               )
-              part = recentPart(entries, indexed.messages, indexed)
             }
           }
           if (part === undefined)
@@ -3340,8 +3356,12 @@ export const createSessionManagerForKeeper = async (
 
       let lastCompletedTurn: Entry | undefined
       let anchor: Entry | undefined
-      const window: Entry[] = []
-      const lastInRow = new Map<number, number>()
+      const window =
+        input.messages === undefined
+          ? undefined
+          : recentWindow<Entry>(input.messages, { after: null })
+      let windowLast: number | undefined
+      let lastInWindowRow: number | undefined
       const pages = host.historyPages(view, {
         raw: input.raw === true ? true : 'slots'
       })
@@ -3355,12 +3375,24 @@ export const createSessionManagerForKeeper = async (
             if (entry.seq === undefined) throw sequenceCapacity(id)
             anchor = entry
             if (entry.type === 'turn.completed') lastCompletedTurn = entry
-            if (input.messages !== undefined)
-              lastInRow.set(Math.floor(entry.seq / sequenceStride), entry.seq)
-            if (cursor !== undefined && entry.seq <= cursor.seq) continue
-            if (!deliversEntry(entry, input)) continue
-            if (input.messages === undefined) await onEntry(entry)
-            else window.push(entry)
+            if (window !== undefined) {
+              if (
+                (cursor === undefined || entry.seq > cursor.seq) &&
+                deliversEntry(entry, input) &&
+                window.push(entry)
+              )
+                windowLast = entry.seq
+              if (
+                windowLast !== undefined &&
+                Math.floor(windowLast / sequenceStride) ===
+                  Math.floor(entry.seq / sequenceStride)
+              )
+                lastInWindowRow = entry.seq
+            } else if (
+              (cursor === undefined || entry.seq > cursor.seq) &&
+              deliversEntry(entry, input)
+            )
+              await onEntry(entry)
           }
           await slice()
         }
@@ -3385,12 +3417,8 @@ export const createSessionManagerForKeeper = async (
             ? {}
             : { turn: lastCompletedTurn })
         })
-      if (input.messages !== undefined) {
-        const part = recentPart(
-          window,
-          input.messages,
-          cursor === undefined ? {} : { after: null }
-        )
+      if (window !== undefined) {
+        const part = window.finish()
         if (part === undefined)
           throw new HyperFailure(
             'invalid-request',
@@ -3402,7 +3430,7 @@ export const createSessionManagerForKeeper = async (
         const row =
           last === undefined ? undefined : Math.floor(last / sequenceStride)
         const pageThrough =
-          row !== undefined && lastInRow.get(row) === last
+          row !== undefined && lastInWindowRow === last
             ? rowEndSequence(row)
             : last
         return {
