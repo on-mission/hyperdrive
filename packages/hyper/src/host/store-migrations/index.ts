@@ -10,6 +10,7 @@ import { historyType } from './10-history-type.js'
 import { grokFinishedTools } from './11-grok-finished-tools.js'
 import { messageTail } from './12-message-tail.js'
 import { rawHistoryChunks } from './13-raw-history-chunks.js'
+import { historyGeneration } from './14-history-generation.js'
 
 /**
  * One numbered change to the shape of a session store's saved values. A step
@@ -76,6 +77,7 @@ export const storeSession = (directory: string): StoreSession => {
  *   2027-06-27.
  * - 12 message-tail: adds an empty index filled by the message reader.
  * - 13 raw-history-chunks: adds empty chunk storage and a raw row codec.
+ * - 14 history-generation: adds a durable rewrite generation.
  */
 export const storeSteps: readonly StoreStep[] = [
   sendShape,
@@ -86,7 +88,8 @@ export const storeSteps: readonly StoreStep[] = [
   historyType,
   grokFinishedTools,
   messageTail,
-  rawHistoryChunks
+  rawHistoryChunks,
+  historyGeneration
 ]
 
 /** The oldest store version a remaining step can bring up to date. */

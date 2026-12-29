@@ -3,6 +3,7 @@ import { existsSync } from 'node:fs'
 import { join } from 'node:path'
 import { TURN_INDEX_LOGIC } from '../../conversation/turn-index-cache.js'
 import { projectionVersion } from '../../events/projection.js'
+import { sequenceStride } from '../../events/sequence.js'
 import type {
   HistoryVersion,
   JsonValue,
@@ -58,6 +59,8 @@ export type HistorySnapshot = {
   tail: HistoryTail & { entry: number }
   /** The history version of what this view reads. */
   version: HistoryVersion
+  epoch: string
+  activeRewrite: string | null
   /** Per-store versions for extending a write-side snapshot on the same active store. */
   counters?: readonly string[]
 }
@@ -79,6 +82,19 @@ const historyVersion = (
     )
     .digest('hex')
     .slice(0, 32) as HistoryVersion
+
+const historyEpoch = (generation: readonly unknown[]): string =>
+  createHash('sha256')
+    .update(
+      JSON.stringify([
+        projectionVersion,
+        TURN_INDEX_LOGIC,
+        sequenceStride,
+        generation
+      ])
+    )
+    .digest('hex')
+    .slice(0, 32)
 
 export const createSessionHistory = (
   files: SessionFiles,
@@ -147,6 +163,8 @@ export const createSessionHistory = (
     const first = files.open(sessionId)
     try {
       const counters: string[] = [first.historyVersion()]
+      const rootGeneration = first.historyGeneration()
+      const generation: unknown[] = [rootGeneration.id, rootGeneration.rewrite]
       const segments: HistorySegment[] = [
         {
           incarnation: undefined,
@@ -163,11 +181,16 @@ export const createSessionHistory = (
         if (
           plan.result.to !== promotion?.incarnation &&
           !files.has(sessionId, plan.result.to)
-        )
+        ) {
+          generation.push([plan.result.to, 'missing'])
           continue
+        }
         const store = files.open(sessionId, plan.result.to)
         try {
           counters.push(plan.result.to, store.historyVersion())
+          const local = store.historyGeneration()
+          if (local.rewrite !== null)
+            generation.push([plan.result.to, local.id, local.rewrite])
           revision++
           segments.push({
             incarnation: plan.result.to,
@@ -204,6 +227,8 @@ export const createSessionHistory = (
           resume: active.state().resume,
           tail,
           counters,
+          epoch: historyEpoch(generation),
+          activeRewrite: active.historyGeneration().rewrite,
           // Every store's counter, the segments they form and the active
           // store: a replacement, a promotion or any write changes it. The
           // reader's logic versions are mixed in, so a Hyper whose reads
@@ -234,6 +259,8 @@ export const createSessionHistory = (
       const root = index.historyVersion()
       if (store !== index && root !== previous.counters[0]) return undefined
       const local = store.historyTail()
+      if (store.historyGeneration().rewrite !== previous.activeRewrite)
+        return undefined
       if (local.position < last.last) return undefined
       const counters = [...previous.counters]
       counters[counters.length - 1] =
