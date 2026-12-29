@@ -82,6 +82,10 @@ export const createAntigravityServices = (options: ProviderOptions) => {
   })
   // The last `agy --version` read, kept for as long as the binary at that
   // path is unchanged, so checking an unchanged install starts no process.
+  // A read with no version is not kept, so the next check tries again.
+  const versionReads = createExecutableVersionCache<Install>({
+    keep: install => install.ok && install.version !== undefined
+  })
   /**
    * Check that the binary exists and read its version when available.
    * This never starts `agy acp` or runs `agy usage`.
@@ -97,7 +101,7 @@ export const createAntigravityServices = (options: ProviderOptions) => {
         }
       throw missing
     }
-    const read = async (): Promise<Install> => {
+    return versionReads.read(path, async () => {
       const [, output] = await tryit(() =>
         runCommand({
           argv: [path, '--version'],
@@ -112,8 +116,7 @@ export const createAntigravityServices = (options: ProviderOptions) => {
           ? (readVersionToken(output.stdout) ?? undefined)
           : undefined
       return { ok: true, path, version }
-    }
-    return read()
+    })
   }
   /** Starts `agy usage --json`, for a signed-in account only. */
   const startUsage = (path: string, signal: AbortSignal) =>
@@ -157,6 +160,83 @@ export const createAntigravityServices = (options: ProviderOptions) => {
       })
     return limits
   }
+  const scratchIdPattern = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i
+  // Help that names `[id...]` is a property of this binary, like `--version`.
+  const cleanSupport = createExecutableVersionCache<boolean>({
+    keep: () => true
+  })
+  const runClean = (path: string, args: readonly string[]) =>
+    runCommand({
+      argv: [path, 'conversations', 'clean', ...args],
+      env: antigravityProcessEnvironment(),
+      signal: checks.signal
+    })
+  const cleanIsSupported = (path: string) =>
+    cleanSupport.read(path, async () => {
+      const help = await runClean(path, ['--help'])
+      return help.status === 0 && /\[id\.\.\.\]/.test(help.stdout + help.stderr)
+    })
+  /** The dry-run named this id and no other conversation. */
+  const previewNamesExactly = (stdout: string, vendorSessionId: string) =>
+    /^Matched 1 (?:conversation\(s\)|main conversation\(s\) and 0 subagent\(s\)) to delete/m.test(
+      stdout
+    ) &&
+    stdout
+      .split('\n')
+      .some(line => line.trimStart().split(/\s+/, 1)[0] === vendorSessionId)
+  const requireExactPreview = (
+    preview: { status: number | null; stdout: string },
+    vendorSessionId: string
+  ) => {
+    if (
+      preview.status !== 0 ||
+      !previewNamesExactly(preview.stdout, vendorSessionId)
+    )
+      throw new Error(
+        'Antigravity did not confirm that exactly the scratch conversation could be deleted.'
+      )
+  }
+  const scratchUsage = async (vendorSessionId: string) => {
+    const read = await readAntigravityHistory({
+      scratchId: vendorSessionId,
+      signal: checks.signal
+    })
+    return scratchRecords('Antigravity', {
+      ...read,
+      found: read.sources.some(report => report.files > 0)
+    })
+  }
+  const finishClean = async (path: string, vendorSessionId: string) => {
+    const result = await runClean(path, ['--yes', vendorSessionId])
+    if (result.status !== 0)
+      throw new Error(
+        result.stderr.trim() || 'Antigravity did not confirm scratch deletion.'
+      )
+  }
+  /**
+   * `session/new` leaves a conversation file behind. `session/close` does
+   * not remove it. A probe deletes only the id it was just given, and only
+   * after agy confirms that id alone and the scratch has no usage to keep.
+   */
+  const discardEmptyProbe = async (vendorSessionId: string) => {
+    if (!scratchIdPattern.test(vendorSessionId))
+      throw new Error('Antigravity did not identify the scratch conversation.')
+    const path = getExecutable()
+    if (!(await cleanIsSupported(path)))
+      throw new Error(
+        'Antigravity did not confirm that exactly the scratch conversation could be deleted.'
+      )
+    requireExactPreview(
+      await runClean(path, ['--dry-run', vendorSessionId]),
+      vendorSessionId
+    )
+    const records = await scratchUsage(vendorSessionId)
+    if (records.length > 0)
+      throw new Error(
+        'Antigravity probe session has usage to preserve. Its conversation was kept.'
+      )
+    await finishClean(path, vendorSessionId)
+  }
   const runProbe = async (
     includeLimits: boolean,
     requireLimits: boolean,
@@ -168,6 +248,7 @@ export const createAntigravityServices = (options: ProviderOptions) => {
     const found = await checkInstall(signal)
     if (!found.ok) return { status: found.status, freshLimits: null }
     const connection = await connections.openProbe(signal)
+    let sessionId: string | null = null
     try {
       // session/new is the vendor's no-turn, active-profile authentication read.
       const [refused, result] = await tryit(() =>
@@ -195,6 +276,7 @@ export const createAntigravityServices = (options: ProviderOptions) => {
         throw AntigravityFailure.thrown('provider-unavailable', result, {
           message: 'No active Antigravity session.'
         })
+      sessionId = session.sessionId
       const plan = planFrom(session)
       // The usage command runs only once session/new has found a signed-in
       // account: run signed out, it might start a sign-in.
@@ -225,7 +307,11 @@ export const createAntigravityServices = (options: ProviderOptions) => {
         }
       }
     } finally {
-      await connections.release(connection)
+      try {
+        await connections.release(connection)
+      } finally {
+        if (sessionId !== null) await discardEmptyProbe(sessionId)
+      }
     }
   }
   /** Tracks work that stopping must wait for. */
@@ -246,6 +332,7 @@ export const createAntigravityServices = (options: ProviderOptions) => {
     const found = await checkInstall(signal)
     if (!found.ok) throw found.missing
     const connection = await connections.openProbe(signal)
+    let sessionId: string | null = null
     try {
       const [refused, result] = await tryit(() =>
         connection.request('session/new', {
@@ -259,6 +346,7 @@ export const createAntigravityServices = (options: ProviderOptions) => {
         throw AntigravityFailure.thrown('provider-unavailable', result, {
           message: 'Antigravity did not start a catalogue session.'
         })
+      sessionId = session.sessionId
       return AntigravityCatalog.catalogue(
         session,
         planFrom(session),
@@ -266,7 +354,11 @@ export const createAntigravityServices = (options: ProviderOptions) => {
         noteSkipped
       )
     } finally {
-      await connections.release(connection)
+      try {
+        await connections.release(connection)
+      } finally {
+        if (sessionId !== null) await discardEmptyProbe(sessionId)
+      }
     }
   }
   let catalogueValue: Awaited<ReturnType<typeof readCatalogue>> | undefined
@@ -283,56 +375,20 @@ export const createAntigravityServices = (options: ProviderOptions) => {
       })
     )
   }
-  const cleanSupport = createExecutableVersionCache<boolean>({
-    keep: () => true
-  })
   const deleteScratch: NonNullable<HarnessProvider['deleteScratch']> = async ({
     vendorSessionId,
     preserveUsage
   }) => {
-    if (!/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(vendorSessionId))
+    if (!scratchIdPattern.test(vendorSessionId))
       throw new Error('Antigravity did not identify the scratch conversation.')
     const path = getExecutable()
-    const runClean = (args: string[]) =>
-      runCommand({
-        argv: [path, 'conversations', 'clean', ...args],
-        env: antigravityProcessEnvironment(),
-        signal: checks.signal
-      })
-    const supported = await cleanSupport.read(path, async () => {
-      const help = await runClean(['--help'])
-      return help.status === 0 && /\[id\.\.\.\]/.test(help.stdout + help.stderr)
-    })
-    if (!supported) return 'skipped'
-    const preview = await runClean(['--dry-run', vendorSessionId])
-    if (
-      preview.status !== 0 ||
-      !/^Matched 1 (?:conversation\(s\)|main conversation\(s\) and 0 subagent\(s\)) to delete/m.test(
-        preview.stdout
-      ) ||
-      !preview.stdout
-        .split('\n')
-        .some(line => line.trimStart().split(/\s+/, 1)[0] === vendorSessionId)
-    ) {
-      throw new Error(
-        'Antigravity did not confirm that exactly the scratch conversation could be deleted.'
-      )
-    }
-    const read = await readAntigravityHistory({
-      scratchId: vendorSessionId,
-      signal: checks.signal
-    })
-    await preserveUsage(
-      scratchRecords('Antigravity', {
-        ...read,
-        found: read.sources.some(report => report.files > 0)
-      })
+    if (!(await cleanIsSupported(path))) return 'skipped'
+    requireExactPreview(
+      await runClean(path, ['--dry-run', vendorSessionId]),
+      vendorSessionId
     )
-    const result = await runClean(['--yes', vendorSessionId])
-    if (result.status !== 0)
-      throw new Error(
-        result.stderr.trim() || 'Antigravity did not confirm scratch deletion.'
-      )
+    await preserveUsage(await scratchUsage(vendorSessionId))
+    await finishClean(path, vendorSessionId)
     return 'deleted'
   }
 

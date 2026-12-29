@@ -1,10 +1,35 @@
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { describe, expect, onTestFinished, test } from 'vitest'
+import { describe, expect, onTestFinished, test, vi } from 'vitest'
 import { nodeStandIn } from '../../../test/node-stand-in.js'
 import { limitsFrom } from '../account.js'
 import { createAntigravityServices } from '../services.js'
+
+vi.mock('../history.js', () => ({
+  readAntigravityHistory: async () => ({
+    records: [],
+    sources: [
+      {
+        provider: 'antigravity',
+        folders: ['Antigravity local history'],
+        found: true,
+        unlistedFolders: 0,
+        files: 1,
+        filesSkipped: 0,
+        filesFromCache: 0,
+        unreadableFiles: 0,
+        failedFiles: 0,
+        records: 0,
+        duplicates: 0,
+        malformed: 0,
+        pending: 0,
+        earliestAt: null,
+        durationMs: 0
+      }
+    ]
+  })
+}))
 
 const report = (groups: unknown): string =>
   JSON.stringify({
@@ -57,6 +82,13 @@ const servicesWith = async (usage: {
   const dir = await mkdtemp(join(tmpdir(), 'hyper-agy-limits-'))
   const source = `const usage = ${JSON.stringify(usage)};
 if (process.argv.includes('--version')) { console.log('1.6.4'); process.exit(0); }
+if (process.argv[2] === 'conversations' && process.argv[3] === 'clean') {
+  const id = process.argv.at(-1);
+  if (process.argv.includes('--help')) { console.log('Usage: conversations clean [id...]'); process.exit(0); }
+  if (process.argv.includes('--dry-run')) { console.log('Matched 1 conversation(s) to delete\\n' + id + ' (untitled)'); process.exit(0); }
+  if (process.argv.includes('--yes')) process.exit(0);
+  process.exit(1);
+}
 if (process.argv.includes('usage')) {
   process.stdout.write(usage.stdout);
   process.stderr.write(usage.stderr);
@@ -64,7 +96,7 @@ if (process.argv.includes('usage')) {
 } else {
   require('node:readline').createInterface({ input: process.stdin }).on('line', line => {
     const { id, method } = JSON.parse(line);
-    const result = method === 'session/new' ? { sessionId: 'test-session' } : {};
+    const result = method === 'session/new' ? { sessionId: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb' } : {};
     if (id !== undefined) console.log(JSON.stringify({ jsonrpc: '2.0', id, result }));
   });
 }
