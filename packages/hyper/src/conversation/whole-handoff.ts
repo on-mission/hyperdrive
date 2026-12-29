@@ -6,7 +6,7 @@ import type { createKeeperHost } from '../host/host.js'
 import { formatHandoffInSteps, type HandoffPart } from './format-handoff.js'
 import { projectedPages } from './history.js'
 import { type IndexedConversationItem, TurnIndex } from './turn-index.js'
-import { turnFacts } from './turns.js'
+import { summaryNotice, turnFacts } from './turns.js'
 import { finishWorkInSlices, sliceWork } from './work.js'
 
 type KeeperHost = ReturnType<typeof createKeeperHost>
@@ -212,7 +212,7 @@ const handoffAt = async (
         marks.push(entry)
       else if (entry.type === 'compaction.finished')
         harnessSummaries.push({ position: at, id: entry.id, loose: true })
-      else if (entry.type === 'notice' && entry.kind !== 'goal-not-met')
+      else if (summaryNotice(entry))
         harnessSummaries.push({
           position: at,
           id: entry.id,

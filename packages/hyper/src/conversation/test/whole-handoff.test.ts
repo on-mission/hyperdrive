@@ -43,6 +43,16 @@ const hostFor = (log: readonly LogEntry[], typed: boolean) => {
 /** The generator's log, with the summaries and images it has none of. */
 const logOf = (seed: number): LogEntry[] =>
   generated(seed).flatMap((item, index) => {
+    if ((index + seed) % 17 === 0)
+      return [
+        item,
+        entry(`h${index}`, {
+          type: 'notice',
+          helperId: 'helper-1',
+          kind: index % 2 === 0 ? 'conversation-summary' : 'turn-summary',
+          message: `helper so far ${index}`
+        })
+      ]
     if (item.type === 'message.user' && index % 5 === 0)
       return [{ ...item, images: [{ mediaType: 'image/png', path: '/a.png' }] }]
     if ((index + seed) % 41 === 0)
@@ -174,6 +184,20 @@ test('a turn summary after a late completion is kept when two starts share an id
   const text = await wholeHandoff(reads, view, name)
   expect(text).toBe(await fromWholeLog(host))
   expect(text).toContain('[Summary by the harness]\nso far')
+})
+
+test("a helper's summary of its own work does not replace the conversation's", async () => {
+  const summary = { type: 'notice', kind: 'conversation-summary' }
+  const { host, reads, view } = hostFor(
+    [
+      entry('e1', { ...summary, message: 'main' }),
+      entry('e2', { ...summary, helperId: 'helper-1', message: 'helper' })
+    ],
+    true
+  )
+  const text = await wholeHandoff(reads, view, name)
+  expect(text).toBe(await fromWholeLog(host))
+  expect(text).toContain('[Summary by the harness]\nmain')
 })
 
 test('history rewritten between the two passes is read again', async () => {
