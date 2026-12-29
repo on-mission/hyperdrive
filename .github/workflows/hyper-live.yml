@@ -47,6 +47,8 @@ concurrency:
 jobs:
   preflight:
     name: Preflight (resolve the ref)
+    # The repository's kill switch stops every job: the others need preflight.
+    if: vars.GLOBAL_ACTIONS_KILL_SWITCH != 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
