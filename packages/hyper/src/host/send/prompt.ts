@@ -114,8 +114,7 @@ export const createPrompts = ({
       if (current !== undefined && terminalWrite(current))
         return finish(current)
       if (status !== 'pending-first-turn') return current ?? result
-      const ended = await endedOrWait(live, observed, roster, signal)
-      if (ended === 'removed') return finish(result)
+      const ended = await endedOrWait(live, observed, signal)
       if (
         ended !== 'waiting' &&
         ended?.failure.code !== 'resume-target-missing'
@@ -158,23 +157,25 @@ export const createPrompts = ({
           live.store.promptRejected(input.id, from)
         )
           return finish(current ?? result)
-        const stopped = await endedOrWait(live, observed, roster, signal)
-        if (stopped === 'removed' || roster.get(input.sessionId) !== live)
-          return finish(result)
-        if (stopped !== 'waiting')
+        const stopped = await endedOrWait(live, observed, signal)
+        if (stopped !== 'waiting' || roster.get(input.sessionId) !== live)
           return finish({
             ...result,
-            refused:
-              stopped?.failure ??
-              failure(
-                'keeper-exited',
-                'The agent exited before starting the turn.',
-                {
-                  kind: 'provider-unavailable',
-                  provider: live.store.definition.providerId,
-                  sessionId: input.sessionId
-                }
-              ).failure
+            ...(stopped === 'waiting'
+              ? {}
+              : {
+                  refused:
+                    stopped?.failure ??
+                    failure(
+                      'keeper-exited',
+                      'The agent exited before starting the turn.',
+                      {
+                        kind: 'provider-unavailable',
+                        provider: live.store.definition.providerId,
+                        sessionId: input.sessionId
+                      }
+                    ).failure
+                })
           })
       }
     } finally {

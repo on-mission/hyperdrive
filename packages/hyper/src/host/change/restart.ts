@@ -245,16 +245,11 @@ export const createRestart = ({
                 ? { resumeMissing: true }
                 : {})
             }
-          const ended = await endedOrWait(
-            newLive,
-            observed,
-            roster,
-            lifecycle.signal()
-          )
+          const ended = await endedOrWait(newLive, observed, lifecycle.signal())
           if (ended !== 'waiting')
             return {
               refused:
-                (ended === 'removed' ? undefined : ended?.failure) ??
+                ended?.failure ??
                 failure(
                   'keeper-exited',
                   'The agent exited before confirming resume.',

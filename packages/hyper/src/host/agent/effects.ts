@@ -68,6 +68,8 @@ export const createEffects = ({
     },
     openRequest(id, what, approval) {
       live.requests.set(id, what)
+      // A send that fails on an open request waits here for one.
+      notifyStopWaiters()
       if (
         what.kind !== 'tool-call' ||
         (what.available !== false && hooks.runTool === undefined)

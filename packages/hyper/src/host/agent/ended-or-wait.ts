@@ -1,5 +1,4 @@
 import type { Failed } from '../failed.js'
-import type { Roster, Slot } from '../roster.js'
 import type { LiveAgent } from './live.js'
 
 type Outcome = { result: Failed | null } | { error: unknown }
@@ -9,15 +8,21 @@ type Completion = {
 }
 const completion = new WeakMap<LiveAgent, Completion>()
 
-/** Wait for the durable state to change, or for this agent to leave the roster. */
+/** Wake everyone waiting on this agent to check their condition again. */
+export const noteProgress = (live: LiveAgent): void => {
+  live.progress++
+  for (const wake of live.stopWaiters) wake()
+}
+
+/**
+ * Wait for this agent to make progress past `observed`, or to end. An agent
+ * taken off the roster ends once its pump has saved what it already folded.
+ */
 export const endedOrWait = async (
   live: LiveAgent,
   observed: number,
-  roster: Roster<LiveAgent>,
-  signal: AbortSignal,
-  slot: Slot = 'active'
-): Promise<Failed | null | 'waiting' | 'removed'> => {
-  const id = live.store.definition.sessionId
+  signal: AbortSignal
+): Promise<Failed | null | 'waiting'> => {
   let current = completion.get(live)
   if (current === undefined) {
     const entry: Completion = { waiters: new Set() }
@@ -32,29 +37,26 @@ export const endedOrWait = async (
     current = entry
     completion.set(live, current)
   }
-  const next = Promise.withResolvers<Failed | null | 'waiting' | 'removed'>()
+  const next = Promise.withResolvers<Failed | null | 'waiting'>()
   const settle = (outcome: Outcome) =>
     'error' in outcome
       ? next.reject(outcome.error)
       : next.resolve(outcome.result)
-  const wake = () =>
-    next.resolve(roster.get(id, slot) === live ? 'waiting' : 'removed')
+  const wake = () => next.resolve('waiting')
   const abort = () => next.reject(signal.reason)
   current.waiters.add(settle)
   live.stopWaiters.add(wake)
-  const unwatch = roster.watch(id, wake)
   signal.addEventListener('abort', abort, { once: true })
   try {
     // The caller samples progress before its durable reads. Check it again
     // after subscribing so a commit during those reads cannot be missed.
     if (signal.aborted) abort()
     else if (current.outcome !== undefined) settle(current.outcome)
-    else if (live.progress !== observed || roster.get(id, slot) !== live) wake()
+    else if (live.progress !== observed) wake()
     return await next.promise
   } finally {
     current.waiters.delete(settle)
     live.stopWaiters.delete(wake)
-    unwatch()
     signal.removeEventListener('abort', abort)
   }
 }

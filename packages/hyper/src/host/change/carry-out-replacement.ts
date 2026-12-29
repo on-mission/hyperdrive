@@ -190,16 +190,10 @@ export const createCarryOutReplacement = ({
           return { refused: unavailableResume(candidate.store)! }
         throw new Error('The replacement connection has not confirmed resume.')
       }
-      const ended = await endedOrWait(
-        candidate,
-        observed,
-        roster,
-        lifecycle.signal(),
-        'candidate'
-      )
+      const ended = await endedOrWait(candidate, observed, lifecycle.signal())
       if (ended !== 'waiting') {
         const refused =
-          (ended === 'removed' ? undefined : ended?.failure) ??
+          ended?.failure ??
           failure('replacement-unavailable', 'The replacement agent exited.', {
             kind: 'provider-unavailable',
             provider: candidate.store.definition.providerId,

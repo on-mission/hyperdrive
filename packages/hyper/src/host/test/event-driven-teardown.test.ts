@@ -1,0 +1,206 @@
+import { mkdtemp, rm } from 'node:fs/promises'
+import { join } from 'node:path'
+import { afterEach, expect, test, vi } from 'vitest'
+import type { JsonValue } from '../../events/values.js'
+import type { KeeperPort } from '../../keeper/port.js'
+import {
+  FakeKeeper,
+  incarnation,
+  sessionId,
+  stdio
+} from '../../test/fake-keeper.js'
+import {
+  fakeProvider,
+  fixtureDefinition,
+  line
+} from '../../test/fake-provider.js'
+import { testTempRoot } from '../../test/temp-root.js'
+import { createKeeperHost } from '../host.js'
+import { DurableSessionStore } from '../session-store.js'
+
+const connectKeeper = vi.hoisted(() => vi.fn())
+vi.mock('../../keeper/client.js', async importOriginal => ({
+  ...(await importOriginal<typeof import('../../keeper/client.js')>()),
+  connectKeeper,
+  spawnKeeper: vi.fn()
+}))
+
+const cleanup: (() => Promise<unknown>)[] = []
+afterEach(async () => {
+  vi.restoreAllMocks()
+  for (const undo of cleanup.splice(0).reverse()) await undo()
+})
+
+const fixture = async () => {
+  const directory = await mkdtemp(join(testTempRoot(), 'hedt-'))
+  cleanup.push(() => rm(directory, { recursive: true, force: true }))
+  const session = join(directory, 'sessions', sessionId)
+  DurableSessionStore.create(
+    session,
+    fixtureDefinition(
+      sessionId,
+      incarnation,
+      { folder: directory },
+      { tools: [], hash: 'none' }
+    )
+  ).close()
+  const keeper = new FakeKeeper()
+  const provider = fakeProvider()
+  provider.agent.driver.encode = () => [
+    { connection: stdio, bytes: Buffer.from('input') }
+  ]
+  const attach = async (change: (port: KeeperPort) => object = () => ({})) => {
+    const closed = Promise.withResolvers<never>()
+    void closed.promise.catch(() => undefined)
+    connectKeeper.mockImplementation(async () => {
+      const port = keeper.connect()
+      return {
+        ...port,
+        ...change(port),
+        close: (reason: unknown) => closed.reject(reason)
+      }
+    })
+    const host = createKeeperHost({
+      directory,
+      socketRoot: directory,
+      keeperBinary: 'unused',
+      nodeBinary: process.execPath,
+      providers: [provider]
+    })
+    cleanup.push(() => host.release().catch(() => undefined))
+    const result = await host.attach({ lockTimeoutMs: 100 })
+    expect(result.attached).toEqual([sessionId])
+    return { host, closed: closed.promise }
+  }
+  return { keeper, attach }
+}
+const writes = (keeper: FakeKeeper) =>
+  keeper.record.filter(entry => entry.kind === 'bytes' && entry.dir === 'out')
+
+test('a write whose reply release interrupts is settled by the next host and never written twice', async () => {
+  const { keeper, attach } = await fixture()
+  const written = Promise.withResolvers<void>()
+  let closed: Promise<never>
+  const first = await attach(port => ({
+    write: async (...args: Parameters<KeeperPort['write']>) => {
+      await port.write(...args)
+      written.resolve()
+      return closed
+    }
+  }))
+  closed = first.closed
+  const sent = first.host.send({
+    sessionId,
+    id: 'prompt',
+    command: { type: 'prompt', text: 'once' }
+  })
+  const refused = expect(sent).rejects.toMatchObject({
+    kind: 'hyper-unavailable'
+  })
+  await written.promise
+  await first.host.release()
+  await refused
+
+  const { host } = await attach()
+  expect(writes(keeper)).toHaveLength(1)
+  await expect(host.answerReceipt(sessionId, 'prompt')).resolves.toMatchObject({
+    delivery: 'queued'
+  })
+  keeper.completeNext('written')
+  await vi.waitFor(async () =>
+    expect(await host.answerReceipt(sessionId, 'prompt')).toMatchObject({
+      delivery: 'written'
+    })
+  )
+  expect(writes(keeper)).toHaveLength(1)
+})
+
+test('release keeps the folder and its history readers until a commit in progress is saved', async () => {
+  const { keeper, attach } = await fixture()
+  const { host } = await attach()
+  const committing = Promise.withResolvers<void>()
+  const allow = Promise.withResolvers<void>()
+  cleanup.push(async () => allow.resolve())
+  const commit = DurableSessionStore.prototype.commit
+  vi.spyOn(DurableSessionStore.prototype, 'commit').mockImplementationOnce(
+    async function (this: DurableSessionStore<JsonValue>, ...args) {
+      committing.resolve()
+      await allow.promise
+      return commit.apply(this, args)
+    }
+  )
+  const reader = host.trackHistoryRead(sessionId)
+  const pending = keeper.inbound(
+    line({ type: 'event', item: 'late', text: 'late' })
+  )
+  await committing.promise
+  const releasing = host.release()
+  await new Promise<void>(resolve => setImmediate(resolve))
+  expect(() => reader.assertOpen()).not.toThrow()
+  const waiting = createKeeperHost({
+    directory: host
+      .messageTailSourcePath(sessionId, incarnation)
+      .split('/sessions/')[0]!,
+    socketRoot: 'unused',
+    keeperBinary: 'unused',
+    nodeBinary: process.execPath,
+    providers: []
+  })
+  await expect(waiting.attach({ lockTimeoutMs: 0 })).resolves.toHaveProperty(
+    'lockHeldBy'
+  )
+  allow.resolve()
+  await releasing
+  expect(() => reader.assertOpen()).toThrow()
+
+  const next = await attach()
+  expect(next.host.sessionSnapshot({ sessionId }).savedSeq).toBe(pending)
+})
+
+test('a send that fails on a request returns when one opens and the agent then stays silent', async () => {
+  const { keeper, attach } = await fixture()
+  const { host } = await attach()
+  const sent = host.send({
+    sessionId,
+    id: 'prompt',
+    command: { type: 'prompt', text: 'hello' },
+    idleOnly: true,
+    failOnRequest: true
+  })
+  await vi.waitFor(() => expect(writes(keeper)).toHaveLength(1))
+  keeper.inbound(line({ type: 'approval', id: 1, subject: 'run' }))
+  await expect(sent).resolves.toMatchObject({ delivery: 'queued' })
+  expect(host.interactiveRequest(sessionId)).toBe('approval')
+})
+
+test.each([
+  'holdQueue',
+  'recheckWaits'
+] as const)('a steer still undecided when its turn ended stops waiting at a later Stop (%s)', async wake => {
+  const { keeper, attach } = await fixture()
+  const { host } = await attach()
+  keeper.inbound(line({ type: 'start', turn: 'turn' }))
+  await vi.waitFor(() =>
+    expect(host.sessionSnapshot({ sessionId }).activeTurnId).toBe('turn')
+  )
+  let stopped = false
+  const settled = vi.fn()
+  const sent = host.send({
+    sessionId,
+    id: 'steer',
+    owningTurnId: 'turn',
+    command: { type: 'steer', text: 'hello' },
+    stopRequested: () => stopped
+  })
+  void sent.then(settled, settled)
+  await vi.waitFor(() => expect(writes(keeper)).toHaveLength(1))
+  keeper.inbound(line({ type: 'end', turn: 'turn', settled: true }))
+  await vi.waitFor(() =>
+    expect(host.sessionSnapshot({ sessionId }).activeTurnId).toBeNull()
+  )
+  await new Promise<void>(resolve => setImmediate(resolve))
+  expect(settled).not.toHaveBeenCalled()
+  stopped = true
+  host[wake](sessionId)
+  await expect(sent).resolves.toMatchObject({ delivery: 'unknown' })
+})

@@ -222,15 +222,7 @@ export const createSessionFactory = ({
             const observed = live.progress
             checkCandidate()
             if (store.state().resume !== undefined) break
-            const ended = await endedOrWait(
-              live,
-              observed,
-              roster,
-              signal,
-              'candidate'
-            )
-            if (ended === 'removed')
-              throw new Error('The fork agent is no longer a candidate.')
+            const ended = await endedOrWait(live, observed, signal)
             if (ended !== 'waiting')
               throw ended === null
                 ? new HyperFailure(

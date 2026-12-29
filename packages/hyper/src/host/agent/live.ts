@@ -53,6 +53,7 @@ export const goalReplyKey = (sessionId: string, commandId: string): string =>
 
 import { drive } from './drive.js'
 import { createEffects } from './effects.js'
+import { noteProgress } from './ended-or-wait.js'
 import { createOpenPrompts } from './open-prompts.js'
 import { createOpenSteers } from './open-steers.js'
 import type { KeeperProcesses } from './process.js'
@@ -134,6 +135,7 @@ export type LiveAgent = {
   readonly prompts: ReturnType<typeof createOpenPrompts>
   readonly steers: ReturnType<typeof createOpenSteers>
   readonly stopWaiters: Set<() => void>
+  /** Counts what `stopWaiters` were woken for, so no wake is missed. */
   progress: number
   readonly settingsReplies: Map<string, (result: SettingsResult) => void>
   readonly hostToolsReplies: Map<string, (result: HostToolsResult) => void>
@@ -244,10 +246,7 @@ export const createAgentRunner = ({
       ready: false,
       result: Promise.resolve(null)
     }
-    const notifyStopWaiters = () => {
-      live.progress++
-      for (const wake of live.stopWaiters) wake()
-    }
+    const notifyStopWaiters = () => noteProgress(live)
     for (const id of outstanding.unreadable) {
       hooks.report?.({
         message: `${sessionId}: The saved prompt ${id} could not be read or its delivery is unknown.`,

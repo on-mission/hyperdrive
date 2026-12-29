@@ -1270,6 +1270,10 @@ export const pump = async <
         message: 'The message was stopped before it was sent.'
       }
     } as const
+    const interruptedWrite = { delivery: 'unknown' } as const
+    /** Whether a Keeper call failed only because this pump was told to stop. */
+    const closing = (error: unknown): boolean =>
+      signal?.aborted === true && error === signal.reason
     const writeCommand = async (
       entry: CommandEntry,
       retry: boolean,
@@ -1431,9 +1435,9 @@ export const pump = async <
           if (!started && stopRequested?.()) {
             // No bytes reached Keeper. Restore the retryable disposition
             // without saving this attempt's cancellation as a command refusal.
-            await ledger?.recordCommandResult(entry.id, {
-              delivery: 'not-written'
-            })
+            const result = { delivery: 'not-written' } as const
+            await ledger?.recordCommandResult(entry.id, result)
+            effects.commandUpdated?.(entry.id, result)
             return stoppedBeforeWrite
           }
           started = true
@@ -1482,6 +1486,10 @@ export const pump = async <
               message: 'Keeper refused the command write.'
             })
           }
+          // This host let go before Keeper answered. Keeper's record still
+          // says what happened, so the next host reads it from there. Only
+          // the caller waiting here is told the outcome is unknown.
+          if (closing(error)) return interruptedWrite
           reportUnknown(id)
           if (entry.command.type === 'set-host-tools')
             recoverableToolChanges.add(entry.id)
@@ -1572,7 +1580,13 @@ export const pump = async <
                 resolve(result: CommandResult) {
                   // This attempt never reached Keeper. Leave the durable
                   // handover pending so queue release can dispatch it.
-                  if (result === stoppedBeforeWrite) return
+                  // An interrupted write stays pending the same way: the
+                  // next host settles it from Keeper's record.
+                  if (
+                    result === stoppedBeforeWrite ||
+                    result === interruptedWrite
+                  )
+                    return
                   input.deferredCommands?.finish(
                     deferred.id,
                     result,
@@ -1814,7 +1828,11 @@ export const pump = async <
         } catch (error) {
           commands.releaseAgentWait(pendingCommand)
           pendingCommand.reject(
-            error instanceof Error ? error : new Error('Command failed.')
+            closing(error)
+              ? new Error('Session is closed.')
+              : error instanceof Error
+                ? error
+                : new Error('Command failed.')
           )
           if (error instanceof PumpRefusal) throw error
         }
@@ -2106,7 +2124,7 @@ export const pump = async <
         }
       }
     } catch (error) {
-      if (!signal?.aborted || error !== signal.reason) throw error
+      if (!closing(error)) throw error
     }
     if (signal?.aborted && input.flushOnAbort) {
       // Finish the durable input already received by this pump. The next

@@ -46,10 +46,7 @@ export const createSteers = ({
         turnId != null &&
         stopRequested() &&
         live.store.state().activeTurnId !== turnId
-      if (
-        !stopped &&
-        (await endedOrWait(live, observed, roster, signal)) === 'waiting'
-      )
+      if (!stopped && (await endedOrWait(live, observed, signal)) === 'waiting')
         continue
       const receipt = await lookup.command(sessionId, id)
       result = receipt.entry?.result
