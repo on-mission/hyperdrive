@@ -2024,11 +2024,11 @@ export class DurableSessionStore<Body extends JsonValue> {
     }
   }
 
-  turnRangeHead(): unknown {
+  turnRangeHead(staged = false): unknown {
     if (!exists(this.db, 'turn_range_head')) return undefined
     const row = this.db
-      .prepare('SELECT value FROM turn_range_head WHERE id = 1')
-      .get()
+      .prepare('SELECT value FROM turn_range_head WHERE id = ?')
+      .get(staged ? 2 : 1)
     return row === undefined
       ? undefined
       : deserialize(row['value'] as Uint8Array)
@@ -2072,7 +2072,7 @@ export class DurableSessionStore<Body extends JsonValue> {
     })
   }
 
-  publishRangeHead(head: RangeHead): void {
+  publishRangeHead(head: RangeHead, staged = false): void {
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS turn_range_head (id INTEGER PRIMARY KEY, value BLOB NOT NULL);
       CREATE TABLE IF NOT EXISTS turn_range_revisions (
@@ -2085,8 +2085,9 @@ export class DurableSessionStore<Body extends JsonValue> {
         .prepare('INSERT OR REPLACE INTO turn_range_revisions VALUES (?, ?)')
         .run(head.generation, head.revision)
       this.db
-        .prepare('INSERT OR REPLACE INTO turn_range_head VALUES (1, ?)')
-        .run(serialize(head))
+        .prepare('INSERT OR REPLACE INTO turn_range_head VALUES (?, ?)')
+        .run(staged ? 2 : 1, serialize(head))
+      if (!staged) this.db.exec('DELETE FROM turn_range_head WHERE id = 2')
     })
   }
 

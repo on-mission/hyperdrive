@@ -62,6 +62,7 @@ const TAIL_ROW = -1
 // every turn span, message lookup and checkpoint just to count the turns.
 const TURN_COUNT_ROW = -2
 const RANGE_BATCH_ROWS = 128
+const RANGE_REPLAY_ROWS = 128
 
 type RangeCheckpoint = {
   from: TurnIndexCheckpointRow
@@ -741,6 +742,9 @@ const feed = async (
     for (const { turn, position, reboundAt } of settled.messageRefs()) {
       const text = priorByPosition.get(position)
       if (text?.kind === 'message') {
+        // Binding a waiting message moves its counts out of earlier
+        // boundaries already published in the numeric prefix.
+        if (text.inPrefix && turn !== null) return 'from-start'
         const started = turn === null ? undefined : rangeTurns.get(turn)
         text.turn = turn
         if (started !== undefined && reboundAt !== undefined) text.late = false
@@ -903,9 +907,9 @@ const feed = async (
 }
 
 /**
- * The range producer has its own published prefix and never runs from
- * extendTurnIndex. Old boundary rows are reused on an append. A rewrite
- * or a late entry which could change a sealed prefix starts a new build.
+ * Background-only range production. Each completed batch of a fresh build
+ * leaves a resumable head in a private generation. The published head and
+ * its boundaries stay readable until the new generation reaches its target.
  */
 export const buildRangeIndex = async (
   host: Host,
@@ -916,39 +920,116 @@ export const buildRangeIndex = async (
 ): Promise<void> => {
   if (host.saveRangeRows === undefined || host.publishRangeHead === undefined)
     return
-  const view = host.historySnapshot(id)
-  const segments = segmentsOf(view)
-  let previous: RangeHead | undefined
-  if (!rebuild) {
+  const snapshot = host.historySnapshot(id)
+  const readHead = (staged?: true) => {
     try {
-      const parsed = rangeHeadSchema.safeParse(host.readRangeHead?.(id))
-      if (parsed.success) previous = parsed.data
+      const parsed = rangeHeadSchema.safeParse(host.readRangeHead?.(id, staged))
+      if (parsed.success && parsed.data.epoch === snapshot.epoch)
+        return parsed.data
     } catch {
       // The head is derived data and can be rebuilt from the log.
     }
+    return undefined
   }
-  if (
-    previous?.epoch === view.epoch &&
-    previous.revision === view.historyRevision
-  )
-    return
-  type BuildOptions = Parameters<typeof feed>[5]
-  const options: BuildOptions = { name, signal, range: true }
-  let from: RangeCheckpoint | undefined
-  if (
-    previous?.epoch === view.epoch &&
-    previous.revision < view.historyRevision
-  ) {
+  const readCheckpoint = async (head: RangeHead | undefined) => {
+    if (head === undefined || head.revision > snapshot.historyRevision)
+      return undefined
     try {
-      from = await readRangeCheckpoint(host, id, previous, signal)
+      return await readRangeCheckpoint(host, id, head, signal)
     } catch {
-      // An unreadable derived checkpoint is rebuilt from saved history.
+      signal.throwIfAborted()
+      return undefined
     }
   }
+  const published = rebuild ? undefined : readHead()
+  if (published?.revision === snapshot.historyRevision) return
+  let previous = readHead(true)
+  let from = await readCheckpoint(previous)
+  if (previous !== undefined && from === undefined) previous = undefined
+  if (previous === undefined && published !== undefined) {
+    const warm = await readCheckpoint(published)
+    if (warm !== undefined) {
+      const result = await buildRangeBatch(
+        host,
+        snapshot,
+        name,
+        signal,
+        published,
+        warm,
+        false
+      )
+      if (result !== 'from-start') return
+    }
+  }
+  while (true) {
+    signal.throwIfAborted()
+    const revision = Math.min(
+      (previous?.revision ?? 0) + RANGE_REPLAY_ROWS,
+      snapshot.historyRevision
+    )
+    const staged = revision < snapshot.historyRevision
+    const view = staged
+      ? { ...snapshot, historyRevision: revision, through: revision }
+      : snapshot
+    const result = await buildRangeBatch(
+      host,
+      view,
+      name,
+      signal,
+      previous,
+      from,
+      staged
+    )
+    if (result === 'from-start') {
+      // A cut or a late bind can affect an already sealed boundary. Replay
+      // those histories with the full fold until their cuts can be applied
+      // directly to staged numeric rows.
+      await buildRangeBatch(
+        host,
+        snapshot,
+        name,
+        signal,
+        undefined,
+        undefined,
+        false
+      )
+      return
+    }
+    if (result === undefined || !staged) return
+    previous = result.head
+    from = result.checkpoint
+    await new Promise<void>(resolve => setImmediate(resolve))
+  }
+}
+
+const buildRangeBatch = async (
+  host: Host,
+  view: ReturnType<Host['historySnapshot']>,
+  name: Names,
+  signal: AbortSignal,
+  previous: RangeHead | undefined,
+  from: RangeCheckpoint | undefined,
+  staged: boolean
+) => {
+  const { sessionId: id } = view
+  const segments = segmentsOf(view)
+  const { saveRangeRows, publishRangeHead } = host
+  if (saveRangeRows === undefined || publishRangeHead === undefined) return
   // This head supplies only carried metadata. The range producer never
   // loads the foreground index's history-sized span and message arrays.
+  const waitingAt = (checkpoint: TurnIndexCheckpointRow) =>
+    new Set([
+      ...checkpoint.turnIndex.messages
+        .filter(([, message]) => message.turn === null)
+        .map(([, message]) => message.position),
+      ...(checkpoint.turnIndex.latest?.turn === null
+        ? [checkpoint.turnIndex.latest.position]
+        : [])
+    ])
   const oldBoundaries =
-    from === undefined ? [] : (await rangeBoundaries(from.range)).boundaries
+    from === undefined
+      ? []
+      : (await rangeBoundaries(from.range, waitingAt(from.from))).boundaries
   const carried: TurnIndexHead | undefined =
     from === undefined
       ? undefined
@@ -970,8 +1051,8 @@ export const buildRangeIndex = async (
           logic: TURN_INDEX_LOGIC,
           model: modelOf(view)
         }
-  let append = from !== undefined && carried !== undefined
-  let built = await feed(
+  const append = from !== undefined && carried !== undefined
+  const built = await feed(
     host,
     view,
     segments,
@@ -979,14 +1060,14 @@ export const buildRangeIndex = async (
       ? undefined
       : { head: carried, from: from.from, rangeFrom: from.range },
     Infinity,
-    options
+    { name, signal, range: true }
   )
-  if (built === 'from-start') {
-    append = false
-    built = await feed(host, view, segments, undefined, Infinity, options)
-  }
-  if (built === 'from-start' || built.range === undefined) return
-  const { end, boundaries, suffix } = await rangeBoundaries(built.range.facts)
+  if (built === 'from-start') return built
+  if (built.range === undefined) return
+  const { end, boundaries, suffix } = await rangeBoundaries(
+    built.range.facts,
+    waitingAt(built.tail.value)
+  )
   const head: RangeHead = {
     version: rangeIndexVersion,
     generation:
@@ -1022,11 +1103,7 @@ export const buildRangeIndex = async (
   const slice = timeSlice()
   for (let offset = 0; offset < outgoing.length; offset += RANGE_BATCH_ROWS) {
     if (!check()) return
-    host.saveRangeRows(
-      id,
-      head,
-      outgoing.slice(offset, offset + RANGE_BATCH_ROWS)
-    )
+    saveRangeRows(id, head, outgoing.slice(offset, offset + RANGE_BATCH_ROWS))
     await slice()
   }
   const last = built.tail.value
@@ -1071,7 +1148,7 @@ export const buildRangeIndex = async (
     for (let part = 0; part < checkpoint[kind]; part++) {
       if (!check()) return
       const offset = part * RANGE_BATCH_ROWS
-      host.saveRangeRows(id, head, [
+      saveRangeRows(id, head, [
         {
           key: `checkpoint/${head.revision}/${kind}/${part}`,
           value: suffix[kind].slice(offset, offset + RANGE_BATCH_ROWS)
@@ -1081,8 +1158,10 @@ export const buildRangeIndex = async (
     }
   }
   if (!check()) return
-  host.saveRangeRows(id, head, [{ key: 'checkpoint', value: checkpoint }])
-  if (check()) host.publishRangeHead(id, head)
+  saveRangeRows(id, head, [{ key: 'checkpoint', value: checkpoint }])
+  if (!check()) return
+  publishRangeHead(id, head, staged)
+  return { head, checkpoint: { from: checkpoint.from, range: suffix } }
 }
 
 /** A part of the log a bounded turn read needs, read from a checkpoint. */

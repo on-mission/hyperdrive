@@ -41,7 +41,7 @@ const pointSchema = countsSchema.extend({
   used: z.number().nonnegative().nullable(),
   compactions: z.number().int().nonnegative()
 })
-export const rangeIndexVersion = 3
+export const rangeIndexVersion = 4
 export const rangeHeadSchema = z.object({
   version: z.literal(rangeIndexVersion),
   generation: identifierSchema,
@@ -74,6 +74,7 @@ type TextItem = {
       late: boolean
       messageId?: string
       vendor?: true
+      inPrefix?: true
     }
   | { kind: 'compaction'; turns: readonly TurnId[] }
 )
@@ -157,7 +158,10 @@ const countDifference = (to: Counts, from: Counts): Counts => ({
  * later. Late and turnless messages are split by saved position, as in
  * the turn-range stat used for summarizeRange.
  */
-export const rangeBoundaries = async (facts: RangeFacts) => {
+export const rangeBoundaries = async (
+  facts: RangeFacts,
+  waiting: ReadonlySet<number> = new Set()
+) => {
   const slice = timeSlice()
   const cutTurns = new Set(facts.hidden)
   const visible = facts.turns.filter(
@@ -177,6 +181,7 @@ export const rangeBoundaries = async (facts: RangeFacts) => {
   const turnsWithText = new Set<TurnId>()
   const floating: TextItem[] = []
   for (const text of facts.texts) {
+    if (text.kind === 'message' && text.inPrefix) continue
     if (
       text.kind === 'assistantText' &&
       text.characters > 0 &&
@@ -246,10 +251,20 @@ export const rangeBoundaries = async (facts: RangeFacts) => {
   // A subsequent append can still change the last turn. Keep its numeric
   // items and any waiting messages; earlier prefixes already have keyed rows.
   const last = visible.at(-1)
-  const textsToKeep =
-    last === undefined
-      ? facts.texts
-      : facts.texts.filter(text => (placement(text) ?? text.at) >= last.start)
+  const textsToKeep: TextItem[] = []
+  for (const text of facts.texts) {
+    if (text.kind === 'message' && text.inPrefix) {
+      if (waiting.has(text.at)) textsToKeep.push(text)
+    } else if (last === undefined || (placement(text) ?? text.at) >= last.start)
+      textsToKeep.push(text)
+    else if (
+      text.kind === 'message' &&
+      text.turn === null &&
+      waiting.has(text.at)
+    )
+      textsToKeep.push({ ...text, inPrefix: true })
+    await slice()
+  }
   const namedByText = new Set<TurnId>()
   for (const text of textsToKeep) {
     const turn = text.kind === 'compaction' ? text.turns[0] : text.turn

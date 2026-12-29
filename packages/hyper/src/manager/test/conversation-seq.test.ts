@@ -1864,3 +1864,155 @@ test('typed ID suffix does not use an epoch-invalid sequenced checkpoint', async
     rewritten.close()
   }
 })
+
+test('a waiting consumer message gets a range boundary when its turn starts after a vendor turn', async () => {
+  const { manager, path } = await fixture()
+  const store = DurableSessionStore.open(path)
+  const append = (operation: string, events: ReturnType<typeof turns>) =>
+    store.appendHistory(
+      operation,
+      events.map(event => ({ ...event, sessionId })) as JsonValue[]
+    )
+  try {
+    append('waiting-message', [
+      ...turns(['regular']),
+      entry('waiting', {
+        type: 'message.user',
+        messageId: 'waiting',
+        text: 'waiting',
+        steer: false
+      }),
+      entry('vendor-start', {
+        type: 'turn.started',
+        turnId: 'vendor-own',
+        startedBy: { kind: 'vendor' }
+      }),
+      entry('vendor-text', {
+        type: 'text.completed',
+        turnId: 'vendor-own',
+        text: 'vendor'
+      }),
+      entry('vendor-end', {
+        type: 'turn.completed',
+        turnId: 'vendor-own',
+        outcome: 'completed'
+      })
+    ])
+    const first = { sessionId, below: { messageId: 'message-1' } }
+    await vi.waitFor(async () =>
+      expect(await manager.rangeSize(first)).toMatchObject({
+        ready: true,
+        turns: 2,
+        userMessages: 2
+      })
+    )
+    append('consumer-turn', [
+      entry('consumer-start', { type: 'turn.started', turnId: 'consumer' }),
+      entry('consumer-end', {
+        type: 'turn.completed',
+        turnId: 'consumer',
+        outcome: 'completed'
+      })
+    ])
+    const conversation = await manager.readConversation({ sessionId })
+    expect(conversation.items).toContainEqual(
+      expect.objectContaining({
+        kind: 'message',
+        id: 'waiting',
+        turnId: TurnId.nth(3)
+      })
+    )
+    await vi.waitFor(async () =>
+      expect(
+        await manager.rangeSize({ sessionId, below: { messageId: 'waiting' } })
+      ).toMatchObject({
+        ready: true,
+        turns: 1,
+        userMessages: 1,
+        assistantTurnsWithText: 0,
+        characters: 'waiting'.length
+      })
+    )
+    expect(await manager.rangeSize(first)).toMatchObject({
+      ready: true,
+      turns: 3,
+      userMessages: 2
+    })
+  } finally {
+    store.close()
+  }
+})
+
+test('a cold range build resumes its staged prefix after reopen', async () => {
+  const { manager, path, root } = await fixture()
+  const store = DurableSessionStore.open(path)
+  try {
+    store.appendHistory(
+      'cold-range',
+      turns(Array.from({ length: 140 }, (_, i) => `turn ${i}`)).map(event => ({
+        ...event,
+        sessionId
+      })) as JsonValue[]
+    )
+  } finally {
+    store.close()
+  }
+  const save = DurableSessionStore.prototype.saveRangeRows
+  let interrupted = false
+  const stage = vi
+    .spyOn(DurableSessionStore.prototype, 'saveRangeRows')
+    .mockImplementation(function (
+      this: DurableSessionStore<JsonValue>,
+      ...args
+    ) {
+      save.apply(this, args)
+      if (this.turnRangeHead(true) !== undefined) {
+        interrupted = true
+        throw new Error('Interrupted after the first chunk of the next batch')
+      }
+    })
+  const input = { sessionId, below: { messageId: 'message-138' } }
+  try {
+    expect(await manager.rangeSize(input)).toEqual({ ready: false })
+    await vi.waitFor(() => expect(interrupted).toBe(true))
+  } finally {
+    await manager.close()
+    stage.mockRestore()
+  }
+  const saved = DurableSessionStore.open(path)
+  let revision: number
+  try {
+    expect(saved.turnRangeHead()).toBeUndefined()
+    revision = rangeHeadSchema.parse(saved.turnRangeHead(true)).revision
+    expect(revision).toBeGreaterThan(0)
+    expect(revision).toBeLessThan(saved.historyRevision())
+  } finally {
+    saved.close()
+  }
+  const reopened = await createTestSessionManager({
+    dataDirectory: root,
+    socketRoot: root,
+    keeperBinary: '/nonexistent',
+    providers: []
+  })
+  const pages = vi.spyOn(DurableSessionStore.prototype, 'historyRange')
+  try {
+    await vi.waitFor(async () =>
+      expect(await reopened.rangeSize(input)).toMatchObject({
+        ready: true,
+        turns: 3,
+        userMessages: 3,
+        assistantTurnsWithText: 3
+      })
+    )
+    expect(pages).toHaveBeenCalled()
+    for (const [from] of pages.mock.calls)
+      expect(from).toBeGreaterThanOrEqual(revision)
+    expect(
+      await reopened.rangeSize({ sessionId, above: { messageId: 'message-2' } })
+    ).toMatchObject({ ready: true, turns: 1 })
+  } finally {
+    pages.mockRestore()
+    await reopened.close()
+  }
+})
