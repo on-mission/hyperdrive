@@ -10,6 +10,8 @@ import { incarnation, sessionId, stdio } from '../../test/fake-keeper.js'
 import { fixtureDefinition } from '../../test/fake-provider.js'
 import { createSharedProjection } from '../projection.js'
 import type { LogEntry } from '../schema.js'
+import { sequenceStride } from '../sequence.js'
+import { createSequencedProjection } from '../sequenced-projection.js'
 import type { JsonValue } from '../values.js'
 
 const definition = fixtureDefinition(
@@ -111,4 +113,74 @@ test('an oversized reader checkpoint is skipped before cloning', () => {
   }
   expect(project.readerCheckpoint(oversized)).toBeUndefined()
   expect(project.readerCheckpoint(anchor)).toEqual(project.checkpoint())
+})
+
+test('canonical sequence survives a checkpoint with held approvals and includes raw entries', () => {
+  const entries = rows(lateDecision())
+  const meta = {
+    definition,
+    resume: undefined,
+    historyRevision: entries.length
+  }
+  const create = (checkpoint?: Parameters<typeof createSharedProjection>[4]) =>
+    createSharedProjection(
+      'session-1',
+      undefined,
+      undefined,
+      undefined,
+      checkpoint
+    )
+  const whole = createSequencedProjection(create)
+  const full = [...whole.iterate({ ...meta, entries })]
+  const split = createSequencedProjection(create)
+  const replay = entries.flatMap(row => {
+    const next = createSequencedProjection(create, split.checkpoint())
+    // Keep the same whole-row checkpoint in the iterator and across resumes.
+    const expected = [...split.iterate({ ...meta, entries: [row] })]
+    expect([...next.iterate({ ...meta, entries: [row] })]).toEqual(expected)
+    return expected
+  })
+  expect(replay).toEqual(full)
+  const positions = full.map(entry => ('seq' in entry ? entry.seq : -1))
+  expect(
+    positions.every((position, index) => position > (positions[index - 1] ?? 0))
+  ).toBe(true)
+  expect(full.some(entry => entry.type === 'raw')).toBe(true)
+  expect(whole.position()).toEqual({
+    through: (entries.length + 1) * sequenceStride - 1,
+    lastSeq: positions.at(-1),
+    overflow: false
+  })
+})
+
+test('checkpoints require a drained row and empty overflow rows still exhaust capacity', () => {
+  const entries = rows(lateDecision())
+  const create = () => createSharedProjection('session-1')
+  const projection = createSequencedProjection(create)
+  const meta = {
+    definition,
+    resume: undefined,
+    historyRevision: entries.length
+  }
+  const iterator = projection.iterate({ ...meta, entries })
+  expect(iterator.next().done).toBe(false)
+  expect(() => projection.checkpoint()).toThrow('partially drained')
+  for (const _ of iterator) {
+    /* drain */
+  }
+  expect(() => projection.checkpoint()).not.toThrow()
+
+  const row = entries.find(entry => entry.type === 'batch')
+  if (row?.type !== 'batch') throw Error('No batch in fixture')
+  const empty = {
+    ...row,
+    cursor: {
+      entry: Math.floor(Number.MAX_SAFE_INTEGER / sequenceStride) + 1,
+      eventIndex: null
+    },
+    batch: { ...row.batch, display: [], raw: [] }
+  }
+  const overflow = createSequencedProjection(create)
+  expect([...overflow.iterate({ ...meta, entries: [empty] })]).toEqual([])
+  expect(overflow.position().overflow).toBe(true)
 })

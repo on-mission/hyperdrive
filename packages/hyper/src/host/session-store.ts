@@ -96,6 +96,7 @@ import { repairCodexToolPages } from './store-migrations/9-codex-tool-page.js'
 import { repairGrokFinishedTools } from './store-migrations/11-grok-finished-tools.js'
 import { messageTailSchema } from './store-migrations/12-message-tail.js'
 import { rawHistoryChunkSchema } from './store-migrations/13-raw-history-chunks.js'
+import { historyGenerationSchema } from './store-migrations/14-history-generation.js'
 import {
   changedHistoryRepair,
   finishHistoryRepair,
@@ -111,7 +112,7 @@ import {
   storeSession
 } from './store-migrations/index.js'
 import { exists } from './store-migrations/values.js'
-import { type StoreSlice, type StoreWork } from './store-work.js'
+import type { StoreSlice, StoreWork } from './store-work.js'
 
 const legacyConversationEnd =
   '[Conversation context restored. Reply with "Ready." only and do not call any tools until the next message.]'
@@ -169,6 +170,9 @@ export type ReplacementPlan = {
   }
   resume?: ResumeHandle
   result: ReplacementOutcome
+  /** Committed position of the replacement marker, before archive loss. */
+  historyBase?: number
+  sequenceBaseline?: { id: string; rewrite: string | null }
   refusal?: Failure
   step:
     | 'planned'
@@ -525,7 +529,7 @@ const writePortableValues = false
  * store's `PRAGMA user_version`. Raise it with a new step in
  * `store-migrations` whenever a saved shape changes.
  */
-export const sessionStoreVersion = 13
+export const sessionStoreVersion = 14
 
 export class DurableSessionStore<Body extends JsonValue> {
   private currentDefinition: SessionDefinition
@@ -657,6 +661,7 @@ export class DurableSessionStore<Body extends JsonValue> {
         ${historyVersionSchema}
         ${historyTypeSchema}
         ${messageTailSchema}
+        ${historyGenerationSchema}
         PRAGMA user_version = ${sessionStoreVersion};
       `)
       db.prepare('INSERT INTO bindings VALUES (?, ?, NULL)').run(
@@ -1452,10 +1457,19 @@ export class DurableSessionStore<Body extends JsonValue> {
   promoteReplacement(
     plan: ReplacementPlan,
     historyBase: number,
-    hasUserMessages: boolean
+    hasUserMessages: boolean,
+    source: Incarnation
   ): void {
     this.transaction(() => {
-      this.saveReplacement(plan)
+      const prior = this.promotion()
+      if (
+        plan.result.to === prior?.incarnation
+          ? prior?.historyBase !== historyBase
+          : plan.result.from !== source ||
+            historyBase <= (prior?.historyBase ?? 0)
+      )
+        this.rewriteHistoryGeneration()
+      this.saveReplacement({ ...plan, historyBase })
       this.db.exec('DELETE FROM promotion')
       this.db
         .prepare('INSERT INTO promotion VALUES (?, ?, ?)')
@@ -1464,13 +1478,46 @@ export class DurableSessionStore<Body extends JsonValue> {
   }
 
   saveReplacement(plan: ReplacementPlan): void {
-    this.write(() =>
+    const save = () => {
+      const previous = this.db
+        .prepare('SELECT value FROM replacements WHERE id = ?')
+        .get(plan.input.operationId)
+      const prior =
+        previous === undefined ? undefined : unpack<ReplacementPlan>(previous)
+      if (
+        prior?.step === 'committed' &&
+        (plan.step !== 'committed' ||
+          prior.result.to !== plan.result.to ||
+          (plan.historyBase !== undefined &&
+            prior.historyBase !== plan.historyBase) ||
+          !isDeepStrictEqual(prior.definition, plan.definition) ||
+          !isDeepStrictEqual(prior.resume, plan.resume) ||
+          !isDeepStrictEqual(
+            prior.input.historyChange,
+            plan.input.historyChange
+          ))
+      )
+        this.rewriteHistoryGeneration()
       this.db
         .prepare(`
         INSERT INTO replacements VALUES (?, ?) ON CONFLICT(id) DO UPDATE SET value = excluded.value
       `)
-        .run(plan.input.operationId, this.encode(plan))
-    )
+        .run(
+          plan.input.operationId,
+          this.encode({
+            ...plan,
+            ...(prior?.historyBase !== undefined &&
+            plan.historyBase === undefined
+              ? { historyBase: prior.historyBase }
+              : {}),
+            ...(prior?.sequenceBaseline === undefined
+              ? {}
+              : { sequenceBaseline: prior.sequenceBaseline })
+          })
+        )
+    }
+    if (this.db.isTransaction) save()
+    else this.transaction(save)
   }
 
   fork(id: string): { input: unknown; result: ForkOutcome } | undefined {
@@ -1675,6 +1722,15 @@ export class DurableSessionStore<Body extends JsonValue> {
       this.finishTransaction('ROLLBACK')
       throw error
     }
+  }
+
+  nextHistoryPosition(after: number, through: number): number | undefined {
+    const row = this.db
+      .prepare(
+        'SELECT position FROM history WHERE position > ? AND position <= ? ORDER BY position LIMIT 1'
+      )
+      .get(after, through)
+    return row === undefined ? undefined : Number(row['position'])
   }
 
   historyRevision(): number {
@@ -1974,7 +2030,11 @@ export class DurableSessionStore<Body extends JsonValue> {
       return
     if (replaceInvalid) {
       const valid = this.readerCache()
-      if (valid !== undefined && valid.tail.position >= value.tail.position)
+      if (
+        valid !== undefined &&
+        valid.epoch === value.epoch &&
+        valid.tail.position >= value.tail.position
+      )
         return
     }
     if (this.readerCacheWrite === undefined) {
@@ -2001,6 +2061,22 @@ export class DurableSessionStore<Body extends JsonValue> {
       value.tail.position,
       bytes,
       Number(replaceInvalid)
+    )
+  }
+
+  historyGeneration(): { id: string; rewrite: string | null } {
+    const row = this.db
+      .prepare('SELECT id, rewrite FROM history_generation')
+      .get()
+    return {
+      id: String(row?.['id']),
+      rewrite: (row?.['rewrite'] ?? null) as string | null
+    }
+  }
+
+  private rewriteHistoryGeneration(): void {
+    this.db.exec(
+      'UPDATE history_generation SET rewrite = lower(hex(randomblob(16)))'
     )
   }
 
@@ -2565,13 +2641,9 @@ export class DurableSessionStore<Body extends JsonValue> {
       }
     }
 
-    this.insertHistory ??= this.db.prepare(
-      'INSERT INTO history(binding, source, seq, value) VALUES (?, ?, ?, ?)'
-    )
-    const position = Number(
-      this.insertHistory.run(binding, source, seq, this.encode(value))
-        .lastInsertRowid
-    )
+    // A new row's raw companion precedes the history insert. Raw inserted
+    // at an existing history position is a rewrite instead.
+    const position = this.historyRevision() + 1
     if (raw !== undefined) {
       const bytes = this.encode(raw)
       const grokToolUpdate =
@@ -2605,6 +2677,10 @@ export class DurableSessionStore<Body extends JsonValue> {
           manifest === undefined ? literalRawHistory : chunkedRawHistory
         )
     }
+    this.insertHistory ??= this.db.prepare(
+      'INSERT INTO history(position, binding, source, seq, value) VALUES (?, ?, ?, ?, ?)'
+    )
+    this.insertHistory.run(position, binding, source, seq, this.encode(value))
     timing?.phase('historyRows')
 
     const lookupDisplay = (

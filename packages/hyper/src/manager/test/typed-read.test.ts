@@ -173,8 +173,16 @@ const collect = async (
 
 const filtered = (
   entries: readonly SharedEntry[],
-  types: readonly SharedEntry['type'][]
-) => entries.filter(entry => types.includes(entry.type))
+  types: readonly SharedEntry['type'][],
+  sequenced = false
+) =>
+  entries
+    .filter(entry => types.includes(entry.type))
+    .map(entry => {
+      if (sequenced) return entry
+      const { seq: _, ...unsequenced } = entry
+      return unsequenced
+    })
 
 const sessionDatabases = (dataDirectory: string) => {
   const root = join(dataDirectory, 'sessions', sessionId)
@@ -323,7 +331,7 @@ test('a typed read equals the full read filtered, including backfill, fallback, 
     expect(typedWindow.older).toBe(expectedWindow.older)
     expect(typedWindow.newer).toBe(expectedWindow.newer)
 
-    const notices = filtered(full.entries, ['notice'])
+    const notices = filtered(full.entries, ['notice'], true)
     const got: SharedEntry[] = []
     const stop = await manager.subscribe(
       { sessionId, after: null, types: ['notice'] },
@@ -573,7 +581,7 @@ test('a tool completion read suppresses a late vendor completion after a stop', 
         entry =>
           entry.type === 'tool.completed' && entry.toolCallId === toolCallId
       )
-    ).toEqual([stopped])
+    ).toMatchObject([stopped])
     expect((await collect(manager, { types })).entries).toEqual(full)
   } finally {
     await manager.close()
@@ -622,7 +630,7 @@ test('a typed live subscription replays the whole log and filters its listener',
   const manager = await openManager(dataDirectory)
   try {
     const full = await collect(manager, {})
-    const notices = filtered(full.entries, ['notice'])
+    const notices = filtered(full.entries, ['notice'], true)
     expect(
       notices.some(
         entry => entry.type === 'notice' && entry.message === 'live notice'
@@ -641,7 +649,7 @@ test('a typed live subscription replays the whole log and filters its listener',
       expect(typedWalks).toBe(0)
       typedWalks = 0
       const typed = await collect(manager, { types: ['notice'] })
-      expect(typed.entries).toEqual(notices)
+      expect(typed.entries).toEqual(filtered(notices, ['notice']))
       expect(typedWalks).toBeGreaterThan(0)
     } finally {
       stop()

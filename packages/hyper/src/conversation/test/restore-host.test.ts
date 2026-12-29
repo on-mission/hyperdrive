@@ -93,6 +93,8 @@ const fakeHost = (nativeFork: boolean) => {
       segments: [],
       historyRevision: history.length,
       through: undefined,
+      epoch: 'fixture',
+      activeRewrite: null,
       definition: history.at(-1)?.definition ?? definition,
       resume: history.at(-1)?.resume,
       tail: {

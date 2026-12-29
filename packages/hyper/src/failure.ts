@@ -13,6 +13,7 @@ export const failureKindSchema = z.enum([
   'hyper-unavailable',
   'model-unavailable',
   'context-too-long',
+  'sequence-capacity',
   'conversation-missing',
   'unsupported-by-provider',
   'invalid-request',

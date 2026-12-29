@@ -28,7 +28,8 @@ import { encodeSavedValue } from '../saved-value.js'
 import {
   DurableSessionStore,
   type HistoryEntry,
-  type ReplacementPlan
+  type ReplacementPlan,
+  sessionStoreVersion
 } from '../session-store.js'
 
 const temp = () => {
@@ -131,7 +132,7 @@ test('step 13 adds empty chunk storage without rewriting an existing raw row', a
     expect(rawOf(migrated.history())).toEqual(batch(1, 32).raw)
     sqlite(directory, db => {
       expect(db.prepare('PRAGMA user_version').get()).toMatchObject({
-        user_version: 13
+        user_version: sessionStoreVersion
       })
       expect(db.prepare('SELECT * FROM raw_history_chunk').all()).toEqual([])
       expect(rawRows(db)).toEqual([

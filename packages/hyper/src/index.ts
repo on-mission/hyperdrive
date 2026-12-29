@@ -89,6 +89,11 @@ export type {
   SendInput
 } from './events/send-input.js'
 export type {
+  ConversationCursor,
+  SequencePosition,
+  SubscriptionStop
+} from './events/sequence.js'
+export type {
   HarnessOptions,
   McpServer,
   SessionListEntry,

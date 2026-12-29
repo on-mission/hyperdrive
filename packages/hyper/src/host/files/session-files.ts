@@ -69,7 +69,9 @@ export const createSessionFiles = (options: {
   const pastViews = new Map<SessionId, Map<string, CachedPastView>>()
   const pastSessions = new Map<SessionId, CachedPastSessionView>()
   const preparing = new Map<SessionId, Promise<void>>()
+  const historyInvalidations = new Map<SessionId, symbol>()
   const clearPastViews = (id: SessionId) => {
+    historyInvalidations.set(id, Symbol())
     pastViews.delete(id)
     pastSessions.delete(id)
   }
@@ -243,6 +245,8 @@ export const createSessionFiles = (options: {
     const pending = preparing.get(id)
     if (pending !== undefined) return pending
     const run = (async () => {
+      // Register the repair before any synchronous batch can mutate an archive.
+      await Promise.resolve()
       const existingStores = async () =>
         (await folders(id)).filter(directory =>
           statSync(join(directory, 'session.sqlite'), {
@@ -393,6 +397,13 @@ export const createSessionFiles = (options: {
     rememberHistoryRepairs,
     readPastView,
     readPastSession,
+    historyCacheToken(id: SessionId) {
+      // Repairs may commit several batches before yielding back to readers.
+      // Do not reuse an archive snapshot anywhere in that interval.
+      return preparing.has(id)
+        ? undefined
+        : (historyInvalidations.get(id) ?? null)
+    },
     invalidatePastViews(id: SessionId) {
       clearPastViews(id)
       prepared.delete(id)
@@ -404,7 +415,27 @@ export const createSessionFiles = (options: {
       historyBase: number,
       hasUserMessages: boolean
     ) {
-      index.promoteReplacement(plan, historyBase, hasUserMessages)
+      const candidate = open(plan.input.sessionId, plan.result.to)
+      const prior = index.promotion()
+      try {
+        let source = index.definition.incarnation
+        if (prior !== undefined) {
+          const predecessor = open(plan.input.sessionId, prior.incarnation)
+          try {
+            source = predecessor.definition.incarnation
+          } finally {
+            predecessor.close()
+          }
+        }
+        index.promoteReplacement(
+          { ...plan, sequenceBaseline: candidate.historyGeneration() },
+          historyBase,
+          hasUserMessages,
+          source
+        )
+      } finally {
+        candidate.close()
+      }
       clearPastViews(plan.input.sessionId)
     },
     reportPreviousError(id: string, value: Incarnation, error: unknown) {

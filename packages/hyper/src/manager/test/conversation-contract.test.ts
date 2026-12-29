@@ -1944,15 +1944,26 @@ contractTest.each(
           expect(boundary).toBeGreaterThan(0)
           if (i === 0 || i === 3) {
             const full: SharedEntry[] = []
-            await next.read({ ...child, raw: true }, e => {
+            const { epoch } = await next.read({ ...child, raw: true }, e => {
               full.push(e)
             })
+            if (epoch === undefined) throw Error('Missing conversation epoch')
             for (const [index, anchor] of full.entries()) {
               const suffix: SharedEntry[] = []
               await next.read({ ...child, after: anchor.id, raw: true }, e => {
                 suffix.push(e)
               })
-              expect(suffix).toEqual(full.slice(index + 1))
+              const expected = full.slice(index + 1)
+              expect(suffix).toEqual(expected)
+              if (anchor.seq === undefined) throw Error('Missing sequence')
+              const resumed: SharedEntry[] = []
+              await next.read(
+                { ...child, after: { epoch, seq: anchor.seq }, raw: true },
+                e => {
+                  resumed.push(e)
+                }
+              )
+              expect(resumed).toEqual(expected)
             }
           }
           if (scenario === 'helper') {
@@ -2248,6 +2259,13 @@ contractTest(
       if (anchor === undefined) throw new Error('Missing retired-store anchor')
       await move(manager, 'other')
       await turn('after replacement')
+      const canonical: SharedEntry[] = []
+      const { epoch } = await manager.read({ ...parent, raw: true }, entry => {
+        canonical.push(entry)
+      })
+      const seq = canonical.find(entry => entry.id === anchor)?.seq
+      if (epoch === undefined || seq === undefined)
+        throw Error('Missing retired-store sequence anchor')
       const served = await serveSessionManager(manager)
       try {
         const remote = await connectSessionManager({
@@ -2271,20 +2289,45 @@ contractTest(
                 seen.push(entry)
               }
             )
-            await vi.waitFor(() => expect(seen).toEqual(expected))
+            await vi.waitFor(() =>
+              expect(seen.map(({ seq: _, ...entry }) => entry)).toEqual(
+                expected.map(({ seq: _, ...entry }) => entry)
+              )
+            )
+            expect(seen.every(entry => entry.seq !== undefined)).toBe(true)
             return { raw, seen, stop }
           })
         )
+        const sequenced: SharedEntry[] = []
+        const stopSequenced = await remote.subscribe(
+          { ...parent, raw: true, after: { epoch, seq } },
+          entry => {
+            sequenced.push(entry)
+          }
+        )
         try {
           await turn('live after subscribe')
+          const suffix: SharedEntry[] = []
+          await manager.read(
+            { ...parent, raw: true, after: { epoch, seq } },
+            entry => {
+              suffix.push(entry)
+            }
+          )
+          await vi.waitFor(() => expect(sequenced).toEqual(suffix))
           for (const { raw, seen } of readers) {
             const expected: SharedEntry[] = []
             await manager.read({ ...parent, after: anchor, raw }, entry => {
               expected.push(entry)
             })
-            await vi.waitFor(() => expect(seen).toEqual(expected))
+            await vi.waitFor(() =>
+              expect(seen.map(({ seq: _, ...entry }) => entry)).toEqual(
+                expected.map(({ seq: _, ...entry }) => entry)
+              )
+            )
           }
         } finally {
+          stopSequenced()
           for (const reader of readers) reader.stop()
         }
       } finally {

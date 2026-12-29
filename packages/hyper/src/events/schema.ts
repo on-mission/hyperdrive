@@ -2504,10 +2504,9 @@ export const writeEventSchema = z.discriminatedUnion('type', [
   workEndedSchema
 ])
 
-export const sharedEntrySchema = z.discriminatedUnion('type', [
-  ...entrySchemas,
-  rawEntrySchema
-])
+export const sharedEntrySchema = z
+  .discriminatedUnion('type', [...entrySchemas, rawEntrySchema])
+  .and(z.object({ seq: z.number().int().nonnegative().exactOptional() }))
 
 export const logEntrySchema = z.discriminatedUnion('type', [
   ...entrySchemas,

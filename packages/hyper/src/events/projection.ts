@@ -580,6 +580,7 @@ export type Subscription = {
   readonly push: (entries: readonly SharedEntry[]) => void
   readonly close: () => void
   readonly protocolError: () => void
+  readonly drop?: (reason: SubscriberDrop['reason']) => void
   /** With `more`: the next entries of the replay, already after the anchor. */
   readonly appendInitial: (entries: readonly SharedEntry[]) => void
   /** With `more`: the replay is complete; live entries follow. */
@@ -782,6 +783,7 @@ export const subscribeEntries = ({
     push,
     close,
     protocolError: () => drop('protocol'),
+    drop,
     appendInitial,
     finishInitial,
     caughtUp
