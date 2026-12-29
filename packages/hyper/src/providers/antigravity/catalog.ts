@@ -273,7 +273,6 @@ const catalogueFrom = (
     high: 'High',
     xhigh: 'Extra high'
   }
-  const preferredEffort: AntigravityLevel = 'medium'
   // Vendor ids a start can reach. A bare id listed beside effort variants
   // cannot be picked, so it is skipped and never names the default.
   const startable = new Set<string>()
@@ -282,25 +281,19 @@ const catalogueFrom = (
       const [first] = rows
       if (first === undefined) return []
       const name = AntigravityModelId.parse(first.id)
-      const variants = sort(
-        rows.flatMap(row => {
-          const variant = AntigravityModelId.parse(row.id).variant
-          return variant === null ? [] : [{ ...row, effort: variant.choice }]
-        }),
-        row => levels.indexOf(row.effort)
-      )
+      const listed = rows.flatMap(row => {
+        const variant = AntigravityModelId.parse(row.id).variant
+        return variant === null ? [] : [{ ...row, effort: variant.choice }]
+      })
+      const variants = sort(listed, row => levels.indexOf(row.effort))
       const offered = variants.length === 0 ? rows : variants
       for (const row of rows) {
         if (offered.some(item => item.id === row.id)) startable.add(row.id)
         else onSkip(`a model row: ${row.id} lists effort variants beside it`)
       }
-      const lowest = variants[0]
+      // The variant agy is on, else the first it lists: Hyper prefers none.
       const selected =
-        lowest === undefined
-          ? null
-          : (variants.find(row => row.id === currentId) ??
-            variants.find(row => row.effort === preferredEffort) ??
-            lowest)
+        listed.find(row => row.id === currentId) ?? listed[0] ?? null
       const shown = selected ?? first
       const effort: SelectOption[] =
         selected === null

@@ -431,6 +431,7 @@ The catalogue lists models and settings to choose from. Hyper passes unlisted mo
 
 - **Models are in the order the harness lists them,** for every built-in provider. Where several of the harness's rows are one model (an alias and its full ID, or a model's fast version), the model takes the place of the first. If Claude lists one model twice, its first row gives the name, description and options.
 - **`defaultModelId` is the harness's own default.** It is absent when the harness names none, or names one it doesn't list. Hyper never fills it in: the consumer picks a model. `summarize({ summarizer: { provider } })` for another provider then needs a `model` too.
+- **Antigravity's effort default is agy's, not a level Hyper prefers.** agy lists each effort as a model of its own and names one current model. That model's effort is the default when it is one of the model's variants; otherwise it is the first variant agy lists, in agy's order. To run at a particular level, pass `effort`.
 
 - The harness's original error is always attached, complete and unchanged.
 - An error the provider doesn't recognize is passed on as `other`, with the original.
