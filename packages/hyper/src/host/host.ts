@@ -355,12 +355,12 @@ export const createKeeperHost = (options: KeeperHostOptions) => {
       view: Parameters<typeof history.pages>[0],
       from: number,
       through: number,
-      raw = false
+      raw: boolean | 'slots' = false
     ) {
       return history.pages(
         { ...view, through },
         {
-          raw: raw ? true : 'display',
+          raw: raw === false ? 'display' : raw,
           ...(from === 0 ? {} : { after: { entry: from, eventIndex: null } })
         }
       )
