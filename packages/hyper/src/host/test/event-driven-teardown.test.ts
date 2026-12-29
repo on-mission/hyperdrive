@@ -2,6 +2,7 @@ import { mkdtemp, rm } from 'node:fs/promises'
 import { join } from 'node:path'
 import { afterEach, expect, test, vi } from 'vitest'
 import type { JsonValue } from '../../events/values.js'
+import { spawnKeeper } from '../../keeper/client.js'
 import type { KeeperPort } from '../../keeper/port.js'
 import {
   FakeKeeper,
@@ -72,8 +73,13 @@ const fixture = async () => {
     expect(result.attached).toEqual([sessionId])
     return { host, closed: closed.promise }
   }
-  return { keeper, attach }
+  return { keeper, attach, session }
 }
+/** Later connections find that the Keeper has gone. */
+const keeperGone = () =>
+  connectKeeper.mockRejectedValue(
+    Object.assign(new Error('gone'), { code: 'ENOENT' })
+  )
 const writes = (keeper: FakeKeeper) =>
   keeper.record.filter(entry => entry.kind === 'bytes' && entry.dir === 'out')
 
@@ -203,4 +209,148 @@ test.each([
   stopped = true
   host[wake](sessionId)
   await expect(sent).resolves.toMatchObject({ delivery: 'unknown' })
+})
+
+test.each([
+  'restart',
+  'replace'
+] as const)('%s saves a row recorded during the commit in progress', async how => {
+  const { keeper, attach, session } = await fixture()
+  const { host } = await attach()
+  const resumable = keeper.inbound(
+    line({ type: 'vendor-session', handle: 'conversation' })
+  )
+  await vi.waitFor(() =>
+    expect(host.sessionSnapshot({ sessionId }).savedSeq).toBe(resumable)
+  )
+  const committing = Promise.withResolvers<void>()
+  const allow = Promise.withResolvers<void>()
+  cleanup.push(async () => allow.resolve())
+  const commit = DurableSessionStore.prototype.commit
+  vi.spyOn(DurableSessionStore.prototype, 'commit').mockImplementationOnce(
+    async function (this: DurableSessionStore<JsonValue>, ...args) {
+      committing.resolve()
+      await allow.promise
+      return commit.apply(this, args)
+    }
+  )
+  keeper.inbound(line({ type: 'event', item: 'first', text: 'first' }))
+  await committing.promise
+  keeperGone()
+  vi.mocked(spawnKeeper).mockRejectedValue(new Error('no new agent here'))
+  const { definition, expected } = host.sessionSnapshot({ sessionId })
+  const abort = vi.spyOn(AbortController.prototype, 'abort')
+  // Only what the old agent said matters here: no new agent can start.
+  const ending = (
+    how === 'restart'
+      ? host.restartAgent({ sessionId, force: true })
+      : host.replaceConversation({
+          sessionId,
+          operationId: 'operation',
+          expected,
+          target: definition,
+          mode: { kind: 'relaunch' },
+          historyChange: { kind: 'replacement' }
+        })
+  ).then(
+    () => undefined,
+    () => undefined
+  )
+  await vi.waitFor(() => expect(abort).toHaveBeenCalled())
+  keeper.inbound(line({ type: 'event', item: 'late', text: 'late' }))
+  allow.resolve()
+  await ending
+  const store = DurableSessionStore.open<JsonValue>(session)
+  try {
+    expect(
+      store
+        .history()
+        .flatMap(row => (row.type === 'batch' ? row.batch.display : []))
+        .map(({ event }) => event['text'])
+        .filter(text => text !== undefined)
+    ).toEqual(['first', 'late'])
+  } finally {
+    store.close()
+  }
+})
+
+test('a write in flight at a stop gets its real receipt', async () => {
+  const { keeper, attach, session } = await fixture()
+  const written = Promise.withResolvers<void>()
+  const answer = Promise.withResolvers<void>()
+  cleanup.push(async () => answer.resolve())
+  const { host } = await attach(port => ({
+    write: async (...args: Parameters<KeeperPort['write']>) => {
+      const receipt = await port.write(...args)
+      written.resolve()
+      await answer.promise
+      return receipt
+    }
+  }))
+  const sent = host.send({
+    sessionId,
+    id: 'prompt',
+    command: { type: 'prompt', text: 'once' }
+  })
+  await written.promise
+  keeperGone()
+  const abort = vi.spyOn(AbortController.prototype, 'abort')
+  const stopping = host.stopAgent({ sessionId })
+  await vi.waitFor(() => expect(abort).toHaveBeenCalled())
+  answer.resolve()
+  await expect(sent).resolves.toMatchObject({ delivery: 'queued' })
+  await stopping
+  expect(writes(keeper)).toHaveLength(1)
+  const store = DurableSessionStore.open<JsonValue>(session)
+  try {
+    expect((await store.ledger.getCommand('prompt'))?.result).toMatchObject({
+      delivery: 'queued'
+    })
+  } finally {
+    store.close()
+  }
+})
+
+test('stopAgent saves a row recorded during the commit in progress, then stops the Keeper', async () => {
+  const { keeper, attach } = await fixture()
+  const simulatedPid = 2147483647
+  const stop = vi.fn(async () => {})
+  const { host } = await attach(port => ({
+    identify: async () => {
+      const result = await port.identify()
+      return { ...result, keeper: { ...result.keeper, pid: simulatedPid } }
+    },
+    stop
+  }))
+  const committing = Promise.withResolvers<void>()
+  const allow = Promise.withResolvers<void>()
+  cleanup.push(async () => allow.resolve())
+  const commit = DurableSessionStore.prototype.commit
+  vi.spyOn(DurableSessionStore.prototype, 'commit').mockImplementationOnce(
+    async function (this: DurableSessionStore<JsonValue>, ...args) {
+      committing.resolve()
+      await allow.promise
+      return commit.apply(this, args)
+    }
+  )
+  keeper.inbound(line({ type: 'event', item: 'first', text: 'first' }))
+  await committing.promise
+  const tail = keeper.inbound(
+    line({ type: 'event', item: 'after-first', text: 'must be saved' })
+  )
+  const abort = AbortController.prototype.abort
+  const watchAbort = vi
+    .spyOn(AbortController.prototype, 'abort')
+    .mockImplementation(function (this: AbortController, reason?: unknown) {
+      abort.call(this, reason)
+      allow.resolve()
+    })
+  try {
+    await expect(host.stopAgent({ sessionId })).resolves.toEqual({ ok: true })
+    expect(stop).toHaveBeenCalledOnce()
+    expect(host.sessionSnapshot({ sessionId }).savedSeq).toBe(tail)
+  } finally {
+    watchAbort.mockRestore()
+    allow.resolve()
+  }
 })

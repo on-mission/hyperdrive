@@ -289,7 +289,12 @@ export const pump = async <
   readonly handoff?: () => string | undefined
   readonly hostOwnsMessages?: boolean
   readonly canDispatchTool?: () => boolean
-  readonly flushOnAbort?: boolean
+  /**
+   * What an abort saves before the pump returns. `buffered`: the rows already
+   * received; the next attachment replays the rest. `durable`: everything
+   * Keeper has recorded, because nothing will attach to this agent again.
+   */
+  readonly saveOnAbort?: () => 'buffered' | 'durable'
   readonly hasPendingHostOperations?: () => boolean
   readonly onExited?: (
     exit: Extract<RecordEntry, { kind: 'exit' }>,
@@ -349,11 +354,12 @@ export const pump = async <
     }
     const take = async (
       delay?: number,
-      commandsReady = false
+      commandsReady = false,
+      abortable = true
     ): Promise<Next> => {
       const result = await waitFor(
         next(),
-        signal,
+        abortable ? signal : undefined,
         delay,
         commandsReady ? commands?.ready() : undefined
       )
@@ -874,12 +880,19 @@ export const pump = async <
       }
     }
 
+    /**
+     * An abort can close the watch. A row that arrives with the abort is
+     * still taken: dropping it would leave a gap in what this pump saves.
+     */
+    const closedByAbort = (item: Next): boolean =>
+      signal?.aborted === true && 'done' in item && item.done === true
+
     let catchingUp = true
-    const through = async (target: Seq): Promise<void> => {
+    const through = async (target: Seq, abortable = true): Promise<void> => {
       await foldThrough(target)
       while (folded < target && !ended) {
-        const item = await take()
-        if (signal?.aborted || 'aborted' in item) {
+        const item = await take(undefined, false, abortable)
+        if ('aborted' in item || (abortable && closedByAbort(item))) {
           ended = true
           return
         }
@@ -898,11 +911,11 @@ export const pump = async <
       }
     }
 
-    const refresh = async (): Promise<void> => {
+    const refresh = async (abortable = true): Promise<void> => {
       const current = await keeper.identify()
       monoNow = Math.max(monoNow, current.monoNowMs)
       durable = Math.max(durable, current.durableSeq ?? -1)
-      await through(durable)
+      await through(durable, abortable)
     }
     const activeTimers = () =>
       [...timers.values()].filter(timer => !notes.has(timer.id))
@@ -2088,7 +2101,7 @@ export const pump = async <
           delay === undefined ? undefined : Math.max(0, delay - monoNow),
           agentExit === undefined
         )
-        if (signal?.aborted || 'aborted' in item) break
+        if ('aborted' in item || closedByAbort(item)) break
         if ('wake' in item || 'command' in item) {
           await refresh()
           await act()
@@ -2126,12 +2139,18 @@ export const pump = async <
     } catch (error) {
       if (!closing(error)) throw error
     }
-    if (signal?.aborted && input.flushOnAbort) {
-      // Finish the durable input already received by this pump. The next
-      // attachment replays everything beyond the saved checkpoint.
-      await foldThrough(durable)
-      await commit()
-      await publishDispositions()
+    const save = signal?.aborted ? input.saveOnAbort?.() : undefined
+    if (save !== undefined) {
+      ended = false
+      try {
+        // One sample: output after it belongs to the stop that follows.
+        if (save === 'durable' && agentExit === undefined) await refresh(false)
+        else await foldThrough(durable)
+      } finally {
+        // Keep what is folded even if Keeper fails during the drain.
+        await commit()
+        await publishDispositions()
+      }
     }
     return { ok: true }
   } catch (error) {

@@ -5,6 +5,7 @@ import type { Failed } from '../failed.js'
 import { type PumpEffects, pump } from '../pump.js'
 import type { PendingHandoff } from '../session-store.js'
 import { slowWork, storeWork } from '../store-work.js'
+import { finishing } from './finishing.js'
 import type { LiveAgent } from './live.js'
 import { startInput } from './start-input.js'
 
@@ -78,7 +79,8 @@ export const drive = async (
     images: provider.support.images,
     start,
     signal: live.controller.signal,
-    flushOnAbort: true,
+    saveOnAbort: () =>
+      live.controller.signal.reason === finishing ? 'durable' : 'buffered',
     hasPendingHostOperations: () =>
       live.tools.any() || store.hasPendingDeferredCommands(),
     onReady,

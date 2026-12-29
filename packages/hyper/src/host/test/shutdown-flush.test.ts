@@ -17,12 +17,15 @@ import { createRoster } from '../roster.js'
 import { DurableSessionStore } from '../session-store.js'
 
 test.each([
-  { waitAt: 'identify', savedOnShutdown: false },
-  { waitAt: 'commit', savedOnShutdown: true }
-])('shutdown at $waitAt preserves exactly one copy of each event', async ({
-  waitAt,
-  savedOnShutdown
+  { ending: 'detach', waitAt: 'identify' },
+  { ending: 'detach', waitAt: 'commit' },
+  { ending: 'take-away', waitAt: 'identify' },
+  { ending: 'take-away', waitAt: 'commit' }
+])('$ending at $waitAt preserves exactly one copy of each event', async ({
+  ending,
+  waitAt
 }) => {
+  const detaching = ending === 'detach'
   const directory = await mkdtemp(join(tmpdir(), 'hyper-shutdown-flush-'))
   const store = DurableSessionStore.create(
     directory,
@@ -55,7 +58,14 @@ test.each([
       signal: () => new AbortController().signal
     }
   } as never)
-  const stop = () => takeAway(directory, sessionId, 'candidate')
+  const stop = async () => {
+    if (!detaching) return takeAway(directory, sessionId, 'candidate')
+    const live = roster.get(sessionId, 'candidate')!
+    live.controller.abort()
+    await live.result
+    live.dispose()
+    roster.remove(sessionId, 'candidate')
+  }
   const display = (saved: typeof store) =>
     saved
       .history()
@@ -65,7 +75,7 @@ test.each([
     line({ type: 'event', item: 'before-shutdown', text: 'committed' })
   )
   const port = keeper.connect()
-  const withheld = Promise.withResolvers<never>()
+  const withheld = Promise.withResolvers<void>()
   void withheld.promise.catch(() => undefined)
   const allowCommit = Promise.withResolvers<void>()
   const reachedCommit = Promise.withResolvers<void>()
@@ -79,7 +89,7 @@ test.each([
     identify: () => {
       if (!stallIdentify) return port.identify()
       identifying.resolve()
-      return withheld.promise
+      return withheld.promise.then(() => port.identify())
     },
     close: vi.fn((reason?: unknown) => {
       withheld.reject(reason ?? Error('Keeper control connection closed'))
@@ -115,12 +125,16 @@ test.each([
     if (waitAt === 'commit') await reachedCommit.promise
     stopping = stop()
     void stopping.catch(() => undefined)
-    if (waitAt === 'commit') {
-      await clientClosed.promise
-      expect(closeStore).not.toHaveBeenCalled()
-      expect(store.state().savedSeq).toBe(committed)
-      allowCommit.resolve()
-    }
+    // A row that becomes durable only after the stop was asked for.
+    const late = keeper.inbound(
+      line({ type: 'event', item: 'late', text: 'late' })
+    )
+    if (detaching) await clientClosed.promise
+    else expect(client.close).not.toHaveBeenCalled()
+    expect(closeStore).not.toHaveBeenCalled()
+    expect(store.state().savedSeq).toBe(committed)
+    if (waitAt === 'commit') allowCommit.resolve()
+    else if (!detaching) withheld.resolve()
     await stopping
     expect(pending).toBeGreaterThan(committed)
     expect(client.close).toHaveBeenCalledOnce()
@@ -129,22 +143,23 @@ test.each([
     const reopened = DurableSessionStore.open(directory)
     let handedOff = false
     try {
-      expect(reopened.state().savedSeq).toBe(
-        savedOnShutdown ? pending : committed
-      )
+      const saved = reopened.state().savedSeq!
+      if (detaching) expect(saved).toBeLessThan(late)
+      else expect(saved).toBe(late)
       const historyBeforeReplay = reopened.historyRevision()
       const reconnect = { ...keeper.connect(), close() {} }
       handedOff = true
       await expect(
         runner.run(reopened, reconnect as KeeperClient, provider, false)
       ).resolves.toBeNull()
-      expect(reopened.state().savedSeq).toBe(pending)
+      expect(reopened.state().savedSeq).toBe(late)
       expect(display(reopened)).toMatchObject([
         { event: { text: 'committed' } },
-        { event: { text: 'pending' } }
+        { event: { text: 'pending' } },
+        { event: { text: 'late' } }
       ])
       expect(reopened.historyRevision()).toBe(
-        historyBeforeReplay + (savedOnShutdown ? 0 : 1)
+        historyBeforeReplay + (detaching ? 1 : 0)
       )
     } finally {
       if (!handedOff) reopened.close()

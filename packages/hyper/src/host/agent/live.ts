@@ -54,6 +54,7 @@ export const goalReplyKey = (sessionId: string, commandId: string): string =>
 import { drive } from './drive.js'
 import { createEffects } from './effects.js'
 import { noteProgress } from './ended-or-wait.js'
+import { finishing } from './finishing.js'
 import { createOpenPrompts } from './open-prompts.js'
 import { createOpenSteers } from './open-steers.js'
 import type { KeeperProcesses } from './process.js'
@@ -122,6 +123,10 @@ export type LiveAgent = {
   readonly commands: CommandInbox
   readonly queueHeld: () => boolean
   readonly promptBlocked: () => 'held' | 'hidden' | null
+  /**
+   * Ends the pump. With `finishing`, it first saves everything Keeper has
+   * recorded. Otherwise it lets go at once, and the next attachment replays.
+   */
   readonly controller: AbortController
   readonly tools: ReturnType<typeof createAppTools>
   readonly requests: Map<RequestId, OpenRequest>
@@ -259,7 +264,11 @@ export const createAgentRunner = ({
     let pumpError: { error: unknown } | undefined
     // Control EOF releases the lease and interrupts any in-flight reply.
     // The pump still saves its folded input before teardown closes the store.
-    const abortKeeper = () => cleanup.closeKeeper(live.controller.signal.reason)
+    // A finishing pump still needs Keeper: teardown closes the client after it.
+    const abortKeeper = () => {
+      const { reason } = live.controller.signal
+      if (reason !== finishing) cleanup.closeKeeper(reason)
+    }
     live.controller.signal.addEventListener('abort', abortKeeper, {
       once: true
     })

@@ -1,5 +1,6 @@
 import type { JsonValue, SessionId } from '../../events/values.js'
 import type { AnyProvider as Provider } from '../../providers/contract.js'
+import { finishing } from '../agent/finishing.js'
 import type { Slot } from '../roster.js'
 import { DurableSessionStore } from '../session-store.js'
 import type { ChangeContext } from './context.js'
@@ -71,7 +72,7 @@ export const createTakeAway = ({
       roster.remove(sessionId, slot)
       live.tools.cancelAll()
       const pump = diagnostic?.('pump-abort-settle')
-      live.controller.abort()
+      live.controller.abort(finishing)
       try {
         await live.result
         pump?.()

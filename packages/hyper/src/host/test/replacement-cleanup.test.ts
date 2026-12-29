@@ -213,10 +213,12 @@ test('startup refuses while take-away owns a pump that has not settled', async (
   } as never)
   const client = {
     ...port,
-    release: async (...args: Parameters<typeof port.release>) => {
-      withholding.resolve()
-      await withheld.promise
-      await port.release(...args)
+    identify: async () => {
+      if (stopping !== undefined) {
+        withholding.resolve()
+        await withheld.promise
+      }
+      return port.identify()
     },
     close: vi.fn()
   }
@@ -247,7 +249,7 @@ test('startup refuses while take-away owns a pump that has not settled', async (
     })
     await withholding.promise
     expect(closeStore).not.toHaveBeenCalled()
-    expect(client.close).toHaveBeenCalledOnce()
+    expect(client.close).not.toHaveBeenCalled()
     expect(stopping).toBeDefined()
     withheld.resolve()
     await stopping
