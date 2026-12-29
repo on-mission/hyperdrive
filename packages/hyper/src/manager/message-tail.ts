@@ -661,8 +661,40 @@ export const createMessageTail = (
       return part != null && 'rawSlotsWarming' in part ? null : part
     })
 
+  const seekCheckpoint = (view: HistorySnapshot, after: string) =>
+    index(view.sessionId, store => {
+      // An ID read can use the stable prefix even when the latest append
+      // has not been published as a message window yet.
+      const head = store.head()
+      if (!validHead(view, head)) return undefined
+      const through = view.through ?? view.historyRevision
+      const anchor = store.anchor(after)
+      const indexed =
+        anchor !== undefined &&
+        anchor.page <= head.cursor &&
+        anchor.page <= through
+      const limit = Math.min(
+        head.cursor,
+        indexed ? anchor.page - 1 : through - pageRows
+      )
+      const point = head.cursor <= limit ? head : store.checkpointThrough(limit)
+      if (
+        point === undefined ||
+        point.cursor === 0 ||
+        point.cursor > limit ||
+        point.epoch !== view.epoch ||
+        point.sequence === undefined ||
+        point.sequence.overflow ||
+        point.checkpoint.order.pending.length > 0 ||
+        (!indexed && through - point.cursor > 2 * checkpointRows + pageRows)
+      )
+        return undefined
+      return point
+    })
+
   return {
     read,
+    seekCheckpoint,
     async readPrepared(
       view: HistorySnapshot,
       count: number,

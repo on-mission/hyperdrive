@@ -119,6 +119,107 @@ const fixture = () => {
   }
 }
 
+test('entry-ID reads use the stable tail checkpoint when the reader cache is cold', async () => {
+  const { host, directory, append, reader, view } = fixture()
+  append(
+    'old',
+    data(
+      Array.from({ length: 1100 }, (_, i) =>
+        i % 2 === 0
+          ? message(i)
+          : item(`notice-${i}`, {
+              type: 'notice',
+              message: `notice ${i}`
+            })
+      )
+    )
+  )
+  const store = DurableSessionStore.open(directory)
+  try {
+    await store.commit({
+      savedSeq: 1,
+      activeTurnId: null,
+      resume: undefined,
+      display: [],
+      raw: [
+        {
+          type: 'raw',
+          key: 'last-vendor' as SourceKey,
+          at: 2,
+          frame: { data: 'vendor' }
+        }
+      ],
+      ends: []
+    })
+    expect(store.readerCache()).toBeUndefined()
+  } finally {
+    store.close()
+  }
+  await reader().read(view(), 5, { raw: true })
+  // Make the published message window a version behind the requested read.
+  append('newer', data([item('newer', { type: 'notice', message: 'newer' })]))
+  const snapshot = view()
+  const projection = createSequencedProjection(checkpoint =>
+    createSharedProjection(
+      sessionId,
+      undefined,
+      undefined,
+      undefined,
+      checkpoint
+    )
+  )
+  const expected = [...host.historyPages(snapshot, { raw: true })].flatMap(
+    entries => [...projection.iterate({ ...snapshot, entries })]
+  )
+  const original = keeperHost.createKeeperHost
+  const from: Array<number | undefined> = []
+  const watchHost = vi
+    .spyOn(keeperHost, 'createKeeperHost')
+    .mockImplementation(options => {
+      const host = original(options)
+      return {
+        ...host,
+        historyPages(...args) {
+          from.push(args[1]?.after?.entry)
+          return host.historyPages(...args)
+        }
+      }
+    })
+  onTestFinished(() => watchHost.mockRestore())
+  const root = join(directory, '..', '..')
+  const manager = await createTestSessionManager({
+    dataDirectory: root,
+    socketRoot: root,
+    keeperBinary: '/nonexistent',
+    providers: []
+  })
+  onTestFinished(() => manager.close())
+
+  for (const offset of [1, 2, 11]) {
+    from.length = 0
+    const entries: SharedEntry[] = []
+    await manager.read(
+      { sessionId, after: expected.at(-offset)!.id, raw: true },
+      entry => {
+        entries.push(entry)
+      }
+    )
+    expect(entries).toEqual(expected.slice(expected.length - offset + 1))
+    expect(from).toEqual([1024])
+  }
+
+  from.length = 0
+  const onEntry = vi.fn()
+  await expect(
+    manager.read({ sessionId, after: 'missing', raw: true }, onEntry)
+  ).rejects.toMatchObject({
+    kind: 'invalid-request',
+    message: 'That event id is not in this session.'
+  })
+  expect(onEntry).not.toHaveBeenCalled()
+  expect(from).toEqual([1024, undefined])
+})
+
 test('lazy preparation yields, persists progress, and restarts from the last committed page', async () => {
   const { host, directory, append, reader, state, view, full } = fixture()
   append('legacy', data(Array.from({ length: 600 }, (_, i) => message(i))))

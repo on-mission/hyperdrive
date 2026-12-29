@@ -645,7 +645,8 @@ export const createSessionManagerForKeeper = async (
       raw?: boolean
       types?: readonly Entry['type'][]
     },
-    onEntries: (entries: Entry[]) => void | Promise<void>
+    onEntries: (entries: Entry[]) => void | Promise<void>,
+    pinned?: ReturnType<KeeperHost['historySnapshot']>
   ): Promise<{
     epoch: string
     project: ReturnType<typeof createSharedProjection>
@@ -661,7 +662,8 @@ export const createSessionManagerForKeeper = async (
     let view: ReturnType<KeeperHost['historySnapshot']>
     try {
       savedCache = host.readReaderCache(id)
-      if (input.canonical === false && !input.live) {
+      if (pinned !== undefined) view = pinned
+      else if (input.canonical === false && !input.live) {
         const snapshot = host.sessionSnapshot({ sessionId: id })
         view = host.historySnapshot(id, snapshot.expected.historyRevision)
         if (view.tail.incarnation !== snapshot.historyTail.incarnation)
@@ -676,25 +678,18 @@ export const createSessionManagerForKeeper = async (
     }
     const saved = savedCache
     const current = view.tail
-    // A reader cache whose anchor or suffix holds `after`: only the suffix is
-    // read, in pages, from the cache's projection.
-    if (
-      after !== null &&
-      saved !== undefined &&
-      !input.live &&
-      saved.epoch === view.epoch &&
-      saved.tail.incarnation === current.incarnation &&
-      saved.tail.entry <= (view.through ?? view.historyRevision) &&
-      saved.tail.position <= current.position &&
-      saved.tail.entry - saved.tail.position ===
-        current.entry - current.position
-    ) {
+    const trySuffix = async (
+      from: number,
+      checkpoint: Parameters<typeof createSharedProjection>[4],
+      anchor?: Entry
+    ) => {
+      if (after === null) return undefined
       let delivered = false
       const cached = afterAnchor(after, entries => {
         delivered = true
         return onEntries(entries)
       })
-      if (saved.anchor.id === after) cached.state.found = true
+      if (anchor?.id === after) cached.state.found = true
       let usable = true
       let project: ReturnType<typeof createSharedProjection> | undefined
       let last: Entry | undefined
@@ -704,13 +699,13 @@ export const createSessionManagerForKeeper = async (
           nameModel,
           reportRejectedEvent,
           undefined,
-          saved.projection
+          checkpoint
         )
         last = await projectPages(
           sessionId,
           view,
           project,
-          saved.tail.entry,
+          from,
           cached.handle,
           undefined,
           undefined,
@@ -732,8 +727,56 @@ export const createSessionManagerForKeeper = async (
           epoch: view.epoch,
           tail: current,
           found: true,
-          last: last ?? saved.anchor
+          last: last ?? anchor
         }
+      return undefined
+    }
+    if (after !== null && !input.live) {
+      // An exact reader anchor is cheapest. Otherwise try a stable checkpoint
+      // near the end before walking an older reader cache's suffix.
+      const compatible =
+        saved?.epoch === view.epoch &&
+        saved.tail.incarnation === current.incarnation &&
+        saved.tail.entry <= (view.through ?? view.historyRevision) &&
+        saved.tail.position <= current.position &&
+        saved.tail.entry - saved.tail.position ===
+          current.entry - current.position
+          ? saved
+          : undefined
+      let searchedFrom: number | undefined
+      if (compatible?.anchor.id === after) {
+        const match = await trySuffix(
+          compatible.tail.entry,
+          compatible.projection,
+          compatible.anchor
+        )
+        if (match !== undefined) return match
+      }
+      if (input.canonical !== false) {
+        let point: ReturnType<typeof messageTail.seekCheckpoint> = undefined
+        try {
+          point = messageTail.seekCheckpoint(view, after)
+        } catch {
+          // A derived checkpoint can be unavailable or unreadable.
+        }
+        if (point !== undefined) {
+          const match = await trySuffix(point.cursor, point.checkpoint)
+          if (match !== undefined) return match
+          searchedFrom = point.cursor
+        }
+      }
+      if (
+        compatible !== undefined &&
+        compatible.anchor.id !== after &&
+        (searchedFrom === undefined || compatible.tail.entry < searchedFrom)
+      ) {
+        const match = await trySuffix(
+          compatible.tail.entry,
+          compatible.projection,
+          compatible.anchor
+        )
+        if (match !== undefined) return match
+      }
     }
     const project = createSharedProjection(
       sessionId,
@@ -3473,7 +3516,8 @@ export const createSessionManagerForKeeper = async (
           async page => {
             for (const entry of page)
               if (deliversEntry(entry, input)) await onEntry(entry)
-          }
+          },
+          indexed.types === undefined ? view : undefined
         )
         if (!found)
           throw new HyperFailure(

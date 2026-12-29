@@ -152,6 +152,14 @@ export class MessageTailStore {
     return this.decode(row, checkpoint)
   }
 
+  checkpointThrough(position: number): MessageTailPoint | undefined {
+    const row = this.prepare(`
+      SELECT value FROM message_tail_checkpoint WHERE cursor <= ?
+      ORDER BY cursor DESC LIMIT 1
+    `).get(position)
+    return this.decode(row, checkpoint)
+  }
+
   anchor(id: string, type?: MessageType): TailMessage | undefined {
     return this.readMessage(
       this.prepare(`
