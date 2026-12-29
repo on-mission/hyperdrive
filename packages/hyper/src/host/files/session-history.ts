@@ -389,39 +389,48 @@ export const createSessionHistory = (
   const guardEpoch = (sessionId: SessionId, expected: string) => {
     let pinned = files.openActive(sessionId)
     let token = files.historyCacheToken(sessionId)
-    let rootVersion = pinned.index.historyDataVersion()
-    let activeVersion =
-      pinned.store === pinned.index
-        ? rootVersion
-        : pinned.store.historyDataVersion()
+    const versions = () => {
+      const root = pinned.index.historyDataVersion()
+      return [
+        root,
+        pinned.store === pinned.index ? root : pinned.store.historyDataVersion()
+      ] as const
+    }
+    const generation = () => {
+      const root = pinned.index.historyGeneration()
+      const active =
+        pinned.store === pinned.index ? root : pinned.store.historyGeneration()
+      return JSON.stringify([root, active])
+    }
+    let [rootVersion, activeVersion] = versions()
+    let savedGeneration = generation()
     let current = epoch(sessionId) === expected
     return {
       check() {
         if (!current) return false
         const nextToken = files.historyCacheToken(sessionId)
-        const root = pinned.index.historyDataVersion()
-        const active =
-          pinned.store === pinned.index
-            ? root
-            : pinned.store.historyDataVersion()
+        if (nextToken === undefined) return false
+        const [root, active] = versions()
         if (
           nextToken === token &&
           root === rootVersion &&
           active === activeVersion
         )
           return true
-        current = epoch(sessionId) === expected
-        if (current && nextToken !== token) {
-          const prior = pinned
-          pinned = files.openActive(sessionId)
-          prior.close()
+        const nextGeneration = generation()
+        if (nextToken !== token || nextGeneration !== savedGeneration) {
+          current = epoch(sessionId) === expected
+          if (current && nextToken !== token) {
+            const prior = pinned
+            pinned = files.openActive(sessionId)
+            prior.close()
+          }
+          token = nextToken
+          savedGeneration = generation()
         }
-        token = nextToken
-        rootVersion = pinned.index.historyDataVersion()
-        activeVersion =
-          pinned.store === pinned.index
-            ? rootVersion
-            : pinned.store.historyDataVersion()
+        const versionsNow = versions()
+        rootVersion = versionsNow[0]
+        activeVersion = versionsNow[1]
         return current
       },
       close: () => pinned.close()

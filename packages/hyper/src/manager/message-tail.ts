@@ -264,7 +264,7 @@ export const createMessageTail = (
     index(id, store => store.at(retired).finishRetirement())
   }
 
-  const prepare = async (view: HistorySnapshot) => {
+  const build = async (view: HistorySnapshot) => {
     const id = view.sessionId
     const timing = timedStoreWork?.('message-tail', id, view.tail.incarnation)
     await host.prepareMessageTailSlots(view, assertOpen)
@@ -483,6 +483,14 @@ export const createMessageTail = (
       timing?.finish()
       await saver?.close()
     }
+  }
+
+  // At most one rebuild is encoding a checkpoint in this manager.
+  let building: Promise<unknown> = Promise.resolve()
+  const prepare = (view: HistorySnapshot): Promise<void> => {
+    const run = building.then(() => build(view))
+    building = run.catch(() => {})
+    return run
   }
 
   const serial = <T>(id: SessionId, work: () => Promise<T>): Promise<T> => {

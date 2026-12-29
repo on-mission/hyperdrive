@@ -188,6 +188,51 @@ test('lazy preparation yields, persists progress, and restarts from the last com
   }
 })
 
+test('a large checkpoint publishes staged chunks and restores open tool output', async () => {
+  const { append, reader, view, state, directory } = fixture()
+  const text = 'output'.repeat(100_000)
+  append(
+    'staged-checkpoint',
+    data([
+      item('open-tool', {
+        type: 'tool.started',
+        toolCallId: 'tool',
+        turnId: 'turn',
+        name: 'Shell',
+        kind: 'command',
+        input: 'example'
+      }),
+      item('tool-output', {
+        type: 'tool.output',
+        toolCallId: 'tool',
+        turnId: 'turn',
+        text
+      }),
+      message(0),
+      message(1)
+    ])
+  )
+  const part = await reader().read(view(), 2, {})
+  expect(part?.entries.map(entry => entry.id)).toContain('m0')
+  expect([...state()!.checkpoint.projection.tools.values()][0]?.output).toEqual(
+    [text]
+  )
+  const db = new DatabaseSync(join(directory, 'session.sqlite'), {
+    readOnly: true
+  })
+  try {
+    const chunks = db
+      .prepare(
+        'SELECT count(*) AS count, max(length(bytes)) AS largest FROM message_tail_payload'
+      )
+      .get()
+    expect(Number(chunks?.['count'])).toBeGreaterThan(1)
+    expect(Number(chunks?.['largest'])).toBeLessThanOrEqual(128 * 1024)
+  } finally {
+    db.close()
+  }
+})
+
 test('approval holds keep the durable checkpoint before the hold and drain in slices', async () => {
   const { host, directory, append, reader, state, view, full } = fixture()
   const length = 768
