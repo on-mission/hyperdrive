@@ -554,8 +554,9 @@ export const createRouting = (options: {
             requireDelivery({ delivery: 'unknown' }, sessionId)
           else requireDelivery(sent, sessionId)
         } else {
+          checkSendGeneration(sessionId, generation)
           requireDelivery(
-            await options.host.send({ sessionId, id, command }),
+            await options.host.send({ sessionId, id, command, stopRequested }),
             sessionId
           )
         }
@@ -674,6 +675,7 @@ export const createRouting = (options: {
           await options.host.send({
             sessionId,
             id,
+            stopRequested,
             command: {
               type: 'reply',
               request: question,

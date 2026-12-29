@@ -271,6 +271,69 @@ test('a rejected recovery settles the accepted send once', async () => {
   expect(routes).toEqual([])
 })
 
+test.each([
+  'unsubmitted',
+  'not-written'
+] as const)('Stop during lookup holds a recovered %s send until release', async status => {
+  const id = 'recover-held'
+  const receipts = new Map<string, CommandEntry>([
+    [
+      id,
+      {
+        id,
+        command: { type: 'prompt', text: id },
+        owningTurnId: null,
+        writes: [],
+        ...(status === 'unsubmitted'
+          ? { unsubmitted: true }
+          : { result: { delivery: 'not-written' } })
+      }
+    ]
+  ])
+  let stopOnLookup = true
+  const state = setup(
+    false,
+    undefined,
+    [],
+    undefined,
+    receipts,
+    undefined,
+    undefined,
+    {
+      ensure: async () => ({ ok: true }),
+      deferred: commandId => {
+        if (commandId === id && stopOnLookup) {
+          stopOnLookup = false
+          state.routing.cancelWaitingSends('s')
+          state.routing.hold('s', 'stop')
+        }
+        return undefined
+      }
+    }
+  )
+  state.endTurn()
+  state.handOverOnly()
+  await expect(
+    state.routing.send({ ...agentMessage(id), queue: false })
+  ).resolves.toBe('queued')
+  await vi.waitFor(() =>
+    expect(state.entries).toContainEqual(
+      expect.objectContaining({
+        type: 'message.handover',
+        messageId: id,
+        state: 'missed'
+      })
+    )
+  )
+  expect(state.routes).toEqual([])
+  expect(outcomes(state.entries, id)).toEqual([])
+  await state.routing.releaseQueue({ sessionId: 's', commandId: 'release' })
+  await vi.waitFor(() =>
+    expect(outcomes(state.entries, id)).toEqual(['delivered'])
+  )
+  expect(state.routes).toEqual(['prompt'])
+})
+
 test('a recovered send queued for the next host settles from its eventual receipt', async () => {
   let receipt: CommandResult | undefined
   let releaseOnLookup = true

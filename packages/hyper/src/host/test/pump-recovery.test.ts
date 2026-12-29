@@ -87,6 +87,69 @@ const host = (
   }
 }
 
+test('Stop during submission keeps an explicit prompt retry unwritten and retryable', async () => {
+  const keeper = new FakeKeeper()
+  const ledger = new MemorySessionLedger()
+  const id = 'stopped-retry'
+  const command = { type: 'prompt', text: 'try again' } as const
+  await ledger.saveCommand({
+    id,
+    command,
+    owningTurnId: null,
+    writes: encoded,
+    unsubmitted: true
+  })
+  const marking = Promise.withResolvers<void>()
+  const resume = Promise.withResolvers<void>()
+  const mark = ledger.markCommandSubmitted.bind(ledger)
+  vi.spyOn(ledger, 'markCommandSubmitted').mockImplementationOnce(async id => {
+    await mark(id)
+    marking.resolve()
+    await resume.promise
+  })
+  let held = true
+  let stopped = false
+  const session = host(keeper, { ledger, queueHeld: () => held })
+  try {
+    held = false
+    const sent = session.commands.send(
+      id,
+      command,
+      null,
+      undefined,
+      undefined,
+      () => stopped
+    )
+    await marking.promise
+    held = true
+    stopped = true
+    resume.resolve()
+    await expect(sent).resolves.toMatchObject({
+      delivery: 'not-written',
+      refused: { code: 'cancelled' }
+    })
+    expect(keeper.calls.filter(call => call.type === 'write')).toEqual([])
+    expect((await ledger.getCommand(id))?.result).toEqual({
+      delivery: 'not-written'
+    })
+    held = false
+    await session.commands.send(
+      id,
+      command,
+      null,
+      undefined,
+      undefined,
+      () => false
+    )
+    expect(keeper.calls.filter(call => call.type === 'write')).toEqual([
+      { type: 'write', opId: opId.command(incarnation, id, 0) }
+    ])
+  } finally {
+    resume.resolve()
+    await session.stop()
+  }
+})
+
 test.each([
   'prompt',
   'steer',
