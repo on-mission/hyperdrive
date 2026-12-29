@@ -43,23 +43,42 @@ const inspectStore = <T>(
   }
 }
 
+// Extended SQLite result code for a hot journal on a read-only handle.
+const sqliteReadonlyRollback = 776
+
 const canMigrate = (version: number): boolean =>
   version >= oldestMigratableVersion && version < sessionStoreVersion
 
-/** Older steps can touch history. Keep their entire transaction off the host loop. */
-const migrateLegacyStore = (directory: string): Promise<void> => {
+/** Keep history-sized migrations and crash recovery off the host loop. */
+const runStoreWorker = (
+  directory: string,
+  operation: 'recover-version' | 'migrate'
+): Promise<number> => {
   const source = import.meta.url.endsWith('.ts')
   const worker = new Worker(
-    `const { workerData } = require('node:worker_threads')
+    `const { parentPort, workerData } = require('node:worker_threads')
      void (async () => {
+       if (workerData.operation === 'recover-version') {
+         const { DatabaseSync } = require('node:sqlite')
+         const db = new DatabaseSync(workerData.path)
+         try {
+           parentPort.postMessage(db.prepare('PRAGMA user_version').get().user_version)
+         } finally {
+           db.close()
+         }
+         return
+       }
        if (workerData.loader) require(workerData.loader).register()
-       const { DurableSessionStore } = await import(workerData.module)
+       const { DurableSessionStore, sessionStoreVersion } = await import(workerData.module)
        DurableSessionStore.open(workerData.directory, { migrate: true }).close()
+       parentPort.postMessage(sessionStoreVersion)
      })().catch(error => { throw error })`,
     {
       eval: true,
       workerData: {
         directory,
+        operation,
+        path: join(directory, 'session.sqlite'),
         module: new URL(
           source ? '../session-store.ts' : '../session-store.js',
           import.meta.url
@@ -72,13 +91,18 @@ const migrateLegacyStore = (directory: string): Promise<void> => {
   )
   return new Promise((resolve, reject) => {
     let failure: Error | undefined
+    let version: number | undefined
+    worker.once('message', value => {
+      version = value
+    })
     worker.once('error', error => {
       failure = error
     })
     worker.once('exit', code => {
       if (failure !== undefined) reject(failure)
-      else if (code === 0) resolve()
-      else reject(new Error(`Store migration worker exited with code ${code}.`))
+      else if (code === 0 && version !== undefined) resolve(version)
+      else
+        reject(new Error(`Store preparation worker exited with code ${code}.`))
     })
   })
 }
@@ -90,14 +114,28 @@ export const migrateStoreFile = async (
   report: (bytes: number, done: 0 | 1) => void
 ): Promise<void> => {
   const path = join(directory, 'session.sqlite')
-  const version = inspectStore(path, (_db, version) => version)
-  if (!canMigrate(version)) return
   authorize()
+  let version: number
+  try {
+    version = inspectStore(path, (_db, version) => version)
+  } catch (error) {
+    // SQLite must write to roll back a hot journal before it can read the
+    // version. The lease allows recovery and the worker keeps it off the loop.
+    if (
+      !(error instanceof Error) ||
+      !('errcode' in error) ||
+      error.errcode !== sqliteReadonlyRollback
+    )
+      throw error
+    authorize()
+    version = await runStoreWorker(directory, 'recover-version')
+  }
+  if (!canMigrate(version)) return
   const { size } = statSync(path)
   report(size, 0)
   try {
     authorize()
-    if (version < 11) await migrateLegacyStore(directory)
+    if (version < 11) await runStoreWorker(directory, 'migrate')
     else DurableSessionStore.open(directory, { migrate: true }).close()
   } finally {
     report(size, 1)

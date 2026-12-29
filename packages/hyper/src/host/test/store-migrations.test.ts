@@ -1,3 +1,4 @@
+import { spawnSync } from 'node:child_process'
 import {
   cpSync,
   existsSync,
@@ -1381,6 +1382,54 @@ const prepareHistory = async (dataDirectory: string) => {
     'fixture-session' as SessionId
   )
 }
+
+test('store preparation recovers a hot rollback journal before checking the schema', async () => {
+  const dataDirectory = await copyOfFixture()
+  await prepareHistory(dataDirectory)
+  const path = join(
+    dataDirectory,
+    'sessions',
+    'fixture-session',
+    'session.sqlite'
+  )
+  const writer = spawnSync(
+    process.execPath,
+    [
+      '-e',
+      `const { DatabaseSync } = require('node:sqlite')
+       const db = new DatabaseSync(process.argv[1])
+       db.exec(\`
+         PRAGMA journal_mode=DELETE;
+         CREATE TABLE crash_fixture (value BLOB);
+         INSERT INTO crash_fixture VALUES (zeroblob(65536));
+         PRAGMA cache_size=1;
+         BEGIN IMMEDIATE;
+         UPDATE crash_fixture SET value=randomblob(65536);
+         PRAGMA user_version=14;
+       \`)
+       process.kill(process.pid, 'SIGKILL')`,
+      path
+    ],
+    { encoding: 'utf8' }
+  )
+  expect(writer.error, writer.stderr).toBeUndefined()
+  expect(() => version(path)).toThrow(/readonly database/)
+
+  await prepareHistory(dataDirectory)
+  expect(version(path)).toBe(sessionStoreVersion)
+  const db = new DatabaseSync(path, { readOnly: true })
+  try {
+    expect(
+      db
+        .prepare(
+          'SELECT value = zeroblob(65536) AS restored FROM crash_fixture'
+        )
+        .get()
+    ).toEqual({ restored: 1 })
+  } finally {
+    db.close()
+  }
+})
 
 test('history preparation discovers repair markers and skips stores it already checked', async () => {
   const dataDirectory = await copyOfFixture()
