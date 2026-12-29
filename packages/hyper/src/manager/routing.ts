@@ -902,12 +902,13 @@ export const createRouting = (options: {
       state: 'handed-over'
     })
     try {
-      await routeActNow(
+      const route = await routeActNow(
         { ...message, sessionId, queue: false },
         id,
         generation,
         true
       )
+      if (route === 'queued') return
       record(sessionId, {
         type: 'message.resolved',
         messageId: id,
@@ -949,11 +950,71 @@ export const createRouting = (options: {
     }
   }
 
+  const reconcileRecoveredSend = async (
+    sessionId: SessionId,
+    message: QueuedMessage
+  ): Promise<boolean> => {
+    if (!message.actNow || message.handover.state !== 'handed-over')
+      return false
+    const id = message.messageId
+    const { entry, deferred, echoed } = await options.host.readCommand(
+      sessionId,
+      id,
+      {
+        type: 'prompt',
+        ...outgoingTextOf(message)
+      }
+    )
+    if (
+      echoed ||
+      options.host.promptDelivery(sessionId, id).state === 'confirmed'
+    ) {
+      record(sessionId, {
+        type: 'message.resolved',
+        messageId: id,
+        outcome: 'delivered'
+      })
+      return true
+    }
+    if (deferred === undefined) return false
+    const receipt = deferred.delivery === 'queued' ? entry?.result : deferred
+    if (receipt === undefined || receipt.delivery === 'queued') return true
+    if (receipt.delivery === 'not-written' && receipt.refused === undefined) {
+      recordMissed(sessionId, id)
+      return true
+    }
+    const failure =
+      receipt.refused === undefined
+        ? undefined
+        : failureFields(operationFailure(receipt.refused, { sessionId }))
+    if (receipt.delivery === 'written' && failure === undefined)
+      record(sessionId, {
+        type: 'message.resolved',
+        messageId: id,
+        outcome: 'delivered'
+      })
+    else
+      record(sessionId, {
+        type: 'message.resolved',
+        messageId: id,
+        outcome:
+          receipt.delivery === 'unknown' || receipt.delivery === 'partial'
+            ? 'unknown'
+            : 'failed',
+        reason:
+          failure?.message || 'Hyper could not confirm whether this arrived.',
+        ...(failure === undefined ? {} : { failure })
+      })
+    return true
+  }
+
   const drain = async (sessionId: string): Promise<void> => {
     if (options.phase() !== 'open' || inFlight.has(sessionId)) return
     await settleSteers(sessionId)
     const session = sessionId as SessionId
     settleBatchMembers(session)
+    const handed = nextQueuedMessage(queue(sessionId))
+    if (handed !== undefined) await reconcileRecoveredSend(session, handed)
     const current = queue(sessionId)
     if (current.unknown.length > 0) {
       const echoed = observed.get(sessionId)?.echoes
@@ -1012,7 +1073,36 @@ export const createRouting = (options: {
     await serializeSession(sessionId, async () => {
       if (options.phase() !== 'open') return
       if (options.host.sessionSnapshot({ sessionId: session }).agentGone) {
-        const ready = await options.host.ensureAgent(session)
+        let ready: Awaited<ReturnType<Host['ensureAgent']>>
+        try {
+          ready = await options.host.ensureAgent(session)
+        } catch (error) {
+          if (
+            options.phase() !== 'open' ||
+            generation !== generationForSend(sessionId)
+          )
+            return
+          const failure = failureFields(
+            error instanceof HyperFailure
+              ? error
+              : new HyperFailure('provider-unavailable', String(error), {
+                  sessionId
+                })
+          )
+          if (message.actNow)
+            record(sessionId, {
+              type: 'message.resolved',
+              messageId: message.messageId,
+              outcome: 'failed',
+              reason: failure.message,
+              failure
+            })
+          else {
+            options.host.holdQueue(session)
+            record(sessionId, { type: 'notice', message: failure.message })
+          }
+          return
+        }
         if ('refused' in ready) {
           if (
             options.phase() !== 'open' ||
@@ -2167,6 +2257,8 @@ export const createRouting = (options: {
     clearQueueRetries,
     hasWaitingMessages: (sessionId: string) =>
       queue(sessionId).queued.length > 0,
+    hasWaitingRecoverySend: (sessionId: string) =>
+      queue(sessionId).queued.some(message => message.actNow),
     send,
     answer,
     decline,
@@ -2212,6 +2304,7 @@ export const createRouting = (options: {
           pending.handover.turnId !== undefined
         )
           continue
+        if (await reconcileRecoveredSend(session, pending)) continue
         const id = pending.batch?.commandId ?? pending.messageId
         if (pending.batch !== undefined && recoveredBatches.has(id)) continue
         recoveredBatches.add(id)

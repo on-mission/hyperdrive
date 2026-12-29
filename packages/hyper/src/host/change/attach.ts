@@ -109,16 +109,16 @@ export const createAttach = (
         }
       }
       signal?.throwIfAborted()
-      if (lifecycle.phase() !== 'attaching')
-        await slowWork(hooks.report, 'prepareHistory', sessionId, () =>
-          files.prepareHistory(sessionId, lifecycle.hostSignal())
-        )
       const directory = files.root(sessionId)
       let root: DurableSessionStore<JsonValue> | undefined
       let store: DurableSessionStore<JsonValue> | undefined
       let active: string
       let state: ReturnType<DurableSessionStore<JsonValue>['state']>
       try {
+        if (lifecycle.phase() !== 'attaching')
+          await slowWork(hooks.report, 'prepareHistory', sessionId, () =>
+            files.prepareHistory(sessionId, lifecycle.hostSignal())
+          )
         root = DurableSessionStore.open<JsonValue>(directory)
         const replacement = root
           .replacements()

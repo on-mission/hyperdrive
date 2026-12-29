@@ -283,7 +283,11 @@ export const applyQueueEntry = (
               }
             }
           : queue
-      return applySendCommand(tracked, entry)
+      const applied = applySendCommand(tracked, entry)
+      return entry.state === 'settled' &&
+        !applied.queued.some(message => message.messageId === entry.commandId)
+        ? withoutIntent(applied, entry.commandId)
+        : applied
     }
     case 'session.forked':
       return emptyMessageQueue

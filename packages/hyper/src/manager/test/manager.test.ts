@@ -874,9 +874,11 @@ const appTools = {
   call: async () => ({ text: 'ok' })
 }
 
-test.skipIf(keeperBinary === null).each([false, true])(
-  'a send is durable while attachment waits for repair (stop during recovery: %s)',
-  async stopDuringRecovery => {
+test
+  .skipIf(keeperBinary === null)
+  .each(['no stop', 'repair', 'ready', 'failure'] as const)(
+  'a send is durable while attachment waits for repair (%s)',
+  async scenario => {
     const { base, dataDirectory, options, bundle } = await fixture()
     const manager = await createSessionManager(options)
     const session = await manager.startSession({
@@ -904,6 +906,31 @@ test.skipIf(keeperBinary === null).each([false, true])(
         return repair.promise
       })
     const writes = vi.spyOn(bundle.agent.driver, 'encode')
+    const ready = Promise.withResolvers<void>()
+    const dispatch = Promise.withResolvers<void>()
+    const openHost = keeperHost.createKeeperHost
+    const appended: unknown[] = []
+    const pauseDispatch = vi
+      .spyOn(keeperHost, 'createKeeperHost')
+      .mockImplementation(input => {
+        const host = openHost(input)
+        return {
+          ...host,
+          appendHistory(input) {
+            const result = host.appendHistory(input)
+            appended.push(...input.entries)
+            return result
+          },
+          async ensureAgent(...args) {
+            const result = await host.ensureAgent(...args)
+            if (scenario === 'ready' && 'ok' in result) {
+              ready.resolve()
+              await dispatch.promise
+            }
+            return result
+          }
+        }
+      })
     const reopened = await createSessionManager(options)
     const send = {
       ...session,
@@ -933,12 +960,35 @@ test.skipIf(keeperBinary === null).each([false, true])(
         store.close()
       }
       expect(promptWrites()).toHaveLength(0)
-      if (stopDuringRecovery) {
+      if (scenario === 'failure') {
+        repair.reject(new Error('fixture repair failure'))
+        await vi.waitFor(() =>
+          expect(appended).toContainEqual(
+            expect.objectContaining({
+              type: 'message.resolved',
+              messageId: send.commandId,
+              outcome: 'failed',
+              failure: expect.objectContaining({
+                message: expect.stringContaining('fixture repair failure')
+              })
+            })
+          )
+        )
+        expect(runRepair).toHaveBeenCalledTimes(1)
+        expect(promptWrites()).toHaveLength(0)
+        return
+      }
+      if (scenario === 'repair' || scenario === 'ready') {
+        if (scenario === 'ready') {
+          repair.resolve(false)
+          await ready.promise
+        }
         const stopping = reopened.stop({
           ...session,
           commandId: 'stop-during-repair'
         })
         repair.resolve(false)
+        dispatch.resolve()
         await expect(stopping).resolves.toBe('stopped')
         expect(promptWrites()).toHaveLength(0)
         await reopened.releaseQueue({
@@ -965,7 +1015,9 @@ test.skipIf(keeperBinary === null).each([false, true])(
       expect(promptWrites()).toHaveLength(1)
     } finally {
       repair.resolve(false)
+      dispatch.resolve()
       await reopened.close()
+      pauseDispatch.mockRestore()
       runRepair.mockRestore()
       writes.mockRestore()
     }

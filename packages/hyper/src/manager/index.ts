@@ -4188,8 +4188,9 @@ export const createSessionManagerForKeeper = async (
       if (existing !== undefined) return existing
       const session = asId(sessionId)
       const heldRecovery =
-        host.sessionSnapshot({ sessionId: session }).agentGone &&
-        routing.hasWaitingMessages(sessionId)
+        routing.hasWaitingRecoverySend(sessionId) ||
+        (host.sessionSnapshot({ sessionId: session }).agentGone &&
+          routing.hasWaitingMessages(sessionId))
       if (heldRecovery) {
         routing.cancelWaitingSends(sessionId)
         routing.hold(sessionId, commandId)
