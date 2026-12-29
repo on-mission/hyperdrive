@@ -20,7 +20,6 @@ import type {
   DurableSessionStore,
   HistoryCursor,
   HistoryEntry,
-  HistoryRaw,
   HistoryTail,
   ReplacementPlan,
   SessionDefinition
@@ -434,7 +433,7 @@ export const createSessionHistory = (
    */
   function* pages(
     view: HistorySnapshot,
-    options: { raw?: HistoryRaw; after?: HistoryCursor } = {}
+    options: { raw?: boolean; after?: HistoryCursor } = {}
   ): Generator<HistoryEntry<JsonValue>[]> {
     const { after } = options
     const raw = options.raw ?? true
@@ -561,8 +560,7 @@ export const createSessionHistory = (
    */
   const typedPages = async (
     view: HistorySnapshot,
-    types: readonly string[],
-    raw: HistoryRaw = true
+    types: readonly string[]
   ): Promise<Generator<HistoryEntry<JsonValue>[]> | undefined> => {
     if (types.includes('raw')) return undefined
     const limit = view.through ?? Infinity
@@ -581,11 +579,7 @@ export const createSessionHistory = (
           store.definition.incarnation
         )
         try {
-          // A cold display window should not decode the vendor stream just
-          // to populate an optional index. Reuse it only if it is ready.
-          if (raw === 'diagnostics') {
-            if ((store.typedThrough() ?? 0) < endOf(segment)) return undefined
-          } else if (!(await store.ensureHistoryTypes(endOf(segment), timing)))
+          if (!(await store.ensureHistoryTypes(endOf(segment), timing)))
             return undefined
         } finally {
           try {
@@ -598,14 +592,13 @@ export const createSessionHistory = (
         return undefined
       }
     }
-    return walkTyped(view, types, endOf, raw)
+    return walkTyped(view, types, endOf)
   }
 
   function* walkTyped(
     view: HistorySnapshot,
     types: readonly string[],
-    endOf: (segment: HistorySegment) => number,
-    raw: HistoryRaw
+    endOf: (segment: HistorySegment) => number
   ): Generator<HistoryEntry<JsonValue>[]> {
     const limit = view.through ?? Infinity
     let pending: HistoryEntry<JsonValue>[] = []
@@ -641,7 +634,7 @@ export const createSessionHistory = (
         for (let index = 0; index < positions.length; ) {
           const slice = positions.slice(index, index + pageRows)
           index += slice.length
-          for (const row of store.historyAt(slice, raw, segment.bindings)) {
+          for (const row of store.historyAt(slice, true, segment.bindings)) {
             const entry = row as HistoryEntry<JsonValue>
             if (segment.seeds.has(row.cursor.entry))
               entry.resume = segment.seeds.get(row.cursor.entry)

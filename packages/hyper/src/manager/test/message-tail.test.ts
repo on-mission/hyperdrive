@@ -667,30 +667,8 @@ test('the message index follows a fork seed and then a replacement', async () =>
   expect(view().epoch).not.toBe(previousEpoch)
 })
 
-test('an unprepared message window streams the same entries and skips vendor BLOBs for display', async () => {
+test('an unprepared display window preserves corruption diagnostics and their bytes', async () => {
   const { directory, append, full } = fixture()
-  const store = DurableSessionStore.open<JsonValue>(directory)
-  try {
-    for (let index = 0; index < 70; index++) {
-      await store.commit({
-        savedSeq: index,
-        activeTurnId: null,
-        resume: undefined,
-        display: [],
-        raw: [
-          {
-            type: 'raw',
-            key: `raw-${index}` as SourceKey,
-            at: 1,
-            frame: 'x'.repeat(4096)
-          }
-        ],
-        ends: []
-      })
-    }
-  } finally {
-    store.close()
-  }
   append(
     'messages',
     data([
@@ -703,11 +681,39 @@ test('an unprepared message window streams the same entries and skips vendor BLO
       item('final-notice', { type: 'notice', message: 'trailer' })
     ])
   )
+  const store = DurableSessionStore.open<JsonValue>(directory)
+  try {
+    await store.commit({
+      savedSeq: 0,
+      activeTurnId: null,
+      resume: undefined,
+      display: [],
+      raw: [
+        {
+          type: 'raw',
+          key: 'damaged-raw' as SourceKey,
+          at: 1,
+          frame: 'original'
+        }
+      ],
+      ends: []
+    })
+  } finally {
+    store.close()
+  }
+  const bytes = Buffer.from('bad raw BLOB')
+  const db = new DatabaseSync(join(directory, 'session.sqlite'))
+  try {
+    db.prepare(
+      'UPDATE history_raw SET value = ? WHERE position = (SELECT MAX(position) FROM history)'
+    ).run(bytes)
+  } finally {
+    db.close()
+  }
   const baseline = full()
   // Keep preparation out of the way so each assertion exercises the cold
   // fallback. A typed selection bypasses the optional recent cache.
   const originalOpen = keeperHost.createKeeperHost
-  const optionsSeen: unknown[] = []
   const hook = vi
     .spyOn(keeperHost, 'createKeeperHost')
     .mockImplementation(options => {
@@ -716,10 +722,6 @@ test('an unprepared message window streams the same entries and skips vendor BLO
         ...opened,
         withRecent() {
           throw new UnreadableMessageTail('fixture: index unavailable')
-        },
-        historyPages(view, input) {
-          optionsSeen.push(input?.raw)
-          return opened.historyPages(view, input)
         }
       }
     })
@@ -749,8 +751,13 @@ test('an unprepared message window streams the same entries and skips vendor BLO
     expect({ entries, older: result.older, newer: result.newer }).toEqual(
       expected
     )
-    expect(optionsSeen).toContain('diagnostics')
-    expect(optionsSeen).not.toContain(true)
+    expect(entries).toContainEqual(
+      expect.objectContaining({
+        type: 'raw',
+        issue: expect.any(String),
+        frame: { encoding: 'base64', bytes: bytes.toString('base64') }
+      })
+    )
   } finally {
     await manager.close()
   }

@@ -29,7 +29,7 @@ import {
 } from '../events/projection.js'
 import { recentEntryId } from '../events/read-from.js'
 import { readerCacheVersion } from '../events/reader-cache.js'
-import { recentPart, recentWindow } from '../events/recent.js'
+import { readRecentWindow, recentPart, recentWindow } from '../events/recent.js'
 import type {
   GoalAction,
   GoalResult,
@@ -535,30 +535,25 @@ export const createSessionManagerForKeeper = async (
     view: ReturnType<KeeperHost['historySnapshot']>,
     project: ReturnType<typeof createSharedProjection>,
     from: number | undefined,
-    onEntries: (entries: Entry[]) => void | Promise<void>,
+    onEntries: (entries: Entry[]) => false | void | Promise<false | void>,
     observe?: (entries: readonly LogEntry[]) => void,
     types?: readonly Entry['type'][] | undefined,
     indexed?: { value: boolean } | undefined,
     canonical = true,
-    beforeProject?: () => void,
-    raw = true
+    beforeProject?: () => void
   ): Promise<Entry | undefined> => {
     // A typed walk is only a whole read. A suffix continues a projection that
     // already saw every row, and an `after` anchor may be a type nobody asked
     // for, so both still read the whole log and filter afterwards.
     const typed =
       types !== undefined && from === undefined
-        ? await host.historyPagesTyped(
-            view,
-            walkTypes(types),
-            raw ? true : 'diagnostics'
-          )
+        ? await host.historyPagesTyped(view, walkTypes(types))
         : undefined
     if (typed !== undefined && indexed !== undefined) indexed.value = true
     const pages =
       typed ??
       host.historyPages(view, {
-        raw: raw ? true : 'diagnostics',
+        raw: true,
         ...(from === undefined
           ? {}
           : { after: { entry: from, eventIndex: null } })
@@ -585,12 +580,12 @@ export const createSessionManagerForKeeper = async (
                   observe
                 )
               ]
-            : project(history, raw, observe)
+            : project(history, true, observe)
         } catch (cause) {
           throw unreadable(sessionId, cause)
         }
         last = entries.at(-1) ?? last
-        if (entries.length > 0) await onEntries(entries)
+        if (entries.length > 0 && (await onEntries(entries)) === false) break
         await slice()
       }
     } finally {
@@ -3219,24 +3214,29 @@ export const createSessionManagerForKeeper = async (
                     report
                   )
             if (part === undefined) {
-              const window = recentWindow(indexed.messages, indexed)
-              await projectPages(
-                id,
-                view,
-                createSharedProjection(id, nameModel, reportRejectedEvent),
-                undefined,
-                page => {
-                  for (const entry of page)
-                    if (deliversEntry(entry, input)) window.push(entry)
-                },
-                undefined,
-                indexed.types,
-                undefined,
-                false,
-                undefined,
-                indexed.raw === true
+              part = await readRecentWindow<Entry>(
+                indexed.messages,
+                indexed,
+                async consume => {
+                  await projectPages(
+                    id,
+                    view,
+                    createSharedProjection(id, nameModel, reportRejectedEvent),
+                    undefined,
+                    page => {
+                      for (const entry of page)
+                        if (deliversEntry(entry, input) && !consume(entry))
+                          return false
+                      return undefined
+                    },
+                    undefined,
+                    indexed.types,
+                    undefined,
+                    false
+                  )
+                  return true
+                }
               )
-              part = window.finish()
             }
           }
           if (part === undefined)
