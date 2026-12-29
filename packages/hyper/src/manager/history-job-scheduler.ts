@@ -14,7 +14,7 @@ export const retryHistoryJob = Symbol('history job awaiting repair')
  * closed. Foreground work never waits on the scheduler.
  */
 export const createHistoryJobScheduler = ({
-  assertOpen,
+  assertOpen: assertProducerOpen,
   run,
   report
 }: {
@@ -34,6 +34,10 @@ export const createHistoryJobScheduler = ({
   const quietTimers = new Map<SessionId, ReturnType<typeof setTimeout>>()
   const retryTimers = new Map<SessionId, ReturnType<typeof setTimeout>>()
   const retryDelay = new Map<SessionId, number>()
+  const assertOpen = () => {
+    if (closed) throw new Error('The history job scheduler is closed.')
+    assertProducerOpen()
+  }
 
   const foreground = (id: string) => {
     busy.set(id, (busy.get(id) ?? 0) + 1)
@@ -59,9 +63,19 @@ export const createHistoryJobScheduler = ({
     assertOpen()
   }
 
-  const serial = <T>(id: SessionId, work: () => Promise<T>): Promise<T> => {
+  const serial = async <T>(
+    id: SessionId,
+    work: () => Promise<T>
+  ): Promise<T> => {
+    assertOpen()
     const previous = pending.get(id)
-    const result = previous === undefined ? work() : previous.then(work)
+    const result =
+      previous === undefined
+        ? work()
+        : previous.then(() => {
+            assertOpen()
+            return work()
+          })
     const done = result.then(
       () => {},
       () => {}
@@ -89,8 +103,8 @@ export const createHistoryJobScheduler = ({
       dirty.delete(id)
       const urgent = priority.delete(id)
       void serial(id, async () => {
-        assertOpen()
         const needsIdle = (await run(id, urgent)) === 'idle'
+        if (closed) return
         retryDelay.delete(id)
         if (needsIdle && !quietTimers.has(id)) {
           const timer = setTimeout(

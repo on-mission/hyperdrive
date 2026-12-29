@@ -952,8 +952,8 @@ export const createMessageTail = (
     )
       return undefined
     const pause = async () => jobs.check(id)
-    const onIdle = priority || jobs.isQuiet(id)
     await cleanRetired(id, pause)
+    const onIdle = priority || jobs.isQuiet(id)
     if (await prepare(view, true, onIdle)) return 'idle' as const
     views.set(id, view)
     await cleanRetired(id, pause)
