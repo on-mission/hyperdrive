@@ -217,25 +217,8 @@ jobs:
         run: |
           set -euo pipefail
           pnpm --filter ./packages/hyper run build
-          case "$PLATFORM" in
-            win32-x64)
-              # Hyper's full offline suite doesn't pass on Windows yet (test and
-              # fixture fixes are pending). Windows runs the Keeper files that
-              # pass natively; switch back to the full suite when the Windows
-              # fixes land.
-              windows_keeper_tests=(
-                src/platform/test/windows-tree-members.test.ts
-                src/platform/test/windows-tree-stop.test.ts
-                src/platform/test/keeper-process.test.ts
-                src/keeper/test/windows-busy-pipe.test.ts
-                src/keeper/test/client.test.ts
-                src/host/test/keeper-reused-pid.test.ts
-                src/test/keeper-reaper.test.ts
-              )
-              (cd packages/hyper && pnpm exec vitest run "${windows_keeper_tests[@]}") ;;
-            *)
-              pnpm --filter ./packages/hyper exec vitest run ;;
-          esac
+          # The full offline suite on every platform, Windows included.
+          pnpm --filter ./packages/hyper exec vitest run
       - name: Assemble and pack
         env:
           KEEPER_BIN: ${{ steps.binary.outputs.path }}
