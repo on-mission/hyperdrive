@@ -17,7 +17,11 @@ import type { LaunchSpec } from '../../keeper/protocol.gen.js'
 import { type Incarnation, opId, type Seq } from '../../keeper/record.js'
 import { KeeperRefusal } from '../../keeper/refusal.js'
 import { prepareSocketRoot } from '../../platform/host.js'
-import type { KeeperDescriptor } from '../../platform/keeper-process.js'
+import { identifyProcess, processPresence } from '../../platform/index.js'
+import {
+  type KeeperDescriptor,
+  processView
+} from '../../platform/keeper-process.js'
 import type {
   EndRunningWork,
   AnyProvider as Provider
@@ -66,31 +70,34 @@ export const createKeeperProcesses = (options: {
 
   // A stopped Keeper replies before it exits, and until then a connection to
   // it can open and close unanswered. Its pid can pass to another process, so
-  // a pid still in use proves nothing: its own address has to say it is there.
+  // a pid still in use is checked: another Keeper answers at the address, or
+  // nothing does and the process started at another time.
   const exit = async (
     descriptor: KeeperDescriptor,
     signal?: AbortSignal
   ): Promise<void> => {
+    const owner = processView(descriptor.keeper)
+    let silent = false
     for (;;) {
       if (signal?.aborted)
         throw new HyperFailure(
           'hyper-unavailable',
           'The session manager was released before a stopped Keeper exited.'
         )
-      try {
-        process.kill(descriptor.keeper.pid, 0)
-      } catch (error) {
-        const code =
-          error instanceof Error && 'code' in error ? error.code : undefined
-        if (code === 'ESRCH') return
-        // EPERM: the pid is in use, by another user's process.
-        if (code !== 'EPERM') throw error
-      }
-      try {
-        const client = await openClient(descriptor, signal)
-        client.close()
-      } catch (error) {
-        if (!signal?.aborted && addressLeft(error)) return
+      if (processPresence(descriptor.keeper.pid) === 'absent') return
+      if (silent) {
+        // Reading a start time runs a program, so only a Keeper that has left
+        // its address and is still not gone gets here.
+        if (owner !== null && (await identifyProcess(owner)) === 'dead') return
+      } else {
+        try {
+          const client = await openClient(descriptor, signal)
+          client.close()
+        } catch (error) {
+          if (error instanceof KeeperIdentityMismatch && error.otherKeeper)
+            return
+          silent = addressLeft(error)
+        }
       }
       await delay(10)
     }
