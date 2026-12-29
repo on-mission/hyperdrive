@@ -3021,10 +3021,10 @@ export const createSessionManagerForKeeper = async (
       const { epoch, tail } = host.historySequenceHead(id)
       const revision = tail.entry
       if (rowEndSequence(revision) === undefined) throw sequenceCapacity(id)
-      const head = sequenceHeads.get(id)
+      const saved = sequenceHeads.get(id)
+      const head = saved?.view.epoch === epoch ? saved : undefined
       const current =
-        head?.view.epoch === epoch &&
-        head.view.historyRevision === revision &&
+        head?.view.historyRevision === revision &&
         head.view.tail.incarnation === tail.incarnation
           ? head
           : undefined
@@ -3036,12 +3036,13 @@ export const createSessionManagerForKeeper = async (
       if (snapshot.summary.lastCompletedTurn !== undefined) {
         try {
           turn = host.lastTurn(id, snapshot.summary.lastCompletedTurn)
+          // Appends can move the head without changing a completion's seq.
           if (
             turn !== undefined &&
-            current?.turn?.id === turn.id &&
-            current.turn.seq !== undefined
+            head?.turn?.id === turn.id &&
+            head.turn.seq !== undefined
           )
-            turn = { ...turn, seq: current.turn.seq }
+            turn = { ...turn, seq: head.turn.seq }
         } catch (error) {
           report(`Could not read the last turn: ${String(error)}`)
         }

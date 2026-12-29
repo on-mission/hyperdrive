@@ -2,22 +2,28 @@ import assert from 'node:assert/strict'
 import { readFile, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 
 // The owner may intentionally kill this host to exercise takeover. If the
 // owner's IPC pipe closes first, it cannot start the other side of the case.
 process.once('disconnect', () => process.exit(1))
 
 const [checkout, root, id, side, mode, scenario] = process.argv.slice(2)
-const library = part => import(join(checkout, 'packages/hyper/dist', part))
+const library = part =>
+  import(pathToFileURL(join(checkout, 'packages/hyper/dist', part)).href)
 const { createSessionManager } = await library('index.js')
 const { providers } = await library('standard/providers.js')
 const { ToolSocket } = await library('providers/tool-socket.js')
 const { z } = await import(
-  join(checkout, 'packages/hyper/node_modules/zod/index.js')
+  pathToFileURL(join(checkout, 'packages/hyper/node_modules/zod/index.js')).href
 )
 const provider = providers[id].create(root)
-const source = join(checkout, 'packages/hyper/src/providers')
-const agent = new URL('./agent.mjs', import.meta.url).pathname
+// The cut points belong to this driver, including when the older host runs first.
+const source =
+  scenario === 'helper-wake'
+    ? fileURLToPath(new URL('../../providers/', import.meta.url))
+    : join(checkout, 'packages/hyper/src/providers')
+const agent = fileURLToPath(new URL('./agent.mjs', import.meta.url))
 const session = { sessionId: 'cross-build' }
 const snapshot = join(root, 'prefix.json')
 const calls = []
@@ -699,12 +705,11 @@ try {
         )
       )
     } else {
-      assert.equal(
-        rows.filter(
-          row => row.type === 'notice' && row.message.includes('PARENT-OAK')
-        ).length,
-        1
+      const wake = rows.filter(
+        row => row.type === 'text.completed' && row.text.includes('PARENT-OAK')
       )
+      assert.equal(wake.length, 1, 'The helper wake must deliver its text once')
+      assert.equal(wake[0].turnId, ofType(rows, 'turn.started')[1].turnId)
     }
     assert.equal(await agentPid(), pid)
     if (passBack) {
