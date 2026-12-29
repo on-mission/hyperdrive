@@ -19,6 +19,7 @@ import {
   reportedForkEphemeral,
   savedApprovalFact
 } from '../conversation/history.js'
+import type { RangeBoundary, RangeHead } from '../conversation/range-size.js'
 import { jsonValueSchema } from '../events/json.js'
 import {
   advanceHistoryState,
@@ -2021,6 +2022,45 @@ export class DurableSessionStore<Body extends JsonValue> {
     } catch {
       return undefined
     }
+  }
+
+  /** One keyed boundary from the index build that covers the read snapshot. */
+  turnIndexRange(messageId: string, epoch: string, revision: number): unknown {
+    if (!exists(this.db, 'turn_index_ranges')) return undefined
+    const row = this.db
+      .prepare(`
+      SELECT value FROM turn_index_ranges
+      WHERE id = ? AND epoch = ? AND revision = ?
+    `)
+      .get(messageId, epoch, revision)
+    return row === undefined
+      ? undefined
+      : deserialize(row['value'] as Uint8Array)
+  }
+
+  saveRangeBoundaries(
+    head: Pick<RangeHead, 'epoch' | 'revision'>,
+    boundaries: readonly RangeBoundary[]
+  ): void {
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS turn_index_ranges (
+        id TEXT PRIMARY KEY, epoch TEXT NOT NULL, revision INTEGER NOT NULL, value BLOB NOT NULL
+      )
+    `)
+    const write = this.db.prepare(`
+      INSERT INTO turn_index_ranges VALUES (?, ?, ?, ?)
+      ON CONFLICT(id) DO UPDATE SET
+        epoch = excluded.epoch, revision = excluded.revision, value = excluded.value
+    `)
+    this.transaction(() => {
+      for (const boundary of boundaries)
+        write.run(
+          boundary.messageId,
+          head.epoch,
+          head.revision,
+          serialize(boundary)
+        )
+    })
   }
 
   /** Writes turn index rows; `fresh` drops every earlier row first. */

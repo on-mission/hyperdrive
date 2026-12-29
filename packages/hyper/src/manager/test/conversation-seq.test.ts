@@ -5,6 +5,7 @@ import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { serialize } from 'node:v8'
 import { expect, onTestFinished, test, vi } from 'vitest'
+import { entry, turns } from '../../conversation/test/history-fixture.js'
 import { connectSessionManager } from '../../endpoint/client.js'
 import { serveSessionManager } from '../../endpoint/server.js'
 import { createSharedProjection, makeEntry } from '../../events/projection.js'
@@ -17,6 +18,7 @@ import {
 } from '../../events/sequence.js'
 import { createSequencedProjection } from '../../events/sequenced-projection.js'
 import type { SubscriberDrop } from '../../events/session-types.js'
+import { TurnId } from '../../events/turn-id.js'
 import type { JsonValue, SessionId } from '../../events/values.js'
 import { createSessionFiles } from '../../host/files/session-files.js'
 import { createSessionHistory } from '../../host/files/session-history.js'
@@ -674,6 +676,159 @@ test('served session heads distinguish unknown, empty and known positions', asyn
   } finally {
     await server.close()
   }
+})
+
+test('range size is read-only until indexed, and reports the same positions locally and served', async () => {
+  const { manager, root, path } = await fixture()
+  const log = turns(['one', 'two', 'three'])
+  log.splice(
+    3,
+    0,
+    entry('first-usage', {
+      type: 'usage',
+      turnId: 'vendor-1',
+      model: null,
+      tokens: {
+        input: null,
+        output: null,
+        cachedRead: null,
+        cacheCreation: null,
+        reasoning: null,
+        total: null
+      },
+      cost: null,
+      context: { used: 16, limit: null }
+    })
+  )
+  log.splice(
+    8,
+    0,
+    entry('native-compact', {
+      type: 'compaction.finished',
+      turnId: null,
+      attemptId: 'native-compact',
+      outcome: 'completed',
+      message: null
+    })
+  )
+  const append = (id: string, events: readonly (typeof log)[number][]) => {
+    const store = DurableSessionStore.open(path)
+    try {
+      store.appendHistory(
+        id,
+        events.map(event => ({ ...event, sessionId })) as JsonValue[]
+      )
+    } finally {
+      store.close()
+    }
+  }
+  append('range-fixture', log)
+  const above = { sessionId, above: { messageId: 'message-2' } }
+  const below = { sessionId, below: { messageId: 'message-2' } }
+  const server = await serveSessionManager(manager)
+  try {
+    const remote = await connectSessionManager({ dataDirectory: root })
+    const pages = vi.spyOn(DurableSessionStore.prototype, 'historyRange')
+    onTestFinished(() => pages.mockRestore())
+    expect(await remote.rangeSize(above)).toEqual({ ready: false })
+    expect(await remote.getSession({ sessionId })).not.toHaveProperty('turns')
+    expect(pages).not.toHaveBeenCalled()
+    await manager.readConversation({ sessionId, fromTurn: TurnId.nth(1) })
+    pages.mockClear()
+    const prefix = await remote.rangeSize(above)
+    // The original fixture seeds three turnless messages before these turns.
+    expect(prefix).toEqual({
+      ready: true,
+      turns: 1,
+      messages: 5,
+      characters: 27,
+      contextUsed: { from: null, to: 16 },
+      compacted: false
+    })
+    expect(await manager.rangeSize(above)).toEqual(prefix)
+    expect(await remote.rangeSize(below)).toEqual({
+      ready: true,
+      turns: 2,
+      messages: 4,
+      characters: 24,
+      contextUsed: { from: 16, to: null },
+      compacted: true
+    })
+    expect(await remote.getSession({ sessionId })).toMatchObject({ turns: 3 })
+    expect(pages).not.toHaveBeenCalled()
+    append('range-appended', [
+      entry('late-message', {
+        type: 'message.user',
+        messageId: 'late-message',
+        text: 'tail',
+        steer: false
+      })
+    ])
+    expect(await remote.rangeSize(below)).toEqual({ ready: false })
+    await manager.readConversation({ sessionId, fromTurn: TurnId.nth(1) })
+    expect(await remote.rangeSize(below)).toMatchObject({
+      ready: true,
+      turns: 2,
+      messages: 5,
+      characters: 28
+    })
+  } finally {
+    await server.close()
+  }
+})
+
+test('range sizes count folded summary characters without a turn or message', async () => {
+  const { manager, path } = await fixture()
+  const log = turns(['first', 'second', 'third'])
+  log.push(
+    entry('folded', {
+      type: 'session.compacted',
+      compactionId: 'folded',
+      direction: 'up',
+      pivotTurn: TurnId.nth(2),
+      collapsedTurns: { from: TurnId.nth(1), to: TurnId.nth(1) },
+      collapsedTurnIds: [TurnId.nth(1)],
+      collapsedEventIds: log.slice(0, 4).map(event => event.id),
+      summary: 'recap',
+      composedText: 'recap',
+      handoff: 'recap',
+      userMessages: [],
+      filesChanged: [],
+      transcriptPath: null,
+      fromBindingId: incarnation,
+      toBindingId: incarnation,
+      nativePrefix: false
+    })
+  )
+  const store = DurableSessionStore.open(path)
+  try {
+    store.appendHistory(
+      'folded-range',
+      log.map(event => ({ ...event, sessionId })) as JsonValue[]
+    )
+  } finally {
+    store.close()
+  }
+  await manager.readConversation({ sessionId, fromTurn: TurnId.nth(1) })
+  const checkpoint = await manager.readConversation({
+    sessionId,
+    toTurn: TurnId.nth(1)
+  })
+  expect(checkpoint.turns).toHaveLength(1)
+  expect(checkpoint.items.some(item => item.kind === 'compaction')).toBe(true)
+  const result = await manager.rangeSize({
+    sessionId,
+    above: { messageId: 'message-2' }
+  })
+  expect(result).toMatchObject({
+    ready: true,
+    turns: 0,
+    messages: 3,
+    characters: 'firstsecondthirdrecap'.length
+  })
+  await expect(
+    manager.rangeSize({ sessionId, above: { messageId: 'message-1' } })
+  ).rejects.toMatchObject({ kind: 'invalid-request' })
 })
 
 test('getSession only reports a sequence head established by a position read', async () => {

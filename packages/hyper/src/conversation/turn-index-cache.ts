@@ -11,6 +11,13 @@ import {
   projectHistory
 } from './history.js'
 import {
+  measureRangeItem,
+  type RangeFacts,
+  type RangeHead,
+  type RangeTurn,
+  rangeBoundaries
+} from './range-size.js'
+import {
   type IndexedConversationItem,
   TurnIndex,
   type TurnIndexCheckpoint
@@ -51,6 +58,15 @@ const TAIL_ROW = -1
 // A small row for session metadata. Reading the head blob would deserialize
 // every turn span, message lookup and checkpoint just to count the turns.
 const TURN_COUNT_ROW = -2
+const RANGE_FACTS_ROW = -3
+export const RANGE_HEAD_ROW = -4
+const RANGE_BATCH_ROWS = 128
+
+type SavedRangeFacts = {
+  epoch: string
+  cursor: number | null
+  facts: RangeFacts
+}
 
 export const indexedTurnCount = (
   host: Pick<Host, 'readTurnIndexRow'>,
@@ -94,7 +110,13 @@ export const TURN_INDEX_LOGIC = 2
 type Host = Pick<
   ReturnType<typeof createKeeperHost>,
   'historySnapshot' | 'historyPages' | 'readTurnIndexRow' | 'saveTurnIndex'
->
+> &
+  Partial<
+    Pick<
+      ReturnType<typeof createKeeperHost>,
+      'saveRangeBoundaries' | 'historySequenceHead'
+    >
+  >
 type Names = (provider: string, model: string) => NamedModel
 
 type Segment = { incarnation: string | null; base: number; last: number }
@@ -298,10 +320,22 @@ export const extendTurnIndex = async (
       ? row
       : undefined
   const from = tailFrom ?? checkpointFrom
+  const savedFacts =
+    host.saveRangeBoundaries === undefined
+      ? undefined
+      : (host.readTurnIndexRow(id, RANGE_FACTS_ROW) as
+          | SavedRangeFacts
+          | undefined)
+  const rangeFrom =
+    from !== undefined &&
+    savedFacts?.epoch === view.epoch &&
+    savedFacts?.cursor === from.cursor
+      ? savedFacts?.facts
+      : undefined
   const resumed =
     from === undefined || usable === undefined
       ? undefined
-      : { head: usable, from }
+      : { head: usable, from, rangeFrom }
   const run = await feed(host, view, current, resumed, every, options)
   // A cut of an entry fed before the checkpoint is only exact from the start.
   const result =
@@ -310,10 +344,54 @@ export const extendTurnIndex = async (
       : run
   if (result === 'from-start')
     throw new Error('A fresh turn index cannot need a fresh start.')
+  const rangeRows: { id: number; position: number; value: unknown }[] = []
+  const stillCurrent = () => {
+    const current = host.historySequenceHead?.(id)
+    return (
+      current === undefined ||
+      (current.epoch === view.epoch &&
+        current.tail.entry === view.historyRevision)
+    )
+  }
+  if (result.range !== undefined && host.saveRangeBoundaries !== undefined) {
+    const { facts, messages } = result.range
+    const { end, boundaries } = await rangeBoundaries(facts, messages)
+    const head = { epoch: view.epoch, revision: view.historyRevision, end }
+    const slice = timeSlice()
+    for (
+      let offset = 0;
+      offset < boundaries.length;
+      offset += RANGE_BATCH_ROWS
+    ) {
+      options.signal?.throwIfAborted()
+      if (!stillCurrent()) return result.head
+      host.saveRangeBoundaries(
+        id,
+        head,
+        boundaries.slice(offset, offset + RANGE_BATCH_ROWS)
+      )
+      await slice()
+    }
+    if (!stillCurrent()) return result.head
+    rangeRows.push(
+      {
+        id: RANGE_FACTS_ROW,
+        position: result.head.position,
+        value: {
+          epoch: view.epoch,
+          cursor: result.head.cursor,
+          facts
+        } satisfies SavedRangeFacts
+      },
+      { id: RANGE_HEAD_ROW, position: result.head.position, value: head }
+    )
+  }
+  options.signal?.throwIfAborted()
   host.saveTurnIndex(
     id,
     [
       ...result.rows,
+      ...rangeRows,
       {
         id: TAIL_ROW,
         position: result.tail.position,
@@ -343,7 +421,13 @@ const feed = async (
   host: Host,
   view: ReturnType<Host['historySnapshot']>,
   segments: Segment[],
-  resumed: { head: TurnIndexHead; from: TurnIndexCheckpointRow } | undefined,
+  resumed:
+    | {
+        head: TurnIndexHead
+        from: TurnIndexCheckpointRow
+        rangeFrom: RangeFacts | undefined
+      }
+    | undefined,
   every: number,
   options: { name: Names; signal?: AbortSignal }
 ): Promise<
@@ -352,9 +436,28 @@ const feed = async (
       head: TurnIndexHead
       rows: { id: number; position: number; value: TurnIndexCheckpointRow }[]
       tail: { position: number; value: TurnIndexCheckpointRow }
+      range?: {
+        facts: RangeFacts
+        messages: ReadonlyMap<string, TurnId>
+      }
     }
 > => {
   const { from } = resumed ?? {}
+  const range =
+    host.saveRangeBoundaries === undefined ||
+    (resumed !== undefined && resumed.rangeFrom === undefined)
+      ? undefined
+      : (resumed?.rangeFrom ??
+        ({
+          turns: [],
+          hidden: [],
+          texts: [],
+          context: { used: null, compactions: 0 }
+        } satisfies RangeFacts))
+  const aliases = new Map<string, string>()
+  const rangeTurns = new Map<TurnId, RangeTurn>(
+    range?.turns.map(turn => [turn.id, turn])
+  )
   const sessionId = view.sessionId
   const projection = structuredClone(
     from?.projection ?? createHistoryProjection()
@@ -491,7 +594,36 @@ const feed = async (
             starts.set(entry.id, { id: TurnId.nth(turnCount) })
             startedAt.push([TurnId.nth(turnCount), position])
           }
-          facts.push(entry, position)
+          const attributed = facts.push(entry, position)
+          if (range !== undefined) {
+            if (entry.type === 'message.user' && entry.messageId !== undefined)
+              aliases.set(entry.id, entry.messageId)
+            if (
+              entry.type === 'session.compacted' ||
+              (entry.type === 'compaction.finished' &&
+                entry.outcome === 'completed')
+            )
+              range.context = {
+                used: null,
+                compactions: range.context.compactions + 1
+              }
+            if (entry.type === 'turn.started') {
+              const id = TurnId.nth(turnCount)
+              rangeTurns.set(id, {
+                id,
+                start: position,
+                startId: entry.id,
+                context: range.context,
+                measured: null
+              })
+            }
+            if (entry.type === 'usage' && entry.context.used !== null) {
+              range.context = { ...range.context, used: entry.context.used }
+              const turn =
+                attributed == null ? undefined : rangeTurns.get(attributed)
+              if (turn !== undefined) turn.measured = entry.context.used
+            }
+          }
           position++
         }
         const lastRow = chunk.at(-1)
@@ -532,6 +664,56 @@ const feed = async (
     }
   }
   const built = settled.finish()
+  if (range !== undefined) {
+    // The resumed turn builder no longer carries the earlier visible text.
+    // Apply cuts to the saved numeric items before appending its new items.
+    const cutEvents = new Set<string>()
+    const cutTurns = new Set<TurnId>()
+    for (const { eventIds, turnIds } of cutEntries.values()) {
+      for (const event of eventIds) {
+        cutEvents.add(event)
+        await slice()
+      }
+      for (const turn of turnIds) {
+        cutTurns.add(turn)
+        await slice()
+      }
+    }
+    const kept = []
+    for (const text of range.texts) {
+      if (
+        !cutEvents.has(text.id) &&
+        !(text.kind === 'compaction'
+          ? text.turns.some(turn => cutTurns.has(turn))
+          : text.turn !== null && !text.late && cutTurns.has(text.turn))
+      )
+        kept.push(text)
+      await slice()
+    }
+    range.texts = kept
+    const priorByPosition = new Map(range.texts.map(item => [item.at, item]))
+    for (const { turn, position, reboundAt } of settled.messageRefs()) {
+      const text = priorByPosition.get(position)
+      if (text?.kind === 'message') {
+        const started = turn === null ? undefined : rangeTurns.get(turn)
+        text.turn = turn
+        if (started !== undefined && reboundAt !== undefined) text.late = false
+      }
+      await slice()
+    }
+    for (const item of built.items) {
+      const measured = measureRangeItem(item, aliases.get(item.item.id))
+      if (measured !== undefined) range.texts.push(measured)
+      await slice()
+    }
+    range.turns = [...rangeTurns.values()]
+    for (const id of range.hidden) cutTurns.add(id)
+    for (const turn of range.turns) {
+      if (cutEvents.has(turn.startId)) cutTurns.add(turn.id)
+      await slice()
+    }
+    range.hidden = [...cutTurns]
+  }
   for (const [turnId, at] of startedAt) span(turnId, at)
   // Every entry the index attributes to a turn, as resolve() names it: for
   // the turns begun in this pass and the one carried in, still open.
@@ -661,7 +843,19 @@ const feed = async (
       ? { settings: snapshotSettings ?? view.definition.settings }
       : {})
   }
-  return { head, rows, tail: { position, value: tailValue } }
+  return {
+    head,
+    rows,
+    tail: { position, value: tailValue },
+    ...(range === undefined
+      ? {}
+      : {
+          range: {
+            facts: range,
+            messages: bound
+          }
+        })
+  }
 }
 
 /** A part of the log a bounded turn read needs, read from a checkpoint. */

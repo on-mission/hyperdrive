@@ -17,6 +17,10 @@ export type {
 } from './conversation/handoff.js'
 export { Handoff } from './conversation/handoff.js'
 export type { ConversationItem } from './conversation/items.js'
+export type {
+  RangeSizeInput,
+  RangeSizeResult
+} from './conversation/range-size.js'
 export type { RestoreInput } from './conversation/restore.js'
 export type {
   CompactionPrompt,

@@ -1,6 +1,10 @@
 import { z } from 'zod'
 import { Handoff } from '../conversation/handoff.js'
 import { conversationItemSchema } from '../conversation/items.js'
+import {
+  rangeSizeFields,
+  rangeSizeResultSchema
+} from '../conversation/range-size.js'
 import { summarizeRangeResultSchema } from '../conversation/summarize.js'
 import { TurnIndex } from '../conversation/turn-index.js'
 import { conversationPartSchema } from '../conversation/turns.js'
@@ -281,6 +285,10 @@ export const serveRequestSchema = z.discriminatedUnion('operation', [
       .optional()
   }),
   z.object({
+    operation: z.literal('rangeSize'),
+    ...rangeSizeFields
+  }),
+  z.object({
     operation: z.literal('summarizeRange'),
     sessionId: identifierSchema,
     above: z.object({ messageId: identifierSchema }).optional(),
@@ -467,6 +475,7 @@ export const serveResponseSchemas = {
   forkSession: forkSessionResultSchema,
   summarize: summarizeResultSchema,
   summarizeRange: summarizeRangeResultSchema,
+  rangeSize: rangeSizeResultSchema,
   restoreTo: restoreResultSchema,
   setHostTools: setHostToolsResultSchema,
   planSwitch: Handoff.schema.plan,

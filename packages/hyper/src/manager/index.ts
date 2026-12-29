@@ -12,7 +12,15 @@ import {
   stopOpenTool,
   withSessionSelection
 } from '../conversation/history.js'
-import { indexedTurnCount } from '../conversation/turn-index-cache.js'
+import {
+  rangeBoundarySchema,
+  rangeHeadSchema,
+  sizeBetween
+} from '../conversation/range-size.js'
+import {
+  indexedTurnCount,
+  RANGE_HEAD_ROW
+} from '../conversation/turn-index-cache.js'
 import { assertIdentifier, createId, identifierSchema } from '../events/id.js'
 import { jsonValueSchema } from '../events/json.js'
 import type { NamedModel } from '../events/model-name.js'
@@ -3299,6 +3307,52 @@ export const createSessionManagerForKeeper = async (
         }
         publishLater(sessionId)
         return { changed: true, applies: 'now' as const }
+      })
+    },
+    async rangeSize(input) {
+      admitRead()
+      const id = asId(input.sessionId)
+      const message = input.above ?? input.below
+      if (
+        message === undefined ||
+        (input.above !== undefined && input.below !== undefined)
+      )
+        throw new HyperFailure(
+          'invalid-request',
+          'Choose exactly one of above or below.',
+          { sessionId: id }
+        )
+      const { epoch, tail } = host.historySequenceHead(id)
+      return host.withRecent(id, store => {
+        const head = rangeHeadSchema.safeParse(
+          store.turnIndexRow(RANGE_HEAD_ROW)
+        )
+        if (
+          !head.success ||
+          head.data.epoch !== epoch ||
+          head.data.revision !== tail.entry
+        )
+          return { ready: false }
+        let savedBoundary: unknown
+        try {
+          savedBoundary = store.turnIndexRange(
+            message.messageId,
+            epoch,
+            tail.entry
+          )
+        } catch {
+          return { ready: false }
+        }
+        if (savedBoundary === undefined)
+          throw new HyperFailure(
+            'invalid-request',
+            'The message has no visible turn in this conversation.',
+            { sessionId: id }
+          )
+        const boundary = rangeBoundarySchema.safeParse(savedBoundary)
+        if (!boundary.success || boundary.data.messageId !== message.messageId)
+          return { ready: false }
+        return sizeBetween(head.data, boundary.data, input.above !== undefined)
       })
     },
     async getSession(input) {

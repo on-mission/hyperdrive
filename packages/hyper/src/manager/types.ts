@@ -11,6 +11,10 @@ import type {
   SummarizeRangeInput,
   SummarizeRangeResult
 } from '../conversation/summarize.js'
+import type {
+  RangeSizeInput,
+  RangeSizeResult
+} from '../conversation/range-size.js'
 import type { ConversationTurn } from '../conversation/turn-index.js'
 import type { ConversationPart, ReadTurnsInput } from '../conversation/turns.js'
 import type { CommandList, ListCommandsInput } from '../events/commands.js'
@@ -285,6 +289,7 @@ export type SessionManager = {
    */
   switchSession: (input: SwitchSessionInput & StopWait) => Promise<SwitchResult>
   forkSession: (input: ForkSessionInput) => Promise<ForkSessionResult>
+  rangeSize: (input: RangeSizeInput) => Promise<RangeSizeResult>
   summarizeRange: (input: SummarizeRangeInput) => Promise<SummarizeRangeResult>
   summarize: (input: SummarizeInput) => Promise<SummarizeResult>
   restoreTo: (input: RestoreInput) => Promise<RestoreResult>

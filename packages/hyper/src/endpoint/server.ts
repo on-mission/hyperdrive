@@ -840,6 +840,13 @@ const dispatch = async (
         await manager.forkSession(omit(body, ['operation']))
       )
       return
+    case 'rangeSize':
+      writeSuccess(
+        response,
+        body.operation,
+        await manager.rangeSize(omit(body, ['operation']))
+      )
+      return
     case 'summarizeRange':
       writeSuccess(
         response,

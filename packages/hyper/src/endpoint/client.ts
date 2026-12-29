@@ -994,6 +994,12 @@ export const connectSessionManager = async (options: {
         serveResponseSchemas.forkSession
       )
     },
+    async rangeSize(input) {
+      return call(
+        { operation: 'rangeSize', ...input },
+        serveResponseSchemas.rangeSize
+      )
+    },
     async summarizeRange(input) {
       const { signal, ...fields } = input
       return call(

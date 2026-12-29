@@ -77,6 +77,7 @@ const withEndpoint = async (
     forkSession: unused,
     summarize: unused,
     summarizeRange: unused,
+    rangeSize: unused,
     restoreTo: unused,
     setHostTools: unused,
     planSwitch: unused,

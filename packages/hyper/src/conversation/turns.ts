@@ -342,7 +342,7 @@ export const turnFacts = (input: {
     string,
     Extract<LogEntry, { type: 'tool.completed' }>
   >()
-  const push = (entry: LogEntry, position: number): void => {
+  const push = (entry: LogEntry, position: number) => {
     if (entry.type === 'session.started')
       model = entry.modelName ?? input.name(entry.provider, entry.model)
     if (entry.type === 'session.switched')
@@ -393,6 +393,7 @@ export const turnFacts = (input: {
     if (summaryNotice(entry) && entry.kind === 'turn-summary' && turn == null)
       unattachedSummaries.add(position)
     if (entry.type === 'turn.completed' && turn === active) active = null
+    return turn
   }
   const checkpoint = (): TurnFactsCheckpoint =>
     structuredClone({

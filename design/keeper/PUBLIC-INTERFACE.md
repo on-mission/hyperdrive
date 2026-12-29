@@ -660,6 +660,10 @@ Full and sequence-cursor reads return `epoch` and `through` from their snapshot,
 
 When the turn index covers the current conversation, `getSession()` includes its total indexed turn count as `turns`. The field is absent while this count is unavailable. The query reads a single metadata row and never builds the index.
 
+Call `rangeSize({ sessionId, above: { messageId } })` to measure the part before the message's turn, or pass `below` to include that turn and everything after it. The result reports visible `turns`, user and assistant `messages`, and `characters` from their text and any folded summary in the range. A folded summary adds characters only. Tool calls, tool output and request items are excluded. `contextUsed.from` and `contextUsed.to` are the latest measured values at each boundary, or null where none was reported since the start or latest successful compaction. `compacted` says whether a compaction occurred between the two boundaries. Hyper passes measured usage through and leaves any subtraction to the caller.
+
+A size read uses two keyed index lookups and reads no history. It returns `{ ready: false }` if the existing turn index has not published these totals for the current history. The existing producer records range totals alongside its turn index. A size read never starts or waits for that work.
+
 Pass `after: { epoch, seq }` to a read or subscription to continue from a saved position. The entries are exactly the full read's entries after that position, with the requested filters applied. An unknown epoch or a position beyond the head returns `reset: true` with the current `epoch` and `through`, and no entries. For a sequence subscription those fields are on the callable unsubscribe result. If its epoch changes later, the subscription ends before delivering another entry and calls `onDrop` with reason `epoch-changed` and the `lastCursor` it delivered, or null if it delivered none. Passing an entry ID to `after` still works.
 
 A sequence subscriber can receive the same admission metadata before replay using `onPosition`.
