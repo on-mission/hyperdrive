@@ -544,11 +544,12 @@ const generateSummary = async (
       operationId,
       target,
       start,
-      report: options.report
+      report: options.report,
+      signal: options.signal
     })
     let reply = ''
     try {
-      reply = await answer(text, options.signal)
+      reply = await answer(text)
       return reply
     } finally {
       summaryUsage = await close(reply.length > 0)

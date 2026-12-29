@@ -1709,6 +1709,64 @@ contractTest('a message is not held back by a side question', () =>
   })
 )
 
+contractTest.each([
+  { waiting: 'its turn to start', forkRunsIn: 'source', release: undefined },
+  { waiting: 'the fork', forkRunsIn: 'source', release: 'release-fork' },
+  {
+    waiting: 'the new agent',
+    forkRunsIn: 'candidate',
+    release: 'release-vendor-id'
+  }
+] as const)(
+  'a side question cancelled while waiting for $waiting is cleaned up',
+  ({ forkRunsIn, release }) => {
+    const deleted: string[] = []
+    return fixture(
+      async ({ manager, turn, audit, root }) => {
+        await turn('first')
+        if (release !== undefined) await writeFile(join(root, 'hold-fork'), '')
+        const controller = new AbortController()
+        const asked = manager.ask({
+          ...parent,
+          prompt: 'hold before start',
+          signal: controller.signal
+        })
+        const cancelled = expect(asked).rejects.toMatchObject({
+          kind: 'cancelled'
+        })
+        await vi.waitFor(async () => {
+          if (forkRunsIn === 'candidate')
+            expect(await readdir(root)).toContain('fresh-agent-awaiting-id')
+          else
+            expect((await audit()).at(-1)?.command).toMatchObject(
+              release === undefined
+                ? { text: 'hold before start' }
+                : { type: 'fork' }
+            )
+        })
+        controller.abort()
+        await cancelled
+        await turn('after')
+        if (release !== undefined) await writeFile(join(root, release), '')
+        await vi.waitFor(async () =>
+          expect(await readdir(join(root, 'data', 'sessions'))).toEqual([
+            'parent'
+          ])
+        )
+        expect(deleted).toHaveLength(1)
+      },
+      {
+        forkRunsIn,
+        gateCandidate: forkRunsIn === 'candidate',
+        deleteScratch: async id => {
+          deleted.push(id)
+          return 'deleted'
+        }
+      }
+    )
+  }
+)
+
 contractTest(
   'a host tool called by a side question gets the main session',
   () =>

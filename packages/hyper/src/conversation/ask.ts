@@ -6,9 +6,8 @@ import { HyperFailure, unsupportedByProvider } from '../failure.js'
 import type { createKeeperHost } from '../host/host.js'
 import type { Diagnostic } from '../manager/public.js'
 import { forkFailure } from './fork.js'
-import { formatHandoff } from './format-handoff.js'
 import { openScratch, type ScratchHost } from './scratch.js'
-import { readTurns } from './turns.js'
+import { wholeHandoff } from './whole-handoff.js'
 
 export type AskInput = {
   sessionId: string
@@ -23,7 +22,7 @@ export type AskResult = {
 }
 
 type AskHost = ScratchHost &
-  Parameters<typeof readTurns>[0] &
+  Parameters<typeof wholeHandoff>[0] &
   Pick<ReturnType<typeof createKeeperHost>, 'forksAsItIs' | 'sessionSnapshot'>
 
 type AskOptions = {
@@ -31,6 +30,7 @@ type AskOptions = {
   canDeliverHandoff(providerId: string): boolean
   nameModel(provider: string, model: string): NamedModel
   report?: ((diagnostic: Diagnostic) => void) | undefined
+  signal: AbortSignal
 }
 
 /**
@@ -62,7 +62,8 @@ export const openSideQuestion = async (
       declaredTools,
       settings: saved.summary.settings ?? saved.definition.settings
     },
-    report: options.report
+    report: options.report,
+    signal: options.signal
   }
   if (
     options.canFork(providerId) &&
@@ -81,20 +82,20 @@ export const openSideQuestion = async (
     }).catch((error: unknown) => {
       throw forkFailure(error, providerId, sessionId)
     })
-  const parts = []
-  for await (const part of readTurns(host, { sessionId }, options.nameModel))
-    parts.push(part)
-  if (parts.length > 0 && !options.canDeliverHandoff(providerId))
+  const handoff = await wholeHandoff(
+    host,
+    sessionId,
+    options.nameModel,
+    options.signal
+  )
+  if (handoff !== undefined && !options.canDeliverHandoff(providerId))
     throw unsupportedByProvider(
       providerId,
       'handoff',
       'The provider can neither fork the conversation nor take a handoff.',
       sessionId
     )
-  return openScratch(host, {
-    ...scratch,
-    handoff: parts.length === 0 ? undefined : formatHandoff(parts).text
-  })
+  return openScratch(host, { ...scratch, handoff })
 }
 
 /** Ask in the temporary session, then delete it. */
@@ -123,7 +124,7 @@ export const ask = async (
   let text: string | undefined
   let usage: SummaryUsage | undefined
   try {
-    text = await side.answer(prompt, signal)
+    text = await side.answer(prompt)
   } finally {
     usage = await side.close(text !== undefined)
   }

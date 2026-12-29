@@ -222,10 +222,15 @@ export const conversationMethods = (options: {
           // Only opening holds the session's lock: a message sent to it does
           // not wait for the answer.
           return await ask(
-            mutating(sessionId, () => {
-              signal.throwIfAborted()
-              return openSideQuestion(host, sessionId as SessionId, options)
-            }),
+            mutating(
+              sessionId,
+              () =>
+                openSideQuestion(host, sessionId as SessionId, {
+                  ...options,
+                  signal
+                }),
+              signal
+            ),
             prompt,
             signal
           )

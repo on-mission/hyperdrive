@@ -122,9 +122,11 @@ export const openScratch = async (
     start?: CreateSessionInput['start']
     handoff?: string | undefined
     report: Report
+    /** Ends the opening and the answer. Cleaning up goes on without it. */
+    signal: AbortSignal | undefined
   }
 ) => {
-  const { sourceSessionId, operationId, target, start, handoff } = input
+  const { sourceSessionId, operationId, target, start, handoff, signal } = input
   const sessionId = createId() as SessionId
   const provider = target.providerId
   const cleanup = (readUsage?: () => SummaryUsage | undefined) =>
@@ -147,12 +149,18 @@ export const openScratch = async (
     })
   } catch (error) {
     // What can't be deleted while the host closes is left for the next open.
-    await cleanup().catch(() => undefined)
+    const cleaned = cleanup().catch(() => undefined)
+    // An agent still answering the fork is waited for, but not by a caller
+    // that gave up: the source session is locked until this returns.
+    if (signal?.aborted !== true) await cleaned
     throw error
   }
   return {
-    answer: (text: string, signal?: AbortSignal) =>
-      askTurn(host, { sessionId, text }, signal, true),
+    answer: (text: string) =>
+      host.cleanupWork(
+        () => askTurn(host, { sessionId, text }, signal, true),
+        signal
+      ),
     /** Delete it. Its usage is returned when asked for and reported. */
     close: (withUsage: boolean) =>
       cleanup(withUsage ? () => usageOf(host, sessionId, provider) : undefined)
