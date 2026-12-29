@@ -16,6 +16,11 @@ export const hyperVersionsSchema = z.object({
   )
 })
 
+/**
+ * The store, Keeper and provider versions in use.
+ *
+ * @useDeclaredType
+ */
 export type HyperVersions = z.infer<typeof hyperVersionsSchema>
 
 /** Versions this release can take over, for writing into a release manifest. */

@@ -59,6 +59,11 @@ export const providerStatusSchema = z.union([
   needsUpdateStatusSchema
 ])
 
+/**
+ * Whether a provider is installed and signed in.
+ *
+ * @useDeclaredType
+ */
 export type ProviderStatus = z.infer<typeof providerStatusSchema>
 
 export const signedInStatusSchemas = [

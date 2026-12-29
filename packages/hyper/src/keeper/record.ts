@@ -95,6 +95,7 @@ export interface MessageAnchor {
 /** Stable display identity: only prevents showing the same thing twice in a turn. */
 export type SourceKey = string & { readonly __brand: 'SourceKey' }
 
+/** Builds an event's identity from the position of the message it came from. */
 export const sourceKey = (input: {
   anchor: MessageAnchor
   kind: string
@@ -137,6 +138,7 @@ export const sourceKeyPosition = (
  */
 export type RequestId = string & { readonly __brand: 'RequestId' }
 
+/** Builds the identity of something the agent asked for. */
 export const requestId = (input: {
   incarnation: Incarnation
   connection: ConnectionId

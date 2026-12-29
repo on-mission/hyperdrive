@@ -44,6 +44,7 @@ type Answer = Omit<
 >
 type Request = Extract<ConversationItem, { kind: 'question' | 'approval' }>
 type Decision = Extract<ConversationItem, { kind: 'decision' }>
+/** What `readTurns()` takes. With no range it reads the whole conversation. */
 export type ReadTurnsInput = {
   sessionId: string
   above?: { messageId: string } | undefined
@@ -117,9 +118,20 @@ const partSchema = z.discriminatedUnion('kind', [
 export const conversationPartSchema = partSchema.and(
   z.object({ throughEntryId: identifierSchema })
 )
+/**
+ * One turn as `readTurns()` yields it.
+ *
+ * @useDeclaredType
+ */
 export type TurnPart = z.infer<typeof turnPartSchema> & {
   throughEntryId: string
 }
+/**
+ * One part `readTurns()` yields: a turn, a summary, or what lies between
+ * turns.
+ *
+ * @useDeclaredType
+ */
 export type ConversationPart = z.infer<typeof conversationPartSchema>
 
 type Host = Pick<

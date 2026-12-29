@@ -21,6 +21,11 @@ export const resourceContentSchema = z.object({
   meta: jsonValueSchema.exactOptional()
 })
 
+/**
+ * One part of a resource an MCP server returned.
+ *
+ * @useDeclaredType
+ */
 export type ResourceContent = z.infer<typeof resourceContentSchema>
 
 /** The resource's items in the server's order, and the harness's answer unchanged. */
@@ -29,6 +34,7 @@ export const resourceReadSchema = z.object({
   raw: jsonValueSchema
 })
 
+/** What `readResource()` returns. `raw` is the harness's answer. */
 export type ResourceRead = { contents: ResourceContent[]; raw: JsonValue }
 
 /**
@@ -45,6 +51,7 @@ export const toolCallResultSchema = z.object({
   raw: jsonValueSchema
 })
 
+/** What `callTool()` returns. `raw` is the harness's answer. */
 export type ToolCallResult = {
   content: JsonValue[]
   structured?: JsonValue

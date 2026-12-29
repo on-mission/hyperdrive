@@ -26,6 +26,16 @@ Set `HYPER_KEEPER_BINARY` to override the Keeper for these signed-in cases,
 using the `.exe` path on Windows. Use `-t` to select a single case, and
 `HYPER_STANDARD_RESULTS` to set the JSONL results path.
 
+`HYPER_STANDARD_ACCOUNT_LIMITS` is a comma-separated list of
+`<provider>:<feature>` for a feature an account's admin has blocked. Set
+`antigravity:mcp` for a Gemini Enterprise account whose allow-list blocks
+MCP servers. `tool-image` and `tool-ui` then report not on this account,
+and so does `live-tools`, because that provider's host tools are an MCP
+server. `inputs` skips its MCP check and still checks host tools, then
+reports not on this account when those checks pass. The same allow-list
+blocks the host-tool relay, so also set `antigravity:host-tools`: the
+runner then skips `inputs` and `live-tools` before they start.
+
 Add one entry to `providers.ts` with the public provider factory, a small model ID or catalogue pattern, and any fixture setup. Set `standIn: true` on an entry when its factory runs a stand-in so the result lines identify that run. The cases call the public manager and use the provider's `support` to choose capability assertions. All profiles and workspaces are temporary. Claude uses the existing sign-in and the installed SDK, with personal settings excluded so permission hooks leave approvals for the test to answer. Cursor runs with `local.settingSources: []` for the same reason: no personal or project rules, skills, hooks or MCP servers.
 
 `steer` sends after an observed shell-tool start. It requires one user message and the new reply in that same turn, with no interruption or second turn. `vendor-steer` applies the same check after an autonomous start. The case reports **not exercised** when its background trigger yields no autonomous turn, or there is no trigger for that provider.

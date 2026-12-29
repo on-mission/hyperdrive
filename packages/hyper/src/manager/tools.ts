@@ -33,6 +33,7 @@ export type HostToolCaller =
   | { kind: 'helper'; helperId: string }
   | { kind: 'unknown' }
 
+/** One call to an app's tool. */
 export type HostToolCall = {
   sessionId: string
   turnId: string | null

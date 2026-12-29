@@ -2,6 +2,7 @@ import { stat } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
+import { setImmediate as nextTurn } from 'node:timers/promises'
 import { z } from 'zod'
 import {
   type HistoryFileReader,
@@ -9,6 +10,7 @@ import {
   type HistorySpeed,
   historyRecordReader
 } from '../../usage/history.js'
+import { HistoryCache } from '../../usage/history-cache.js'
 import {
   type FileRecords,
   listNested,
@@ -16,6 +18,9 @@ import {
   scratchRecords
 } from '../../usage/history-record-files.js'
 import { cursorProviderId } from './provider-id.js'
+
+/** Rows read before other work gets a turn. */
+const rowBatch = 256
 
 const count = z.number().int().nonnegative()
 
@@ -107,9 +112,13 @@ const recordOf = (row: unknown): HistoryRecord | null => {
   }
 }
 
-/** One SDK agent store's `runs`, read-only: a record per run with usage. */
+/**
+ * One SDK agent store's `runs`, read-only and in pages: a record per run
+ * with usage.
+ */
 export const readCursorStore = async (
   path: string,
+  signal: AbortSignal,
   agentId?: string
 ): Promise<FileRecords> => {
   const db = new DatabaseSync(path, { readOnly: true, allowExtension: false })
@@ -125,19 +134,28 @@ export const readCursorStore = async (
       if (agentId !== undefined) throw new Error('The store has no runs table')
       return { records: [], malformed: 0 }
     }
+    const page = db.prepare(
+      `SELECT rowid AS row_id, run_id, agent_id, model, model_params_json, usage_json, finished_at, updated_at, created_at FROM runs WHERE usage_json IS NOT NULL AND rowid > ?${
+        agentId === undefined ? '' : ' AND agent_id = ?'
+      } ORDER BY rowid LIMIT ${rowBatch}`
+    )
     const records: HistoryRecord[] = []
     let malformed = 0
-    const rows = db.prepare(
-      `SELECT run_id, agent_id, model, model_params_json, usage_json, finished_at, updated_at, created_at FROM runs WHERE usage_json IS NOT NULL${
-        agentId === undefined ? '' : ' AND agent_id = ?'
-      }`
-    )
-    for (const row of agentId === undefined
-      ? rows.iterate()
-      : rows.iterate(agentId)) {
-      const record = recordOf(row)
-      if (record === null) malformed += 1
-      else records.push(record)
+    let after = 0
+    for (;;) {
+      const rows =
+        agentId === undefined ? page.all(after) : page.all(after, agentId)
+      for (const row of rows) {
+        const record = recordOf(row)
+        if (record === null) malformed += 1
+        else records.push(record)
+      }
+      const last = rows.at(-1)?.['row_id']
+      if (rows.length < rowBatch || typeof last !== 'number') break
+      after = last
+      // No statement is open here, so the SDK's writer is never held up.
+      await nextTurn()
+      HistoryCache.throwIfCancelled(signal)
     }
     return { records, malformed }
   } finally {
@@ -160,7 +178,7 @@ export const cursorHistory = (input: { home?: string }): HistoryFileReader =>
       list: () =>
         listNested(folder, [null, 'sdk-agent-store', null], 'index.db'),
       fingerprint,
-      read: readCursorStore
+      read: (path, stop) => readCursorStore(path, stop)
     })
   })
 
@@ -224,7 +242,7 @@ export const readCursorScratchHistory = async (
       unlisted: 0
     }),
     fingerprint,
-    read: path => readCursorStore(path, scratch.agentId),
+    read: (path, stop) => readCursorStore(path, stop, scratch.agentId),
     signal
   })
   return scratchRecords('Cursor', { ...read, found: stores.length === 1 })

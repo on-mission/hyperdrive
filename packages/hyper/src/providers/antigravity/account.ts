@@ -23,8 +23,11 @@ const usageBucketSchema = z
   .catch(null)
 
 const usageGroupSchema = z
-  .object({ buckets: z.array(usageBucketSchema).nullish().catch(null) })
-  .catch({ buckets: null })
+  .object({
+    name: z.string().min(1).nullish().catch(null),
+    buckets: z.array(usageBucketSchema).nullish().catch(null)
+  })
+  .catch({ name: null, buckets: null })
 
 const usageOutputSchema = z.object({
   status: z.literal('SUCCESS'),
@@ -98,7 +101,8 @@ export const limitsFrom = (
       return [
         {
           name: bucket.id,
-          label: null,
+          // agy names the models a group's windows count, not each window.
+          label: group.name ? { text: group.name } : null,
           model: null,
           usedPercent:
             bucket.remaining_fraction === undefined

@@ -64,6 +64,11 @@ export type { CompactionSlice, CompactionTurnItem } from './slice.js'
 /** What a summarize records of its input; the call's input is typed from it. */
 type SummarizeData = CommandRequestData['summarize']
 
+/**
+ * The prompt given to the summarizer.
+ *
+ * @useDeclaredType
+ */
 export type CompactionPrompt = NonNullable<SummarizeData['prompt']>
 
 /**
@@ -74,6 +79,11 @@ export type SummarizerHook =
   | Exclude<NonNullable<SummarizeData['summarizer']>, { hook: true }>
   | ((slice: CompactionSlice) => Promise<string>)
 
+/**
+ * What `summarize()` takes.
+ *
+ * @useDeclaredType
+ */
 export type SummarizeInput = Omit<SummarizeData, 'target' | 'summarizer'> & {
   sessionId: string
   /**
@@ -703,6 +713,7 @@ const generateSummary = async (
   return { summary, expected, summaryUsage }
 }
 
+/** What `summarizeRange()` takes. */
 export type SummarizeRangeInput = {
   sessionId: string
   signal?: AbortSignal
@@ -719,6 +730,11 @@ export const summarizeRangeResultSchema = z.union([
   z.object({ text: z.string() }),
   z.object({ text: z.null(), reason: z.string(), failure: failureDataSchema })
 ])
+/**
+ * The summary, or why there is none.
+ *
+ * @useDeclaredType
+ */
 export type SummarizeRangeResult = z.infer<typeof summarizeRangeResultSchema>
 
 /** Keep the harness failure when a handoff can proceed without a summary. */
