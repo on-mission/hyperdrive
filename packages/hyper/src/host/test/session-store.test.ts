@@ -30,6 +30,32 @@ import {
 
 const testSession = 'session' as SessionId
 
+test('stores keep their rollback journal between commits', () => {
+  const directory = mkdtempSync(join(testTempRoot(), 'hyper-journal-'))
+  const store = DurableSessionStore.create(directory, {
+    sessionId: 'session' as SessionId,
+    providerId: 'fake',
+    bodyVersion: 1,
+    settings: {},
+    incarnation,
+    declaredTools: { tools: [], hash: 'empty' }
+  })
+  try {
+    store.appendHistory('first', [
+      { type: 'notice', id: 'n', at: 1, message: 'x' }
+    ])
+    expect(existsSync(join(directory, 'session.sqlite-journal'))).toBe(true)
+  } finally {
+    store.close()
+  }
+  const reopened = DurableSessionStore.open(directory)
+  try {
+    expect(reopened.historyRevision()).toBe(1)
+  } finally {
+    reopened.close()
+  }
+})
+
 test('a tool change commits its legacy body and definition while preserving the replay body', async () => {
   const directory = mkdtempSync(join(tmpdir(), 'hyper-tools-body-'))
   const provider = fakeProvider()
