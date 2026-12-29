@@ -825,36 +825,26 @@ export const createSessionManagerForKeeper = async (
           (view.through ?? view.historyRevision) - from > maxEntrySeekRows)
       )
         return undefined
-      let found = anchor?.id === after
-      const pages: Entry[][] = []
-      const delivery = { ...input, raw: input.raw !== false }
-      let project: ReturnType<typeof createSharedProjection>
-      let last: Entry | undefined
+      let cutoff = anchor?.id === after ? 0 : undefined
+      let seen = 0
       try {
-        project = createSharedProjection(
-          sessionId,
-          nameModel,
-          reportRejectedEvent,
-          undefined,
-          checkpoint,
-          takeCheckpoint
-        )
-        last = await projectPages(
+        // An ordinal includes filtered entries and remains stable across
+        // both folds of this snapshot. Keep no copy of the emitted suffix.
+        await projectPages(
           sessionId,
           view,
-          project,
+          createSharedProjection(
+            sessionId,
+            undefined,
+            undefined,
+            undefined,
+            checkpoint
+          ),
           from,
           entries => {
             const match = entries.findLastIndex(entry => entry.id === after)
-            if (match >= 0) {
-              found = true
-              pages.length = 0
-              entries = entries.slice(match + 1)
-            }
-            if (!found) return
-            if (input.types !== undefined || input.raw === false)
-              entries = entries.filter(entry => deliversEntry(entry, delivery))
-            if (entries.length > 0) pages.push(entries)
+            if (match >= 0) cutoff = seen + match + 1
+            seen += entries.length
           },
           undefined,
           undefined,
@@ -868,9 +858,44 @@ export const createSessionManagerForKeeper = async (
           throw error
         return undefined
       }
-      if (!found) return undefined
-      // The suffix has been completely walked, including any later duplicate.
-      for (const page of pages) await onEntries(page)
+      if (cutoff === undefined) return undefined
+      if (host.historyEpoch(id) !== view.epoch)
+        throw new HyperFailure(
+          'other',
+          'The conversation changed during the read.',
+          { sessionId }
+        )
+
+      const project = createSharedProjection(
+        sessionId,
+        nameModel,
+        reportRejectedEvent,
+        undefined,
+        checkpoint,
+        takeCheckpoint
+      )
+      const delivery = { ...input, raw: input.raw !== false }
+      let skip = cutoff
+      const last = await projectPages(
+        sessionId,
+        view,
+        project,
+        from,
+        entries => {
+          const drop = Math.min(skip, entries.length)
+          skip -= drop
+          entries = entries.slice(drop)
+          if (input.types !== undefined || input.raw === false)
+            entries = entries.filter(entry => deliversEntry(entry, delivery))
+          if (entries.length > 0) return onEntries(entries)
+        },
+        undefined,
+        undefined,
+        undefined,
+        input.canonical,
+        undefined,
+        raw
+      )
       return {
         project,
         epoch: view.epoch,

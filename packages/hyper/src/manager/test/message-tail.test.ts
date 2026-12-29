@@ -510,7 +510,7 @@ test('entry-ID reads use the stable tail checkpoint when the reader cache is col
       }
     )
     expect(entries).toEqual(expected.slice(expected.length - offset + 1))
-    expect(from).toEqual([1024])
+    expect(from).toEqual([1024, 1024])
   }
 
   from.length = 0
@@ -529,7 +529,7 @@ test('entry-ID reads use the stable tail checkpoint when the reader cache is col
       .filter(entry => entry.type === 'notice')
       .map(({ seq: _, ...entry }) => entry)
   )
-  expect(from).toEqual([1024])
+  expect(from).toEqual([1024, 1024])
 
   from.length = 0
   const onEntry = vi.fn()
@@ -576,6 +576,16 @@ test('an exact saved reader anchor seeks beyond the probe cap without a message-
   onTestFinished(() => range.mockRestore())
   const received: string[] = []
   await manager.read({ sessionId, after: anchor!.id }, entry => {
+    if (received.length === 0) {
+      const starts = range.mock.calls
+        .map(([from], i) => (from === cutoff ? i : -1))
+        .filter(i => i >= 0)
+      expect(starts).toHaveLength(2)
+      expect(range.mock.calls[starts[1]! - 1]?.[1]).toBe(rows.length)
+      // The last-match scan finished, but the delivery pass is still near
+      // the anchor when the first entry reaches the callback.
+      expect(range.mock.calls.at(-1)![1]).toBeLessThan(rows.length)
+    }
     received.push(entry.id)
   })
   expect(received).toEqual(rows.slice(cutoff).map(row => row.id))
