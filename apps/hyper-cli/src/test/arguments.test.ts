@@ -1,3 +1,4 @@
+import { join, resolve } from 'node:path'
 import { afterEach, expect, test, vi } from 'vitest'
 import { dataDirectoryArg } from '../arguments.js'
 
@@ -20,8 +21,9 @@ afterEach(() => {
 // that is Hyper's folder under the XDG data folder.
 test('on Linux the default data folder is under XDG_DATA_HOME', () => {
   pretend('linux')
-  vi.stubEnv('XDG_DATA_HOME', '/x/data')
-  expect(dataDirectoryArg(undefined)).toBe('/x/data/hyper')
+  const dataHome = resolve('/x/data')
+  vi.stubEnv('XDG_DATA_HOME', dataHome)
+  expect(dataDirectoryArg(undefined)).toBe(join(dataHome, 'hyper'))
 })
 
 test('on Windows the default data folder is Hyper under LOCALAPPDATA', () => {
