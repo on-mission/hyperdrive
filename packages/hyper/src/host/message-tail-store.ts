@@ -339,6 +339,30 @@ export class MessageTailStore {
     return this.decode(row, checkpoint)
   }
 
+  seekCheckpointCursor(limit: number): number | undefined {
+    const row = this.prepare(`
+      SELECT cursor FROM message_tail_checkpoint WHERE cursor <= ?
+      ORDER BY cursor DESC LIMIT 1
+    `).get(limit)
+    return row === undefined ? undefined : Number(row['cursor'])
+  }
+
+  readSeekCheckpoint(
+    cursor: number,
+    check: () => void
+  ): Promise<MessageTailHead | undefined> {
+    return this.readPoint('checkpoint', 'cursor', cursor, check)
+  }
+
+  seekAnchor(id: string, through: number): TailMessage | undefined {
+    return this.readMessage(
+      this.prepare(`
+        SELECT * FROM message_tail_message WHERE id = ? AND page <= ?
+        ORDER BY number DESC LIMIT 1
+      `).get(id, through)
+    )
+  }
+
   anchor(
     id: string,
     type?: MessageType,
@@ -383,6 +407,14 @@ export class MessageTailStore {
     `).get(
         ...(type === undefined ? [pivot, through] : [pivot, through, type])
       )?.['count'] ?? 0
+    )
+  }
+
+  hasPublished(version: string): boolean {
+    return (
+      this.prepare(
+        'SELECT 1 FROM message_tail_open WHERE id = 1 AND version = ?'
+      ).get(version) !== undefined
     )
   }
 

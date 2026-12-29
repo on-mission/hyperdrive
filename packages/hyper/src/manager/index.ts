@@ -106,7 +106,7 @@ import type { ProviderSupport } from '../providers/index.js'
 import { conversationMethods } from './conversation.js'
 import { checkHarnessOptions } from './harness-options.js'
 import { requireMessageKind } from './message-kind.js'
-import { createMessageTail } from './message-tail.js'
+import { createMessageTail, maxEntrySeekRows } from './message-tail.js'
 import { createProviderServices } from './provider-services.js'
 import type { Diagnostic } from './public.js'
 import { readRecent } from './recent.js'
@@ -753,7 +753,8 @@ export const createSessionManagerForKeeper = async (
       raw?: boolean
       types?: readonly Entry['type'][]
     },
-    onEntries: (entries: Entry[]) => void | Promise<void>
+    onEntries: (entries: Entry[]) => void | Promise<void>,
+    pinned?: ReturnType<KeeperHost['historySnapshot']>
   ): Promise<{
     epoch: string
     project: ReturnType<typeof createSharedProjection>
@@ -770,7 +771,8 @@ export const createSessionManagerForKeeper = async (
     try {
       if (input.afterSequence === undefined)
         savedCache = host.readReaderCache(id)
-      if (input.canonical === false && !input.live) {
+      if (pinned !== undefined) view = pinned
+      else if (input.canonical === false && !input.live) {
         const snapshot = host.sessionSnapshot({ sessionId: id })
         view = host.historySnapshot(id, snapshot.expected.historyRevision)
         if (view.tail.incarnation !== snapshot.historyTail.incarnation)
@@ -810,42 +812,41 @@ export const createSessionManagerForKeeper = async (
         last: last ?? saved?.anchor
       }
     }
-    // A reader cache whose anchor or suffix holds `after`: only the suffix is
-    // read, in pages, from the cache's projection.
-    if (
-      after !== null &&
-      saved !== undefined &&
-      !input.live &&
-      saved.epoch === view.epoch &&
-      saved.tail.incarnation === current.incarnation &&
-      saved.tail.entry <= (view.through ?? view.historyRevision) &&
-      saved.tail.position <= current.position &&
-      saved.tail.entry - saved.tail.position ===
-        current.entry - current.position
-    ) {
-      let delivered = false
-      const cached = afterAnchor(after, entries => {
-        delivered = true
-        return onEntries(entries)
-      })
-      if (saved.anchor.id === after) cached.state.found = true
-      let usable = true
-      let project: ReturnType<typeof createSharedProjection> | undefined
-      let last: Entry | undefined
+    const trySuffix = async (
+      from: number,
+      checkpoint: Parameters<typeof createSharedProjection>[4],
+      anchor?: Entry,
+      takeCheckpoint = false,
+      indexedAnchor = false
+    ) => {
+      if (
+        after === null ||
+        (!indexedAnchor &&
+          anchor?.id !== after &&
+          (view.through ?? view.historyRevision) - from > maxEntrySeekRows)
+      )
+        return undefined
+      let cutoff = anchor?.id === after ? 0 : undefined
+      let seen = 0
       try {
-        project = createSharedProjection(
-          sessionId,
-          nameModel,
-          reportRejectedEvent,
-          undefined,
-          saved.projection
-        )
-        last = await projectPages(
+        // An ordinal includes filtered entries and remains stable across
+        // both folds of this snapshot. Keep no copy of the emitted suffix.
+        await projectPages(
           sessionId,
           view,
-          project,
-          saved.tail.entry,
-          cached.handle,
+          createSharedProjection(
+            sessionId,
+            undefined,
+            undefined,
+            undefined,
+            checkpoint
+          ),
+          from,
+          entries => {
+            const match = entries.findLastIndex(entry => entry.id === after)
+            if (match >= 0) cutoff = seen + match + 1
+            seen += entries.length
+          },
           undefined,
           undefined,
           undefined,
@@ -854,20 +855,101 @@ export const createSessionManagerForKeeper = async (
           raw
         )
       } catch (error) {
-        // An unusable cache is never authoritative; once entries went out, the error stands.
-        if (delivered) throw error
         if (error instanceof HyperFailure && error.kind === 'session-not-found')
           throw error
-        usable = false
+        return undefined
       }
-      if (usable && cached.state.found && project !== undefined)
-        return {
-          project,
-          epoch: view.epoch,
-          tail: current,
-          found: true,
-          last: last ?? saved.anchor
-        }
+      if (cutoff === undefined) return undefined
+      if (host.historyEpoch(id) !== view.epoch)
+        throw new HyperFailure(
+          'other',
+          'The conversation changed during the read.',
+          { sessionId }
+        )
+
+      const project = createSharedProjection(
+        sessionId,
+        nameModel,
+        reportRejectedEvent,
+        undefined,
+        checkpoint,
+        takeCheckpoint
+      )
+      const delivery = { ...input, raw: input.raw !== false }
+      let skip = cutoff
+      const last = await projectPages(
+        sessionId,
+        view,
+        project,
+        from,
+        entries => {
+          const drop = Math.min(skip, entries.length)
+          skip -= drop
+          entries = entries.slice(drop)
+          if (input.types !== undefined || input.raw === false)
+            entries = entries.filter(entry => deliversEntry(entry, delivery))
+          if (entries.length > 0) return onEntries(entries)
+        },
+        undefined,
+        undefined,
+        undefined,
+        input.canonical,
+        undefined,
+        raw
+      )
+      return {
+        project,
+        epoch: view.epoch,
+        tail: current,
+        found: true,
+        last: last ?? anchor
+      }
+    }
+    if (after !== null && !input.live) {
+      // An indexed occurrence can be newer than the exact reader anchor.
+      // Only prefer the index if it can start later in that case.
+      const compatible =
+        saved?.epoch === view.epoch &&
+        saved.tail.incarnation === current.incarnation &&
+        saved.tail.entry <= (view.through ?? view.historyRevision) &&
+        saved.tail.position <= current.position &&
+        saved.tail.entry - saved.tail.position ===
+          current.entry - current.position
+          ? saved
+          : undefined
+      let searchedFrom: number | undefined
+      const exact = compatible?.anchor.id === after ? compatible : undefined
+      let seek: Awaited<ReturnType<typeof messageTail.seekCheckpoint>>
+      try {
+        seek = await messageTail.seekCheckpoint(view, after, exact?.tail.entry)
+      } catch {
+        // A derived checkpoint can be unavailable or unreadable.
+      }
+      if (seek !== undefined) {
+        const { point } = seek
+        const match = await trySuffix(
+          point.cursor,
+          point.checkpoint,
+          undefined,
+          true,
+          seek.indexed
+        )
+        if (match !== undefined) return match
+        searchedFrom = point.cursor
+      }
+      if (
+        compatible !== undefined &&
+        (exact !== undefined ||
+          searchedFrom === undefined ||
+          compatible.tail.entry < searchedFrom)
+      ) {
+        const match = await trySuffix(
+          compatible.tail.entry,
+          compatible.projection,
+          compatible.anchor
+        )
+        if (match !== undefined) return match
+      }
     }
     const project = createSharedProjection(
       sessionId,
@@ -3686,7 +3768,8 @@ export const createSessionManagerForKeeper = async (
           async page => {
             for (const entry of page)
               if (deliversEntry(entry, input)) await onEntry(entry)
-          }
+          },
+          indexed.types === undefined ? view : undefined
         )
         if (!found)
           throw new HyperFailure(
