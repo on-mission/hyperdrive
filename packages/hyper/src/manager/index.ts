@@ -27,7 +27,6 @@ import {
   makeEntry,
   subscribeEntries
 } from '../events/projection.js'
-import { recentEntryId } from '../events/read-from.js'
 import { readerCacheVersion } from '../events/reader-cache.js'
 import { readRecentWindow, recentPart, recentWindow } from '../events/recent.js'
 import type {
@@ -425,7 +424,10 @@ export const createSessionManagerForKeeper = async (
   const saveReader = (
     sessionId: string,
     tail: ReturnType<KeeperHost['readLiveHistory']>['tail'],
-    project: ReturnType<typeof createSharedProjection>,
+    project: Pick<
+      ReturnType<typeof createSharedProjection>,
+      'readerCheckpoint'
+    >,
     anchor: import('../events/schema.js').SharedEntry | undefined,
     epoch: string,
     replaceInvalid = false
@@ -1050,7 +1052,10 @@ export const createSessionManagerForKeeper = async (
   const sequenceHeads = new Map<string, SequenceHead>()
   const warmingHeads = new Set<string>()
   const dirtyHeads = new Set<string>()
-  const warmSequenceHead = (id: SessionId): void => {
+  const warmSequenceHead = (
+    id: SessionId,
+    refreshReaderCache = false
+  ): void => {
     if (warmingHeads.has(id)) return
     warmingHeads.add(id)
     setImmediate(async () => {
@@ -1095,13 +1100,22 @@ export const createSessionManagerForKeeper = async (
         }
         if (phase !== 'open' || !known.has(id)) return
         const current = sequenceHeads.get(id)
-        if (current === previous || current === undefined)
+        if (current === previous || current === undefined) {
           sequenceHeads.set(id, {
             view,
             project,
             ...(anchor === undefined ? {} : { anchor }),
             ...(turn === undefined ? {} : { turn })
           })
+          if (
+            refreshReaderCache &&
+            anchor !== undefined &&
+            host.historyEpoch(id) === view.epoch
+          ) {
+            const { seq: _, ...readerAnchor } = anchor
+            saveReader(id, view.tail, project, readerAnchor, view.epoch, true)
+          }
+        }
       } catch (error) {
         report(`Could not read the last sequence position: ${String(error)}`)
       } finally {
@@ -3028,7 +3042,6 @@ export const createSessionManagerForKeeper = async (
         head.view.tail.incarnation === tail.incarnation
           ? head
           : undefined
-      if (current === undefined) warmSequenceHead(id)
       if (current?.project.position().overflow) throw sequenceCapacity(id)
       let turn:
         | (NonNullable<ReturnType<KeeperHost['lastTurn']>> & { seq?: number })
@@ -3067,30 +3080,14 @@ export const createSessionManagerForKeeper = async (
           ) {
             savedReaderTails.set(input.sessionId, cached.tail)
             lastEntryId = cached.anchor.id
-          } else if (snapshot.summary.projection?.order.pending.length === 0) {
-            const rows = Math.min(pageRows, tail.position)
-            const history = host.readLiveHistoryNear(
-              id,
-              {
-                ...tail,
-                entry: tail.entry - rows,
-                position: tail.position - rows
-              },
-              pageRows,
-              true
-            )
-            if (history !== undefined)
-              lastEntryId = recentEntryId(id, {
-                ...history,
-                entries: history.entries.filter(
-                  row => row.cursor.entry <= revision
-                )
-              })
           }
         } catch (error) {
           report(`Could not read the last entry: ${String(error)}`)
         }
       }
+      // Even a single recent row can carry a large vendor payload. Find the
+      // exact end in the background when there is no usable saved anchor.
+      if (current === undefined) warmSequenceHead(id, lastEntryId === null)
       return {
         ...view,
         historyVersion,
