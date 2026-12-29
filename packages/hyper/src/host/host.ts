@@ -4,7 +4,7 @@ import type { CommandList } from '../events/commands.js'
 import type { ReaderCache } from '../events/reader-cache.js'
 import type { Failure, JsonValue, SessionId } from '../events/values.js'
 import { HyperFailure, operationFailure } from '../failure.js'
-import type { RequestId } from '../keeper/record.js'
+import type { Incarnation, RequestId } from '../keeper/record.js'
 import type {
   Command,
   CommandsResult,
@@ -355,7 +355,7 @@ export const createKeeperHost = (options: KeeperHostOptions) => {
       view: Parameters<typeof history.pages>[0],
       from: number,
       through: number,
-      raw: boolean | 'slots' = false
+      raw: boolean | 'slots' | 'prepare-slots' = false
     ) {
       return history.pages(
         { ...view, through },
@@ -365,7 +365,9 @@ export const createKeeperHost = (options: KeeperHostOptions) => {
         }
       )
     },
-    prepareMessageTailSlots: history.prepareRawSlots,
+    messageTailSourcePath(sessionId: SessionId, source: Incarnation) {
+      return join(files.incarnation(sessionId, source), 'session.sqlite')
+    },
     extendHistorySnapshot: history.extendSnapshot,
     historyPagesTyped: history.typedPages,
     withRecent<T>(

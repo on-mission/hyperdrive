@@ -568,6 +568,10 @@ export const createSessionHistory = (
               from = next === undefined ? end : next - 1
               continue
             }
+            const last = chunk.at(-1)
+            const decodedLegacy =
+              raw === 'prepare-slots' && last?.missingRawSlots === true
+            const next = decodedLegacy ? last.cursor.entry : to
             for (const row of chunk) {
               // A freshly decoded row: its cursor becomes the entry number.
               const entry = row as HistoryEntry<JsonValue>
@@ -586,8 +590,9 @@ export const createSessionHistory = (
                   events += eventsIn(kept)
                 }
             }
-            rows += to - from
-            from = to
+            rows += next - from
+            from = next
+            if (decodedLegacy) break
           }
         } finally {
           store.close()
@@ -763,39 +768,6 @@ export const createSessionHistory = (
     }
   }
 
-  const preparedRawSlots = new WeakSet<HistorySegment>()
-  const rawSlotWork = new Map<SessionId, Promise<void>>()
-  const prepareRawSlots = async (
-    view: HistorySnapshot,
-    assertOpen: () => void
-  ): Promise<void> => {
-    const id = view.sessionId
-    for (;;) {
-      const pending = rawSlotWork.get(id)
-      if (pending === undefined) break
-      await pending
-    }
-    const work = (async () => {
-      for (const segment of view.segments) {
-        if (preparedRawSlots.has(segment)) continue
-        assertOpen()
-        const store = files.open(id, segment.incarnation)
-        try {
-          if (await store.prepareRawSlots(segment.last, assertOpen))
-            preparedRawSlots.add(segment)
-        } finally {
-          store.close()
-        }
-      }
-    })()
-    rawSlotWork.set(id, work)
-    try {
-      await work
-    } finally {
-      rawSlotWork.delete(id)
-    }
-  }
-
   const read = (input: {
     sessionId: SessionId
     after?: HistoryCursor
@@ -863,7 +835,6 @@ export const createSessionHistory = (
     extendSnapshot,
     pages,
     typedPages,
-    prepareRawSlots,
     append,
     confirmedMessage
   }

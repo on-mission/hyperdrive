@@ -27,17 +27,20 @@ import type {
   MessageTailSlot,
   MessageTailStore,
   TailMessage,
-  TailPosition
+  TailPosition,
+  TailRawSlot
 } from '../host/message-tail-store.js'
 import { UnreadableMessageTail } from '../host/message-tail-store.js'
+import { encodeSavedValue } from '../host/saved-value.js'
 import type { StoreWork } from '../host/store-work.js'
 
 type Host = Pick<
   ReturnType<typeof createKeeperHost>,
   | 'historySnapshot'
   | 'extendHistorySnapshot'
+  | 'guardHistoryEpoch'
   | 'messageTailPages'
-  | 'prepareMessageTailSlots'
+  | 'messageTailSourcePath'
   | 'readHistory'
   | 'withRecent'
   | 'withRecentReader'
@@ -52,6 +55,10 @@ type Direction = {
 }
 
 const checkpointRows = 256
+const freshnessRows = 2 * checkpointRows
+const idlePublishMs = 250
+const retryStartMs = 50
+const retryMaxMs = 2000
 export const maxEntrySeekRows = 2 * checkpointRows + pageRows
 const entryChunk = 128
 const legacyIndexLogic = `${projectionVersion}:2`
@@ -241,7 +248,42 @@ export const createMessageTail = (
     assertReadable()
   }
   const pending = new Map<SessionId, Promise<void>>()
-  const ready = new Map<SessionId, boolean>()
+  const busy = new Map<string, number>()
+  const idle = new Map<string, ReturnType<typeof Promise.withResolvers<void>>>()
+  const priority = new Set<SessionId>()
+  const seen = new Set<SessionId>()
+  let scheduled = false
+  let running = false
+  const stale = Symbol('stale message tail')
+  const parked = Symbol('foreground history work')
+  const quietAt = new Map<SessionId, number>()
+  const quietTimers = new Map<SessionId, ReturnType<typeof setTimeout>>()
+  const retryTimers = new Map<SessionId, ReturnType<typeof setTimeout>>()
+  const retryDelay = new Map<SessionId, number>()
+
+  const foreground = (id: string) => {
+    busy.set(id, (busy.get(id) ?? 0) + 1)
+    return () => {
+      const remaining = (busy.get(id) ?? 1) - 1
+      if (remaining > 0) busy.set(id, remaining)
+      else {
+        busy.delete(id)
+        idle.get(id)?.resolve()
+        idle.delete(id)
+        schedule()
+      }
+    }
+  }
+
+  const waitUntilIdle = async (id: string) => {
+    while (busy.has(id)) {
+      assertOpen()
+      const signal = idle.get(id) ?? Promise.withResolvers<void>()
+      idle.set(id, signal)
+      await signal.promise
+    }
+    assertOpen()
+  }
   const views = new Map<SessionId, HistorySnapshot>()
   const dirty = new Set<SessionId>()
   const invalid = new Map<
@@ -255,8 +297,72 @@ export const createMessageTail = (
     view: HistorySnapshot,
     from: number,
     through = view.historyRevision,
-    raw: boolean | 'slots' = false
+    raw: boolean | 'slots' | 'prepare-slots' = false
   ) => host.messageTailPages(view, from, through, raw)
+
+  const observedSlots = new Map<
+    SessionId,
+    {
+      epoch: string
+      layouts: Map<string, TailRawSlot>
+      sources: Set<string>
+      bytes: number
+    }
+  >()
+
+  const rawLayout = (
+    view: HistorySnapshot,
+    row: Page[number]
+  ): TailRawSlot | undefined => {
+    if (row.type !== 'batch' || row.missingRawSlots !== true) return undefined
+    const source = view.segments.findLast(
+      segment => segment.base < row.cursor.entry
+    )
+    if (source === undefined)
+      throw new UnreadableMessageTail('A raw slot has no source store.')
+    return {
+      ...(source.incarnation === undefined
+        ? {}
+        : {
+            file: host.messageTailSourcePath(view.sessionId, source.incarnation)
+          }),
+      position: row.cursor.entry - source.base,
+      keys:
+        row.rawSlots === true
+          ? encodeSavedValue(row.batch.raw.map(frame => frame.key))
+          : null
+    }
+  }
+
+  const rememberRawSlots = (view: HistorySnapshot, page: Page): void => {
+    const id = view.sessionId
+    let pending = observedSlots.get(id)
+    for (const row of page) {
+      const layout = rawLayout(view, row)
+      if (layout === undefined) continue
+      if (pending?.epoch !== view.epoch) {
+        pending = {
+          epoch: view.epoch,
+          layouts: new Map(),
+          sources: new Set(),
+          bytes: 0
+        }
+        observedSlots.set(id, pending)
+      }
+      const key = JSON.stringify([layout.file, layout.position])
+      if (pending.layouts.has(key) || pending.bytes >= 128 * 1024) continue
+      if (
+        layout.file !== undefined &&
+        !pending.sources.has(layout.file) &&
+        pending.sources.size >= 4
+      )
+        continue
+      if (layout.file !== undefined) pending.sources.add(layout.file)
+      pending.layouts.set(key, layout)
+      pending.bytes += 32 + (layout.keys?.byteLength ?? 0)
+      request(id)
+    }
+  }
 
   const projection = (
     id: SessionId,
@@ -308,38 +414,85 @@ export const createMessageTail = (
     saved.logic === legacyIndexLogic &&
     saved.prefix === prefixAt(view, saved.cursor)
 
-  const readableHead = async (store: MessageTailStore) => {
+  const readableHead = async (
+    store: MessageTailStore,
+    beforeChunk: () => Promise<void>
+  ) => {
     try {
-      return await store.readHead(assertOpen)
+      return await store.readHead(assertOpen, beforeChunk)
     } catch (error) {
       if (!(error instanceof UnreadableMessageTail)) throw error
       return undefined
     }
   }
 
-  const clearRows = async (id: SessionId, slot: MessageTailSlot) => {
-    assertOpen()
+  const clearRows = async (
+    id: SessionId,
+    slot: MessageTailSlot,
+    pause = () => waitUntilIdle(id)
+  ) => {
+    await pause()
     while (index(id, store => store.at(slot).clearRows())) {
       await setImmediate()
-      assertOpen()
+      await pause()
     }
   }
 
-  const cleanRetired = async (id: SessionId) => {
+  const cleanRetired = async (
+    id: SessionId,
+    pause = () => waitUntilIdle(id)
+  ) => {
+    await pause()
     const retired = index(id, store => store.retired())
     if (retired === undefined) return
-    await clearRows(id, retired)
+    await clearRows(id, retired, pause)
+    await pause()
     index(id, store => store.at(retired).finishRetirement())
   }
 
-  const build = async (view: HistorySnapshot) => {
+  const jobPause = (id: SessionId) => async () => {
+    assertOpen()
+    if (busy.has(id)) throw parked
+  }
+
+  const build = async (
+    view: HistorySnapshot,
+    background = false,
+    onIdle = true
+  ): Promise<boolean> => {
     const id = view.sessionId
     const timing = timedStoreWork?.('message-tail', id, view.tail.incarnation)
-    await host.prepareMessageTailSlots(view, assertOpen)
-    let slice = timing?.start()
+    const publishOpen = () =>
+      onIdle && (!background || Date.now() >= (quietAt.get(id) ?? 0))
+    const wait = background ? jobPause(id) : () => waitUntilIdle(id)
+    await wait()
+    const epoch = host.guardHistoryEpoch(id, view.epoch)
+    const check = () => {
+      assertOpen()
+      if (!epoch.check()) throw stale
+    }
+    const pause = async () => {
+      await wait()
+      check()
+    }
+    const yieldPage = async () => {
+      await setImmediate()
+      await pause()
+    }
+    let slice: ReturnType<NonNullable<typeof timing>['start']> | undefined
     let saver: ReturnType<typeof createMessageTailSaver> | undefined
     const through = stableThrough(view)
     try {
+      await pause()
+      if (!onIdle && !invalid.has(id)) {
+        const metadata = index(id, store => store.seekMetadata(0))
+        if (
+          metadata?.epoch === view.epoch &&
+          view.historyRevision - metadata.cursor < freshnessRows
+        )
+          return true
+      }
+      slice = timing?.start()
       index(id, store => {
         store.ensure()
         const broken = invalid.get(id)
@@ -352,28 +505,46 @@ export const createMessageTail = (
       slice?.end('selectSlot')
       slice = undefined
       const selection = await host.withRecentReader(id, async store => {
-        const active = await readableHead(store)
+        const active = await readableHead(store, pause)
         if (validHead(view, active)) return { slot: store.slot, saved: active }
         if (!store.hasHead()) return { slot: store.slot, saved: undefined }
         const staged = store.other()
-        const saved = await readableHead(staged)
+        const saved = await readableHead(staged, pause)
         return {
           slot: staged.slot,
           retire: store.slot,
           saved: validHead(view, saved) ? saved : undefined
         }
       })
-      assertOpen()
+      await pause()
       slice = timing?.start()
       const { slot, retire } = selection
-      const write = <T>(use: (store: MessageTailStore) => T) =>
-        index(id, store => use(store.at(slot)))
+      const write = <T>(use: (store: MessageTailStore) => T) => {
+        check()
+        if (background && busy.has(id)) throw parked
+        return index(id, store => use(store.at(slot)))
+      }
       slice?.phase('loadHead')
+      const observed = observedSlots.get(id)
+      const heldLayouts =
+        observed?.epoch === view.epoch ? [...observed.layouts.values()] : []
+      const finishLayouts = () => {
+        if (observedSlots.get(id) === observed) observedSlots.delete(id)
+      }
+      const foldThrough = publishOpen() ? view.historyRevision : through
       let head = selection.saved
       if (head !== undefined) {
         const tail = write(store => store.open(view.version))
         slice?.phase('loadOpenTail')
-        if (tail !== undefined && retire === undefined) return
+        if (tail !== undefined && retire === undefined) {
+          if (heldLayouts.length === 0) return false
+          if (!publishOpen()) return true
+          write(store =>
+            store.saveOpen(view.version, tail, [], undefined, heldLayouts)
+          )
+          finishLayouts()
+          return false
+        }
         const previous = views.get(id)
         if (
           retire === undefined &&
@@ -389,26 +560,37 @@ export const createMessageTail = (
             // Appends with no closure cannot release this hold. Avoid re-reading
             // its entire suffix on each commit; the durable restart point stays put.
             let released = false
-            for (const page of pages(view, previous.historyRevision)) {
+            let checkedThrough = previous.historyRevision
+            for (const page of pages(
+              view,
+              previous.historyRevision,
+              foldThrough
+            )) {
               slice?.phase('loadPage')
               if (page.some(resolvesApproval)) {
                 released = true
                 break
               }
-              if ((page.at(-1)?.cursor.entry ?? 0) < view.historyRevision) {
+              checkedThrough = page.at(-1)?.cursor.entry ?? checkedThrough
+              if (checkedThrough < foldThrough) {
                 slice?.end('checkHold')
                 slice = undefined
-                await setImmediate()
+                await yieldPage()
                 slice = timing?.start()
               }
             }
             if (!released) {
-              const tail = { ...held, cursor: view.historyRevision }
+              if (checkedThrough !== view.historyRevision || !publishOpen())
+                return true
+              const tail = { ...held, cursor: checkedThrough }
               assertOpen()
               slice?.phase('checkHold')
-              write(store => store.saveOpen(view.version, tail))
+              write(store =>
+                store.saveOpen(view.version, tail, [], undefined, heldLayouts)
+              )
+              finishLayouts()
               slice?.phase('saveTail')
-              return
+              return false
             }
           }
         }
@@ -416,7 +598,8 @@ export const createMessageTail = (
         write(store => store.invalidate())
         slice?.end('resetIndex')
         slice = undefined
-        await clearRows(id, slot)
+        await clearRows(id, slot, pause)
+        await pause()
         slice = timing?.start()
         const initial: MessageTailHead = {
           cursor: 0,
@@ -441,18 +624,60 @@ export const createMessageTail = (
       }
       const project = projection(id, head, false)
       const messages: TailMessage[] = []
-      const flush = () => {
+      const rawSlots: TailRawSlot[] = []
+      const rawSources = new Set<string>()
+      let rawSlotBytes = 0
+      const takeRawSlots = () => {
+        rawSlotBytes = 0
+        rawSources.clear()
+        return rawSlots.splice(0)
+      }
+      // Keep batching across history pages and only spill outside a publish
+      // when a large slice actually accumulates this many message positions.
+      const stageRows = 2048
+      const flush = (limit: number) => {
         assertOpen()
-        if (messages.length > 0) write(store => store.stage(messages))
-        messages.length = 0
+        const staged = messages.splice(0, limit)
+        if (staged.length > 0) write(store => store.stage(staged))
       }
       slice?.phase('restoreProjection')
-      for (const page of pages(view, head.cursor)) {
+      for (const page of pages(
+        view,
+        head.cursor,
+        foldThrough,
+        'prepare-slots'
+      )) {
         slice?.phase('loadPage')
-        if (page.some(row => row.missingRawSlots === true)) return
+        for (const row of page) {
+          const layout = rawLayout(view, row)
+          if (layout === undefined) continue
+          const { file } = layout
+          if (
+            file !== undefined &&
+            !rawSources.has(file) &&
+            rawSources.size >= 4
+          ) {
+            write(store => store.stageRawSlots(takeRawSlots()))
+            slice?.end('stageRawSlots')
+            slice = undefined
+            await yieldPage()
+            slice = timing?.start()
+          }
+          if (file !== undefined) rawSources.add(file)
+          rawSlots.push(layout)
+          rawSlotBytes += 32 + (layout.keys?.byteLength ?? 0)
+          if (rawSlotBytes >= 128 * 1024) {
+            write(store => store.stageRawSlots(takeRawSlots()))
+            slice?.end('stageRawSlots')
+            slice = undefined
+            await yieldPage()
+            slice = timing?.start()
+          }
+        }
         const cursor = page.at(-1)?.cursor.entry
         if (cursor === undefined) continue
         tail.cursor = cursor
+        const stageLimit = project.hasPending() ? entryChunk : stageRows
         let work = 0
         // One input row can release several pages of output. Bound the fold
         // and each index transaction by replayed entries, independently of rows.
@@ -463,18 +688,24 @@ export const createMessageTail = (
           }
           if (++work === entryChunk) {
             slice?.phase('fold')
-            flush()
+            if (messages.length >= stageLimit) flush(stageLimit)
             work = 0
             slice?.end('stageMessages')
             slice = undefined
-            await setImmediate()
+            await yieldPage()
             slice = timing?.start()
           }
         }
         slice?.phase('fold')
         // Pending output lives only in the replay. On restart, pick up from
         // the last complete page before the hold and replay its saved rows.
-        if (cursor <= through && !project.hasPending()) {
+        if (
+          cursor <= through &&
+          (head.cursor === 0 ||
+            cursor === through ||
+            cursor - head.savedCheckpoint >= checkpointRows) &&
+          !project.hasPending()
+        ) {
           const saved: MessageTailHead = {
             ...tail,
             lastByType: new Map(tail.lastByType),
@@ -491,7 +722,8 @@ export const createMessageTail = (
           assertOpen()
           saver ??= createMessageTailSaver()
           activeSaver = saver
-          const bytes = await saver.encode(saved, assertOpen)
+          const bytes = await saver.encode(saved, pause)
+          await pause()
           const chunk = 128 * 1024
           let value: Uint8Array | { messageTailPayload: string } = bytes
           if (bytes.byteLength > chunk) {
@@ -507,13 +739,15 @@ export const createMessageTail = (
                 )
               )
               writeSlice?.end('stageCheckpoint')
-              await setImmediate()
+              await yieldPage()
             }
             value = { messageTailPayload: payload }
           }
           assertOpen()
           slice = timing?.start()
-          const retired = write(store => store.save(saved, messages, value))
+          const retired = write(store =>
+            store.save(saved, messages, value, takeRawSlots())
+          )
           slice?.end('publishCheckpoint')
           slice = undefined
           if (retired !== undefined) {
@@ -523,28 +757,30 @@ export const createMessageTail = (
               const more = write(store => store.discardPayload(retired))
               cleanup?.end('retireCheckpoint')
               if (!more) break
-              await setImmediate()
+              await yieldPage()
             }
           }
           slice = timing?.start()
           head = saved
           messages.length = 0
-        } else if (cursor < view.historyRevision) flush()
+        } else if (messages.length >= stageLimit) flush(stageLimit)
         if (cursor < view.historyRevision) {
           slice?.end('saveCheckpoint')
           slice = undefined
-          await setImmediate()
+          await yieldPage()
           slice = timing?.start()
         } else {
           slice?.phase('saveCheckpoint')
         }
       }
+      // The quiet deadline can pass while folding a stable prefix. Only
+      // a complete fold can publish an open tail for this snapshot version.
+      if (tail.cursor !== view.historyRevision || !publishOpen()) return true
       assertOpen()
       while (write(store => store.trimMessages(tail.messages))) {
         slice?.end('trimMessages')
         slice = undefined
-        await setImmediate()
-        assertOpen()
+        await yieldPage()
         slice = timing?.start()
       }
       write(store =>
@@ -552,13 +788,17 @@ export const createMessageTail = (
           view.version,
           { ...tail, held: project.hasPending() },
           messages,
-          retire
+          retire,
+          [...takeRawSlots(), ...heldLayouts]
         )
       )
+      finishLayouts()
       slice?.phase('saveTail')
+      return false
     } finally {
       slice?.end('tailBookkeeping')
       timing?.finish()
+      epoch.close()
       await saver?.close()
       if (activeSaver === saver) activeSaver = undefined
     }
@@ -566,8 +806,12 @@ export const createMessageTail = (
 
   // At most one rebuild is encoding a checkpoint in this manager.
   let building: Promise<unknown> = Promise.resolve()
-  const prepare = (view: HistorySnapshot): Promise<void> => {
-    const run = building.then(() => build(view))
+  const prepare = (
+    view: HistorySnapshot,
+    background = false,
+    onIdle = true
+  ) => {
+    const run = building.then(() => build(view, background, onIdle))
     building = run.catch(() => {})
     return run
   }
@@ -583,51 +827,113 @@ export const createMessageTail = (
     void done.then(() => {
       if (pending.get(id) !== done) return
       pending.delete(id)
-      if (dirty.delete(id)) committed(id)
+      schedule()
     })
     return result
   }
 
-  const committed = (id: SessionId): void => {
-    if (closed || ready.get(id) === false) return
-    if (pending.has(id)) {
-      dirty.add(id)
-      return
-    }
-    void serial(id, async () => {
-      assertOpen()
-      let view: HistorySnapshot
-      const previous = views.get(id)
-      const timing = timedStoreWork?.(
-        'message-tail-snapshot',
-        id,
-        () => view?.tail.incarnation ?? previous?.tail.incarnation
-      )
-      const slice = timing?.start()
-      try {
-        if (!ready.has(id))
-          ready.set(
-            id,
-            index(id, store => store.hasHead())
-          )
-        slice?.phase('checkIndex')
-        if (ready.get(id) !== true) return
-        view =
-          (previous === undefined
-            ? undefined
-            : host.extendHistorySnapshot(previous)) ?? host.historySnapshot(id)
-      } finally {
-        slice?.end('snapshot')
-        timing?.finish()
-      }
-      await cleanRetired(id)
-      if (view.version === previous?.version) return
-      await prepare(view)
-      views.set(id, view)
-      await cleanRetired(id)
-    }).catch(error => {
-      if (!closed) report(`Could not update message tail: ${String(error)}`, id)
+  function schedule(): void {
+    if (closed || scheduled || running || dirty.size === 0) return
+    scheduled = true
+    void setImmediate().then(() => {
+      scheduled = false
+      if (closed) return
+      const available = (id: SessionId) =>
+        !busy.has(id) && !pending.has(id) && !retryTimers.has(id)
+      const id = [...priority, ...dirty].find(available)
+      if (id === undefined) return
+      running = true
+      dirty.delete(id)
+      const cold = priority.delete(id)
+      void serial(id, async () => {
+        assertOpen()
+        const previous = views.get(id)
+        const timing = timedStoreWork?.(
+          'message-tail-snapshot',
+          id,
+          () => previous?.tail.incarnation
+        )
+        const slice = timing?.start()
+        let view: HistorySnapshot
+        try {
+          view =
+            (previous === undefined
+              ? undefined
+              : host.extendHistorySnapshot(previous)) ??
+            host.historySnapshot(id)
+        } finally {
+          slice?.end('snapshot')
+          timing?.finish()
+        }
+        if (
+          (view.version === previous?.version && !observedSlots.has(id)) ||
+          view.historyRevision === 0
+        )
+          return
+        const pause = jobPause(id)
+        const deadline = quietAt.get(id) ?? 0
+        await cleanRetired(id, pause)
+        const needsIdle = await prepare(
+          view,
+          true,
+          cold || Date.now() >= deadline
+        )
+        retryDelay.delete(id)
+        if (needsIdle) {
+          if (!quietTimers.has(id)) {
+            const timer = setTimeout(
+              () => {
+                quietTimers.delete(id)
+                dirty.add(id)
+                schedule()
+              },
+              Math.max(0, (quietAt.get(id) ?? 0) - Date.now())
+            )
+            quietTimers.set(id, timer)
+          }
+          return
+        }
+        views.set(id, view)
+        await cleanRetired(id, pause)
+      })
+        .catch(error => {
+          if (closed) return
+          if (error === parked) dirty.add(id)
+          else if (error === stale) {
+            const delay = retryDelay.get(id) ?? retryStartMs
+            retryDelay.set(id, Math.min(delay * 2, retryMaxMs))
+            const timer = setTimeout(() => {
+              retryTimers.delete(id)
+              dirty.add(id)
+              schedule()
+            }, delay)
+            retryTimers.set(id, timer)
+          } else report(`Could not update message tail: ${String(error)}`, id)
+        })
+        .finally(() => {
+          running = false
+          schedule()
+        })
     })
+  }
+
+  const request = (id: SessionId): void => {
+    if (closed) return
+    dirty.add(id)
+    schedule()
+  }
+
+  const committed = (id: SessionId): void => {
+    if (closed) return
+    quietAt.set(id, Date.now() + idlePublishMs)
+    request(id)
+  }
+
+  const firstUse = (id: SessionId): void => {
+    if (closed || seen.has(id)) return
+    seen.add(id)
+    priority.add(id)
+    request(id)
   }
 
   const replayWindow = async (
@@ -652,6 +958,7 @@ export const createMessageTail = (
       let number = point?.entries ?? 0
       let work = 0
       legacyWindow: for (const page of pages(view, start, last.page, raw)) {
+        if (raw !== true) rememberRawSlots(view, page)
         for (const entry of project.iterate({ ...view, entries: page }, true)) {
           if (number === last.entry) break legacyWindow
           if (
@@ -687,6 +994,7 @@ export const createMessageTail = (
         last.page,
         raw
       )) {
+        if (raw !== true) rememberRawSlots(view, page)
         for (const entry of projectPage(project, view, page)) {
           // One look-ahead distinguishes a cut inside this row from a
           // completed row without advancing the returned position further.
@@ -735,6 +1043,7 @@ export const createMessageTail = (
     const raw = direction.raw === true ? true : 'slots'
     for (const page of pages(view, head.cursor, through, raw)) {
       assertOpen()
+      if (raw !== true) rememberRawSlots(view, page)
       tail.cursor = page.at(-1)?.cursor.entry ?? tail.cursor
       let work = 0
       for (const entry of projectPage(project, view, page)) {
@@ -821,7 +1130,6 @@ export const createMessageTail = (
     try {
       const prepared = await host.withRecentReader(id, capture)
       if (prepared === null) return null
-      ready.set(id, true)
       const { legacy } = prepared
       let { range } = prepared
       if ('head' in prepared && prepared.head !== undefined) {
@@ -948,6 +1256,14 @@ export const createMessageTail = (
     async close() {
       closed = true
       dirty.clear()
+      priority.clear()
+      observedSlots.clear()
+      for (const timers of [quietTimers, retryTimers]) {
+        for (const timer of timers.values()) clearTimeout(timer)
+        timers.clear()
+      }
+      for (const signal of idle.values()) signal.resolve()
+      idle.clear()
       await activeSaver?.close()
       await Promise.all(pending.values())
     },
@@ -962,22 +1278,24 @@ export const createMessageTail = (
       } catch (error) {
         if (error instanceof UnreadableMessageTail) {
           views.delete(id)
-          ready.set(id, true)
+          request(id)
         }
         throw error
       }
     },
     committed,
-    rebuildOnCommit(id: SessionId) {
-      if (closed) return
-      ready.set(id, true)
-      views.delete(id)
-    },
-    created(id: SessionId) {
-      ready.set(id, true)
-    },
+    foreground,
+    firstUse,
     forget(id: SessionId) {
-      ready.delete(id)
+      seen.delete(id)
+      observedSlots.delete(id)
+      quietAt.delete(id)
+      retryDelay.delete(id)
+      for (const timers of [quietTimers, retryTimers]) {
+        clearTimeout(timers.get(id))
+        timers.delete(id)
+      }
+      priority.delete(id)
       views.delete(id)
       dirty.delete(id)
       invalid.delete(id)

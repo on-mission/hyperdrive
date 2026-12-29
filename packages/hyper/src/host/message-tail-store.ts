@@ -1,3 +1,4 @@
+import { existsSync } from 'node:fs'
 import type { DatabaseSync } from 'node:sqlite'
 import { setImmediate } from 'node:timers/promises'
 import { deserialize, serialize } from 'node:v8'
@@ -5,6 +6,12 @@ import type { SharedProjectionCheckpoint } from '../events/projection.js'
 import { rowEndSequence } from '../events/sequence.js'
 import type { SequencedProjectionCheckpoint } from '../events/sequenced-projection.js'
 import { messageTailSchema } from './store-migrations/12-message-tail.js'
+
+export type TailRawSlot = {
+  file?: string
+  position: number
+  keys: Uint8Array | null
+}
 
 export type TailPosition = { page: number; entry: number }
 
@@ -185,8 +192,11 @@ export class MessageTailStore {
     }
   }
 
-  readHead(check: () => void): Promise<MessageTailHead | undefined> {
-    return this.readPoint('head', 'id', 1, check)
+  readHead(
+    check: () => void,
+    beforeChunk?: () => Promise<void>
+  ): Promise<MessageTailHead | undefined> {
+    return this.readPoint('head', 'id', 1, check, beforeChunk)
   }
 
   async checkpointAtOrBefore(
@@ -239,8 +249,10 @@ export class MessageTailStore {
     table: 'head' | 'checkpoint',
     key: 'id' | 'cursor',
     position: number,
-    check: () => void
+    check: () => void,
+    beforeChunk?: () => Promise<void>
   ): Promise<T | undefined> {
+    if (beforeChunk !== undefined) await beforeChunk()
     const row = this.prepare(
       `SELECT length(value) AS bytes FROM message_tail_${table} WHERE ${key} = ?`
     ).get(position)
@@ -255,6 +267,7 @@ export class MessageTailStore {
       `SELECT substr(value, ?, ?) AS bytes FROM message_tail_${table} WHERE ${key} = ?`
     )
     for (let offset = 0; offset < size; offset += block) {
+      if (beforeChunk !== undefined) await beforeChunk()
       check()
       const chunk = part.get(offset + 1, block, position)?.['bytes'] as
         | Uint8Array
@@ -292,6 +305,7 @@ export class MessageTailStore {
         SELECT bytes FROM message_tail_payload WHERE payload = ? AND part = ?
       `)
       for (let offset = 0; offset < size; offset += block) {
+        if (beforeChunk !== undefined) await beforeChunk()
         check()
         const chunk = part.get(id, offset)?.['bytes'] as Uint8Array | undefined
         if (chunk?.byteLength !== Math.min(block, size - offset))
@@ -572,10 +586,11 @@ export class MessageTailStore {
   save(
     head: MessageTailHead,
     messages: readonly TailMessage[] = [],
-    prepared?: Uint8Array | PayloadPointer
+    prepared?: Uint8Array | PayloadPointer,
+    rawSlots: readonly TailRawSlot[] = []
   ): string | undefined {
     let retired: string | undefined
-    this.transaction(() => {
+    this.publish(rawSlots, () => {
       this.db.exec(this.sql('DELETE FROM message_tail_open'))
       this.writeMessages(messages)
       const checkpoint = head.savedCheckpoint === head.cursor && head.cursor > 0
@@ -648,9 +663,10 @@ export class MessageTailStore {
     version: string,
     tail: OpenMessageTail,
     messages: readonly TailMessage[] = [],
-    retire?: MessageTailSlot
+    retire?: MessageTailSlot,
+    rawSlots: readonly TailRawSlot[] = []
   ): void {
-    this.transaction(() => {
+    this.publish(rawSlots, () => {
       this.writeMessages(messages)
       this.prepare(
         'INSERT OR REPLACE INTO message_tail_open VALUES (1, ?, ?)'
@@ -667,6 +683,52 @@ export class MessageTailStore {
         this.at(retire).invalidateHead()
       }
     })
+  }
+
+  stageRawSlots(slots: readonly TailRawSlot[]): void {
+    this.publish(slots, () => {})
+  }
+
+  private publish(slots: readonly TailRawSlot[], write: () => void): void {
+    if (slots.length === 0) {
+      this.transaction(write)
+      return
+    }
+    const sources = new Map<string | undefined, string>([[undefined, 'main']])
+    const attached: string[] = []
+    try {
+      for (const { file } of slots) {
+        if (sources.has(file)) continue
+        if (file === undefined || !existsSync(file))
+          throw new UnreadableMessageTail('A raw-slot source store is missing.')
+        const schema = `tail_source_${sources.size}`
+        this.db.prepare(`ATTACH DATABASE ? AS ${schema}`).run(file)
+        sources.set(file, schema)
+        attached.push(schema)
+      }
+      this.transaction(() => {
+        const statements = new Map<
+          string,
+          ReturnType<DatabaseSync['prepare']>
+        >()
+        for (const { file, position, keys } of slots) {
+          const schema = sources.get(file)!
+          let statement = statements.get(schema)
+          if (statement === undefined) {
+            statement = this.db.prepare(
+              `INSERT OR REPLACE INTO ${schema}.history_raw_slots VALUES (?, ?)`
+            )
+            statements.set(schema, statement)
+          }
+          statement.run(position, keys)
+        }
+        // The checkpoint cursor is the durable layout progress. When a large
+        // batch stages layouts early, it still resumes at the previous point.
+        write()
+      })
+    } finally {
+      for (const schema of attached) this.db.exec(`DETACH DATABASE ${schema}`)
+    }
   }
 
   private writeMessages(messages: readonly TailMessage[]): void {

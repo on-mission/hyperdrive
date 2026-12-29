@@ -63,6 +63,7 @@ export const conversationMethods = (options: {
   canDeliverHandoff(provider: string): boolean
   canDisableMemory(provider: string): boolean
   validate(sessionId: string): void
+  historyReadActivity?(sessionId: string): () => void
   serialize<T>(sessionId: string, action: () => Promise<T>): Promise<T>
   changed(sessionId: string): void
   report?: (diagnostic: import('./public.js').Diagnostic) => void
@@ -260,32 +261,46 @@ export const conversationMethods = (options: {
     readTurns: input => {
       options.validate(input.sessionId)
       return (async function* () {
-        await host.prepareHistory(input.sessionId as SessionId)
-        const historyVersion = host.historyVersion(input.sessionId as SessionId)
-        yield* readTurns(
-          host,
-          input,
-          options.nameModel,
-          options.reportRejectedEvent,
-          options.report
-        )
-        return { historyVersion }
-      })()
-    },
-    readConversation: input => {
-      options.validate(input.sessionId)
-      return (async () => {
-        await host.prepareHistory(input.sessionId as SessionId)
-        const historyVersion = host.historyVersion(input.sessionId as SessionId)
-        return {
-          ...(await readConversation(
+        const done = options.historyReadActivity?.(input.sessionId)
+        try {
+          await host.prepareHistory(input.sessionId as SessionId)
+          const historyVersion = host.historyVersion(
+            input.sessionId as SessionId
+          )
+          yield* readTurns(
             host,
             input,
             options.nameModel,
             options.reportRejectedEvent,
             options.report
-          )),
-          historyVersion
+          )
+          return { historyVersion }
+        } finally {
+          done?.()
+        }
+      })()
+    },
+    readConversation: input => {
+      options.validate(input.sessionId)
+      return (async () => {
+        const done = options.historyReadActivity?.(input.sessionId)
+        try {
+          await host.prepareHistory(input.sessionId as SessionId)
+          const historyVersion = host.historyVersion(
+            input.sessionId as SessionId
+          )
+          return {
+            ...(await readConversation(
+              host,
+              input,
+              options.nameModel,
+              options.reportRejectedEvent,
+              options.report
+            )),
+            historyVersion
+          }
+        } finally {
+          done?.()
         }
       })()
     },

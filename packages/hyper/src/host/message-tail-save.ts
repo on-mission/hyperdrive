@@ -99,7 +99,8 @@ export const createMessageTailSaver = () => {
   )
 
   return {
-    async encode(head: MessageTailHead, assertOpen: () => void) {
+    async encode(head: MessageTailHead, beforeBatch: () => Promise<void>) {
+      await beforeBatch()
       let batch: Operation[] = []
       let size = 0
       for (const operation of checkpointOperations(head)) {
@@ -112,10 +113,10 @@ export const createMessageTailSaver = () => {
           batch = []
           size = 0
           await setImmediate()
-          assertOpen()
+          await beforeBatch()
         }
       }
-      assertOpen()
+      await beforeBatch()
       if (failure !== undefined) throw failure
       if (batch.length > 0) worker.postMessage(batch)
       pending = Promise.withResolvers<Uint8Array>()
