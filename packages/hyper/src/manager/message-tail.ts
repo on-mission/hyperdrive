@@ -22,6 +22,7 @@ import type {
   MessageTailHead,
   MessageTailPoint,
   MessageTailPositions,
+  MessageTailSlot,
   MessageTailStore,
   TailMessage,
   TailPosition
@@ -223,39 +224,75 @@ export const createMessageTail = (
     return { checkpoint: projection, sequence, epoch }
   }
 
-  const prepare = async (view: HistorySnapshot, preparedOnly = false) => {
+  const validHead = (
+    view: HistorySnapshot,
+    saved: MessageTailHead | undefined
+  ): saved is MessageTailHead =>
+    saved !== undefined &&
+    saved.logic === indexLogic &&
+    saved.epoch === view.epoch &&
+    saved.sequence !== undefined &&
+    saved.cursor <= stableThrough(view) &&
+    saved.prefix === prefixAt(view, saved.cursor)
+
+  const readableHead = (store: MessageTailStore) => {
+    try {
+      return store.head()
+    } catch (error) {
+      if (!(error instanceof UnreadableMessageTail)) throw error
+      return undefined
+    }
+  }
+
+  const clearRows = async (id: SessionId, slot: MessageTailSlot) => {
+    assertOpen()
+    while (index(id, store => store.at(slot).clearRows())) {
+      await setImmediate()
+      assertOpen()
+    }
+  }
+
+  const cleanRetired = async (id: SessionId) => {
+    const retired = index(id, store => store.retired())
+    if (retired === undefined) return
+    await clearRows(id, retired)
+    index(id, store => store.at(retired).finishRetirement())
+  }
+
+  const prepare = async (view: HistorySnapshot) => {
     const id = view.sessionId
     const timing = timedStoreWork?.('message-tail', id, view.tail.incarnation)
     let slice = timing?.start()
     const through = stableThrough(view)
     try {
-      const saved = index(id, store => {
+      const selection = index(id, store => {
         store.ensure()
-        return store.head()
+        const active = readableHead(store)
+        if (validHead(view, active)) return { slot: store.slot, saved: active }
+        // Empty or invalidated indexes can rebuild in place. Leave any
+        // published checkpoint readable while preparing its replacement.
+        if (!store.hasHead()) return { slot: store.slot, saved: undefined }
+        const staged = store.other()
+        staged.ensure()
+        const saved = readableHead(staged)
+        return {
+          slot: staged.slot,
+          retire: store.slot,
+          saved: validHead(view, saved) ? saved : undefined
+        }
       })
+      const { slot, retire } = selection
+      const write = <T>(use: (store: MessageTailStore) => T) =>
+        index(id, store => use(store.at(slot)))
       slice?.phase('loadHead')
-      const valid =
-        saved !== undefined &&
-        saved.logic === indexLogic &&
-        saved.epoch === view.epoch &&
-        saved.sequence !== undefined &&
-        saved.cursor <= through &&
-        saved.prefix === prefixAt(view, saved.cursor)
-      if (preparedOnly && saved?.logic === legacyIndexLogic) {
-        // Keep serving matching legacy checkpoints until the sequence upgrade starts.
-        const tail = index(id, store => store.open(view.version))
-        if (tail !== undefined && saved.prefix === prefixAt(view, saved.cursor))
-          return { head: saved, tail }
-      }
-      let head: MessageTailHead
-      if (valid) {
-        head = saved
-        const tail = index(id, store => store.open(view.version))
+      let head = selection.saved
+      if (head !== undefined) {
+        const tail = write(store => store.open(view.version))
         slice?.phase('loadOpenTail')
-        if (tail !== undefined) return { head, tail }
-        if (preparedOnly) return null
+        if (tail !== undefined && retire === undefined) return
         const previous = views.get(id)
         if (
+          retire === undefined &&
           previous !== undefined &&
           previous.historyRevision < view.historyRevision &&
           previous.segments.length === view.segments.length &&
@@ -263,7 +300,7 @@ export const createMessageTail = (
           prefixAt(previous, previous.historyRevision) ===
             prefixAt(view, previous.historyRevision)
         ) {
-          const held = index(id, store => store.open(previous.version))
+          const held = write(store => store.open(previous.version))
           if (held?.held === true) {
             // Appends with no closure cannot release this hold. Avoid re-reading
             // its entire suffix on each commit; the durable restart point stays put.
@@ -285,15 +322,19 @@ export const createMessageTail = (
               const tail = { ...held, cursor: view.historyRevision }
               assertOpen()
               slice?.phase('checkHold')
-              index(id, store => store.saveOpen(view.version, tail))
+              write(store => store.saveOpen(view.version, tail))
               slice?.phase('saveTail')
-              return { head, tail }
+              return
             }
           }
         }
       } else {
-        if (preparedOnly) return null
-        head = {
+        write(store => store.invalidate())
+        slice?.end('resetIndex')
+        slice = undefined
+        await clearRows(id, slot)
+        slice = timing?.start()
+        const initial: MessageTailHead = {
           cursor: 0,
           messages: 0,
           entries: 0,
@@ -303,7 +344,8 @@ export const createMessageTail = (
           prefix: prefixAt(view, 0),
           savedCheckpoint: 0
         }
-        index(id, store => store.save(head, true))
+        write(store => store.save(initial))
+        head = initial
         slice?.phase('resetIndex')
       }
 
@@ -317,7 +359,7 @@ export const createMessageTail = (
       const messages: TailMessage[] = []
       const flush = () => {
         assertOpen()
-        if (messages.length > 0) index(id, store => store.stage(messages))
+        if (messages.length > 0) write(store => store.stage(messages))
         messages.length = 0
       }
       slice?.phase('restoreProjection')
@@ -348,7 +390,7 @@ export const createMessageTail = (
         // Pending output lives only in the replay. On restart, pick up from
         // the last complete page before the hold and replay its saved rows.
         if (cursor <= through && !project.hasPending()) {
-          head = {
+          const saved: MessageTailHead = {
             ...tail,
             lastByType: new Map(tail.lastByType),
             logic: indexLogic,
@@ -361,7 +403,8 @@ export const createMessageTail = (
           }
           slice?.phase('cloneCheckpoint')
           assertOpen()
-          index(id, store => store.save(head, false, messages))
+          write(store => store.save(saved, messages))
+          head = saved
           messages.length = 0
         } else if (cursor < view.historyRevision) flush()
         if (cursor < view.historyRevision) {
@@ -374,15 +417,22 @@ export const createMessageTail = (
         }
       }
       assertOpen()
-      index(id, store =>
+      while (write(store => store.trimMessages(tail.messages))) {
+        slice?.end('trimMessages')
+        slice = undefined
+        await setImmediate()
+        assertOpen()
+        slice = timing?.start()
+      }
+      write(store =>
         store.saveOpen(
           view.version,
           { ...tail, held: project.hasPending() },
-          messages
+          messages,
+          retire
         )
       )
       slice?.phase('saveTail')
-      return { head, tail }
     } finally {
       slice?.end('tailBookkeeping')
       timing?.finish()
@@ -437,9 +487,11 @@ export const createMessageTail = (
         slice?.end('snapshot')
         timing?.finish()
       }
+      await cleanRetired(id)
       if (view.version === previous?.version) return
       await prepare(view)
       views.set(id, view)
+      await cleanRetired(id)
     }).catch(error =>
       report(`Could not update message tail: ${String(error)}`, id)
     )
@@ -448,23 +500,44 @@ export const createMessageTail = (
   const readWindow = async (
     view: HistorySnapshot,
     count: number,
-    direction: Direction,
-    preparedOnly: boolean
+    direction: Direction
   ) => {
     assertOpen()
     const id = view.sessionId
-    const prepared = await prepare(view, preparedOnly)
+    // Capture the bounds and checkpoint from one published slot before
+    // yielding. Replay only needs the captured history after this point.
+    const prepared = index(id, store => {
+      store.ensure()
+      try {
+        const head = store.head()
+        const legacy =
+          head?.logic === legacyIndexLogic &&
+          head.prefix === prefixAt(view, head.cursor)
+        if (!legacy && !validHead(view, head)) return null
+        const tail = store.open(view.version)
+        return tail === undefined || head === undefined
+          ? null
+          : {
+              legacy,
+              range: locate(store, head, tail, count, direction),
+              retired: store.retired()
+            }
+      } catch (error) {
+        if (error instanceof UnreadableMessageTail) store.invalidate()
+        throw error
+      }
+    })
     if (prepared === null) return null
-    const { head, tail } = prepared
     ready.set(id, true)
-    views.set(id, view)
-    const range = index(id, store =>
-      locate(store, head, tail, count, direction)
-    )
+    const { legacy, range, retired } = prepared
+    if (retired !== undefined && !pending.has(id))
+      void serial(id, () => cleanRetired(id)).catch(error =>
+        report(`Could not retire message tail: ${String(error)}`, id)
+      )
     if (range === undefined) return undefined
     const { from, last, point, newer } = range
     const entries: SharedEntry[] = []
-    if (head.logic === legacyIndexLogic) {
+    if (legacy) {
       const start = point?.cursor ?? 0
       if (last.page - start > coldMessageWindowRows) return null
       const project = createSharedProjection(
@@ -475,6 +548,7 @@ export const createMessageTail = (
         point?.checkpoint
       )
       let number = point?.entries ?? 0
+      let work = 0
       legacyWindow: for (const page of pages(view, start, last.page)) {
         for (const entry of project.iterate({ ...view, entries: page }, true)) {
           if (number === last.entry) break legacyWindow
@@ -484,6 +558,10 @@ export const createMessageTail = (
             deliversEntry(entry, direction)
           )
             entries.push(entry)
+          if (++work === entryChunk) {
+            work = 0
+            await setImmediate()
+          }
         }
         await setImmediate()
       }
@@ -534,33 +612,33 @@ export const createMessageTail = (
     return { entries, older: from > 0, newer, through: covered }
   }
 
-  const read = (
-    view: HistorySnapshot,
-    count: number,
-    direction: Direction,
-    preparedOnly = false
-  ) =>
+  const read = (view: HistorySnapshot, count: number, direction: Direction) =>
     serial(view.sessionId, async () => {
+      await cleanRetired(view.sessionId)
+      await prepare(view)
+      const part = await readWindow(view, count, direction)
+      views.set(view.sessionId, view)
+      await cleanRetired(view.sessionId)
+      return part
+    })
+
+  return {
+    read,
+    async readPrepared(
+      view: HistorySnapshot,
+      count: number,
+      direction: Direction
+    ) {
+      const id = view.sessionId
       try {
-        return await readWindow(view, count, direction, preparedOnly)
+        return await readWindow(view, count, direction)
       } catch (error) {
         if (error instanceof UnreadableMessageTail) {
-          const id = view.sessionId
-          assertOpen()
-          index(id, store => store.invalidate())
           views.delete(id)
           ready.set(id, true)
         }
         throw error
       }
-    })
-
-  return {
-    read,
-    readPrepared(view: HistorySnapshot, count: number, direction: Direction) {
-      return pending.has(view.sessionId)
-        ? null
-        : read(view, count, direction, true)
     },
     committed,
     rebuild(id: SessionId) {

@@ -1,6 +1,7 @@
 import type { DatabaseSync } from 'node:sqlite'
 import { deserialize, serialize } from 'node:v8'
 import type { SharedProjectionCheckpoint } from '../events/projection.js'
+import { rowEndSequence } from '../events/sequence.js'
 import type { SequencedProjectionCheckpoint } from '../events/sequenced-projection.js'
 import { messageTailSchema } from './store-migrations/12-message-tail.js'
 
@@ -40,6 +41,7 @@ export class UnreadableMessageTail extends Error {}
 const positions = (value: MessageTailPositions | undefined): boolean =>
   value != null &&
   Number.isSafeInteger(value.cursor) &&
+  value.cursor >= 0 &&
   Number.isSafeInteger(value.messages) &&
   Number.isSafeInteger(value.entries) &&
   value.lastByType instanceof Map
@@ -53,67 +55,109 @@ const checkpoint = (value: MessageTailPoint | undefined): boolean =>
   (value.sequence === undefined ||
     (typeof value.epoch === 'string' &&
       Number.isSafeInteger(value.sequence.through) &&
+      value.sequence.through === rowEndSequence(value.cursor) &&
       (value.sequence.lastSeq === null ||
-        Number.isSafeInteger(value.sequence.lastSeq)) &&
+        (Number.isSafeInteger(value.sequence.lastSeq) &&
+          value.sequence.lastSeq >= 0 &&
+          value.sequence.lastSeq <= value.sequence.through)) &&
       typeof value.sequence.overflow === 'boolean'))
+
+export type MessageTailSlot = 0 | 1
+const prefix = (slot: MessageTailSlot) =>
+  slot === 0 ? 'message_tail_' : 'message_tail_next_'
+const trimRows = 128
 
 /** The session-wide message index lives beside the turn index in the root store. */
 export class MessageTailStore {
   private readonly db: DatabaseSync
+  readonly slot: MessageTailSlot
 
-  constructor(db: DatabaseSync) {
+  constructor(db: DatabaseSync, slot?: MessageTailSlot) {
     this.db = db
+    this.slot = slot ?? (this.slots()?.['active'] === 1 ? 1 : 0)
+  }
+
+  private slots(): Record<string, unknown> | undefined {
+    if (!this.exists('message_tail_slot')) return undefined
+    return this.db
+      .prepare('SELECT active, retired FROM message_tail_slot WHERE id = 1')
+      .get()
+  }
+
+  private exists(name: string): boolean {
+    return (
+      this.db
+        .prepare('SELECT 1 FROM sqlite_master WHERE type = ? AND name = ?')
+        .get('table', name) !== undefined
+    )
+  }
+
+  private sql(statement: string): string {
+    return statement.replaceAll('message_tail_', prefix(this.slot))
+  }
+
+  private prepare(statement: string) {
+    return this.db.prepare(this.sql(statement))
+  }
+
+  at(slot: MessageTailSlot): MessageTailStore {
+    return this.slot === slot ? this : new MessageTailStore(this.db, slot)
+  }
+
+  other(): MessageTailStore {
+    return this.at(this.slot === 0 ? 1 : 0)
+  }
+
+  retired(): MessageTailSlot | undefined {
+    const retired = this.slots()?.['retired']
+    return retired === 0 || retired === 1 ? retired : undefined
   }
 
   ensure(): void {
+    const names = ['head', 'open', 'checkpoint', 'message'].map(
+      table => prefix(this.slot) + table
+    )
     const present = this.db
       .prepare(`
-      SELECT count(*) AS total FROM sqlite_master WHERE type = 'table' AND name IN (
-        'message_tail_head', 'message_tail_open', 'message_tail_checkpoint', 'message_tail_message'
-      )
+      SELECT count(*) AS total FROM sqlite_master
+      WHERE type = 'table' AND name IN (?, ?, ?, ?)
     `)
-      .get()?.['total']
-    if (present === 4) return
+      .get(...names)?.['total']
+    if (present === names.length) return
     this.transaction(() => {
-      this.db.exec(messageTailSchema)
-      this.db.exec(
-        'DELETE FROM message_tail_head; DELETE FROM message_tail_open; DELETE FROM message_tail_checkpoint; DELETE FROM message_tail_message;'
-      )
+      this.db.exec(this.sql(messageTailSchema))
+      this.invalidateHead()
     })
   }
 
   head(): MessageTailHead | undefined {
-    const row = this.db
-      .prepare('SELECT value FROM message_tail_head WHERE id = 1')
-      .get()
+    const row = this.prepare(
+      'SELECT value FROM message_tail_head WHERE id = 1'
+    ).get()
     return this.decode<MessageTailHead>(row, checkpoint)
   }
 
   hasHead(): boolean {
     return (
-      this.db.prepare('SELECT 1 FROM message_tail_head WHERE id = 1').get() !==
+      this.prepare('SELECT 1 FROM message_tail_head WHERE id = 1').get() !==
       undefined
     )
   }
 
   checkpointBefore(message: number): MessageTailPoint | undefined {
-    const row = this.db
-      .prepare(`
+    const row = this.prepare(`
       SELECT value FROM message_tail_checkpoint WHERE messages < ?
       ORDER BY messages DESC, cursor DESC LIMIT 1
-    `)
-      .get(message)
+    `).get(message)
     return this.decode(row, checkpoint)
   }
 
   anchor(id: string, type?: MessageType): TailMessage | undefined {
     return this.readMessage(
-      this.db
-        .prepare(`
+      this.prepare(`
       SELECT * FROM message_tail_message WHERE id = ? ${type === undefined ? '' : 'AND type = ?'}
       ORDER BY number DESC LIMIT 1
-    `)
-        .get(...(type === undefined ? [id] : [id, type]))
+    `).get(...(type === undefined ? [id] : [id, type]))
     )
   }
 
@@ -126,21 +170,17 @@ export class MessageTailStore {
     const operator = side === 'before' ? '<' : '>'
     const order = side === 'before' ? 'DESC' : 'ASC'
     return this.readMessage(
-      this.db
-        .prepare(`
+      this.prepare(`
       SELECT * FROM message_tail_message WHERE number ${operator} ? ${type === undefined ? '' : 'AND type = ?'}
       ORDER BY number ${order} LIMIT 1 OFFSET ?
-    `)
-        .get(...(type === undefined ? [pivot, offset] : [pivot, type, offset]))
+    `).get(...(type === undefined ? [pivot, offset] : [pivot, type, offset]))
     )
   }
 
   open(version: string): OpenMessageTail | undefined {
-    const row = this.db
-      .prepare(
-        'SELECT value FROM message_tail_open WHERE id = 1 AND version = ?'
-      )
-      .get(version)
+    const row = this.prepare(
+      'SELECT value FROM message_tail_open WHERE id = 1 AND version = ?'
+    ).get(version)
     return this.decode<OpenMessageTail>(
       row,
       value => positions(value) && typeof value.held === 'boolean'
@@ -163,12 +203,58 @@ export class MessageTailStore {
     throw new UnreadableMessageTail('Could not decode the message index.')
   }
 
+  private invalidateHead(): void {
+    for (const table of ['head', 'open'])
+      if (this.exists(prefix(this.slot) + table))
+        this.db.exec(`DELETE FROM ${prefix(this.slot)}${table}`)
+  }
+
   invalidate(): void {
-    this.transaction(() =>
-      this.db.exec(
-        'DELETE FROM message_tail_head; DELETE FROM message_tail_open;'
-      )
-    )
+    this.transaction(() => this.invalidateHead())
+  }
+
+  invalidateForRepair(): void {
+    this.invalidateHead()
+    this.other().invalidateHead()
+  }
+
+  /** Remove at most one batch from each retired or abandoned table. */
+  clearRows(): boolean {
+    let more = false
+    this.transaction(() => {
+      for (const [table, key] of [
+        ['message', 'number'],
+        ['checkpoint', 'cursor']
+      ]) {
+        if (!this.exists(prefix(this.slot) + table)) continue
+        const result = this.prepare(
+          `DELETE FROM message_tail_${table} WHERE ${key} IN
+          (SELECT ${key} FROM message_tail_${table} ORDER BY ${key} LIMIT ?)`
+        ).run(trimRows)
+        more ||= result.changes === trimRows
+      }
+    })
+    return more
+  }
+
+  finishRetirement(): void {
+    if (this.retired() === this.slot)
+      this.db
+        .prepare('UPDATE message_tail_slot SET retired = NULL WHERE id = 1')
+        .run()
+  }
+
+  trimMessages(messages: number): boolean {
+    let more = false
+    this.transaction(() => {
+      const removed = this.prepare(`
+        DELETE FROM message_tail_message WHERE number IN
+        (SELECT number FROM message_tail_message WHERE number > ? ORDER BY number LIMIT ?)
+      `).run(messages, trimRows).changes
+      if (removed > 0) this.db.exec(this.sql('DELETE FROM message_tail_open'))
+      more = removed === trimRows
+    })
+    return more
   }
 
   private readMessage(
@@ -187,56 +273,54 @@ export class MessageTailStore {
   stage(messages: readonly TailMessage[]): void {
     if (messages.length === 0) return
     this.transaction(() => {
-      this.db.exec('DELETE FROM message_tail_open')
+      this.db.exec(this.sql('DELETE FROM message_tail_open'))
       this.writeMessages(messages)
     })
   }
 
-  save(
-    head: MessageTailHead,
-    reset: boolean,
-    messages: readonly TailMessage[] = []
-  ): void {
+  save(head: MessageTailHead, messages: readonly TailMessage[] = []): void {
     this.transaction(() => {
-      this.db.exec('DELETE FROM message_tail_open')
-      if (reset)
-        this.db.exec(`
-        DELETE FROM message_tail_message;
-        DELETE FROM message_tail_checkpoint;
-      `)
+      this.db.exec(this.sql('DELETE FROM message_tail_open'))
       this.writeMessages(messages)
       const value = serialize(head)
-      this.db
-        .prepare('INSERT OR REPLACE INTO message_tail_head VALUES (1, ?)')
-        .run(value)
+      this.prepare(
+        'INSERT OR REPLACE INTO message_tail_head VALUES (1, ?)'
+      ).run(value)
       if (head.savedCheckpoint === head.cursor && head.cursor > 0)
-        this.db
-          .prepare(
-            'INSERT OR REPLACE INTO message_tail_checkpoint VALUES (?, ?, ?)'
-          )
-          .run(head.cursor, head.messages, value)
+        this.prepare(
+          'INSERT OR REPLACE INTO message_tail_checkpoint VALUES (?, ?, ?)'
+        ).run(head.cursor, head.messages, value)
     })
   }
 
   saveOpen(
     version: string,
     tail: OpenMessageTail,
-    messages: readonly TailMessage[] = []
+    messages: readonly TailMessage[] = [],
+    retire?: MessageTailSlot
   ): void {
     this.transaction(() => {
       this.writeMessages(messages)
-      this.db
-        .prepare('DELETE FROM message_tail_message WHERE number > ?')
-        .run(tail.messages)
-      this.db
-        .prepare('INSERT OR REPLACE INTO message_tail_open VALUES (1, ?, ?)')
-        .run(version, serialize(tail))
+      this.prepare(
+        'INSERT OR REPLACE INTO message_tail_open VALUES (1, ?, ?)'
+      ).run(version, serialize(tail))
+      if (retire !== undefined) {
+        this.db.exec(`
+          CREATE TABLE IF NOT EXISTS message_tail_slot (
+            id INTEGER PRIMARY KEY, active INTEGER NOT NULL, retired INTEGER
+          )
+        `)
+        this.db
+          .prepare('INSERT OR REPLACE INTO message_tail_slot VALUES (1, ?, ?)')
+          .run(this.slot, retire)
+        this.at(retire).invalidateHead()
+      }
     })
   }
 
   private writeMessages(messages: readonly TailMessage[]): void {
     if (messages.length === 0) return
-    const save = this.db.prepare(`
+    const save = this.prepare(`
       INSERT INTO message_tail_message VALUES (?, ?, ?, ?, ?)
       ON CONFLICT(number) DO UPDATE SET
         id = excluded.id, type = excluded.type, page = excluded.page, entry = excluded.entry

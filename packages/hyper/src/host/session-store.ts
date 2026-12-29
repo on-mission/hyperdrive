@@ -1958,10 +1958,8 @@ export class DurableSessionStore<Body extends JsonValue> {
         if (exists(this.db, cache)) this.db.exec(`DELETE FROM ${cache}`)
       if (grok && exists(this.db, 'turn_index_v1'))
         this.db.exec('DELETE FROM turn_index_v1')
-      if (exists(this.db, 'message_tail_head'))
-        this.db.exec(
-          'DELETE FROM message_tail_head; DELETE FROM message_tail_open'
-        )
+      const tail = this.messageTailIndex()
+      tail.invalidateForRepair()
     })
   }
 
