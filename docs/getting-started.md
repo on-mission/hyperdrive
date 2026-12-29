@@ -318,7 +318,7 @@ if (page.older && oldestMessageId !== undefined)
 
 `read()` without `messages`, `readTurns()` and `readConversation()` can go through the whole conversation. Use them when you want all of it, such as for an export.
 
-Hyper can also `forkSession()`, `restoreTo()` an earlier turn, `summarize()`, `ask()` a side question, and `switchSession()` to another provider. See the [API reference](api/hyperdrive/type-aliases/SessionManager.md).
+Hyper can also `forkSession()`, `restoreTo()` an earlier turn, `summarize()`, `ask()` for an answer as text, and `switchSession()` to another provider. See the [API reference](api/hyperdrive/type-aliases/SessionManager.md).
 
 ## Check usage
 

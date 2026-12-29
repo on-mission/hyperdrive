@@ -314,8 +314,9 @@ export type SessionManager = {
     historyVersion?: HistoryVersion
   }>
   /**
-   * Asks a side question about the conversation and returns the answer. The
-   * conversation itself is not changed.
+   * Sends a message, waits for its turn to end and returns the answer's
+   * text. The message and the answer stay in the conversation. Needs an idle
+   * session.
    */
   ask: (input: { sessionId: string; text: string }) => Promise<string>
   /**

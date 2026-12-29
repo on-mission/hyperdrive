@@ -63,8 +63,9 @@ the same input returns the first result and never sends twice.
 
 > **ask**: (`input`) => `Promise`\<`string`\>
 
-Asks a side question about the conversation and returns the answer. The
-conversation itself is not changed.
+Sends a message, waits for its turn to end and returns the answer's
+text. The message and the answer stay in the conversation. Needs an idle
+session.
 
 #### Parameters
 
