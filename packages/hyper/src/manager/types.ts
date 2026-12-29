@@ -5,16 +5,16 @@ import type {
   SwitchSessionInput
 } from '../conversation/handoff.js'
 import type { ConversationItem } from '../conversation/items.js'
+import type {
+  RangeSizeInput,
+  RangeSizeResult
+} from '../conversation/range-size.js'
 import type { RestoreInput } from '../conversation/restore.js'
 import type {
   SummarizeInput,
   SummarizeRangeInput,
   SummarizeRangeResult
 } from '../conversation/summarize.js'
-import type {
-  RangeSizeInput,
-  RangeSizeResult
-} from '../conversation/range-size.js'
 import type { ConversationTurn } from '../conversation/turn-index.js'
 import type { ConversationPart, ReadTurnsInput } from '../conversation/turns.js'
 import type { CommandList, ListCommandsInput } from '../events/commands.js'
