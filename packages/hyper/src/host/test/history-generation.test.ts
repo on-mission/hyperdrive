@@ -55,11 +55,20 @@ test('a history generation changes on rewrites and stays stable on appends', () 
   }
 })
 
-test('ordinary promotions preserve the epoch, and an archived rewrite or loss changes it', () => {
+test('ordinary promotions preserve the cached epoch, and an archived rewrite or loss invalidates it', async () => {
   const root = mkdtempSync(join(tmpdir(), 'hyper-history-generation-'))
   onTestFinished(() => rmSync(root, { recursive: true, force: true }))
   const files = createSessionFiles({ sessionsRoot: root })
-  const history = createSessionHistory(files)
+  const open = files.open
+  let archiveOpens = 0
+  const history = createSessionHistory({
+    ...files,
+    open(id, incarnation) {
+      if (incarnation === 'archived') archiveOpens++
+      return open(id, incarnation)
+    }
+  })
+  onTestFinished(() => history.clearEpochs())
   const definition = fixtureDefinition(
     sessionId,
     incarnation,
@@ -103,6 +112,10 @@ test('ordinary promotions preserve the epoch, and an archived rewrite or loss ch
   promote(incarnation, archived)
   promote(archived, 'active' as Incarnation)
   expect(history.snapshot(sessionId).epoch).toBe(initial)
+  const warmedOpens = archiveOpens
+  expect(history.epoch(sessionId)).toBe(initial)
+  expect(history.epoch(sessionId)).toBe(initial)
+  expect(archiveOpens).toBe(warmedOpens)
 
   const folder = files.incarnation(sessionId, archived)
   const db = new DatabaseSync(join(folder, 'session.sqlite'))
@@ -113,10 +126,12 @@ test('ordinary promotions preserve the epoch, and an archived rewrite or loss ch
   } finally {
     db.close()
   }
+  await expect.poll(() => history.epoch(sessionId)).not.toBe(initial)
   const rewritten = history.snapshot(sessionId).epoch
   expect(rewritten).not.toBe(initial)
   expect(history.epoch(sessionId)).toBe(rewritten)
   rmSync(folder, { recursive: true })
+  await expect.poll(() => history.epoch(sessionId)).not.toBe(rewritten)
   const missing = history.snapshot(sessionId).epoch
   expect(missing).not.toBe(rewritten)
   expect(missing).not.toBe(initial)
