@@ -1767,6 +1767,26 @@ contractTest.each([
   }
 )
 
+contractTest('settings that need a restart are refused while busy', () =>
+  fixture(
+    async ({ manager, turn }) => {
+      await turn('first')
+      await manager.send({ queue: false, ...parent, prompt: 'hold this turn' })
+      await vi.waitFor(async () =>
+        expect((await manager.getSession(parent)).state).toBe('working')
+      )
+      await expect(
+        manager.changeSelection({ ...parent, model: 'another' })
+      ).rejects.toMatchObject({
+        kind: 'invalid-request',
+        refusal: 'restart-required'
+      })
+      await manager.stop(parent)
+    },
+    { restartForSelection: true }
+  )
+)
+
 contractTest(
   'a host tool called by a side question gets the main session',
   () =>

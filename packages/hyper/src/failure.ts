@@ -75,6 +75,8 @@ const capabilitySchema = z.custom<FailureCapability>(
  * switched. `stale-handoff` refuses a switch whose handoff no longer matches
  * the conversation; build a new one. `restart-required` refuses what the
  * running agent can't do: restart it with `restartAgent()` and call again.
+ * From `changeSelection()` it means the session is busy: call again when it is
+ * idle, and Hyper restarts the agent itself.
  */
 export const hyperRefusalSchema = z.enum([
   'already-on-provider',

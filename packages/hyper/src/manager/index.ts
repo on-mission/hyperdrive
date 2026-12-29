@@ -3351,7 +3351,7 @@ export const createSessionManagerForKeeper = async (
               throw new HyperFailure(
                 'invalid-request',
                 'These settings require an agent restart. Try again when the session is idle.',
-                { sessionId }
+                { sessionId, refusal: 'restart-required' }
               )
             const replaced = await host.replaceConversation({
               sessionId: id,
