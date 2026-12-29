@@ -3,6 +3,7 @@ import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
+import { serialize } from 'node:v8'
 import { expect, onTestFinished, test, vi } from 'vitest'
 import { connectSessionManager } from '../../endpoint/client.js'
 import { serveSessionManager } from '../../endpoint/server.js'
@@ -174,6 +175,79 @@ test('getSession warms its sequence head once and extends it after an append', a
     store.close()
   }
   await expect.poll(lastSeq).toBe(5 * sequenceStride)
+})
+
+test('getSession returns before reading history with an invalid reader cache', async () => {
+  const openHost = keeperHost.createKeeperHost
+  let historyReads = 0
+  const spy = vi
+    .spyOn(keeperHost, 'createKeeperHost')
+    .mockImplementation(options => {
+      const host = openHost(options)
+      return {
+        ...host,
+        historyPages(...args) {
+          historyReads++
+          return host.historyPages(...args)
+        },
+        readLiveHistoryNear(...args) {
+          historyReads++
+          return host.readLiveHistoryNear(...args)
+        }
+      }
+    })
+  onTestFinished(() => spy.mockRestore())
+  const { manager, path } = await fixture(root => {
+    const path = join(root, 'sessions', sessionId)
+    const store = DurableSessionStore.open(path)
+    try {
+      store.appendHistory('start', [
+        makeEntry(
+          sessionId,
+          {
+            type: 'turn.started',
+            turnId: 'turn',
+            startedBy: { kind: 'vendor' }
+          },
+          'started',
+          2
+        ) as JsonValue,
+        makeEntry(
+          sessionId,
+          { type: 'notice', message: 'last' },
+          'last',
+          3
+        ) as JsonValue
+      ])
+    } finally {
+      store.close()
+    }
+    const db = new DatabaseSync(join(path, 'session.sqlite'))
+    try {
+      db.exec(
+        'CREATE TABLE IF NOT EXISTS reader_cache_v2 (id INTEGER PRIMARY KEY, position INTEGER NOT NULL, value BLOB NOT NULL)'
+      )
+      db.prepare('INSERT INTO reader_cache_v2 VALUES (1, 6, ?)').run(
+        serialize({ version: 'old' })
+      )
+    } finally {
+      db.close()
+    }
+  })
+  const get = () => manager.getSession({ sessionId })
+  expect(await get()).toMatchObject({ lastEntryId: null, lastSeq: null })
+  expect(historyReads).toBe(0)
+  await expect.poll(get).toMatchObject({ lastEntryId: 'last' })
+  expect(historyReads).toBe(1)
+  const store = DurableSessionStore.open(path)
+  try {
+    expect(store.readerCache()).toMatchObject({
+      anchor: { id: 'last' },
+      tail: { entry: 6, position: 6 }
+    })
+  } finally {
+    store.close()
+  }
 })
 
 test('getSession retains the last turn sequence when the read snapshot falls behind an append', async () => {
