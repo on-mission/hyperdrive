@@ -73,7 +73,7 @@ test.each([
     const project = createSharedProjection(sessionId)
     let anchor: SharedEntry | undefined
     for (const entries of host.historyPages(view))
-      anchor = project({ ...view, entries }).at(-1) ?? anchor
+      anchor = project({ ...view, entries }, false).at(-1) ?? anchor
     if (anchor === undefined) throw Error('Missing fixture checkpoint anchor')
     host.writeReaderCache(sessionId, {
       version: readerCacheVersion,
