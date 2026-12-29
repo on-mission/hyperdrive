@@ -150,6 +150,7 @@ export const createCarryOutReplacement = ({
     sessionId: SessionId
   }) => {
     for (;;) {
+      const observed = candidate.progress
       const state = candidate.store.state()
       const status = state.resumeStatus
       if (
@@ -189,10 +190,16 @@ export const createCarryOutReplacement = ({
           return { refused: unavailableResume(candidate.store)! }
         throw new Error('The replacement connection has not confirmed resume.')
       }
-      const ended = await endedOrWait(candidate)
+      const ended = await endedOrWait(
+        candidate,
+        observed,
+        roster,
+        lifecycle.signal(),
+        'candidate'
+      )
       if (ended !== 'waiting') {
         const refused =
-          ended?.failure ??
+          (ended === 'removed' ? undefined : ended?.failure) ??
           failure('replacement-unavailable', 'The replacement agent exited.', {
             kind: 'provider-unavailable',
             provider: candidate.store.definition.providerId,
