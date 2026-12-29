@@ -874,7 +874,11 @@ export const createMessageTail = (
       return part
     })
 
-  const seekCheckpoint = (view: HistorySnapshot, after: string) =>
+  const seekCheckpoint = (
+    view: HistorySnapshot,
+    after: string,
+    newerThan?: number
+  ) =>
     host.withRecentReader(view.sessionId, async store => {
       if (!store.hasHead()) return undefined
       const through = view.through ?? view.historyRevision
@@ -897,6 +901,7 @@ export const createMessageTail = (
           ? through
           : Math.min(stable, head?.cursor ?? stable)
       )
+      if (anchor === undefined && newerThan !== undefined) return undefined
       // Use the index as a starting hint, then check the full suffix for the
       // last occurrence. Without a hint, only probe a fixed distance from the end.
       const limit = Math.min(
@@ -911,7 +916,7 @@ export const createMessageTail = (
       const cursor = useHead ? head.cursor : store.seekCheckpointCursor(limit)
       if (
         cursor === undefined ||
-        cursor <= 0 ||
+        cursor <= (newerThan ?? 0) ||
         (anchor === undefined && through - cursor > maxEntrySeekRows)
       )
         return undefined

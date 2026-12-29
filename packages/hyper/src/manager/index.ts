@@ -905,8 +905,8 @@ export const createSessionManagerForKeeper = async (
       }
     }
     if (after !== null && !input.live) {
-      // An exact reader anchor is cheapest. Otherwise try a stable checkpoint
-      // near the end before walking an older reader cache's suffix.
+      // An indexed occurrence can be newer than the exact reader anchor.
+      // Only prefer the index if it can start later in that case.
       const compatible =
         saved?.epoch === view.epoch &&
         saved.tail.incarnation === current.incarnation &&
@@ -917,17 +917,10 @@ export const createSessionManagerForKeeper = async (
           ? saved
           : undefined
       let searchedFrom: number | undefined
-      if (compatible?.anchor.id === after) {
-        const match = await trySuffix(
-          compatible.tail.entry,
-          compatible.projection,
-          compatible.anchor
-        )
-        if (match !== undefined) return match
-      }
+      const exact = compatible?.anchor.id === after ? compatible : undefined
       let seek: Awaited<ReturnType<typeof messageTail.seekCheckpoint>>
       try {
-        seek = await messageTail.seekCheckpoint(view, after)
+        seek = await messageTail.seekCheckpoint(view, after, exact?.tail.entry)
       } catch {
         // A derived checkpoint can be unavailable or unreadable.
       }
@@ -945,8 +938,9 @@ export const createSessionManagerForKeeper = async (
       }
       if (
         compatible !== undefined &&
-        compatible.anchor.id !== after &&
-        (searchedFrom === undefined || compatible.tail.entry < searchedFrom)
+        (exact !== undefined ||
+          searchedFrom === undefined ||
+          compatible.tail.entry < searchedFrom)
       ) {
         const match = await trySuffix(
           compatible.tail.entry,

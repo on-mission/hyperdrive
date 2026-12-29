@@ -593,6 +593,56 @@ test('an exact saved reader anchor seeks beyond the probe cap without a message-
   expect(range.mock.calls.every(([from]) => from >= cutoff)).toBe(true)
 })
 
+test('a later indexed duplicate wins over an exact saved reader anchor', async () => {
+  const { append, directory, host, reader, view } = fixture()
+  const duplicate = (row: number) =>
+    item('duplicate-id', {
+      type: 'message.user',
+      text: `row ${row}`,
+      steer: false
+    })
+  const rows = Array.from({ length: 4105 }, (_, i) =>
+    i === 63 || i === 4096 ? duplicate(i + 1) : message(i)
+  )
+  append('prefix', data(rows.slice(0, 64)))
+  const saved = view()
+  const project = createSharedProjection(sessionId)
+  let anchor: SharedEntry | undefined
+  for (const entries of host.historyPages(saved, { raw: true }))
+    anchor = project({ ...saved, entries }, true).at(-1) ?? anchor
+  expect(anchor?.id).toBe('duplicate-id')
+  host.writeReaderCache(sessionId, {
+    version: readerCacheVersion,
+    sessionId,
+    tail: saved.tail,
+    anchor: anchor!,
+    epoch: saved.epoch,
+    projection: project.checkpoint()
+  })
+  append('suffix', data(rows.slice(64)))
+  await reader().read(view(), 1, {})
+
+  const manager = await createTestSessionManager({
+    dataDirectory: join(directory, '..', '..'),
+    socketRoot: join(directory, '..', '..'),
+    keeperBinary: '/nonexistent',
+    providers: []
+  })
+  onTestFinished(() => manager.close())
+  const range = vi.spyOn(DurableSessionStore.prototype, 'historyRange')
+  onTestFinished(() => range.mockRestore())
+
+  for (const raw of [false, true]) {
+    range.mockClear()
+    const received: string[] = []
+    await manager.read({ sessionId, after: 'duplicate-id', raw }, entry => {
+      received.push(entry.id)
+    })
+    expect(received).toEqual(rows.slice(4097).map(row => row.id))
+    expect(range.mock.calls.map(([from]) => from)).toEqual([4096, 4096])
+  }
+})
+
 test('an indexed ID seeks past the probe cap without decoding the head', async () => {
   const { append, directory, reader, view } = fixture()
   const rows = Array.from({ length: 1200 }, (_, i) => message(i))
