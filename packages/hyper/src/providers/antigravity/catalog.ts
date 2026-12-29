@@ -340,7 +340,6 @@ const catalogueFrom = (
           ),
           displayName: composedName(name) ?? shown.name ?? id,
           ...(shown.description ? { description: shown.description } : {}),
-          recommended: false,
           ...(offered.some(row => row.id === currentId)
             ? { vendorDefault: true as const }
             : {}),

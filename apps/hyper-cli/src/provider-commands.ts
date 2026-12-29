@@ -901,7 +901,6 @@ export const contextLabel = (
 }
 
 const modelLine = (catalogue: Catalogue, model: CatalogueModel): string => {
-  const mark = model.recommended ? '*' : ' '
   const bits = [
     cleanLine(model.id),
     cleanLine(model.displayName),
@@ -909,7 +908,7 @@ const modelLine = (catalogue: Catalogue, model: CatalogueModel): string => {
     ...(model.hidden === true ? ['[hidden]'] : []),
     ...[contextLabel(model.contextWindow)].filter(label => label !== null)
   ]
-  return `${mark} ${bits.join('  ')}`
+  return `  ${bits.join('  ')}`
 }
 
 const formatCatalogue = (catalogue: Catalogue, all: boolean): string => {

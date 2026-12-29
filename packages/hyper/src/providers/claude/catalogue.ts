@@ -114,15 +114,8 @@ const effortLabel = (id: string): string => {
 const unsendableEffort = (level: string): string =>
   `Claude listed effort "${level}", and this SDK cannot send it.`
 
-/** The aliases Hyper recommends, best first. */
-const recommendedAliases = ['opus', 'fable'] as const
-
-// The recommended aliases lead, in their own order.
-const rankedAliases: readonly string[] = [
-  ...recommendedAliases,
-  'sonnet',
-  'haiku'
-]
+// When several rows name one model, the row with the first of these wins.
+const rankedAliases: readonly string[] = ['opus', 'fable', 'sonnet', 'haiku']
 
 const aliasRank = (value: string): number | null => {
   const index = rankedAliases.indexOf(value)
@@ -299,18 +292,12 @@ const modelFrom = (
     winner.description !== undefined && winner.description.length > 0
       ? winner.description
       : undefined
-  const recommended = rows.some(
-    row =>
-      recommendedAliases.some(alias => alias === row.value) &&
-      row.overflow !== true
-  )
   return {
     id,
     ...pick(ClaudeModelId.parse(id), ['maker', 'family', 'version']),
     contextWindow: ContextWindow.fromTable(claudeContextWindows, id),
     displayName: winner.displayName,
     ...(description === undefined ? {} : { description }),
-    recommended,
     options: sift([
       effortOption(winner),
       winner.supportsFastMode === true ? speedOption(pace) : null,
@@ -382,11 +369,6 @@ const fromInit = (init: unknown, fetchedAt: number): ClaudeCatalogueResult => {
     namedDefault.kind === 'named' && listedIds.has(namedDefault.id)
       ? namedDefault.id
       : null
-  const fallback =
-    namedDefault.kind === 'absent'
-      ? models.find(model => model.recommended)?.id
-      : undefined
-  const defaultModelId = named ?? fallback
   const stamped = models.map(model =>
     named !== null && model.id === named
       ? { ...model, vendorDefault: true }
@@ -396,7 +378,7 @@ const fromInit = (init: unknown, fetchedAt: number): ClaudeCatalogueResult => {
     provider: 'claude',
     plan: status.account.plan,
     fetchedAt,
-    ...(defaultModelId === undefined ? {} : { defaultModelId }),
+    ...(named === null ? {} : { defaultModelId: named }),
     models: stamped
   })
   if (!parsed.success) {

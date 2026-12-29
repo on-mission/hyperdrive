@@ -95,7 +95,6 @@ if(x.method==='turn/interrupt'){rpc(x.id,{});say({method:'turn/completed',params
                 family: null,
                 version: null,
                 displayName: 'Fixture',
-                recommended: true,
                 contextWindow: null,
                 options: []
               }

@@ -60,7 +60,6 @@ test.skipIf(keeperBinary === null)(
                 family: null,
                 version: null,
                 displayName: 'test',
-                recommended: false,
                 contextWindow: null,
                 options: [
                   {

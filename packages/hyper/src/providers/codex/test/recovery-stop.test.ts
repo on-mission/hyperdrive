@@ -69,7 +69,6 @@ const testProvider = (root: string, program = fixture) => {
               family: null,
               version: null,
               displayName: 'test',
-              recommended: false,
               contextWindow: null,
               options: [
                 {

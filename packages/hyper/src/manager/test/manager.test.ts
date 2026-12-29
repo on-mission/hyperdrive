@@ -856,7 +856,6 @@ const serviceFor = (
             family: null,
             version: null,
             displayName: model,
-            recommended: false,
             contextWindow: null,
             options: modelOptions()
           }))

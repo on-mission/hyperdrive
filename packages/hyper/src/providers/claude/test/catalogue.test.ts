@@ -126,7 +126,6 @@ describe('claude catalogue', () => {
     const named = model(merged, 'claude-opus-5-5')
     expect(named.displayName).toBe('Opus 5.5')
     expect(named.description).toBe('Opus text')
-    expect(named.recommended).toBe(true)
     expect(named.vendorDefault).toBe(true)
     expect(named).not.toHaveProperty('hidden')
     expect(named).not.toHaveProperty('successor')
@@ -155,7 +154,6 @@ describe('claude catalogue', () => {
       'permission',
       'interaction'
     ])
-    expect(model(merged, 'claude-fable-5-2').recommended).toBe(true)
     expect(model(merged, 'claude-fable-5-2')).not.toHaveProperty(
       'vendorDefault'
     )

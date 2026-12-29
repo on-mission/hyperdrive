@@ -53,7 +53,6 @@ const fs=require('node:fs'),rl=require('node:readline').createInterface({input:p
                 family: null,
                 version: null,
                 displayName: 'Fixture',
-                recommended: true,
                 contextWindow: null,
                 options: []
               }

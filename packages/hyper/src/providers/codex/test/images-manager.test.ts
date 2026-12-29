@@ -78,7 +78,6 @@ const setup = async (steer = false) => {
               family: null,
               version: null,
               displayName: 'Fixture',
-              recommended: true,
               contextWindow: null,
               options: []
             }

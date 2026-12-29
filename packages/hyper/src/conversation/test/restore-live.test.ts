@@ -496,7 +496,6 @@ test.skipIf(
                 maker: provider === from ? 'OpenAI' : 'Anthropic',
                 family: null,
                 version: null,
-                recommended: true,
                 displayName: provider,
                 contextWindow: null,
                 options: [

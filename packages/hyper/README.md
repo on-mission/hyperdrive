@@ -27,7 +27,7 @@ const manager = await createSessionManager({
 })
 
 const catalogue = await manager.listCatalogue({ provider: 'codex' })
-const model = catalogue.models.find(item => item.recommended) ?? catalogue.models[0]
+const model = catalogue.models.find(item => item.id === catalogue.defaultModelId) ?? catalogue.models[0]
 if (!model) throw new Error('Codex returned no models.')
 
 const session = await manager.startSession({

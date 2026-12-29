@@ -53,7 +53,6 @@ test.skipIf(binary === null).each(['listed', 'unlisted'] as const)(
                 family: null,
                 version: null,
                 displayName: 'Model',
-                recommended: true,
                 contextWindow: null,
                 options: [
                   {

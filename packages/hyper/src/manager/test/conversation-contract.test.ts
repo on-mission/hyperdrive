@@ -91,7 +91,6 @@ const metadata = (id: string, deliver = true) =>
               family: null,
               version: null,
               displayName: 'Fake',
-              recommended: true,
               contextWindow: { tokens: 64_000, source: 'vendor' },
               options: []
             }

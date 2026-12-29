@@ -35,7 +35,6 @@ const model = (id: string) => ({
   family: null,
   version: null,
   displayName: id,
-  recommended: id === 'grok-4.7',
   contextWindow: { tokens: 256000, source: 'vendor' as const },
   options: [permission]
 })

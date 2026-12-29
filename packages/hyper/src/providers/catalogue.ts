@@ -307,22 +307,6 @@ const successorSchema = z.object({
   note: z.string().min(1).optional()
 })
 
-/**
- * A description on one line: line breaks and the whitespace around them
- * become one space, the ends are trimmed, and nothing left is absent.
- */
-const toOneLineOrUndefined = (value: string): string | undefined => {
-  const description = value.replace(/\s*[\r\n\u2028\u2029]+\s*/gu, ' ').trim()
-  return description === '' ? undefined : description
-}
-
-// Typed as a string on the way in, so `z.input` keeps
-// `description?: string | undefined` for callers who write catalogues.
-const oneLineDescriptionSchema = z
-  .string()
-  .transform(toOneLineOrUndefined)
-  .optional()
-
 export const catalogueModelSchema = z
   .object({
     id: z.string().min(1),
@@ -337,12 +321,10 @@ export const catalogueModelSchema = z
     version: z.string().min(1).nullable(),
     displayName: z.string().min(1),
     /**
-     * One line about the model: the vendor's own, or, where the vendor
-     * sends none, a sentence the provider writes from the vendor's
-     * published model docs. Absent when there is neither.
+     * The vendor's own words about the model, as given. Absent when the
+     * vendor sends none.
      */
-    description: oneLineDescriptionSchema,
-    recommended: z.boolean(),
+    description: z.string().optional(),
     vendorDefault: z.literal(true).optional(),
     hidden: z.literal(true).optional(),
     successor: successorSchema.optional(),

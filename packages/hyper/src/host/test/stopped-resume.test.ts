@@ -56,7 +56,6 @@ test.skipIf(keeperBinary === null).each([false, true])(
                     family: null,
                     version: null,
                     displayName: 'Fixture',
-                    recommended: false,
                     contextWindow: null,
                     options: []
                   }

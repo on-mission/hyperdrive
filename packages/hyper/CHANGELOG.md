@@ -22,6 +22,11 @@ Breaking changes to exports.
 - A switch, restore or summary whose handoff is out of date is refused with `refusal: 'stale-handoff'`.
 - A `plan` entry saved before plans had a `role` is given one when it is read.
 
+Breaking changes to behavior.
+
+- A catalogue model has no `recommended` flag: which model to suggest is your app's choice. `defaultModelId` and `vendorDefault` still say which model the vendor starts with. Claude's `defaultModelId` is absent when Claude names no default; it used to fall back to Opus.
+- A model's `description` is the vendor's text as given. It used to be cut to one line, and Antigravity's was dropped when it held a control character.
+
 ## 0.1.1
 
 - Restoring a long conversation no longer blocks the host: history is read once, in time-sliced pages, and the handoff text is built only when a fresh restore needs it.

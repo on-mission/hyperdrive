@@ -666,7 +666,6 @@ const switchSetup = (
             family: null,
             version: null,
             displayName: 'Second',
-            recommended: true,
             contextWindow: null,
             options: []
           }

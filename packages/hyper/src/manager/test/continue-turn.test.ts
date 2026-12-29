@@ -84,7 +84,6 @@ test.skipIf(binary === null)(
                     displayName: 'Fixture',
                     family: null,
                     version: null,
-                    recommended: true,
                     contextWindow: null,
                     options: []
                   }
