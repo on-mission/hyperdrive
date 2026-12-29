@@ -2271,7 +2271,12 @@ contractTest(
                 seen.push(entry)
               }
             )
-            await vi.waitFor(() => expect(seen).toEqual(expected))
+            await vi.waitFor(() =>
+              expect(seen.map(({ seq: _, ...entry }) => entry)).toEqual(
+                expected
+              )
+            )
+            expect(seen.every(entry => entry.seq !== undefined)).toBe(true)
             return { raw, seen, stop }
           })
         )
@@ -2282,7 +2287,11 @@ contractTest(
             await manager.read({ ...parent, after: anchor, raw }, entry => {
               expected.push(entry)
             })
-            await vi.waitFor(() => expect(seen).toEqual(expected))
+            await vi.waitFor(() =>
+              expect(seen.map(({ seq: _, ...entry }) => entry)).toEqual(
+                expected
+              )
+            )
           }
         } finally {
           for (const reader of readers) reader.stop()
