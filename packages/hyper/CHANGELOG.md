@@ -43,6 +43,10 @@ Breaking changes to behavior.
 - The temporary sessions behind `ask()` and summaries are not in `listSessions()`, their host-tool calls carry the session they work for with `turnId: null`, and one left by a crash is deleted at the next open. A copy the harness fails to delete is reported and tried again at each open.
 - Hyper never prints to your process's stdout or stderr. Problems no call returns go to the `report` function you give `createSessionManager()`, and nowhere without one. `serveSessionManager(manager, { report })` takes one too. A provider gets it through `configure({ nodeBinary, report })`.
 
+Other changes.
+
+- `status()` for Claude reports `not-installed` when the provider has no `dataDirectory`, instead of ready. Starting a session already failed then, because Hyper runs the Claude Agent SDK from that folder.
+
 ## 0.1.1
 
 - Restoring a long conversation no longer blocks the host: history is read once, in time-sliced pages, and the handoff text is built only when a fresh restore needs it.
