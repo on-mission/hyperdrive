@@ -104,7 +104,18 @@ test('listing ignores deleted session files but reports other stat errors', asyn
   }
 })
 
-test('deleting inside an awaited read callback closes history handles before removing the store', async () => {
+test.each([
+  { mode: 'full', input: {}, heldStores: 2 },
+  {
+    mode: 'typed raw',
+    input: { types: ['notice', 'raw'] as const, raw: true },
+    heldStores: 1
+  },
+  { mode: 'message window', input: { messages: 1 }, heldStores: 0 }
+])('deleting during a $mode callback closes stores and stops delivery', async ({
+  input,
+  heldStores
+}) => {
   const root = await mkdtemp(join(tmpdir(), 'hyper-delete-reader-'))
   const directory = join(root, 'sessions', sessionId)
   const sqlite = join(directory, 'session.sqlite')
@@ -120,7 +131,9 @@ test('deleting inside an awaited read callback closes history handles before rem
         (_, i) =>
           makeEntry(
             sessionId,
-            { type: 'notice', message: 'saved' },
+            i === 0
+              ? { type: 'message.user', text: 'saved', steer: false }
+              : { type: 'notice', message: 'saved' },
             `entry-${i}`,
             1
           ) as JsonValue
@@ -161,10 +174,10 @@ test('deleting inside an awaited read callback closes history handles before rem
   let delivered = 0
   try {
     await expect(
-      manager.read({ sessionId }, async () => {
+      manager.read({ sessionId, ...input }, async () => {
         delivered++
         if (delivered !== 1) return
-        expect(handles.size).toBeGreaterThanOrEqual(2)
+        expect(handles.size).toBeGreaterThanOrEqual(heldStores)
         await manager.deleteSession({ sessionId })
         expect(existsSync(sqlite)).toBe(false)
       })

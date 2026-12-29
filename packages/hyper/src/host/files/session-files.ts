@@ -63,7 +63,7 @@ export const createSessionFiles = (options: {
   const incarnation = (id: string, value: Incarnation) =>
     join(root(id), 'incarnations', value)
   const removing = new Set<string>()
-  const historyReaders = new Map<SessionId, Set<() => void>>()
+  const historyReaders = new Map<string, Set<() => void>>()
   const cancelled = (id: string): HyperFailure =>
     new HyperFailure('cancelled', 'The session was deleted during the read.', {
       sessionId: id
@@ -77,7 +77,8 @@ export const createSessionFiles = (options: {
       value === undefined ? root(id) : incarnation(id, value)
     )
   }
-  const pinHistoryReader = (id: SessionId, close: () => void) => {
+  const pinHistoryReader = (id: string, close?: () => void) => {
+    assertAvailable(id)
     const readers = historyReaders.get(id) ?? new Set<() => void>()
     let invalidated = false
     let released = false
@@ -86,7 +87,7 @@ export const createSessionFiles = (options: {
       released = true
       readers.delete(cancel)
       if (readers.size === 0) historyReaders.delete(id)
-      close()
+      close?.()
     }
     const cancel = () => {
       invalidated = true

@@ -2588,10 +2588,27 @@ export const createSessionManagerForKeeper = async (
   const trackRead =
     (read: SessionManager['read']): SessionManager['read'] =>
     async (input, onEntry) => {
+      admitRead()
+      const reader = host.trackHistoryRead(input.sessionId)
       const done = messageTail.foreground(input.sessionId)
+      const checkDelivery = () => {
+        reader.assertOpen()
+        if (phase !== 'open')
+          throw new HyperFailure(
+            'cancelled',
+            'The session manager has released this folder.',
+            { sessionId: input.sessionId }
+          )
+      }
       try {
-        return await read(input, onEntry)
+        const result = await read(input, entry => {
+          checkDelivery()
+          return onEntry(entry)
+        })
+        checkDelivery()
+        return result
       } finally {
+        reader.close()
         done()
       }
     }
@@ -3550,7 +3567,6 @@ export const createSessionManagerForKeeper = async (
       return sessions
     },
     read: trackRead(async (input, onEntry) => {
-      admitRead()
       if (input.entries !== undefined) {
         if (
           !Number.isSafeInteger(input.entries) ||

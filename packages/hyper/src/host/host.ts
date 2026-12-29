@@ -344,6 +344,7 @@ export const createKeeperHost = (options: KeeperHostOptions) => {
     historySnapshot: history.snapshot,
     historyEpoch: history.epoch,
     guardHistoryEpoch: history.guardEpoch,
+    trackHistoryRead: (sessionId: string) => files.pinHistoryReader(sessionId),
     historySequenceHead: history.sequenceHead,
     forgetHistoryEpoch: history.forgetEpoch,
     clearHistoryEpochs: history.clearEpochs,
