@@ -68,6 +68,10 @@ export type HistorySnapshot = {
   activeRewrite: string | null
   /** Per-store versions for extending a write-side snapshot on the same active store. */
   counters?: readonly string[]
+  /** Optional synchronous tracing for a single message-page request. */
+  measurePage?: (
+    next: () => IteratorResult<HistoryEntry<JsonValue>[]>
+  ) => IteratorResult<HistoryEntry<JsonValue>[]>
 }
 
 const historyVersion = (
@@ -326,6 +330,7 @@ export const createSessionHistory = (
     token: symbol | null
     epoch: string
     base: number
+    prefix: string[]
   }
   const epochs = new Map<SessionId, CachedSequenceChain>()
   const forgetEpoch = (sessionId: SessionId): void => {
@@ -339,6 +344,7 @@ export const createSessionHistory = (
   ): {
     epoch: string
     tail: HistorySnapshot['tail']
+    version: HistoryVersion
   } => {
     const { index, store, promotion, close } = files.openActive(sessionId)
     try {
@@ -350,21 +356,90 @@ export const createSessionHistory = (
       const key = JSON.stringify([root, active, rootRows, local])
       const token = files.historyCacheToken(sessionId)
       const cached = epochs.get(sessionId)
-      if (token !== undefined && cached?.key === key && cached.token === token)
-        return {
-          epoch: cached.epoch,
-          tail: { ...physical, entry: cached.base + physical.position }
-        }
-      forgetEpoch(sessionId)
-      const { epoch, base } = boundedChain(sessionId, index, store, promotion)
-      if (token !== undefined)
-        epochs.set(sessionId, { key, token, epoch, base })
-      return { epoch, tail: { ...physical, entry: base + physical.position } }
+      let chain = cached
+      if (token === undefined || chain?.key !== key || chain.token !== token) {
+        const prefix: string[] = []
+        const { epoch, base } = boundedChain(
+          sessionId,
+          index,
+          store,
+          promotion,
+          (segment, _start, _last, plan) => {
+            if (plan !== undefined) prefix.push(plan.result.to)
+            if (segment !== store) prefix.push(segment.historyVersion())
+          }
+        )
+        chain = { key, token: token ?? null, epoch, base, prefix }
+        if (token !== undefined) epochs.set(sessionId, chain)
+        else forgetEpoch(sessionId)
+      }
+      const tail = { ...physical, entry: chain.base + physical.position }
+      return {
+        epoch: chain.epoch,
+        tail,
+        version: historyVersion(
+          [...chain.prefix, store.historyVersion()],
+          tail.entry,
+          tail.incarnation
+        )
+      }
     } finally {
       close()
     }
   }
   const epoch = (sessionId: SessionId): string => sequenceHead(sessionId).epoch
+
+  /** Pin the mutable SQLite handles. WAL changes trigger a generation check. */
+  const guardEpoch = (sessionId: SessionId, expected: string) => {
+    let pinned = files.openActive(sessionId)
+    let token = files.historyCacheToken(sessionId)
+    const versions = () => {
+      const root = pinned.index.historyDataVersion()
+      return [
+        root,
+        pinned.store === pinned.index ? root : pinned.store.historyDataVersion()
+      ] as const
+    }
+    const generation = () => {
+      const root = pinned.index.historyGeneration()
+      const active =
+        pinned.store === pinned.index ? root : pinned.store.historyGeneration()
+      return JSON.stringify([root, active])
+    }
+    let [rootVersion, activeVersion] = versions()
+    let savedGeneration = generation()
+    let current = epoch(sessionId) === expected
+    return {
+      check() {
+        if (!current) return false
+        const nextToken = files.historyCacheToken(sessionId)
+        if (nextToken === undefined) return false
+        const [root, active] = versions()
+        if (
+          nextToken === token &&
+          root === rootVersion &&
+          active === activeVersion
+        )
+          return true
+        const nextGeneration = generation()
+        if (nextToken !== token || nextGeneration !== savedGeneration) {
+          current = epoch(sessionId) === expected
+          if (current && nextToken !== token) {
+            const prior = pinned
+            pinned = files.openActive(sessionId)
+            prior.close()
+          }
+          token = nextToken
+          savedGeneration = generation()
+        }
+        const versionsNow = versions()
+        rootVersion = versionsNow[0]
+        activeVersion = versionsNow[1]
+        return current
+      },
+      close: () => pinned.close()
+    }
+  }
 
   /** Extend the indexer's view without reopening its immutable predecessors. */
   const extendSnapshot = (
@@ -432,7 +507,7 @@ export const createSessionHistory = (
    * The snapshot's rows in log order, a page at a time. Each page is read and
    * decoded only when it is reached, from a store opened for that page alone.
    */
-  function* pages(
+  function* historyPages(
     view: HistorySnapshot,
     options: { raw?: HistoryRaw; after?: HistoryCursor } = {}
   ): Generator<HistoryEntry<JsonValue>[]> {
@@ -529,6 +604,31 @@ export const createSessionHistory = (
     if (pending.length > 0) yield pending
   }
 
+  function* measuredPages(
+    source: Generator<HistoryEntry<JsonValue>[]>,
+    measure: NonNullable<HistorySnapshot['measurePage']>
+  ): Generator<HistoryEntry<JsonValue>[]> {
+    try {
+      for (;;) {
+        const page = measure(() => source.next())
+        if (page.done) return
+        yield page.value
+      }
+    } finally {
+      source.return(undefined)
+    }
+  }
+
+  const pages = (
+    view: HistorySnapshot,
+    options?: Parameters<typeof historyPages>[1]
+  ) => {
+    const source = historyPages(view, options)
+    return view.measurePage === undefined
+      ? source
+      : measuredPages(source, view.measurePage)
+  }
+
   /**
    * What was saved after `from`, read in the same store operation that
    * checks it is near: undefined, without reading any row, when the active
@@ -562,7 +662,8 @@ export const createSessionHistory = (
   const typedPages = async (
     view: HistorySnapshot,
     types: readonly string[],
-    raw: HistoryRaw = true
+    raw: HistoryRaw = true,
+    readOnly = false
   ): Promise<Generator<HistoryEntry<JsonValue>[]> | undefined> => {
     if (types.includes('raw')) return undefined
     const limit = view.through ?? Infinity
@@ -581,7 +682,11 @@ export const createSessionHistory = (
           store.definition.incarnation
         )
         try {
-          if (!(await store.ensureHistoryTypes(endOf(segment), timing)))
+          if (
+            readOnly
+              ? store.typedThrough() < endOf(segment)
+              : !(await store.ensureHistoryTypes(endOf(segment), timing))
+          )
             return undefined
         } finally {
           try {
@@ -594,7 +699,10 @@ export const createSessionHistory = (
         return undefined
       }
     }
-    return walkTyped(view, types, endOf, raw)
+    const source = walkTyped(view, types, endOf, raw)
+    return view.measurePage === undefined
+      ? source
+      : measuredPages(source, view.measurePage)
   }
 
   function* walkTyped(
@@ -749,6 +857,7 @@ export const createSessionHistory = (
     readLiveNear,
     snapshot,
     epoch,
+    guardEpoch,
     sequenceHead,
     forgetEpoch,
     clearEpochs,

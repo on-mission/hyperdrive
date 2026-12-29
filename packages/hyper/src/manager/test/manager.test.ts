@@ -3182,15 +3182,14 @@ test.skipIf(keeperBinary === null).each([
         folder: base,
         text: 'hello'
       })
-      const anchor = await vi.waitFor(async () => {
-        const id = (await manager.getSession(session)).lastEntryId
-        if (!id) throw new Error('missing anchor')
-        return id
-      })
       const old: SharedEntry[] = []
       await manager.read({ ...session, raw: true }, entry => {
         old.push(entry)
       })
+      const anchor = (await manager.getSession(session)).lastEntryId
+      expect(anchor).not.toBeNull()
+      if (anchor === undefined || anchor === null)
+        throw new Error('Missing read anchor')
       const anchorIndex = old.findLastIndex(entry => entry.id === anchor)
       expect(anchorIndex).toBeGreaterThanOrEqual(0)
       const beforeAnchor = new Set(

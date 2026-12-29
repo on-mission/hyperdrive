@@ -7,13 +7,15 @@ import { serialize } from 'node:v8'
 import { expect, onTestFinished, test, vi } from 'vitest'
 import { connectSessionManager } from '../../endpoint/client.js'
 import { serveSessionManager } from '../../endpoint/server.js'
-import { makeEntry } from '../../events/projection.js'
+import { createSharedProjection, makeEntry } from '../../events/projection.js'
+import { readerCacheVersion } from '../../events/reader-cache.js'
 import type { SharedEntry } from '../../events/schema.js'
 import {
   entrySequence,
   rowEndSequence,
   sequenceStride
 } from '../../events/sequence.js'
+import { createSequencedProjection } from '../../events/sequenced-projection.js'
 import type { SubscriberDrop } from '../../events/session-types.js'
 import type { JsonValue, SessionId } from '../../events/values.js'
 import { createSessionFiles } from '../../host/files/session-files.js'
@@ -67,6 +69,207 @@ const read = async (
   })
   return { ...result, entries }
 }
+
+const seedReader = (path: string) => {
+  const history = createSessionHistory(
+    createSessionFiles({ sessionsRoot: join(path, '..') })
+  )
+  const view = history.snapshot(sessionId)
+  const project = createSharedProjection(sessionId)
+  let anchor: SharedEntry | undefined
+  for (const entries of history.pages(view, { raw: false }))
+    anchor = project({ ...view, entries }, false).at(-1) ?? anchor
+  if (anchor === undefined) throw Error('Missing fixture anchor')
+  const store = DurableSessionStore.open(path)
+  try {
+    store.saveReaderCache(
+      {
+        version: readerCacheVersion,
+        sessionId,
+        tail: view.tail,
+        epoch: view.epoch,
+        anchor,
+        projection: project.checkpoint()
+      },
+      true
+    )
+  } finally {
+    store.close()
+  }
+}
+
+const seedMessageTail = (path: string) => {
+  const history = createSessionHistory(
+    createSessionFiles({ sessionsRoot: join(path, '..') })
+  )
+  const view = history.snapshot(sessionId)
+  const project = createSequencedProjection(() =>
+    createSharedProjection(sessionId)
+  )
+  let count = 0
+  for (const entries of history.pages(view, { raw: 'slots' }))
+    for (const _ of project.iterate({ ...view, entries })) count++
+  if (project.hasPending()) throw Error('Cannot seed a held message-tail point')
+  const { projection, ...sequence } = project.checkpoint()
+  const store = DurableSessionStore.open(path)
+  try {
+    store.messageTailIndex().save({
+      cursor: view.historyRevision,
+      entries: count,
+      messages: 0,
+      lastByType: new Map(),
+      checkpoint: projection,
+      epoch: view.epoch,
+      sequence,
+      logic: 'fixture',
+      prefix: '',
+      savedCheckpoint: view.historyRevision
+    })
+  } finally {
+    store.close()
+  }
+}
+
+test('position replay reads the checkpoint suffix and resets without loading pages', async () => {
+  const { manager, path } = await fixture(root => {
+    const store = DurableSessionStore.open(join(root, 'sessions', sessionId))
+    try {
+      store.appendHistory(
+        'prefix',
+        Array.from(
+          { length: 1024 },
+          (_, index) =>
+            makeEntry(
+              sessionId,
+              { type: 'notice', message: 'prefix' },
+              `prefix-${index}`,
+              10
+            ) as JsonValue
+        )
+      )
+    } finally {
+      store.close()
+    }
+  })
+  seedReader(path)
+  const head = await read(manager, { types: ['notice'] })
+  expect(head.entries.at(-1)?.id).toBe('prefix-1023')
+  const history = createSessionHistory(
+    createSessionFiles({
+      sessionsRoot: join(path, '..')
+    })
+  )
+  const before = history.sequenceHead(sessionId)
+  const cursor = {
+    epoch: before.epoch,
+    seq: rowEndSequence(before.tail.entry)!
+  }
+  const store = DurableSessionStore.open(path)
+  try {
+    expect(store.readerCache()?.tail.entry).toBe(before.tail.entry)
+    store.appendHistory('suffix', [
+      makeEntry(
+        sessionId,
+        { type: 'notice', message: 'new' },
+        'new',
+        11
+      ) as JsonValue
+    ])
+  } finally {
+    store.close()
+  }
+  const open = vi.spyOn(DurableSessionStore, 'open')
+  try {
+    const received: SharedEntry[] = []
+    const stop = await manager.subscribe(
+      { sessionId, after: cursor },
+      entry => {
+        received.push(entry)
+      }
+    )
+    try {
+      await expect
+        .poll(() => received)
+        .toEqual([expect.objectContaining({ id: 'new' })])
+    } finally {
+      stop()
+    }
+    expect(open.mock.calls.length).toBeLessThan(30)
+    const suffix = await read(manager, { after: cursor })
+    expect(suffix.entries).toEqual(received)
+    const reset = await read(manager, { after: { ...cursor, epoch: 'stale' } })
+    expect(reset).toMatchObject({ reset: true, entries: [] })
+  } finally {
+    open.mockRestore()
+  }
+})
+
+test('idle position reads and session views leave derived stores untouched', async () => {
+  const original = keeperHost.createKeeperHost
+  const write = vi.fn()
+  const repair = vi.fn()
+  const slots = vi.fn()
+  const spy = vi
+    .spyOn(keeperHost, 'createKeeperHost')
+    .mockImplementation(options => ({
+      ...original(options),
+      writeReaderCache: write,
+      prepareHistory: repair,
+      prepareMessageTailSlots: slots
+    }))
+  onTestFinished(() => spy.mockRestore())
+  const { manager } = await fixture()
+  const cold = await manager.getSession({ sessionId })
+  expect(cold).not.toHaveProperty('lastSeq')
+  const head = await read(manager)
+  expect(head.epoch).toBeDefined()
+  await read(manager, { after: { epoch: head.epoch!, seq: 0 } })
+  expect(await manager.getSession({ sessionId })).toHaveProperty('lastSeq')
+  await new Promise<void>(resolve => setImmediate(resolve))
+  expect(write).not.toHaveBeenCalled()
+  expect(repair).not.toHaveBeenCalled()
+  expect(slots).not.toHaveBeenCalled()
+})
+
+test('detach closes a joined position guard', async () => {
+  const original = keeperHost.createKeeperHost
+  const closed = vi.fn()
+  const spy = vi
+    .spyOn(keeperHost, 'createKeeperHost')
+    .mockImplementation(options => {
+      const host = original(options)
+      return {
+        ...host,
+        guardHistoryEpoch(...args) {
+          const guard = host.guardHistoryEpoch(...args)
+          return {
+            ...guard,
+            close() {
+              closed()
+              guard.close()
+            }
+          }
+        }
+      }
+    })
+  onTestFinished(() => spy.mockRestore())
+  const { manager } = await fixture()
+  const { epoch, through } = await read(manager)
+  if (epoch === undefined || through === undefined)
+    throw Error('Missing position')
+  closed.mockClear()
+  const stop = await manager.subscribe(
+    { sessionId, after: { epoch, seq: through } },
+    () => {}
+  )
+  try {
+    expect(closed).not.toHaveBeenCalled()
+    await manager.detach()
+    expect(closed).toHaveBeenCalledTimes(1)
+  } finally {
+    stop()
+  }
+})
 
 test('sequence suffixes share canonical positions and indexed reads omit sequence metadata', async () => {
   const { manager } = await fixture()
@@ -237,10 +440,15 @@ test.each([
   }
 })
 
-test('an end watch delivers held entries released after its admission row', async () => {
+test.each([
+  'without a checkpoint',
+  'from a message-tail checkpoint'
+] as const)('an end watch delivers held entries released after admission %s', async source => {
   const { publish } = observeEndWatch()
   const { manager, path } = await fixture(root => {
-    const store = DurableSessionStore.open(join(root, 'sessions', sessionId))
+    const path = join(root, 'sessions', sessionId)
+    if (source === 'from a message-tail checkpoint') seedMessageTail(path)
+    const store = DurableSessionStore.open(path)
     try {
       store.appendHistory('hold', [
         makeEntry(
@@ -367,18 +575,22 @@ test('an end watch delivers held entries released after its admission row', asyn
 
 test.each([
   'reader',
+  'message-tail',
   'sequence'
 ] as const)('end-watch priming starts from the newest compatible %s checkpoint', async newest => {
   const { pages, publish } = observeEndWatch()
   const { manager, path } = await fixture()
-  await read(manager, { after: 'first' })
+  if (newest === 'message-tail') seedMessageTail(path)
+  else seedReader(path)
   const store = DurableSessionStore.open(path)
   const append = (id: string) =>
     store.appendHistory(id, [
       makeEntry(sessionId, { type: 'notice', message: id }, id, 2) as JsonValue
     ])
   try {
-    expect(store.readerCache()?.tail.entry).toBe(4)
+    expect(store.readerCache()?.tail.entry).toBe(
+      newest === 'message-tail' ? undefined : 4
+    )
     append('between')
     if (newest === 'sequence') await read(manager)
     pages.mockClear()
@@ -389,12 +601,13 @@ test.each([
     try {
       expect(pages).not.toHaveBeenCalled()
       append('after-end')
+      if (newest === 'message-tail') seedMessageTail(path)
       publish()
       await expect.poll(() => received).toEqual(['after-end'])
       const priming = pages.mock.calls.filter(
         ([view, options]) => view?.through === 5 && options?.raw === 'slots'
       )
-      if (newest === 'reader')
+      if (newest !== 'sequence')
         expect(priming.map(([, options]) => options?.after.entry)).toEqual([4])
       else expect(priming).toHaveLength(0)
     } finally {
@@ -451,6 +664,7 @@ test('served session heads distinguish unknown, empty and known positions', asyn
       lastSeq: null,
       lastEntryId: null
     })
+    await read(remote)
     await expect
       .poll(() => remote.getSession({ sessionId }))
       .toMatchObject({
@@ -462,14 +676,15 @@ test('served session heads distinguish unknown, empty and known positions', asyn
   }
 })
 
-test('getSession warms its sequence head once and extends it after an append', async () => {
+test('getSession only reports a sequence head established by a position read', async () => {
   const { manager, path } = await fixture()
   const lastSeq = async () => {
     const view = await manager.getSession({ sessionId })
     return 'lastSeq' in view ? view.lastSeq : undefined
   }
   expect(await lastSeq()).toBeUndefined()
-  await expect.poll(lastSeq).toBe(4 * sequenceStride)
+  await read(manager)
+  expect(await lastSeq()).toBe(4 * sequenceStride)
   const store = DurableSessionStore.open(path)
   try {
     store.appendHistory('appended', [
@@ -483,7 +698,9 @@ test('getSession warms its sequence head once and extends it after an append', a
   } finally {
     store.close()
   }
-  await expect.poll(lastSeq).toBe(5 * sequenceStride)
+  expect(await lastSeq()).toBeUndefined()
+  await read(manager)
+  expect(await lastSeq()).toBe(5 * sequenceStride)
 })
 
 test('getSession returns before reading history with an invalid reader cache', async () => {
@@ -548,14 +765,15 @@ test('getSession returns before reading history with an invalid reader cache', a
   expect(cold).toMatchObject({ lastEntryId: null })
   expect(cold).not.toHaveProperty('lastSeq')
   expect(historyReads).toBe(0)
-  await expect.poll(get).toMatchObject({ lastEntryId: 'last' })
+  await new Promise<void>(resolve => setImmediate(resolve))
+  expect(await get()).toMatchObject({ lastEntryId: null })
+  expect(historyReads).toBe(0)
+  await read(manager)
+  expect(await get()).toMatchObject({ lastEntryId: 'last' })
   expect(historyReads).toBe(1)
   const store = DurableSessionStore.open(path)
   try {
-    expect(store.readerCache()).toMatchObject({
-      anchor: { id: 'last' },
-      tail: { entry: 6, position: 6 }
-    })
+    expect(store.readerCache()).toBeUndefined()
   } finally {
     store.close()
   }
@@ -785,6 +1003,7 @@ test('archive loss warms the effective sequence head once and preserves the warm
   })
   const view = () => manager.getSession({ sessionId })
   expect(await view()).not.toHaveProperty('lastSeq')
+  await read(manager)
   await expect
     .poll(view)
     .toMatchObject({ lastSeq: 6 * sequenceStride, lastEntryId: 'active' })
@@ -834,7 +1053,8 @@ test('retired rows beyond their own promotion cutoffs do not move the sequence h
     )
     expect(history.sequenceHead(sessionId)).toEqual({
       epoch,
-      tail: snapshot.tail
+      tail: snapshot.tail,
+      version: snapshot.version
     })
   })
   const full = await read(manager)
@@ -1175,8 +1395,7 @@ test('typed ID suffix does not use an epoch-invalid sequenced checkpoint', async
     }
   }
   append('old', [finish('old'), anchor])
-  const stop = await manager.subscribe({ sessionId, after: null }, () => {})
-  stop()
+  seedReader(path)
   const store = DurableSessionStore.open(path)
   try {
     expect(store.readerCache()?.anchor.id).toBe('stable')
@@ -1221,11 +1440,13 @@ test('typed ID suffix does not use an epoch-invalid sequenced checkpoint', async
   })
   expect(suffix.entries.map(entry => entry.id)).toEqual(['new'])
 
-  const stopReopened = await reopened.subscribe(
-    { sessionId, after: null },
-    () => {}
-  )
-  stopReopened()
+  const unchanged = DurableSessionStore.open(path)
+  try {
+    expect(unchanged.readerCache()?.epoch).not.toBe(full.epoch)
+  } finally {
+    unchanged.close()
+  }
+  seedReader(path)
   const rewritten = DurableSessionStore.open(path)
   try {
     const current = rewritten.readerCache()
