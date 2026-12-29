@@ -151,15 +151,6 @@ export class MessageTailStore {
     )
   }
 
-  async readSnapshot<T>(read: () => Promise<T>): Promise<T> {
-    this.db.exec('BEGIN')
-    try {
-      return await read()
-    } finally {
-      this.db.exec('ROLLBACK')
-    }
-  }
-
   readHead(check: () => void): Promise<MessageTailHead | undefined> {
     return this.readPoint('head', 'id', 1, check)
   }
@@ -170,17 +161,20 @@ export class MessageTailStore {
     newerThan: number,
     check: () => void
   ): Promise<MessageTailPoint | undefined> {
-    const rows = this.prepare(`
+    const next = this.prepare(`
       SELECT cursor FROM message_tail_checkpoint WHERE cursor <= ? AND cursor > ?
-      ORDER BY cursor DESC
-    `).iterate(cursor, newerThan)
-    for (const { cursor } of rows) {
+      ORDER BY cursor DESC LIMIT 1
+    `)
+    for (;;) {
       check()
+      const row = next.get(cursor, newerThan)
+      if (row === undefined) break
+      const position = Number(row['cursor'])
       try {
         const point = await this.readPoint(
           'checkpoint',
           'cursor',
-          Number(cursor),
+          position,
           check
         )
         if (point?.epoch === epoch && point.sequence?.overflow === false)
@@ -188,6 +182,7 @@ export class MessageTailStore {
       } catch (error) {
         if (!(error instanceof UnreadableMessageTail)) throw error
       }
+      cursor = position - 1
       await setImmediate()
     }
     return undefined
@@ -219,6 +214,9 @@ export class MessageTailStore {
     const size = Number(row['bytes'])
     const block = 128 * 1024
     const bytes = Buffer.allocUnsafe(size)
+    const version =
+      size > block ? this.db.prepare('PRAGMA data_version') : undefined
+    const before = version?.get()?.['data_version']
     const part = this.prepare(
       `SELECT substr(value, ?, ?) AS bytes FROM message_tail_${table} WHERE ${key} = ?`
     )
@@ -234,6 +232,10 @@ export class MessageTailStore {
       bytes.set(chunk, offset)
       if (offset + block < size) await setImmediate()
     }
+    if (before !== version?.get()?.['data_version'])
+      throw new UnreadableMessageTail(
+        'A legacy checkpoint changed while it was read.'
+      )
     const decode = (bytes: Uint8Array): unknown => {
       try {
         return deserialize(bytes)
@@ -252,24 +254,19 @@ export class MessageTailStore {
       `).get(id)?.['bytes']
       )
       const payload = Buffer.allocUnsafe(size)
-      let offset = 0
-      for (const row of this.prepare(`
-        SELECT part, bytes FROM message_tail_payload WHERE payload = ? ORDER BY part
-      `).iterate(id)) {
+      const part = this.prepare(`
+        SELECT bytes FROM message_tail_payload WHERE payload = ? AND part = ?
+      `)
+      for (let offset = 0; offset < size; offset += block) {
         check()
-        const chunk = row['bytes'] as Uint8Array
-        if (row['part'] !== offset || offset + chunk.byteLength > size)
+        const chunk = part.get(id, offset)?.['bytes'] as Uint8Array | undefined
+        if (chunk?.byteLength !== Math.min(block, size - offset))
           throw new UnreadableMessageTail(
             'A message checkpoint has missing chunks.'
           )
         payload.set(chunk, offset)
-        offset += chunk.byteLength
-        if (offset < size) await setImmediate()
+        if (offset + block < size) await setImmediate()
       }
-      if (offset !== size)
-        throw new UnreadableMessageTail(
-          'A message checkpoint has missing chunks.'
-        )
       value = decode(payload)
     }
     if (!checkpoint(value as T))

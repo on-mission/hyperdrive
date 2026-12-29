@@ -672,28 +672,25 @@ export const createSessionManagerForKeeper = async (
     }
     if ((candidate?.row ?? 0) === through) return candidate
     try {
-      const point = await host.withRecentSnapshot(
-        view.sessionId,
-        async store => {
-          if (!store.hasHead()) return undefined
-          let head: ReturnType<typeof store.head>
-          try {
-            head = await store.readHead(admitRead)
-          } catch (error) {
-            if (!(error instanceof UnreadableMessageTail)) throw error
-          }
-          return head?.epoch === view.epoch &&
-            head.sequence?.overflow === false &&
-            head.cursor <= through
-            ? head
-            : store.checkpointAtOrBefore(
-                through,
-                view.epoch,
-                candidate?.row ?? 0,
-                admitRead
-              )
+      const point = await host.withRecentReader(view.sessionId, async store => {
+        if (!store.hasHead()) return undefined
+        let head: ReturnType<typeof store.head>
+        try {
+          head = await store.readHead(admitRead)
+        } catch (error) {
+          if (!(error instanceof UnreadableMessageTail)) throw error
         }
-      )
+        return head?.epoch === view.epoch &&
+          head.sequence?.overflow === false &&
+          head.cursor <= through
+          ? head
+          : store.checkpointAtOrBefore(
+              through,
+              view.epoch,
+              candidate?.row ?? 0,
+              admitRead
+            )
+      })
       if (
         point?.epoch === view.epoch &&
         point.sequence !== undefined &&

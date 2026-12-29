@@ -374,7 +374,7 @@ export const createKeeperHost = (options: KeeperHostOptions) => {
     ): T {
       return files.withIndex(sessionId, read)
     },
-    async withRecentSnapshot<T>(
+    async withRecentReader<T>(
       sessionId: SessionId,
       read: (
         store: ReturnType<DurableSessionStore<JsonValue>['messageTailIndex']>
@@ -383,7 +383,7 @@ export const createKeeperHost = (options: KeeperHostOptions) => {
       const root = files.open(sessionId)
       try {
         const store = root.messageTailIndex()
-        return await store.readSnapshot(() => read(store))
+        return await read(store)
       } finally {
         root.close()
       }

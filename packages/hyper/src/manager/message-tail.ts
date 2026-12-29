@@ -40,7 +40,7 @@ type Host = Pick<
   | 'prepareMessageTailSlots'
   | 'readHistory'
   | 'withRecent'
-  | 'withRecentSnapshot'
+  | 'withRecentReader'
 >
 type Project = ReturnType<typeof createSequencedProjection>
 type Page = ReturnType<Host['readHistory']>['entries']
@@ -295,7 +295,7 @@ export const createMessageTail = (
       })
       slice?.end('selectSlot')
       slice = undefined
-      const selection = await host.withRecentSnapshot(id, async store => {
+      const selection = await host.withRecentReader(id, async store => {
         const active = await readableHead(store)
         if (validHead(view, active)) return { slot: store.slot, saved: active }
         if (!store.hasHead()) return { slot: store.slot, saved: undefined }
@@ -696,6 +696,7 @@ export const createMessageTail = (
         direction,
         assertOpen
       )
+      if (store.open(view.version) === undefined) return null
       const point = range?.point
       if (
         !legacy &&
@@ -708,7 +709,7 @@ export const createMessageTail = (
       return { legacy, range }
     }
     try {
-      prepared = await host.withRecentSnapshot(id, capture)
+      prepared = await host.withRecentReader(id, capture)
     } catch (error) {
       if (error instanceof UnreadableMessageTail && slot !== undefined)
         invalid.set(id, { slot, version: view.version })

@@ -244,7 +244,8 @@ test('a large checkpoint publishes staged chunks and restores open tool output',
       ...Array.from({ length: pageRows }, (_, index) => message(index))
     ])
   )
-  const part = await reader().read(view(), 2, {})
+  const snapshot = view()
+  const part = await reader().read(snapshot, 2, {})
   expect(part?.entries.at(-1)?.id).toBe(`m${pageRows - 1}`)
   const output = [...state()!.checkpoint.projection.tools.values()][0]?.output
   expect(output?.length).toBe(1)
@@ -262,6 +263,24 @@ test('a large checkpoint publishes staged chunks and restores open tool output',
     expect(Number(chunks?.['largest'])).toBeLessThanOrEqual(128 * 1024)
   } finally {
     db.close()
+  }
+  const original = MessageTailStore.prototype.readHead
+  let appended = false
+  const concurrentWrite = vi
+    .spyOn(MessageTailStore.prototype, 'readHead')
+    .mockImplementation(function (this: MessageTailStore, check) {
+      const reading = original.call(this, check)
+      if (!appended) {
+        appended = true
+        append('during-checkpoint-read', data([message(pageRows)]))
+      }
+      return reading
+    })
+  try {
+    expect(await reader().readPrepared(snapshot, 2, {})).toEqual(part)
+    expect(appended).toBe(true)
+  } finally {
+    concurrentWrite.mockRestore()
   }
 })
 
@@ -1144,7 +1163,7 @@ test('an unprepared display window preserves corruption diagnostics and their by
       const opened = originalOpen(options)
       return {
         ...opened,
-        async withRecentSnapshot() {
+        async withRecentReader() {
           throw new UnreadableMessageTail('fixture: index unavailable')
         }
       }
