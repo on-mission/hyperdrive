@@ -1,11 +1,10 @@
-import { hash } from 'node:crypto'
+import { createHash, hash } from 'node:crypto'
 import type { DatabaseSync, StatementSync } from 'node:sqlite'
 
 export const literalRawHistory = 0
 export const chunkedRawHistory = 1
 
 const minChunkBytes = 1024
-const targetChunkBytes = 4096
 const maxChunkBytes = 16_384
 const minEncodeBytes = 8_192
 const sampleBytes = 64 * 1024
@@ -26,28 +25,47 @@ const digestBytes = 32
 const headerBytes = 4 + digestBytes
 const idBytes = 8
 
-const gear = new Uint32Array(256)
-let seed = 0x12345678
-for (let index = 0; index < gear.length; index++) {
-  seed ^= seed << 13
-  seed ^= seed >>> 17
-  seed ^= seed << 5
-  gear[index] = seed
+// Gear[i] is the first eight bytes, big-endian, of MD5(64 bytes of i): the
+// FastCDC gear table. A 64-bit shift-and-add drops a byte after 64 steps.
+const gearHi = new Uint32Array(256)
+const gearLo = new Uint32Array(256)
+for (let index = 0; index < 256; index++) {
+  const digest = createHash('md5').update(Buffer.alloc(64, index)).digest()
+  gearHi[index] = digest.readUInt32BE(0)
+  gearLo[index] = digest.readUInt32BE(4)
+}
+
+// FastCDC's 2 KiB mask. The bits sit in the mixed half of the gear word. A
+// wider mask still runs out to the maximum on long stretches, and a maximum
+// cut moves with whatever bytes were inserted in front of it.
+const cutMaskHi = 0x0000d900
+const cutMaskLo = 0x03530000
+
+const roll = (hi: number, lo: number, byte: number): [number, number] => {
+  const shiftedLo = (lo << 1) >>> 0
+  const shiftedHi = (((hi << 1) >>> 0) + (lo >>> 31)) >>> 0
+  const sumLo = (shiftedLo + gearLo[byte]!) >>> 0
+  const sumHi = (shiftedHi + gearHi[byte]! + (sumLo < shiftedLo ? 1 : 0)) >>> 0
+  return [sumHi, sumLo]
 }
 
 function* split(bytes: Uint8Array): Generator<Buffer> {
   const value = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength)
   let start = 0
-  let rolling = 0
+  let hi = 0
+  let lo = 0
   for (let index = 0; index < value.length; index++) {
-    rolling = (rolling << 1) + gear[value[index]!]!
+    ;[hi, lo] = roll(hi, lo, value[index]!)
     const length = index + 1 - start
     if (
       length >= minChunkBytes &&
-      (length === maxChunkBytes || (rolling & (targetChunkBytes - 1)) === 0)
+      (length === maxChunkBytes ||
+        ((hi & cutMaskHi) === 0 && (lo & cutMaskLo) === 0))
     ) {
       yield value.subarray(start, index + 1)
       start = index + 1
+      // The hash keeps running. Resetting it would tie later cuts to the
+      // chunk phase, so an insertion would move the unchanged tail.
     }
   }
   if (start < value.length) yield value.subarray(start)
