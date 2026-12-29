@@ -4,13 +4,14 @@ Hyperdrive (Hyper for short) is a TypeScript library for running coding agents: 
 
 ## Install
 
+You need **Node.js 24 or later**, which includes npm. If `node --version` shows an older version or nothing, get it from [nodejs.org](https://nodejs.org/en/download): there are installers for Windows and macOS, and on Linux the page gives the commands to run. The version in a Linux distribution's own packages may be too old.
+
 ```sh
 npm install @on-mission/hyperdrive
 ```
 
-You need:
+You also need:
 
-- **Node.js 24 or later.**
 - **macOS** (Apple silicon or Intel), **Linux** (x64 or arm64) or **Windows** (x64). Some agents support [fewer systems](packages/hyper/docs/providers.md#platforms).
 - **At least one agent, installed and signed in.** Hyper runs the agents already on your machine, under your own account. For the quickstart, install the [Codex CLI](https://developers.openai.com/codex/cli) and sign in with `codex login`.
 - **For Claude and Cursor, their SDK too.** Hyper downloads it when you call `install()`; you don't add it to your project. Without it, calls fail with `Claude Agent SDK is not installed.` or `Cursor SDK is not installed.` See [Install the Claude or Cursor SDK](docs/getting-started.md#install-the-claude-or-cursor-sdk).

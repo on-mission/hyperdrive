@@ -20,11 +20,13 @@ This guide walks through one program, from installing Hyper to handling errors. 
 
 ## Install
 
+You need **Node.js 24 or later**, which includes npm. If `node --version` shows an older version or nothing, get it from [nodejs.org](https://nodejs.org/en/download): there are installers for Windows and macOS, and on Linux the page gives the commands to run. The version in a Linux distribution's own packages may be too old.
+
 ```sh
 npm install @on-mission/hyperdrive
 ```
 
-Hyper needs Node.js 24 or later, on macOS, Linux (x64 or arm64) or Windows (x64).
+Hyper runs on macOS, Linux (x64 or arm64) and Windows (x64).
 
 The package is ESM only. Set `"type": "module"` in your `package.json`, which `npm init -y` doesn't do, or name your file `.mts` or `.mjs`.
 
@@ -96,7 +98,7 @@ Hyper runs these two through their vendor's SDK, an extra npm package. The other
 | `claude` | `@anthropic-ai/claude-agent-sdk` 0.3.337, besides Claude Code itself | `Claude Agent SDK is not installed.` |
 | `cursor` | `@cursor/sdk` 1.6.1 | `Cursor SDK is not installed.` |
 
-Don't add the package to your own project: Hyper doesn't look there. Instead, pass `dataDirectory` to the provider, as in the sample above, and call `install()`. It downloads the version Hyper needs from the npm registry into that folder:
+Don't add the package to your own project: Hyper doesn't look there. Instead, pass `dataDirectory` to the provider, as in the first sample, and call `install()`. It downloads the version Hyper needs from the npm registry into that folder:
 
 ```ts
 const claudeStatus = await manager.status({ providerId: 'claude' })
