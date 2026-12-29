@@ -1,3 +1,6 @@
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { expect, test, vi } from 'vitest'
 import type { KeeperPort } from '../../keeper/port.js'
 import { opId, requestId } from '../../keeper/record.js'
@@ -8,11 +11,16 @@ import {
   sessionId,
   stdio
 } from '../../test/fake-keeper.js'
-import { fakeProvider, line } from '../../test/fake-provider.js'
+import {
+  fakeProvider,
+  fixtureDefinition,
+  line
+} from '../../test/fake-provider.js'
 import { CommandInbox } from '../commands.js'
 import { MemorySessionLedger } from '../ledger.js'
 import type { PumpEffects } from '../pump.js'
 import { pump } from '../pump.js'
+import { DurableSessionStore } from '../session-store.js'
 
 const encoded = [{ connection: stdio, bytes: Buffer.from('command') }]
 const turnStart = line({ type: 'start', turn: 'turn' })
@@ -27,6 +35,10 @@ const host = (
     effects?: Partial<PumpEffects<null>>
     epoch?: number
     queueHeld?: () => boolean
+    onReady?: () => void
+    deferredCommands?: NonNullable<
+      Parameters<typeof pump>[0]['deferredCommands']
+    >
     handoff?: () => string
     actions?: readonly EncodedAction[]
     agent?: ReturnType<typeof fakeProvider>['agent']
@@ -71,6 +83,10 @@ const host = (
     effects,
     ledger,
     commands,
+    ...(input.onReady === undefined ? {} : { onReady: input.onReady }),
+    ...(input.deferredCommands === undefined
+      ? {}
+      : { deferredCommands: input.deferredCommands }),
     ...(input.queueHeld === undefined ? {} : { queueHeld: input.queueHeld }),
     signal: controller.signal
   })
@@ -86,6 +102,178 @@ const host = (
     abort: () => controller.abort()
   }
 }
+
+test('Stop during deferred submission leaves the saved prompt pending until release', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'hyper-deferred-stop-'))
+  const store = DurableSessionStore.create(
+    root,
+    fixtureDefinition(sessionId, incarnation, {}, { hash: '', tools: [] })
+  )
+  const keeper = new FakeKeeper()
+  const ledger = new MemorySessionLedger()
+  const deferred = {
+    id: 'deferred-stop',
+    command: { type: 'prompt', text: 'saved for the next host' } as const,
+    owningTurnId: null,
+    queued: undefined
+  }
+  store.queueCommand(deferred, 1)
+  const marking = Promise.withResolvers<void>()
+  const resume = Promise.withResolvers<void>()
+  const ready = Promise.withResolvers<void>()
+  const mark = ledger.markCommandSubmitted.bind(ledger)
+  vi.spyOn(ledger, 'markCommandSubmitted').mockImplementationOnce(async id => {
+    await mark(id)
+    marking.resolve()
+    await resume.promise
+  })
+  let held = false
+  const session = host(keeper, {
+    ledger,
+    epoch: 2,
+    queueHeld: () => held,
+    onReady: ready.resolve,
+    deferredCommands: {
+      next: (idle, at, admit) => store.nextDeferredCommand(2, idle, at, admit),
+      finish: (id, result, at) => store.finishDeferredCommand(id, result, at)
+    }
+  })
+  try {
+    await marking.promise
+    held = true
+    resume.resolve()
+    await ready.promise
+    expect(keeper.calls.filter(call => call.type === 'write')).toEqual([])
+    expect(store.deferredResult(deferred)).toEqual({ delivery: 'queued' })
+    expect(store.hasPendingDeferredCommands()).toBe(true)
+    expect((await ledger.getCommand(deferred.id))?.result).toEqual({
+      delivery: 'not-written'
+    })
+    held = false
+    session.commands.notify()
+    await vi.waitFor(() =>
+      expect(keeper.calls.filter(call => call.type === 'write')).toEqual([
+        { type: 'write', opId: opId.command(incarnation, deferred.id, 0) }
+      ])
+    )
+  } finally {
+    resume.resolve()
+    await session.stop()
+    store.close()
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('Stop during reattach replay keeps a saved prompt unwritten and retryable', async () => {
+  const keeper = new FakeKeeper()
+  const ledger = new MemorySessionLedger()
+  const id = 'reattach-stop'
+  await ledger.saveCommand({
+    id,
+    command: { type: 'prompt', text: 'saved prompt' },
+    owningTurnId: null,
+    writes: encoded,
+    unsubmitted: true
+  })
+  const marking = Promise.withResolvers<void>()
+  const resume = Promise.withResolvers<void>()
+  const ready = Promise.withResolvers<void>()
+  const mark = ledger.markCommandSubmitted.bind(ledger)
+  vi.spyOn(ledger, 'markCommandSubmitted').mockImplementationOnce(async id => {
+    await mark(id)
+    marking.resolve()
+    await resume.promise
+  })
+  let held = false
+  const session = host(keeper, {
+    ledger,
+    queueHeld: () => held,
+    onReady: ready.resolve
+  })
+  try {
+    await marking.promise
+    held = true
+    resume.resolve()
+    await ready.promise
+    expect(keeper.calls.filter(call => call.type === 'write')).toEqual([])
+    expect((await ledger.getCommand(id))?.result).toEqual({
+      delivery: 'not-written'
+    })
+    held = false
+    session.commands.notify()
+    await vi.waitFor(() =>
+      expect(keeper.calls.filter(call => call.type === 'write')).toEqual([
+        { type: 'write', opId: opId.command(incarnation, id, 0) }
+      ])
+    )
+  } finally {
+    resume.resolve()
+    await session.stop()
+  }
+})
+
+test('Stop during submission keeps an explicit prompt retry unwritten and retryable', async () => {
+  const keeper = new FakeKeeper()
+  const ledger = new MemorySessionLedger()
+  const id = 'stopped-retry'
+  const command = { type: 'prompt', text: 'try again' } as const
+  await ledger.saveCommand({
+    id,
+    command,
+    owningTurnId: null,
+    writes: encoded,
+    unsubmitted: true
+  })
+  const marking = Promise.withResolvers<void>()
+  const resume = Promise.withResolvers<void>()
+  const mark = ledger.markCommandSubmitted.bind(ledger)
+  vi.spyOn(ledger, 'markCommandSubmitted').mockImplementationOnce(async id => {
+    await mark(id)
+    marking.resolve()
+    await resume.promise
+  })
+  let held = true
+  let stopped = false
+  const session = host(keeper, { ledger, queueHeld: () => held })
+  try {
+    held = false
+    const sent = session.commands.send(
+      id,
+      command,
+      null,
+      undefined,
+      undefined,
+      () => stopped
+    )
+    await marking.promise
+    held = true
+    stopped = true
+    resume.resolve()
+    await expect(sent).resolves.toMatchObject({
+      delivery: 'not-written',
+      refused: { code: 'cancelled' }
+    })
+    expect(keeper.calls.filter(call => call.type === 'write')).toEqual([])
+    expect((await ledger.getCommand(id))?.result).toEqual({
+      delivery: 'not-written'
+    })
+    held = false
+    await session.commands.send(
+      id,
+      command,
+      null,
+      undefined,
+      undefined,
+      () => false
+    )
+    expect(keeper.calls.filter(call => call.type === 'write')).toEqual([
+      { type: 'write', opId: opId.command(incarnation, id, 0) }
+    ])
+  } finally {
+    resume.resolve()
+    await session.stop()
+  }
+})
 
 test.each([
   'prompt',

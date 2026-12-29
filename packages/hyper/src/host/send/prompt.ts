@@ -65,7 +65,8 @@ export const createPrompts = ({
         input.command,
         input.owningTurnId,
         input.queued,
-        input.messageId
+        input.messageId,
+        input.stopRequested
       )
     const result = input.failOnRequest
       ? await lifecycle.duringWork(send)

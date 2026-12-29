@@ -20,6 +20,7 @@ import { TurnId } from '../../events/turn-id.js'
 import * as keeperHost from '../../host/host.js'
 import { decodeSavedValue, encodeSavedValue } from '../../host/saved-value.js'
 import { DurableSessionStore } from '../../host/session-store.js'
+import { deferHistoryRepair } from '../../host/store-migrations/deferred-repair.js'
 import { connectKeeper } from '../../keeper/client.js'
 import {
   type MessageAnchor,
@@ -872,6 +873,156 @@ const appTools = {
   helpers: 'allow' as const,
   call: async () => ({ text: 'ok' })
 }
+
+test
+  .skipIf(keeperBinary === null)
+  .each(['no stop', 'repair', 'ready', 'failure'] as const)(
+  'a send is durable while attachment waits for repair (%s)',
+  async scenario => {
+    const { base, dataDirectory, options, bundle } = await fixture()
+    const manager = await createSessionManager(options)
+    const session = await manager.startSession({
+      sessionId: 'repair-before-send',
+      provider: bundle.id,
+      model: 'fake-model',
+      folder: base,
+      commandId: 'start-repair-fixture',
+      text: ''
+    })
+    await manager.detach()
+    const directory = join(dataDirectory, 'sessions', session.sessionId)
+    const db = new DatabaseSync(join(directory, 'session.sqlite'))
+    try {
+      deferHistoryRepair(db, 'grok-finished-tools')
+    } finally {
+      db.close()
+    }
+    const repair = Promise.withResolvers<boolean>()
+    const repairStarted = Promise.withResolvers<void>()
+    const runRepair = vi
+      .spyOn(DurableSessionStore.prototype, 'repairSavedHistory')
+      .mockImplementation(() => {
+        repairStarted.resolve()
+        return repair.promise
+      })
+    const writes = vi.spyOn(bundle.agent.driver, 'encode')
+    const ready = Promise.withResolvers<void>()
+    const dispatch = Promise.withResolvers<void>()
+    const openHost = keeperHost.createKeeperHost
+    const appended: unknown[] = []
+    const pauseDispatch = vi
+      .spyOn(keeperHost, 'createKeeperHost')
+      .mockImplementation(input => {
+        const host = openHost(input)
+        return {
+          ...host,
+          appendHistory(input) {
+            const result = host.appendHistory(input)
+            appended.push(...input.entries)
+            return result
+          },
+          async ensureAgent(...args) {
+            const result = await host.ensureAgent(...args)
+            if (scenario === 'ready' && 'ok' in result) {
+              ready.resolve()
+              await dispatch.promise
+            }
+            return result
+          }
+        }
+      })
+    const reopened = await createSessionManager(options)
+    const send = {
+      ...session,
+      commandId: 'send-during-repair',
+      text: 'after repair',
+      queue: false
+    }
+    const promptWrites = () =>
+      writes.mock.calls.filter(([, command]) => command.type === 'prompt')
+    try {
+      const sending = reopened.send(send)
+      await expect(sending).resolves.toBe('queued')
+      await repairStarted.promise
+      const store = DurableSessionStore.open(directory)
+      try {
+        expect(store.commandEvents(send.commandId)).toEqual(
+          expect.arrayContaining([
+            expect.objectContaining({
+              type: 'command',
+              command: 'send',
+              state: 'intent'
+            }),
+            expect.objectContaining({ type: 'message.queued', actNow: true })
+          ])
+        )
+      } finally {
+        store.close()
+      }
+      expect(promptWrites()).toHaveLength(0)
+      if (scenario === 'failure') {
+        repair.reject(new Error('fixture repair failure'))
+        await vi.waitFor(() =>
+          expect(appended).toContainEqual(
+            expect.objectContaining({
+              type: 'message.resolved',
+              messageId: send.commandId,
+              outcome: 'failed',
+              failure: expect.objectContaining({
+                message: expect.stringContaining('fixture repair failure')
+              })
+            })
+          )
+        )
+        expect(runRepair).toHaveBeenCalledTimes(1)
+        expect(promptWrites()).toHaveLength(0)
+        return
+      }
+      if (scenario === 'repair' || scenario === 'ready') {
+        if (scenario === 'ready') {
+          repair.resolve(false)
+          await ready.promise
+        }
+        const stopping = reopened.stop({
+          ...session,
+          commandId: 'stop-during-repair'
+        })
+        repair.resolve(false)
+        dispatch.resolve()
+        await expect(stopping).resolves.toBe('stopped')
+        expect(promptWrites()).toHaveLength(0)
+        await reopened.releaseQueue({
+          ...session,
+          commandId: 'release-after-repair'
+        })
+      } else {
+        repair.resolve(false)
+      }
+      await vi.waitFor(async () => {
+        const entries: SharedEntry[] = []
+        await reopened.read(session, entry => {
+          entries.push(entry)
+        })
+        expect(entries).toContainEqual(
+          expect.objectContaining({
+            type: 'message.resolved',
+            messageId: send.commandId,
+            outcome: 'delivered'
+          })
+        )
+      })
+      await expect(reopened.send(send)).resolves.toBe('queued')
+      expect(promptWrites()).toHaveLength(1)
+    } finally {
+      repair.resolve(false)
+      dispatch.resolve()
+      await reopened.close()
+      pauseDispatch.mockRestore()
+      runRepair.mockRestore()
+      writes.mockRestore()
+    }
+  }
+)
 
 test.skipIf(keeperBinary === null)(
   'another session can read while a queued send keeps refusing',
@@ -2265,13 +2416,27 @@ test
                   commandId: 'absent',
                   text: 'absent text'
                 })
-        await expect(refused).rejects.toMatchObject({
-          kind: 'conversation-missing',
-          sessionId: session.sessionId,
-          provider: bundle.id,
-          message: missingMessage,
-          cause: { code: 'fixture-conversation-gone' }
-        })
+        if (scenario === 'send') {
+          await expect(refused).resolves.toBe('queued')
+          await vi.waitFor(async () =>
+            expect(await read()).toContainEqual(
+              expect.objectContaining({
+                type: 'message.resolved',
+                messageId: 'absent',
+                outcome: 'failed',
+                reason: missingMessage
+              })
+            )
+          )
+        } else {
+          await expect(refused).rejects.toMatchObject({
+            kind: 'conversation-missing',
+            sessionId: session.sessionId,
+            provider: bundle.id,
+            message: missingMessage,
+            cause: { code: 'fixture-conversation-gone' }
+          })
+        }
       }
       expect((await manager.getSession(session)).vendorSessionId).toBe(original)
       expect(
@@ -2411,10 +2576,20 @@ test.skipIf(keeperBinary === null)(
           commandId: 'second',
           text: 'later'
         })
-      ).rejects.toMatchObject({
-        kind: 'conversation-missing',
-        message,
-        raw: undefined
+      ).resolves.toBe('queued')
+      await vi.waitFor(async () => {
+        const entries: SharedEntry[] = []
+        await manager.read(input, entry => {
+          entries.push(entry)
+        })
+        expect(entries).toContainEqual(
+          expect.objectContaining({
+            type: 'message.resolved',
+            messageId: 'second',
+            outcome: 'failed',
+            reason: message
+          })
+        )
       })
       expect(launches).toHaveBeenCalledTimes(1)
       expect(await manager.getSession(input)).toMatchObject({

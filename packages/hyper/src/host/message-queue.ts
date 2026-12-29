@@ -9,9 +9,10 @@ export type QueuedBatch = {
   messageIds: readonly string[]
 }
 
-/** A message sent with `queue: true`, accepted and not yet resolved. */
+/** A durably accepted message whose delivery is unresolved. */
 export type QueuedMessage = OutgoingText & {
   messageId: string
+  actNow?: true
   batch?: QueuedBatch | undefined
   handover:
     | { state: 'none' }
@@ -64,6 +65,14 @@ export const emptyMessageQueue: MessageQueue = {
   intentStops: {}
 }
 
+/** Finish a hand-over before admitting another queued message. */
+export const nextQueuedMessage = (
+  queue: MessageQueue
+): QueuedMessage | undefined =>
+  queue.queued.find(message => message.handover.state === 'handed-over') ??
+  queue.queued.find(message => message.actNow) ??
+  queue.queued[0]
+
 export type QueueDecision =
   | { kind: 'wait' }
   | { kind: 'start'; message: QueuedMessage }
@@ -83,17 +92,18 @@ export const nextDelivery = (
   actNowSending: boolean,
   stopping = false
 ): QueueDecision => {
-  const message = queue.queued[0]
+  const message = nextQueuedMessage(queue)
   const held =
     queue.parked ||
     queue.stopped ||
     actNowSending ||
     stopping ||
-    record.pendingQuestionId !== null
+    (record.pendingQuestionId !== null && message?.actNow !== true)
   if (message === undefined || held) return { kind: 'wait' }
   const { handover } = message
   if (handover.state === 'handed-over') return { kind: 'wait' }
-  // A queued message starts a turn of its own. It never steers a running one.
+  if (message.actNow) return { kind: 'start', message }
+  // An ordinary queued message starts a turn of its own.
   return record.state !== 'working' && record.openApprovalIds.length === 0
     ? { kind: 'start', message }
     : { kind: 'wait' }
@@ -143,6 +153,7 @@ const applySendCommand = (
   // Their message was taken: as an answer, into a turn, or as a new one.
   return entry.outcome === undefined &&
     entry.result !== undefined &&
+    entry.result !== 'queued' &&
     queue.personSends.includes(entry.commandId)
     ? { ...queue, stopped: false, parked: false, personSends: [] }
     : queue
@@ -162,6 +173,7 @@ export const applyQueueEntry = (
           {
             messageId: entry.messageId,
             text: entry.text,
+            ...(entry.actNow === true ? { actNow: true as const } : {}),
             ...(entry.images === undefined ? {} : { images: entry.images }),
             ...(entry.metadata === undefined
               ? {}
@@ -262,7 +274,7 @@ export const applyQueueEntry = (
     case 'command': {
       if (entry.command !== 'send') return queue
       const tracked =
-        entry.state === 'intent' && entry.queue !== false
+        entry.state === 'intent'
           ? {
               ...queue,
               intentStops: {
@@ -271,7 +283,11 @@ export const applyQueueEntry = (
               }
             }
           : queue
-      return applySendCommand(tracked, entry)
+      const applied = applySendCommand(tracked, entry)
+      return entry.state === 'settled' &&
+        !applied.queued.some(message => message.messageId === entry.commandId)
+        ? withoutIntent(applied, entry.commandId)
+        : applied
     }
     case 'session.forked':
       return emptyMessageQueue
