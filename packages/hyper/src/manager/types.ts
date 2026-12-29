@@ -85,6 +85,8 @@ export type SubscribeInput = {
    * are filtered the same way.
    */
   types?: readonly SharedEntry['type'][]
+  /** Called with sequence admission metadata before any replay entries. */
+  onPosition?: (position: SequencePosition) => void | Promise<void>
   onDrop?: (drop: SubscriberDrop) => void
 }
 

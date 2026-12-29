@@ -146,6 +146,30 @@ test('served reads and subscriptions preserve sequence positions and reset', asy
   }
 })
 
+test('getSession warms its sequence head once and extends it after an append', async () => {
+  const { manager, path } = await fixture()
+  const lastSeq = async () => {
+    const view = await manager.getSession({ sessionId })
+    return 'lastSeq' in view ? view.lastSeq : undefined
+  }
+  expect(await lastSeq()).toBeNull()
+  await expect.poll(lastSeq).toBe(4 * sequenceStride)
+  const store = DurableSessionStore.open(path)
+  try {
+    store.appendHistory('appended', [
+      makeEntry(
+        sessionId,
+        { type: 'notice', message: 'next' },
+        'next',
+        2
+      ) as JsonValue
+    ])
+  } finally {
+    store.close()
+  }
+  await expect.poll(lastSeq).toBe(5 * sequenceStride)
+})
+
 test('a subscription stops before the next delivery when its generation changes', async () => {
   const { manager, path } = await fixture()
   const full = await read(manager)
@@ -289,4 +313,142 @@ test('an empty row beyond sequence capacity leaves ID-based reads available', as
   ).rejects.toMatchObject({ kind: 'sequence-capacity' })
   const legacy = await read(manager, { after: 'second' })
   expect(legacy.entries.map(entry => entry.id)).toEqual(['third'])
+})
+
+test('a new epoch subscriber cannot inherit an old live fold', async () => {
+  const { vi } = await import('vitest')
+  const keeperHost = await import('../../host/host.js')
+  const { decodeSavedValue, encodeSavedValue } = await import(
+    '../../host/saved-value.js'
+  )
+  const openHost = keeperHost.createKeeperHost
+  let notify!: () => void
+  const spy = vi
+    .spyOn(keeperHost, 'createKeeperHost')
+    .mockImplementation(options => {
+      notify = () => options.onSteer?.(sessionId)
+      return openHost(options)
+    })
+  onTestFinished(() => spy.mockRestore())
+  const { manager, path } = await fixture()
+  const finish = (id: string) =>
+    makeEntry(
+      sessionId,
+      {
+        type: 'compaction.finished',
+        attemptId: 'one-compaction',
+        turnId: null,
+        outcome: 'completed',
+        message: null
+      },
+      id,
+      2
+    ) as JsonValue
+  const append = (id: string, entries: JsonValue[]) => {
+    const store = DurableSessionStore.open(path)
+    try {
+      store.appendHistory(id, entries)
+    } finally {
+      store.close()
+    }
+  }
+  append('old', [finish('old')])
+  const firstView = await read(manager)
+  const stopOld = await manager.subscribe(
+    {
+      sessionId,
+      after: { epoch: firstView.epoch!, seq: firstView.through! }
+    },
+    () => {}
+  )
+  onTestFinished(stopOld)
+  const db = new DatabaseSync(join(path, 'session.sqlite'))
+  try {
+    const row = db
+      .prepare('SELECT value FROM history WHERE position = 5')
+      .get()!
+    const old = decodeSavedValue(row['value'] as Uint8Array) as {
+      change: unknown
+    }
+    db.prepare('UPDATE history SET value = ? WHERE position = 5').run(
+      encodeSavedValue({
+        ...old,
+        change: makeEntry(
+          sessionId,
+          { type: 'notice', message: 'rewritten' },
+          'rewrite',
+          2
+        )
+      })
+    )
+  } finally {
+    db.close()
+  }
+  const nextView = await read(manager)
+  expect(nextView.epoch).not.toBe(firstView.epoch)
+  expect(nextView.entries.at(-1)?.id).toBe('rewrite')
+  const received: SharedEntry[] = []
+  const stopNew = await manager.subscribe(
+    {
+      sessionId,
+      after: { epoch: nextView.epoch!, seq: nextView.through! }
+    },
+    entry => {
+      received.push(entry)
+    }
+  )
+  onTestFinished(stopNew)
+  append('new', [
+    finish('new'),
+    makeEntry(
+      sessionId,
+      { type: 'notice', message: 'barrier' },
+      'barrier',
+      3
+    ) as JsonValue
+  ])
+  notify()
+  await expect.poll(() => received.at(-1)?.id).toBe('barrier')
+  const suffix = await read(manager, {
+    after: { epoch: nextView.epoch!, seq: nextView.through! }
+  })
+  expect(suffix.entries.map(entry => entry.id)).toEqual(['new', 'barrier'])
+  expect(received).toEqual(suffix.entries)
+})
+
+test('a served listener receives admission before replay and can fail without hanging', async () => {
+  const { root, manager } = await fixture()
+  const server = await serveSessionManager(manager)
+  try {
+    const client = await connectSessionManager({ dataDirectory: root })
+    const { epoch } = await read(manager)
+    const dropped = Promise.withResolvers<SubscriberDrop>()
+    if (epoch === undefined) throw Error('No sequence metadata')
+    let admitted = false
+    const started = client.subscribe(
+      {
+        sessionId,
+        after: { epoch, seq: 0 },
+        onDrop: dropped.resolve,
+        onPosition(position) {
+          admitted = position.epoch === epoch
+        }
+      },
+      () => {
+        throw new Error('fixture listener failure')
+      }
+    )
+    expect(await dropped.promise).toMatchObject({ reason: 'listener-failed' })
+    const settled = await Promise.race([
+      started.then(
+        () => true,
+        () => true
+      ),
+      new Promise<boolean>(resolve => setTimeout(() => resolve(false), 150))
+    ])
+    expect(settled).toBe(true)
+    expect(admitted).toBe(true)
+  } finally {
+    await server.close()
+  }
 })

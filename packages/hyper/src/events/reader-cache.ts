@@ -15,6 +15,7 @@ export type ReaderCache = {
   sessionId: string
   tail: HistoryTail & { entry: number }
   anchor: SharedEntry
+  epoch?: string
   projection: SharedProjectionCheckpoint
 }
 
