@@ -601,6 +601,7 @@ const stalledMs = 1_000
 export const subscribeEntries = ({
   raw,
   types,
+  afterSequence,
   initial: source,
   after,
   listener,
@@ -612,6 +613,7 @@ export const subscribeEntries = ({
   raw: boolean
   /** Only these entry types are delivered, replay and live. */
   types?: readonly SharedEntry['type'][]
+  afterSequence?: number
   initial: readonly SharedEntry[]
   after: string | null
   /** The replay arrives in parts through appendInitial, then finishInitial. */
@@ -640,10 +642,10 @@ export const subscribeEntries = ({
   let stalledAt: number | undefined
   let seen = new Set(initial.map(entry => entry.id))
   const accept = (entry: SharedEntry): boolean =>
-    deliversEntry(entry, {
-      raw,
-      ...(types === undefined ? {} : { types })
-    })
+    (afterSequence === undefined ||
+      entry.seq === undefined ||
+      entry.seq > afterSequence) &&
+    deliversEntry(entry, { raw, ...(types === undefined ? {} : { types }) })
   const close = (): void => {
     if (closed) return
     closed = true

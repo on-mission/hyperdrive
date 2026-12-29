@@ -152,6 +152,209 @@ test('served reads and subscriptions preserve sequence positions and reset', asy
   }
 })
 
+const observeEndWatch = () => {
+  const openHost = keeperHost.createKeeperHost
+  let wake: (() => void) | undefined
+  const pages = vi.fn()
+  const spy = vi
+    .spyOn(keeperHost, 'createKeeperHost')
+    .mockImplementation(options => {
+      wake = () => options.onSteer?.(sessionId)
+      const host = openHost(options)
+      return {
+        ...host,
+        historyPages(...args) {
+          pages()
+          return host.historyPages(...args)
+        },
+        readLiveHistoryNear(...args) {
+          pages()
+          return host.readLiveHistoryNear(...args)
+        },
+        readLiveHistory(...args) {
+          pages()
+          return host.readLiveHistory(...args)
+        }
+      }
+    })
+  onTestFinished(() => spy.mockRestore())
+  return { pages, publish: () => wake?.() }
+}
+
+test.each([
+  'local',
+  'served'
+] as const)('an end watch admits without replay and delivers later rows over the %s API', async mode => {
+  const { pages, publish } = observeEndWatch()
+  const { root, manager, path } = await fixture()
+  const server =
+    mode === 'served' ? await serveSessionManager(manager) : undefined
+  try {
+    const client =
+      server === undefined
+        ? manager
+        : await connectSessionManager({ dataDirectory: root })
+    const entries: SharedEntry[] = []
+    const onPosition = vi.fn()
+    const stop = await client.subscribe(
+      { sessionId, after: 'end', raw: true, onPosition },
+      entry => {
+        entries.push(entry)
+      }
+    )
+    try {
+      expect(stop).toMatchObject({
+        epoch: expect.any(String),
+        through: rowEndSequence(4)
+      })
+      expect(onPosition).toHaveBeenCalledWith({
+        epoch: stop.epoch,
+        through: stop.through
+      })
+      expect(pages).not.toHaveBeenCalled()
+      expect(entries).toEqual([])
+      const store = DurableSessionStore.open(path)
+      try {
+        store.appendHistory('new', [
+          makeEntry(
+            sessionId,
+            { type: 'notice', message: 'new' },
+            'new',
+            2
+          ) as JsonValue
+        ])
+      } finally {
+        store.close()
+      }
+      publish()
+      await expect
+        .poll(() => entries.map(({ id, seq }) => ({ id, seq })))
+        .toEqual([{ id: 'new', seq: 5 * sequenceStride }])
+    } finally {
+      stop()
+    }
+  } finally {
+    await server?.close()
+  }
+})
+
+test('an end watch delivers held entries released after its admission row', async () => {
+  const { publish } = observeEndWatch()
+  const { manager, path } = await fixture(root => {
+    const store = DurableSessionStore.open(join(root, 'sessions', sessionId))
+    try {
+      store.appendHistory('hold', [
+        makeEntry(
+          sessionId,
+          { type: 'turn.started', turnId: 'turn' },
+          'turn',
+          2
+        ),
+        makeEntry(
+          sessionId,
+          {
+            type: 'approval.requested',
+            turnId: 'turn',
+            approvalId: 'approval',
+            subject: { kind: 'command', command: 'pwd' },
+            choices: [
+              {
+                id: 'allow',
+                origin: 'request',
+                effect: 'approve',
+                scope: 'once'
+              }
+            ]
+          },
+          'approval',
+          3
+        ),
+        makeEntry(
+          sessionId,
+          { type: 'turn.completed', turnId: 'turn', outcome: 'completed' },
+          'held-end',
+          4
+        ),
+        makeEntry(sessionId, { type: 'notice', message: 'held' }, 'held', 5)
+      ] as JsonValue[])
+    } finally {
+      store.close()
+    }
+  })
+  const entries: SharedEntry[] = []
+  const stop = await manager.subscribe(
+    {
+      sessionId,
+      after: 'end',
+      onPosition(position) {
+        expect(position.through).toBe(rowEndSequence(8))
+        const store = DurableSessionStore.open(path)
+        try {
+          store.appendHistory('release', [
+            makeEntry(
+              sessionId,
+              {
+                type: 'approval.resolved',
+                turnId: 'turn',
+                approvalId: 'approval',
+                outcome: 'withdrawn'
+              },
+              'release',
+              6
+            ) as JsonValue
+          ])
+        } finally {
+          store.close()
+        }
+        publish()
+      }
+    },
+    entry => {
+      entries.push(entry)
+    }
+  )
+  try {
+    const full = await read(manager)
+    const suffix = full.entries.filter(
+      entry => (entry.seq ?? 0) > stop.through!
+    )
+    expect(suffix.map(entry => entry.id)).toEqual(
+      expect.arrayContaining(['held-end', 'held', 'release'])
+    )
+    await expect.poll(() => entries).toEqual(suffix)
+  } finally {
+    stop()
+  }
+})
+
+test('an end watch drops on epoch change even without a matching entry', async () => {
+  const { publish } = observeEndWatch()
+  const { manager, path } = await fixture()
+  const dropped = vi.fn()
+  const listener = vi.fn()
+  const stop = await manager.subscribe(
+    { sessionId, after: 'end', types: ['notice'], onDrop: dropped },
+    listener
+  )
+  try {
+    const db = new DatabaseSync(join(path, 'session.sqlite'))
+    try {
+      db.exec('UPDATE history SET value = value WHERE position = 1')
+    } finally {
+      db.close()
+    }
+    publish()
+    await expect
+      .poll(() => dropped.mock.calls)
+      .toEqual([
+        [{ reason: 'epoch-changed', lastEventId: null, lastCursor: null }]
+      ])
+    expect(listener).not.toHaveBeenCalled()
+  } finally {
+    stop()
+  }
+})
+
 test('getSession warms its sequence head once and extends it after an append', async () => {
   const { manager, path } = await fixture()
   const lastSeq = async () => {

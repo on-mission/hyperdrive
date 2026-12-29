@@ -1424,7 +1424,10 @@ export const connectSessionManager = async (options: {
     },
     async subscribe(input: SubscribeInput, listener) {
       const cursor: { lastEventId: string | null; dropped: boolean } = {
-        lastEventId: typeof input.after === 'string' ? input.after : null,
+        lastEventId:
+          typeof input.after === 'string' && input.after !== 'end'
+            ? input.after
+            : null,
         dropped: false
       }
       const fail = (
@@ -1442,7 +1445,9 @@ export const connectSessionManager = async (options: {
           })
         } catch {}
       }
-      const sequenced = input.after !== null && typeof input.after === 'object'
+      const sequenced =
+        input.after === 'end' ||
+        (input.after !== null && typeof input.after === 'object')
       const position = Promise.withResolvers<SequencePosition | undefined>()
       let lastCursor: SubscriberDrop['lastCursor'] = sequenced
         ? null
