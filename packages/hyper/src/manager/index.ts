@@ -1,7 +1,6 @@
 import { existsSync } from 'node:fs'
 import { readdir, stat } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
-import { setImmediate as yieldImmediate } from 'node:timers/promises'
 import { isDeepStrictEqual } from 'node:util'
 import { compact } from '../conversation/compact.js'
 import { Handoff } from '../conversation/handoff.js'
@@ -107,11 +106,7 @@ import type { ProviderSupport } from '../providers/index.js'
 import { conversationMethods } from './conversation.js'
 import { checkHarnessOptions } from './harness-options.js'
 import { requireMessageKind } from './message-kind.js'
-import {
-  createMessageTail,
-  type MeasureMessagePhase,
-  maxEntrySeekRows
-} from './message-tail.js'
+import { createMessageTail, maxEntrySeekRows } from './message-tail.js'
 import { createProviderServices } from './provider-services.js'
 import type { Diagnostic } from './public.js'
 import { readRecent } from './recent.js'
@@ -465,24 +460,12 @@ export const createSessionManagerForKeeper = async (
       switchPhase(phase)
       return () => switchPhase(previous)
     }
-    const measure = async <T>(
-      phase: keyof typeof phases,
-      work: () => Promise<T>
-    ): Promise<T> => {
-      const end = begin(phase)
-      try {
-        return await work()
-      } finally {
-        end()
-      }
-    }
     let rowsWalked = 0
     let fetchedPages = false
     return {
       view: {
         ...view,
-        measureYield: (pause: () => Promise<void>) =>
-          measure('schedulerYields', pause),
+        beginYield: () => begin('schedulerYields'),
         measurePage: (
           next: Parameters<NonNullable<typeof view.measurePage>>[0]
         ) => {
@@ -500,7 +483,6 @@ export const createSessionManagerForKeeper = async (
         }
       },
       begin,
-      measure,
       checkpoint<T>(work: () => T): T {
         const end = begin('checkpoint')
         try {
@@ -673,7 +655,7 @@ export const createSessionManagerForKeeper = async (
           ? {}
           : { after: { entry: from, eventIndex: null } })
       })
-    const slice = timeSlice(view.measureYield)
+    const slice = timeSlice(view.beginYield)
     let last: Entry | undefined
     try {
       for (;;) {
@@ -737,8 +719,6 @@ export const createSessionManagerForKeeper = async (
     view: ReturnType<KeeperHost['historySnapshot']>,
     seq: number
   ) => {
-    const yieldPage = () =>
-      view.measureYield?.(yieldImmediate) ?? yieldImmediate()
     const row = Math.floor(seq / sequenceStride)
     const through = rowEndSequence(row) === seq ? row : Math.max(0, row - 1)
     const saved = host.readReaderCache(view.sessionId)
@@ -777,7 +757,7 @@ export const createSessionManagerForKeeper = async (
         if (!store.hasHead()) return undefined
         let head: ReturnType<typeof store.head>
         try {
-          head = await store.readHead(admitRead, undefined, yieldPage)
+          head = await store.readHead(admitRead, undefined, view.beginYield)
         } catch (error) {
           if (!(error instanceof UnreadableMessageTail)) throw error
         }
@@ -790,7 +770,7 @@ export const createSessionManagerForKeeper = async (
               view.epoch,
               candidate?.row ?? 0,
               admitRead,
-              yieldPage
+              view.beginYield
             )
       })
       if (
@@ -3792,8 +3772,6 @@ export const createSessionManagerForKeeper = async (
             pageStarted === undefined
               ? undefined
               : measureMessagePage(view, pageStarted)
-          const measure: MeasureMessagePhase =
-            measured?.measure ?? ((_phase, work) => work())
           const pageView = measured?.view ?? view
           let path: 'prepared-index' | 'readRecent' | 'whole-walk' =
             'prepared-index'
@@ -3808,7 +3786,7 @@ export const createSessionManagerForKeeper = async (
               pageView,
               count,
               indexed,
-              measured?.measure
+              measured?.begin
             )
           } catch (error) {
             if (!(error instanceof UnreadableMessageTail)) throw error
@@ -3820,13 +3798,14 @@ export const createSessionManagerForKeeper = async (
           )
             messageTail.firstUse(id)
           if (part === null) {
-            // Keep using the untyped recent cache while the tail index catches up.
-            path = 'readRecent'
-            part =
-              indexed.raw || indexed.types !== undefined
-                ? undefined
-                : await measure('windowReplay', () =>
-                    readRecent(
+            const endReplay = measured?.begin('windowReplay')
+            try {
+              // Keep using the untyped recent cache while the tail index catches up.
+              path = 'readRecent'
+              part =
+                indexed.raw || indexed.types !== undefined
+                  ? undefined
+                  : await readRecent(
                       host,
                       pageView,
                       count,
@@ -3839,32 +3818,40 @@ export const createSessionManagerForKeeper = async (
                       false,
                       measured?.checkpoint
                     )
-                  )
-            if (part === undefined) {
-              path = 'whole-walk'
-              part = await measure('windowReplay', () =>
-                readRecentWindow<Entry>(count, indexed, async consume => {
-                  await projectPages(
-                    id,
-                    pageView,
-                    createSharedProjection(id, nameModel, reportRejectedEvent),
-                    undefined,
-                    page => {
-                      for (const entry of page)
-                        if (deliversEntry(entry, input) && !consume(entry))
-                          return false
-                      return undefined
-                    },
-                    undefined,
-                    indexed.types,
-                    undefined,
-                    false,
-                    undefined,
-                    indexed.raw === true ? true : 'slots'
-                  )
-                  return true
-                })
-              )
+              if (part === undefined) {
+                path = 'whole-walk'
+                part = await readRecentWindow<Entry>(
+                  count,
+                  indexed,
+                  async consume => {
+                    await projectPages(
+                      id,
+                      pageView,
+                      createSharedProjection(
+                        id,
+                        nameModel,
+                        reportRejectedEvent
+                      ),
+                      undefined,
+                      page => {
+                        for (const entry of page)
+                          if (deliversEntry(entry, input) && !consume(entry))
+                            return false
+                        return undefined
+                      },
+                      undefined,
+                      indexed.types,
+                      undefined,
+                      false,
+                      undefined,
+                      indexed.raw === true ? true : 'slots'
+                    )
+                    return true
+                  }
+                )
+              }
+            } finally {
+              endReplay?.()
             }
           }
           if (part === undefined)
@@ -3929,14 +3916,15 @@ export const createSessionManagerForKeeper = async (
           ? undefined
           : measureMessagePage(view, pageStarted)
       const pageView = measured?.view ?? view
-      const measure: MeasureMessagePhase =
-        measured?.measure ?? ((_phase, work) => work())
-      const saved =
-        cursor === undefined
-          ? undefined
-          : await measure('checkpoint', () =>
-              sequenceCheckpoint(pageView, cursor.seq)
-            )
+      let saved: Awaited<ReturnType<typeof sequenceCheckpoint>>
+      if (cursor !== undefined) {
+        const endCheckpoint = measured?.begin('checkpoint')
+        try {
+          saved = await sequenceCheckpoint(pageView, cursor.seq)
+        } finally {
+          endCheckpoint?.()
+        }
+      }
       const project = createSequencedProjection(
         checkpoint =>
           createSharedProjection(
@@ -3971,7 +3959,7 @@ export const createSessionManagerForKeeper = async (
           ? {}
           : { after: { entry: saved.row, eventIndex: null } })
       })
-      const slice = timeSlice(pageView.measureYield)
+      const slice = timeSlice(pageView.beginYield)
       const guard = host.guardHistoryEpoch(id, epoch)
       const fullRead = cursor === undefined && window === undefined
       const checkEpoch = () => {

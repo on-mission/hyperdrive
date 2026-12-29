@@ -35,7 +35,7 @@ export const readRecent = async (
   const due = (messages: number, rows: number) =>
     messages >= sectionSize || (messages > 0 && rows >= sectionRows)
   const revision = Math.min(view.historyRevision, view.through ?? Infinity)
-  const slice = timeSlice(view.measureYield)
+  const slice = timeSlice(view.beginYield)
   /**
    * The view's rows after `after` through `through`, `sectionSize` at a
    * time, read a page at a time. The event loop gets a turn between chunks,

@@ -12,15 +12,13 @@ const yieldToLoop = () => new Promise<void>(resolve => setImmediate(resolve))
  * has run, then hands the event loop back before letting the read go on.
  */
 export const timeSlice =
-  (
-    measureYield?: (pause: () => Promise<void>) => Promise<void>
-  ): (() => Promise<void>) =>
+  (beginYield?: () => () => void): (() => Promise<void>) =>
   async () => {
     if (performance.now() - started < sliceMs) return
     const asked = performance.now()
-    await (measureYield === undefined
-      ? yieldToLoop()
-      : measureYield(yieldToLoop))
+    const endYield = beginYield?.()
+    await yieldToLoop()
+    endYield?.()
     // The first read back in this turn starts the next slice.
     if (started < asked) started = performance.now()
   }

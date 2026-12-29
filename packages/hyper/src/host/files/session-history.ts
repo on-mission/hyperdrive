@@ -73,7 +73,7 @@ export type HistorySnapshot = {
     next: () => IteratorResult<HistoryEntry<JsonValue>[]>
   ) => IteratorResult<HistoryEntry<JsonValue>[]>
   /** Optional timing for an actual event-loop yield during a message page. */
-  measureYield?: (pause: () => Promise<void>) => Promise<void>
+  beginYield?: () => () => void
 }
 
 const historyVersion = (

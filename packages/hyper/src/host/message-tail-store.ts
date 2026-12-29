@@ -204,9 +204,9 @@ export class MessageTailStore {
   readHead(
     check: () => void,
     beforeChunk?: () => Promise<void>,
-    yieldPage?: () => Promise<void>
+    beginYield?: () => () => void
   ): Promise<MessageTailHead | undefined> {
-    return this.readPoint('head', 'id', 1, check, beforeChunk, yieldPage)
+    return this.readPoint('head', 'id', 1, check, beforeChunk, beginYield)
   }
 
   async checkpointAtOrBefore(
@@ -214,7 +214,7 @@ export class MessageTailStore {
     epoch: string,
     newerThan: number,
     check: () => void,
-    yieldPage: () => Promise<void> = setImmediate
+    beginYield?: () => () => void
   ): Promise<MessageTailPoint | undefined> {
     const next = this.prepare(`
       SELECT cursor FROM message_tail_checkpoint WHERE cursor <= ? AND cursor > ?
@@ -232,7 +232,7 @@ export class MessageTailStore {
           position,
           check,
           undefined,
-          yieldPage
+          beginYield
         )
         if (point?.epoch === epoch && point.sequence?.overflow === false)
           return point
@@ -240,7 +240,9 @@ export class MessageTailStore {
         if (!(error instanceof UnreadableMessageTail)) throw error
       }
       cursor = position - 1
-      await yieldPage()
+      const endYield = beginYield?.()
+      await setImmediate()
+      endYield?.()
     }
     return undefined
   }
@@ -248,7 +250,7 @@ export class MessageTailStore {
   async readCheckpointBefore(
     message: number,
     check: () => void,
-    yieldPage?: () => Promise<void>
+    beginYield?: () => () => void
   ): Promise<MessageTailPoint | undefined> {
     const row = this.prepare(`
       SELECT cursor FROM message_tail_checkpoint WHERE messages < ?
@@ -262,7 +264,7 @@ export class MessageTailStore {
           Number(row['cursor']),
           check,
           undefined,
-          yieldPage
+          beginYield
         )
   }
 
@@ -272,7 +274,7 @@ export class MessageTailStore {
     position: number,
     check: () => void,
     beforeChunk?: () => Promise<void>,
-    yieldPage: () => Promise<void> = setImmediate
+    beginYield?: () => () => void
   ): Promise<T | undefined> {
     if (beforeChunk !== undefined) await beforeChunk()
     const row = this.prepare(
@@ -299,7 +301,11 @@ export class MessageTailStore {
           'A message checkpoint changed while it was read.'
         )
       bytes.set(chunk, offset)
-      if (offset + block < size) await yieldPage()
+      if (offset + block < size) {
+        const endYield = beginYield?.()
+        await setImmediate()
+        endYield?.()
+      }
     }
     if (before !== version?.get()?.['data_version'])
       throw new UnreadableMessageTail(
@@ -335,7 +341,11 @@ export class MessageTailStore {
             'A message checkpoint has missing chunks.'
           )
         payload.set(chunk, offset)
-        if (offset + block < size) await yieldPage()
+        if (offset + block < size) {
+          const endYield = beginYield?.()
+          await setImmediate()
+          endYield?.()
+        }
       }
       value = decode(payload)
     }
