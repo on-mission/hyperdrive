@@ -69,9 +69,8 @@ const entryChunk = 128
 const inlineReleaseBytes = 4 * 1024
 const legacyIndexLogic = `${projectionVersion}:2`
 const indexLogic = `${legacyIndexLogic}:seq:${sequenceProjectionVersion}`
-const coldMessageWindowRows = 2048
+const maxUnindexedRows = 2048
 const vendorRaw = 'vendor-raw'
-const rawSlotsWarming = { rawSlotsWarming: true } as const
 
 // Full pages are immutable once written. Re-project the active store's last
 // partial page so an appended approval closure sees the same page as a full read.
@@ -157,13 +156,51 @@ const lastDelivered = (
   return last
 }
 
-const locate = async (
+type MessagePositions = Pick<
+  MessageTailStore,
+  'anchor' | 'seek' | 'readCheckpointBefore'
+>
+
+/** Merge the unindexed suffix with the committed prefix. Staged messages
+ * beyond the captured head can be rewritten by the background builder. */
+const withSuffix = (
   store: MessageTailStore,
   head: MessageTailHead,
+  suffix: readonly TailMessage[]
+): MessagePositions => ({
+  anchor: (id, type) =>
+    suffix.findLast(
+      message =>
+        message.id === id && (type === undefined || type === message.type)
+    ) ?? store.anchor(id, type, head.messages),
+  seek(side, pivot, offset, type) {
+    const matching = suffix.filter(
+      message =>
+        (type === undefined || message.type === type) &&
+        (side === 'before' ? message.number < pivot : message.number > pivot)
+    )
+    if (side === 'before')
+      return offset < matching.length
+        ? matching[matching.length - offset - 1]
+        : store.seek(side, pivot, offset - matching.length, type, head.messages)
+    const saved = store.seek(side, pivot, offset, type, head.messages)
+    if (saved !== undefined) return saved
+    const prefixCount =
+      pivot < head.messages ? store.countAfter(pivot, head.messages, type) : 0
+    return matching[offset - prefixCount]
+  },
+  readCheckpointBefore: (number, check) =>
+    store.readCheckpointBefore(number, check)
+})
+
+const locate = async (
+  store: MessagePositions,
+  headMessages: number,
   tail: MessageTailPositions,
   count: number,
   input: Direction,
-  assertOpen: () => void
+  assertOpen: () => void,
+  loadHead: () => Promise<MessageTailHead>
 ) => {
   const user = input.types === undefined || input.types.includes('message.user')
   const text =
@@ -196,8 +233,8 @@ const locate = async (
   const point =
     first === undefined
       ? undefined
-      : head.messages < first.number
-        ? head
+      : headMessages < first.number
+        ? await loadHead()
         : await store.readCheckpointBefore(first.number, assertOpen)
   return { from: first?.entry ?? 0, last, newer: last.entry < end.entry, point }
 }
@@ -269,7 +306,12 @@ export const createMessageTail = (
     raw: boolean | 'slots' = false
   ) => host.messageTailPages(view, from, through, raw)
 
-  const projection = (id: SessionId, point?: MessageTailPoint, naming = true) =>
+  const projection = (
+    id: SessionId,
+    point?: MessageTailPoint,
+    naming = true,
+    takeCheckpoint = true
+  ) =>
     createSequencedProjection(
       checkpoint =>
         createSharedProjection(
@@ -278,7 +320,7 @@ export const createMessageTail = (
           naming ? reportRejectedEvent : undefined,
           undefined,
           checkpoint,
-          true
+          takeCheckpoint
         ),
       point?.sequence === undefined
         ? undefined
@@ -290,15 +332,28 @@ export const createMessageTail = (
     return { checkpoint: projection, sequence, epoch }
   }
 
+  const validHeadPrefix = (
+    view: HistorySnapshot,
+    saved: Pick<MessageTailHead, 'cursor' | 'epoch' | 'logic' | 'prefix'>
+  ): boolean =>
+    saved.logic === indexLogic &&
+    saved.epoch === view.epoch &&
+    saved.cursor <= stableThrough(view) &&
+    saved.prefix === prefixAt(view, saved.cursor)
+
   const validHead = (
     view: HistorySnapshot,
     saved: MessageTailHead | undefined
   ): saved is MessageTailHead =>
     saved !== undefined &&
-    saved.logic === indexLogic &&
-    saved.epoch === view.epoch &&
     saved.sequence !== undefined &&
-    saved.cursor <= stableThrough(view) &&
+    validHeadPrefix(view, saved)
+
+  const legacyHead = (
+    view: HistorySnapshot,
+    saved: Pick<MessageTailHead, 'cursor' | 'logic' | 'prefix'>
+  ): boolean =>
+    saved.logic === legacyIndexLogic &&
     saved.prefix === prefixAt(view, saved.cursor)
 
   const readableHead = async (
@@ -809,9 +864,9 @@ export const createMessageTail = (
     const id = view.sessionId
     const { from, last, point, newer } = range
     const entries: SharedEntry[] = []
+    const raw = direction.raw === true ? true : 'slots'
     if (legacy) {
       const start = point?.cursor ?? 0
-      if (last.page - start > coldMessageWindowRows) return null
       const project = createSharedProjection(
         id,
         nameModel,
@@ -821,14 +876,7 @@ export const createMessageTail = (
       )
       let number = point?.entries ?? 0
       let work = 0
-      legacyWindow: for (const page of pages(
-        view,
-        start,
-        last.page,
-        direction.raw
-      )) {
-        if (page.some(row => row.missingRawSlots === true))
-          return rawSlotsWarming
+      legacyWindow: for (const page of pages(view, start, last.page, raw)) {
         for (const entry of project.iterate({ ...view, entries: page }, true)) {
           if (number === last.entry) break legacyWindow
           if (
@@ -862,10 +910,8 @@ export const createMessageTail = (
         view,
         point?.cursor ?? 0,
         last.page,
-        direction.raw
+        raw
       )) {
-        if (page.some(row => row.missingRawSlots === true))
-          return rawSlotsWarming
         for (const entry of projectPage(project, view, page)) {
           // One look-ahead distinguishes a cut inside this row from a
           // completed row without advancing the returned position further.
@@ -1064,6 +1110,42 @@ export const createMessageTail = (
     })
   }
 
+  const extendForRead = async (
+    view: HistorySnapshot,
+    head: MessageTailHead,
+    direction: Direction
+  ) => {
+    const tail: MessageTailPositions = {
+      cursor: head.cursor,
+      messages: head.messages,
+      entries: head.entries,
+      lastByType: new Map(head.lastByType)
+    }
+    const messages: TailMessage[] = []
+    // The final window can start at this same point. Only the speculative
+    // fold owns its copy, so it cannot advance the captured checkpoint.
+    const project = projection(view.sessionId, head, false, false)
+    const through = view.through ?? view.historyRevision
+    const raw = direction.raw === true ? true : 'slots'
+    for (const page of pages(view, head.cursor, through, raw)) {
+      assertOpen()
+      tail.cursor = page.at(-1)?.cursor.entry ?? tail.cursor
+      let work = 0
+      for (const entry of projectPage(project, view, page)) {
+        if (entry.seq === undefined) throw sequenceCapacity(view.sessionId)
+        const message = addEntry(tail, entry)
+        if (message !== undefined) messages.push(message)
+        if (++work === entryChunk) {
+          work = 0
+          await setImmediate()
+          assertOpen()
+        }
+      }
+      if (tail.cursor < through) await setImmediate()
+    }
+    return { tail, messages }
+  }
+
   const readWindow = async (
     view: HistorySnapshot,
     count: number,
@@ -1072,27 +1154,93 @@ export const createMessageTail = (
     assertOpen()
     const id = view.sessionId
     let slot: MessageTailSlot | undefined
-    let prepared: Awaited<ReturnType<typeof capture>>
     async function capture(store: MessageTailStore) {
       slot = store.slot
       if (!store.hasHead()) return null
-      const tail = store.open(view.version)
-      if (tail === undefined) return null
-      const head = await store.readHead(assertOpen)
-      const legacy =
-        head?.logic === legacyIndexLogic &&
-        head.prefix === prefixAt(view, head.cursor)
-      if (head === undefined || (!legacy && !validHead(view, head))) return null
+      const published = store.open(view.version)
+      const metadata = store.seekMetadata(0)
+      const generation =
+        published === undefined ? store.generation() : undefined
+      const through = view.through ?? view.historyRevision
+      if (
+        published === undefined &&
+        (metadata === undefined ||
+          !metadata.complete ||
+          !validHeadPrefix(view, metadata) ||
+          metadata.cursor > through ||
+          through - metadata.cursor > maxUnindexedRows)
+      )
+        return null
+      let captured: MessageTailHead | undefined
+      const loadHead = async (): Promise<MessageTailHead> => {
+        if (captured !== undefined) return captured
+        const head = await store.readHead(assertOpen)
+        if (
+          head === undefined ||
+          (!legacyHead(view, head) && !validHead(view, head)) ||
+          (metadata !== undefined &&
+            (head.cursor !== metadata.cursor ||
+              head.messages !== metadata.messages ||
+              head.logic !== metadata.logic))
+        )
+          throw new UnreadableMessageTail(
+            'The message head does not match its saved position.'
+          )
+        captured = head
+        return head
+      }
+      if (published === undefined) {
+        const head = await loadHead()
+        return { head, legacy: false, range: null, generation }
+      }
+      // Old stores have an exact index without the side metadata. Preserve
+      // their warm reads, but only new heads can serve a speculative suffix.
+      const header = metadata ?? (await loadHead())
+      const legacy = legacyHead(view, header)
+      if (!legacy && !validHeadPrefix(view, header)) return null
       const range = await locate(
         store,
-        head,
-        tail,
+        header.messages,
+        published,
         count,
         direction,
-        assertOpen
+        assertOpen,
+        metadata === undefined
+          ? async () => header as MessageTailHead
+          : loadHead
       )
       if (store.open(view.version) === undefined) return null
-      const point = range?.point
+      return { legacy, range }
+    }
+    try {
+      const prepared = await host.withRecentReader(id, capture)
+      if (prepared === null) return null
+      const { legacy } = prepared
+      let { range } = prepared
+      if ('head' in prepared && prepared.head !== undefined) {
+        const { head, generation } = prepared
+        const { tail, messages } = await extendForRead(view, head, direction)
+        assertOpen()
+        range = await host.withRecentReader(id, async store => {
+          const stillPublished = () =>
+            store.isActive() &&
+            store.hasHead() &&
+            store.generation() === generation
+          if (store.slot !== slot || !stillPublished()) return null
+          const located = await locate(
+            withSuffix(store, head, messages),
+            head.messages,
+            tail,
+            count,
+            direction,
+            assertOpen,
+            async () => head
+          )
+          return stillPublished() ? located : null
+        })
+      }
+      if (range == null) return range
+      const point = range.point
       if (
         !legacy &&
         point !== undefined &&
@@ -1101,19 +1249,6 @@ export const createMessageTail = (
         throw new UnreadableMessageTail(
           'The checkpoint does not match the sequence index.'
         )
-      return { legacy, range }
-    }
-    try {
-      prepared = await host.withRecentReader(id, capture)
-    } catch (error) {
-      if (error instanceof UnreadableMessageTail && slot !== undefined)
-        invalid.set(id, { slot, version: view.version })
-      throw error
-    }
-    if (prepared === null) return null
-    const { legacy, range } = prepared
-    if (range === undefined) return undefined
-    try {
       return await replayWindow(view, direction, legacy, range)
     } catch (error) {
       if (error instanceof UnreadableMessageTail && slot !== undefined)
@@ -1129,7 +1264,7 @@ export const createMessageTail = (
       const part = await readWindow(view, count, direction)
       views.set(view.sessionId, view)
       await cleanRetired(view.sessionId)
-      return part != null && 'rawSlotsWarming' in part ? null : part
+      return part
     })
 
   return {

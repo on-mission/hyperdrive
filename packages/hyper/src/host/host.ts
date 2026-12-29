@@ -360,7 +360,7 @@ export const createKeeperHost = (options: KeeperHostOptions) => {
       return history.pages(
         { ...view, through },
         {
-          raw: raw ? true : 'display',
+          raw: raw === false ? 'display' : raw,
           ...(from === 0 ? {} : { after: { entry: from, eventIndex: null } })
         }
       )
