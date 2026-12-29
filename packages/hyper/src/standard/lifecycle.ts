@@ -14,6 +14,7 @@ import {
   cautiousPermission,
   count,
   lowestSelection,
+  noTools,
   open,
   permissionFor,
   processes,
@@ -41,9 +42,11 @@ const asks = (rows: readonly SharedEntry[]): number =>
     row => row.type === 'approval.requested' && row.blocking !== false
   ).length
 
-const remember = (word: string) => `Remember ${word}. Reply with only OK.`
-const recall =
+const remember = (word: string) =>
+  noTools(`Remember ${word}. Reply with only OK.`)
+const recall = noTools(
   'Which word did I ask you to remember? Reply with only that word.'
+)
 // wait.mjs is copied into the session folder; `node` is first on the agent's PATH.
 const workloadCommand = (word: string, seconds: number) =>
   `node wait.mjs ${seconds} DONE-${word}`
@@ -99,7 +102,7 @@ const queue = (manager: SessionManager, sessionId: string) =>
   manager.send({
     sessionId,
     commandId: 'queued',
-    text: 'Reply with only QUEUED.',
+    text: noTools('Reply with only QUEUED.'),
     queue: true
   })
 
@@ -401,7 +404,7 @@ export const recover = async (root: string, id: string, scenario: string) => {
         queue: false,
         sessionId,
         commandId: 'outgoing',
-        text: 'Reply with only OUTGOING.'
+        text: noTools('Reply with only OUTGOING.')
       })
       await Promise.allSettled([outgoing, manager.close()]).then(
         ([, closed]) => {
@@ -635,7 +638,9 @@ export const handoff = async (
 }
 
 export const approval = async (root: string, id: string, side: string) => {
-  const manager = await open(root, [id], '')
+  const manager = await open(root, [id], '', undefined, {
+    manualApprovals: true
+  })
   const sessionId = 'approval'
   try {
     if (side !== 'b') {
@@ -816,7 +821,9 @@ export const approval = async (root: string, id: string, side: string) => {
  * approval notes offers no choice that takes one, and a note is refused.
  */
 export const approvalNote = async (root: string, id: string) => {
-  const manager = await open(root, [id], '')
+  const manager = await open(root, [id], '', undefined, {
+    manualApprovals: true
+  })
   const sessionId = 'approval-note'
   const provider = providers[id]?.create(root)
   const supported = provider?.support.approvalNotes === true
@@ -945,7 +952,7 @@ export const openHolds = async (root: string, id: string) => {
       await manager.send({
         sessionId,
         commandId: 'held',
-        text: 'Reply with only HELD.',
+        text: noTools('Reply with only HELD.'),
         queue: true
       }),
       'queued'
@@ -1052,7 +1059,7 @@ export const queuedBatch = async (root: string, id: string) => {
         await manager.send({
           sessionId,
           commandId,
-          text: `Queued ${index + 1}: reply with only Q${index + 1}.`,
+          text: noTools(`Queued ${index + 1}: reply with only Q${index + 1}.`),
           queue: true
         }),
         'queued'
@@ -1139,8 +1146,9 @@ export const queuedCommand = async (root: string, id: string) => {
     const { sessionId } = await start(manager, root, id)
     await send(manager, sessionId, 'shell', workload('MAPLE'))
     await working(manager, sessionId)
+    const queuedText = noTools('Queued 1: reply with only the word QUEUED-ONE.')
     for (const [commandId, text] of [
-      ['q1', 'Queued 1: reply with only the word QUEUED-ONE.'],
+      ['q1', queuedText],
       ['q2', command]
     ] as const)
       assert.equal(
@@ -1166,7 +1174,7 @@ export const queuedCommand = async (root: string, id: string) => {
     )
     assert.deepEqual(
       users.map(row => (row.type === 'message.user' ? row.text : '')),
-      ['Queued 1: reply with only the word QUEUED-ONE.', command],
+      [queuedText, command],
       'Each queued message is delivered once, in order, as it was given'
     )
     assert.ok(
@@ -1440,7 +1448,7 @@ export const migrate = async (root: string, id: string) => {
   try {
     for (const sessionId of ['current', 'future']) {
       await start(manager, root, id, sessionId)
-      await send(manager, sessionId, 'hello', 'Reply with only OK.')
+      await send(manager, sessionId, 'hello', noTools('Reply with only OK.'))
       await turns(manager, sessionId, 1)
     }
     await manager.close()
@@ -1500,7 +1508,7 @@ export const migrate = async (root: string, id: string) => {
       manager,
       'current',
       'after',
-      'Reply with only AFTER.'
+      noTools('Reply with only AFTER.')
     )
     assert.match(
       answered.findLast(entry => entry.type === 'text.completed')?.text ?? '',

@@ -7,6 +7,7 @@ import {
   catalogueFor,
   lowestSelection,
   modelFor,
+  noTools,
   open,
   processes,
   promptTurn,
@@ -47,7 +48,7 @@ export const selection = async (root: string, id: string) => {
     await manager.send({
       queue: false,
       ...session,
-      text: 'Reply with only OK.'
+      text: noTools('Reply with only OK.')
     })
     await turns(manager, session.sessionId, 1)
     const initial = await manager.getSession(session)
@@ -113,7 +114,7 @@ export const selection = async (root: string, id: string) => {
           manager,
           session.sessionId,
           'after',
-          'Reply with only OK.'
+          noTools('Reply with only OK.')
         )
       ),
       /OK/i
@@ -273,7 +274,12 @@ export const conversations = async (
       sessionId = session.sessionId
     ) => {
       const replied = beginStage(`prompt ${commandId}`)
-      const entries = await promptTurn(manager, sessionId, commandId, text)
+      const entries = await promptTurn(
+        manager,
+        sessionId,
+        commandId,
+        noTools(text)
+      )
       replied()
       return entries
     }
@@ -288,7 +294,7 @@ export const conversations = async (
     assert.match(
       await manager.ask({
         ...session,
-        text: 'What was the first word? Reply with only that word.'
+        text: noTools('What was the first word? Reply with only that word.')
       }),
       /MAPLE/i
     )
@@ -354,7 +360,7 @@ export const conversations = async (
     const down = await manager.summarize({
       ...session,
       direction: 'down',
-      instructions: 'Keep every remembered word verbatim.',
+      instructions: noTools('Keep every remembered word verbatim.'),
       // By message: a restore without a native fork adds a handoff turn.
       at: { messageId: 'third' }
     })
@@ -367,7 +373,7 @@ export const conversations = async (
     const up = await manager.summarize({
       ...session,
       direction: 'up',
-      instructions: 'Keep every remembered word verbatim.',
+      instructions: noTools('Keep every remembered word verbatim.'),
       at: { turnId: pivot.id }
     })
     assert.ok(up.collapsedTurnIds.length > 0)

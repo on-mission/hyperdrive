@@ -109,6 +109,7 @@ const run = async (ids: readonly string[], name: string) => {
   const startedAt = Date.now()
   // What a case observed about the provider, shown on its result line.
   const observed: string[] = []
+  const declinedRequests: string[] = []
   // Parts of a case with their own result (a row each, as <case>:<part>).
   const parts: { name: string; outcome: Outcome; reason?: string }[] = []
   const record = (
@@ -129,6 +130,7 @@ const run = async (ids: readonly string[], name: string) => {
         leftovers: extra.leftovers ?? null,
         ...(extra.reason === undefined ? {} : { reason: extra.reason }),
         ...(extra.evidence === undefined ? {} : { evidence: extra.evidence }),
+        ...(declinedRequests.length === 0 ? {} : { declinedRequests }),
         ...(observed.length === 0
           ? {}
           : {
@@ -217,6 +219,15 @@ const run = async (ids: readonly string[], name: string) => {
         }) => {
           if (message.type === 'observed')
             observed.push(`${message.name}: ${message.value}`)
+          if (
+            message.type === 'declined-request' &&
+            message.value !== undefined
+          ) {
+            declinedRequests.push(message.value)
+            const line = `${display}: ${message.value}`
+            diagnostic += `${line}\n`
+            console.log(line)
+          }
           if (
             message.type === 'stage' &&
             message.name !== undefined &&
@@ -374,7 +385,9 @@ const run = async (ids: readonly string[], name: string) => {
         signal.aborted && lastStage !== undefined
           ? `Timed out after ${lastStage}`
           : (lines.find(line =>
-              /AssertionError|HyperFailure|Timed out/.test(line)
+              /AssertionError|HyperFailure|Timed out|declined an unexpected|Could not decline unexpected/.test(
+                line
+              )
             ) ??
             lines[0] ??
             'failed')

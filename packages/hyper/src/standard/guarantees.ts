@@ -160,6 +160,7 @@ const resultRowSchema = z.object({
   reason: z.string().optional(),
   ms: z.number(),
   observed: z.record(z.string(), z.string()).optional(),
+  declinedRequests: z.array(z.string()).optional(),
   leftovers: z.array(z.number()).nullable(),
   evidence: z.string().optional()
 })
@@ -407,11 +408,14 @@ export const collect = (
     ...machines.flatMap(m =>
       m.rows.map(
         row =>
-          `| ${m.header.machine.label} | ${row.provider} | ${row.case} | ${shown[row.outcome]} | ${(row.ms / 1000).toFixed(0)} | ${Object.entries(
-            row.observed ?? {}
-          )
-            .map(([name, value]) => `${name}: ${value}`)
-            .join(', ')} |`
+          `| ${m.header.machine.label} | ${row.provider} | ${row.case} | ${shown[row.outcome]} | ${(row.ms / 1000).toFixed(0)} | ${cellText(
+            [
+              ...Object.entries(row.observed ?? {}).map(
+                ([name, value]) => `${name}: ${value}`
+              ),
+              ...(row.declinedRequests ?? [])
+            ].join(', ')
+          )} |`
       )
     )
   ]

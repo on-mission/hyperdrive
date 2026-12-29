@@ -32,6 +32,11 @@ failure, the results row links to a unique directory under
 and Keeper record segments and checkpoints. Conversation stages appear in
 the console with elapsed timings.
 
+Cases ask the model to use no tools on prompts that only need a reply. The
+fixture declines unexpected blocking requests using the public manager and
+puts the declined subjects in `declinedRequests` in the JSONL. Approval and
+question cases still answer the requests they are exercising.
+
 Add one entry to `providers.ts` with the public provider factory, a small model ID or catalogue pattern, and any fixture setup. Set `standIn: true` on an entry when its factory runs a stand-in so the result lines identify that run. The cases call the public manager and use the provider's `support` to choose capability assertions. All profiles and workspaces are temporary. Claude uses the existing sign-in and the installed SDK, with personal settings excluded so permission hooks leave approvals for the test to answer. Cursor runs with `local.settingSources: []` for the same reason: no personal or project rules, skills, hooks or MCP servers.
 
 `steer` sends after an observed shell-tool start. It requires one user message and the new reply in that same turn, with no interruption or second turn. `vendor-steer` applies the same check after an autonomous start. The case reports **not exercised** when its background trigger yields no autonomous turn, or there is no trigger for that provider.

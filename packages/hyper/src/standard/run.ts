@@ -26,6 +26,7 @@ import {
   stopAfterSend
 } from './lifecycle.js'
 import { providers } from './providers.js'
+import { runWithRequestHandling } from './requests.js'
 import { steering } from './steering.js'
 
 // This runner can outlive a killed worker only long enough to see its IPC
@@ -78,28 +79,32 @@ if (side === 'cleanup') {
   } finally {
     await manager.close()
   }
-} else if (name === 'approval' || name === 'approval-kill')
-  await approval(root, id, side ?? '')
-else if (name === 'approval-note') await approvalNote(root, id)
-else if (name === 'steer' || name === 'vendor-steer')
-  await steering(root, id, name === 'vendor-steer')
-else if (name === 'tools') await toolEvents(root, id)
-else if (name === 'turn-diff') await turnDiff(root, id)
-else if (name === 'open-holds') await openHolds(root, id)
-else if (name === 'delete') await deleteRunning(root, id)
-else if (name === 'queued-batch') await queuedBatch(root, id)
-else if (name === 'queued-command') await queuedCommand(root, id)
-else if (name === 'stop-after-send') await stopAfterSend(root, id)
-else if (name === 'compact') await compactOnRequest(root, id)
-else if (name === 'migrate') await migrate(root, id)
-else if (name === 'continue-turn') await continueTurn(root, id)
-else if (name === 'goal') await goals(root, id)
-else if (name === 'selection') await selection(root, id)
-else if (name === 'conversation') {
-  assert.ok(other)
-  await conversations(root, id, other)
-} else if (side !== undefined) await handoff(root, ids, side, name)
-else if (Object.hasOwn(cases, name)) await cases[name]?.({ root, id, mcp })
-else await recover(root, id, name)
+} else {
+  await runWithRequestHandling(async () => {
+    if (name === 'approval' || name === 'approval-kill')
+      await approval(root, id, side ?? '')
+    else if (name === 'approval-note') await approvalNote(root, id)
+    else if (name === 'steer' || name === 'vendor-steer')
+      await steering(root, id, name === 'vendor-steer')
+    else if (name === 'tools') await toolEvents(root, id)
+    else if (name === 'turn-diff') await turnDiff(root, id)
+    else if (name === 'open-holds') await openHolds(root, id)
+    else if (name === 'delete') await deleteRunning(root, id)
+    else if (name === 'queued-batch') await queuedBatch(root, id)
+    else if (name === 'queued-command') await queuedCommand(root, id)
+    else if (name === 'stop-after-send') await stopAfterSend(root, id)
+    else if (name === 'compact') await compactOnRequest(root, id)
+    else if (name === 'migrate') await migrate(root, id)
+    else if (name === 'continue-turn') await continueTurn(root, id)
+    else if (name === 'goal') await goals(root, id)
+    else if (name === 'selection') await selection(root, id)
+    else if (name === 'conversation') {
+      assert.ok(other)
+      await conversations(root, id, other)
+    } else if (side !== undefined) await handoff(root, ids, side, name)
+    else if (Object.hasOwn(cases, name)) await cases[name]?.({ root, id, mcp })
+    else await recover(root, id, name)
+  })
+}
 
 process.channel?.unref()
