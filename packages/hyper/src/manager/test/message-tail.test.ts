@@ -120,6 +120,47 @@ const fixture = () => {
   }
 }
 
+test.each([
+  { path: 'prepared-index', indexed: true, raw: true },
+  { path: 'readRecent', indexed: false, raw: false },
+  { path: 'whole-walk', indexed: false, raw: true }
+])('slow message pages report the $path path and rows walked', async ({
+  path,
+  indexed,
+  raw
+}) => {
+  const { directory, append, reader, view } = fixture()
+  append('messages', data(Array.from({ length: 12 }, (_, i) => message(i))))
+  if (indexed) await reader().read(view(), 2, { raw })
+  const root = join(directory, '..', '..')
+  const report = vi.fn()
+  const manager = await createTestSessionManager({
+    dataDirectory: root,
+    socketRoot: root,
+    keeperBinary: '/nonexistent',
+    providers: [],
+    report
+  })
+  onTestFinished(() => manager.close())
+  let clock = 0
+  const now = vi.spyOn(performance, 'now').mockImplementation(() => {
+    clock += 600
+    return clock
+  })
+  try {
+    await manager.read({ sessionId, messages: 2, raw }, () => {})
+    expect(
+      report.mock.calls
+        .map(([note]) => note.message)
+        .filter(message => message.startsWith('Slow store work message-page '))
+    ).toEqual([
+      expect.stringMatching(new RegExp(`path=${path} rowsWalked=[1-9]\\d*$`))
+    ])
+  } finally {
+    now.mockRestore()
+  }
+})
+
 test('lazy preparation yields, persists progress, and restarts from the last committed page', async () => {
   const { host, directory, append, reader, state, view, full } = fixture()
   append('legacy', data(Array.from({ length: 600 }, (_, i) => message(i))))

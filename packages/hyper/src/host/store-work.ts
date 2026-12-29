@@ -35,7 +35,7 @@ export const storeWork = (
   }
   return {
     start,
-    finish() {
+    finish(details?: string) {
       if (total < 500) return
       const times = [...phases]
         .map(([name, ms]) => `${name}Ms=${ms.toFixed(1)}`)
@@ -46,7 +46,8 @@ export const storeWork = (
           message:
             `Slow store work ${step} session=${sessionId} incarnation=${(typeof incarnation === 'function' ? incarnation() : incarnation) ?? 'unknown'} ` +
             `startedAt=${new Date(startedAt!).toISOString()} endedAt=${new Date(endedAt).toISOString()} ` +
-            `syncMs=${total.toFixed(1)} maxSliceMs=${maxSlice.toFixed(1)} ${times}`
+            `syncMs=${total.toFixed(1)} maxSliceMs=${maxSlice.toFixed(1)} ${times}` +
+            (details === undefined ? '' : ` ${details}`)
         })
       } catch {
         // A report observer cannot change the result of store work.

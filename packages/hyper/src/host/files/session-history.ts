@@ -68,6 +68,10 @@ export type HistorySnapshot = {
   activeRewrite: string | null
   /** Per-store versions for extending a write-side snapshot on the same active store. */
   counters?: readonly string[]
+  /** Optional synchronous tracing for a single message-page request. */
+  measurePage?: (
+    next: () => IteratorResult<HistoryEntry<JsonValue>[]>
+  ) => IteratorResult<HistoryEntry<JsonValue>[]>
 }
 
 const historyVersion = (
@@ -503,7 +507,7 @@ export const createSessionHistory = (
    * The snapshot's rows in log order, a page at a time. Each page is read and
    * decoded only when it is reached, from a store opened for that page alone.
    */
-  function* pages(
+  function* historyPages(
     view: HistorySnapshot,
     options: { raw?: HistoryRaw; after?: HistoryCursor } = {}
   ): Generator<HistoryEntry<JsonValue>[]> {
@@ -600,6 +604,31 @@ export const createSessionHistory = (
     if (pending.length > 0) yield pending
   }
 
+  function* measuredPages(
+    source: Generator<HistoryEntry<JsonValue>[]>,
+    measure: NonNullable<HistorySnapshot['measurePage']>
+  ): Generator<HistoryEntry<JsonValue>[]> {
+    try {
+      for (;;) {
+        const page = measure(() => source.next())
+        if (page.done) return
+        yield page.value
+      }
+    } finally {
+      source.return(undefined)
+    }
+  }
+
+  const pages = (
+    view: HistorySnapshot,
+    options?: Parameters<typeof historyPages>[1]
+  ) => {
+    const source = historyPages(view, options)
+    return view.measurePage === undefined
+      ? source
+      : measuredPages(source, view.measurePage)
+  }
+
   /**
    * What was saved after `from`, read in the same store operation that
    * checks it is near: undefined, without reading any row, when the active
@@ -670,7 +699,10 @@ export const createSessionHistory = (
         return undefined
       }
     }
-    return walkTyped(view, types, endOf, raw)
+    const source = walkTyped(view, types, endOf, raw)
+    return view.measurePage === undefined
+      ? source
+      : measuredPages(source, view.measurePage)
   }
 
   function* walkTyped(
