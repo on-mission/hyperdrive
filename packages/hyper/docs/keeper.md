@@ -24,3 +24,5 @@ Keeper outlives the consumer process, not the user's sign-in session or the mach
 Consumer tools run in the consumer process. If that process goes away while a tool is running, reattach reports the missing answer to the agent. The tool handler is called once.
 
 The [Rust Keeper protocol](../../../keeper/README.md) describes framing, ownership, the record format and the generation command. The [public interface](../../../design/keeper/PUBLIC-INTERFACE.md) describes what a consumer can rely on.
+
+Message-tail checkpoint payloads are staged in chunks before publication. An interrupted build can leave chunks that no published checkpoint references. Reclaiming those chunks from a slot that remains active is follow-up work.

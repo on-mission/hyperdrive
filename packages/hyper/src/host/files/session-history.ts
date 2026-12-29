@@ -633,7 +633,8 @@ export const createSessionHistory = (
   const typedPages = async (
     view: HistorySnapshot,
     types: readonly string[],
-    raw: HistoryRaw = true
+    raw: HistoryRaw = true,
+    readOnly = false
   ): Promise<Generator<HistoryEntry<JsonValue>[]> | undefined> => {
     if (types.includes('raw')) return undefined
     const limit = view.through ?? Infinity
@@ -652,7 +653,11 @@ export const createSessionHistory = (
           store.definition.incarnation
         )
         try {
-          if (!(await store.ensureHistoryTypes(endOf(segment), timing)))
+          if (
+            readOnly
+              ? store.typedThrough() < endOf(segment)
+              : !(await store.ensureHistoryTypes(endOf(segment), timing))
+          )
             return undefined
         } finally {
           try {

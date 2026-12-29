@@ -374,6 +374,20 @@ export const createKeeperHost = (options: KeeperHostOptions) => {
     ): T {
       return files.withIndex(sessionId, read)
     },
+    async withRecentSnapshot<T>(
+      sessionId: SessionId,
+      read: (
+        store: ReturnType<DurableSessionStore<JsonValue>['messageTailIndex']>
+      ) => Promise<T>
+    ): Promise<T> {
+      const root = files.open(sessionId)
+      try {
+        const store = root.messageTailIndex()
+        return await store.readSnapshot(() => read(store))
+      } finally {
+        root.close()
+      }
+    },
     /** The derived turn index lives in the session's root store: it outlasts replacements. */
     readTurnIndexRow: (sessionId: SessionId, id: number): unknown =>
       files.withIndex(sessionId, store => store.turnIndexRow(id)),

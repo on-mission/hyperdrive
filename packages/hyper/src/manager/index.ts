@@ -424,6 +424,7 @@ export const createSessionManagerForKeeper = async (
     options.report({ message })
   }
   const pendingReaderSaves = new Set<string>()
+  const changedReaderSessions = new Set<string>()
   const timedStoreWork = (
     step: string,
     sessionId: string,
@@ -487,7 +488,11 @@ export const createSessionManagerForKeeper = async (
   }
   const savePendingReader = (sessionId: string): void => {
     if (phase !== 'open' || liveCatchUps.has(sessionId)) return
-    if (!pendingReaderSaves.delete(sessionId)) return
+    if (
+      !pendingReaderSaves.delete(sessionId) ||
+      !changedReaderSessions.delete(sessionId)
+    )
+      return
     const current = liveReads.get(sessionId)
     if (current !== undefined)
       saveReader(
@@ -558,7 +563,7 @@ export const createSessionManagerForKeeper = async (
     // for, so both still read the whole log and filter afterwards.
     const typed =
       types !== undefined && from === undefined
-        ? await host.historyPagesTyped(view, walkTypes(types), raw)
+        ? await host.historyPagesTyped(view, walkTypes(types), raw, true)
         : undefined
     if (typed !== undefined && indexed !== undefined) indexed.value = true
     const pages =
@@ -571,18 +576,12 @@ export const createSessionManagerForKeeper = async (
       })
     const slice = timeSlice()
     let last: Entry | undefined
-    let needsRawSlots = false
     try {
       for (;;) {
         let entries: Entry[]
         try {
           const page = pages.next()
           if (page.done) break
-          if (
-            raw === 'slots' &&
-            page.value.some(row => row.missingRawSlots === true)
-          )
-            needsRawSlots = true
           const history = {
             entries: page.value,
             historyRevision: view.historyRevision,
@@ -609,7 +608,6 @@ export const createSessionManagerForKeeper = async (
       // Ends the walk early too, which closes the store it holds open.
       pages.return(undefined)
     }
-    if (needsRawSlots) prepareReadSlots(view)
     return last
   }
   /** Hands on only the entries after `after`; `found` turns true once it has passed. */
@@ -636,7 +634,7 @@ export const createSessionManagerForKeeper = async (
    * a reader cache suffix serves `after` when it can. `found` is false when
    * `after` is not in the log.
    */
-  const sequenceCheckpoint = (
+  const sequenceCheckpoint = async (
     view: ReturnType<KeeperHost['historySnapshot']>,
     seq: number
   ) => {
@@ -674,21 +672,28 @@ export const createSessionManagerForKeeper = async (
     }
     if ((candidate?.row ?? 0) === through) return candidate
     try {
-      const point = host.withRecent(view.sessionId, root => {
-        const store = root.messageTailIndex()
-        if (!store.hasHead()) return undefined
-        let head: ReturnType<typeof store.head>
-        try {
-          head = store.head()
-        } catch (error) {
-          if (!(error instanceof UnreadableMessageTail)) throw error
+      const point = await host.withRecentSnapshot(
+        view.sessionId,
+        async store => {
+          if (!store.hasHead()) return undefined
+          let head: ReturnType<typeof store.head>
+          try {
+            head = await store.readHead(admitRead)
+          } catch (error) {
+            if (!(error instanceof UnreadableMessageTail)) throw error
+          }
+          return head?.epoch === view.epoch &&
+            head.sequence?.overflow === false &&
+            head.cursor <= through
+            ? head
+            : store.checkpointAtOrBefore(
+                through,
+                view.epoch,
+                candidate?.row ?? 0,
+                admitRead
+              )
         }
-        return head?.epoch === view.epoch &&
-          head.sequence?.overflow === false &&
-          head.cursor <= through
-          ? head
-          : store.checkpointAtOrBefore(through, view.epoch, candidate?.row ?? 0)
-      })
+      )
       if (
         point?.epoch === view.epoch &&
         point.sequence !== undefined &&
@@ -750,13 +755,14 @@ export const createSessionManagerForKeeper = async (
     const saved = savedCache
     const current = view.tail
     if (input.afterSequence !== undefined) {
-      const saved = sequenceCheckpoint(view, input.afterSequence)
+      const saved = await sequenceCheckpoint(view, input.afterSequence)
       const project = createSharedProjection(
         sessionId,
         nameModel,
         reportRejectedEvent,
         undefined,
-        saved?.projection
+        saved?.projection,
+        true
       )
       const last = await projectPages(
         sessionId,
@@ -842,7 +848,6 @@ export const createSessionManagerForKeeper = async (
     // to be the whole log; each subscriber filters what it is handed. A
     // one-shot typed walk has not seen the rows it skipped, so that
     // projection must not be saved for a later whole read.
-    const indexed = { value: false }
     const last = await projectPages(
       sessionId,
       view,
@@ -851,7 +856,7 @@ export const createSessionManagerForKeeper = async (
       anchored.handle,
       undefined,
       input.live === true || input.after !== null ? undefined : input.types,
-      indexed,
+      undefined,
       input.canonical,
       undefined,
       raw
@@ -859,15 +864,6 @@ export const createSessionManagerForKeeper = async (
     const tail = view.tail
     if (input.live && savedCache?.epoch === view.epoch)
       rememberReaderTail(sessionId, savedCache.tail, tail)
-    if (input.canonical !== false && !indexed.value)
-      saveReader(
-        sessionId,
-        tail,
-        project,
-        last,
-        view.epoch,
-        savedCache?.epoch !== view.epoch
-      )
     return {
       epoch: view.epoch,
       project,
@@ -968,7 +964,6 @@ export const createSessionManagerForKeeper = async (
     if (after === through) return project
     const canonical = createSequencedProjection(() => project)
     const slice = timeSlice()
-    let needsRawSlots = false
     for (const entries of host.historyPages(
       { ...view, through },
       { after: { entry: after, eventIndex: null }, raw: 'slots' }
@@ -976,13 +971,11 @@ export const createSessionManagerForKeeper = async (
       if (phase === 'detached' || phase === 'closed')
         throw new HyperFailure('cancelled', 'The data folder was released.')
       beforeProject()
-      needsRawSlots ||= entries.some(row => row.missingRawSlots === true)
       for (const _ of canonical.iterate({ ...view, entries })) {
         // Older released entries have already been covered by admission.
       }
       await slice()
     }
-    if (needsRawSlots) prepareReadSlots(view)
     return project
   }
 
@@ -1110,7 +1103,7 @@ export const createSessionManagerForKeeper = async (
         project,
         admission ?? previous?.tail.entry,
         entries => {
-          if (phase === 'detached' || phase === 'closed')
+          if (phase !== 'open')
             throw new HyperFailure('cancelled', 'The data folder was released.')
           return anchored.handle(entries)
         },
@@ -1378,7 +1371,11 @@ export const createSessionManagerForKeeper = async (
       }
     })
   }
+  const changedHistory = new Set<string>()
   const publish = (sessionId: string): void => {
+    const committed = changedHistory.delete(sessionId)
+    if (committed && subscriptions.has(sessionId))
+      changedReaderSessions.add(sessionId)
     let incarnation: string | undefined =
       liveReads.get(sessionId)?.tail.incarnation
     const timing = timedStoreWork('publish', sessionId, () => incarnation)
@@ -1402,7 +1399,7 @@ export const createSessionManagerForKeeper = async (
       slice?.end('routingWake')
       timing?.finish()
     }
-    if (!opening && phase === 'open') {
+    if (committed && !opening && phase === 'open') {
       messageTail.committed(asId(sessionId))
       if (sequenceHeads.has(sessionId))
         advanceSequenceHeadLater(asId(sessionId))
@@ -1436,7 +1433,10 @@ export const createSessionManagerForKeeper = async (
   }
   const append = (sessionId: string, entry: LogEntry): void => {
     save(sessionId, entry)
-    if (!opening) publish(sessionId)
+    if (!opening) {
+      changedHistory.add(sessionId)
+      publish(sessionId)
+    }
   }
   const closeApproval = (
     sessionId: string,
@@ -1643,6 +1643,7 @@ export const createSessionManagerForKeeper = async (
     },
     onSteer: publishLater,
     onCommit(sessionId, batch, harnessAdvanced) {
+      changedHistory.add(sessionId)
       if (
         harnessAdvanced ||
         batch.ends.length > 0 ||
@@ -1766,31 +1767,6 @@ export const createSessionManagerForKeeper = async (
       publishLater(sessionId)
     }
   })
-  const preparingRawSlots = new Set<SessionId>()
-  const prepareReadSlots = (
-    view: ReturnType<KeeperHost['historySnapshot']>
-  ): void => {
-    const id = view.sessionId
-    if (preparingRawSlots.has(id)) return
-    preparingRawSlots.add(id)
-    setImmediate(() => {
-      if (phase !== 'open') {
-        preparingRawSlots.delete(id)
-        return
-      }
-      void host
-        .prepareMessageTailSlots(view, () => {
-          if (phase !== 'open') throw releasedFolder()
-        })
-        .catch(error => {
-          if (phase === 'open')
-            report(`Could not prepare raw slots: ${String(error)}`, {
-              sessionId: id
-            })
-        })
-        .finally(() => preparingRawSlots.delete(id))
-    })
-  }
   const messageTail = createMessageTail(
     host,
     nameModel,
@@ -2375,23 +2351,17 @@ export const createSessionManagerForKeeper = async (
     if (phase === 'detached' || phase === 'closed') throw releasedFolder()
     if (releasing !== undefined) return releasing
     phase = 'releasing'
+    const tailClosed = messageTail.close()
+    for (const listeners of [...subscriptions.values(), ...replaying.values()])
+      for (const listener of [...listeners]) listener.close()
     pendingReaderSaves.clear()
     routing.clearQueueRetries()
     services.cancel()
     releaseShell()
     const task = (async () => {
-      for (const sessionId of liveReads.keys()) {
-        try {
-          advanceHistory(sessionId)
-          await liveCatchUps.get(sessionId)
-        } catch (error) {
-          try {
-            options.report?.({
-              message: `Could not advance reader cache: ${String(error)}`
-            })
-          } catch {}
-        }
-        // A failed catch-up can discard a projection it already mutated.
+      await tailClosed
+      await Promise.allSettled(liveCatchUps.values())
+      for (const sessionId of changedReaderSessions) {
         const current = liveReads.get(sessionId)
         if (current !== undefined)
           saveReader(
@@ -2402,6 +2372,8 @@ export const createSessionManagerForKeeper = async (
             current.epoch
           )
       }
+      changedReaderSessions.clear()
+      liveReads.clear()
       await host.release()
       host.clearHistoryEpochs()
       sequenceHeads.clear()
@@ -3304,13 +3276,15 @@ export const createSessionManagerForKeeper = async (
     async getSession(input) {
       admitRead()
       const id = asId(input.sessionId)
-      if (unmigrated(id) === undefined && hasSession(id))
-        await host.prepareHistory(id)
       const unreadable = unreadableView(id)
       if (unreadable !== undefined) return unreadable
       const view = await getSession(input)
       const snapshot = host.sessionSnapshot({ sessionId: id })
-      const { epoch, tail } = host.historySequenceHead(id)
+      const {
+        epoch,
+        tail,
+        version: historyVersion
+      } = host.historySequenceHead(id)
       const revision = tail.entry
       if (rowEndSequence(revision) === undefined) throw sequenceCapacity(id)
       const saved = sequenceHeads.get(id)
@@ -3324,26 +3298,25 @@ export const createSessionManagerForKeeper = async (
       if (position?.overflow) throw sequenceCapacity(id)
       let turn:
         | (NonNullable<ReturnType<KeeperHost['lastTurn']>> & { seq?: number })
-        | undefined
-      if (snapshot.summary.lastCompletedTurn !== undefined) {
+        | undefined = snapshot.summary.lastTurnEntry
+      // Older summaries saved only the turn ID. The fallback looks up the
+      // indexed completion and its optional quit marker, excluding raw data.
+      if (
+        turn === undefined &&
+        snapshot.summary.lastCompletedTurn !== undefined
+      ) {
         try {
           turn = host.lastTurn(id, snapshot.summary.lastCompletedTurn)
-          // Appends can move the head without changing a completion's seq.
-          if (
-            turn !== undefined &&
-            head?.turn?.id === turn.id &&
-            head.turn.seq !== undefined
-          )
-            turn = { ...turn, seq: head.turn.seq }
         } catch (error) {
           report(`Could not read the last turn: ${String(error)}`)
         }
       }
-      const historyVersion =
-        (current === undefined
-          ? undefined
-          : host.extendHistorySnapshot(current.view)?.version) ??
-        host.historyVersion(id)
+      if (
+        turn !== undefined &&
+        head?.turn?.id === turn.id &&
+        head.turn.seq !== undefined
+      )
+        turn = { ...turn, seq: head.turn.seq }
       let lastEntryId =
         position?.lastEntryId ?? head?.project.position().lastEntryId ?? null
       if (current === undefined && lastEntryId === null) {
@@ -3463,7 +3436,6 @@ export const createSessionManagerForKeeper = async (
             reset: true as const
           }
       }
-      await host.prepareHistory(id)
       if (
         cursor === undefined &&
         (input.messages !== undefined ||
@@ -3505,7 +3477,7 @@ export const createSessionManagerForKeeper = async (
             part === null ||
             (part !== undefined && part.through === undefined)
           )
-            messageTail.rebuild(id)
+            messageTail.rebuildOnCommit(id)
           if (part === null) {
             // Keep using the untyped recent cache while the tail index catches up.
             part =
@@ -3518,7 +3490,10 @@ export const createSessionManagerForKeeper = async (
                     indexed,
                     nameModel,
                     reportRejectedEvent,
-                    report
+                    report,
+                    undefined,
+                    undefined,
+                    false
                   )
             if (part === undefined) {
               part = await readRecentWindow<Entry>(
@@ -3601,7 +3576,9 @@ export const createSessionManagerForKeeper = async (
         }
 
       const saved =
-        cursor === undefined ? undefined : sequenceCheckpoint(view, cursor.seq)
+        cursor === undefined
+          ? undefined
+          : await sequenceCheckpoint(view, cursor.seq)
       const project = createSequencedProjection(
         checkpoint =>
           createSharedProjection(
@@ -3609,7 +3586,8 @@ export const createSessionManagerForKeeper = async (
             nameModel,
             reportRejectedEvent,
             undefined,
-            checkpoint
+            checkpoint,
+            true
           ),
         saved === undefined
           ? undefined
@@ -3636,7 +3614,6 @@ export const createSessionManagerForKeeper = async (
           : { after: { entry: saved.row, eventIndex: null } })
       })
       const slice = timeSlice()
-      let needsRawSlots = false
       const guard = host.guardHistoryEpoch(id, epoch)
       const deliver = async (entry: Entry) => {
         if (!guard.check())
@@ -3649,8 +3626,6 @@ export const createSessionManagerForKeeper = async (
       }
       try {
         for (const entries of pages) {
-          if (entries.some(row => row.missingRawSlots === true))
-            needsRawSlots = true
           for (const entry of project.iterate({ ...view, entries })) {
             if (entry.seq === undefined) throw sequenceCapacity(id)
             anchor = entry
@@ -3676,7 +3651,6 @@ export const createSessionManagerForKeeper = async (
           }
           await slice()
         }
-        if (needsRawSlots) prepareReadSlots(view)
         const { through, overflow } = project.position()
         if (overflow) throw sequenceCapacity(id)
         const cachedHead = sequenceHeads.get(id)
@@ -3695,22 +3669,6 @@ export const createSessionManagerForKeeper = async (
               ? {}
               : { turn: lastCompletedTurn })
           })
-        if (
-          anchor !== undefined &&
-          (cachedHead?.view.epoch !== epoch ||
-            cachedHead.view.historyRevision < view.historyRevision) &&
-          guard.check()
-        ) {
-          const { seq: _, ...readerAnchor } = anchor
-          saveReader(
-            id,
-            view.tail,
-            project,
-            isRawSlot(anchor) ? anchor : readerAnchor,
-            epoch,
-            true
-          )
-        }
         if (window !== undefined) {
           const part = window.finish()
           if (part === undefined)
@@ -3783,23 +3741,6 @@ export const createSessionManagerForKeeper = async (
         const reset = { ...position, reset: true as const }
         await input.onPosition?.(reset)
         return Object.assign(() => {}, reset)
-      }
-      if (!fromEnd) {
-        await host.prepareHistory(id)
-        if (requested !== undefined) {
-          const prepared = host.historySequenceHead(id)
-          const through = rowEndSequence(prepared.tail.entry)
-          if (through === undefined) throw sequenceCapacity(id)
-          if (requested.epoch !== prepared.epoch || requested.seq > through) {
-            const reset = {
-              epoch: prepared.epoch,
-              through,
-              reset: true as const
-            }
-            await input.onPosition?.(reset)
-            return Object.assign(() => {}, reset)
-          }
-        }
       }
       if (!fromEnd && position !== undefined) await input.onPosition?.(position)
       const after =
@@ -4556,7 +4497,9 @@ export const createSessionManagerForKeeper = async (
       routing.clearQueueRetries()
       services.cancel()
       releaseShell()
+      const tailClosed = messageTail.close()
       const task = (async () => {
+        await tailClosed
         await releasing
         if (phase === 'open') {
           try {

@@ -7,7 +7,8 @@ import { serialize } from 'node:v8'
 import { expect, onTestFinished, test, vi } from 'vitest'
 import { connectSessionManager } from '../../endpoint/client.js'
 import { serveSessionManager } from '../../endpoint/server.js'
-import { makeEntry } from '../../events/projection.js'
+import { createSharedProjection, makeEntry } from '../../events/projection.js'
+import { readerCacheVersion } from '../../events/reader-cache.js'
 import type { SharedEntry } from '../../events/schema.js'
 import {
   entrySequence,
@@ -68,6 +69,34 @@ const read = async (
   return { ...result, entries }
 }
 
+const seedReader = (path: string) => {
+  const history = createSessionHistory(
+    createSessionFiles({ sessionsRoot: join(path, '..') })
+  )
+  const view = history.snapshot(sessionId)
+  const project = createSharedProjection(sessionId)
+  let anchor: SharedEntry | undefined
+  for (const entries of history.pages(view, { raw: false }))
+    anchor = project({ ...view, entries }, false).at(-1) ?? anchor
+  if (anchor === undefined) throw Error('Missing fixture anchor')
+  const store = DurableSessionStore.open(path)
+  try {
+    store.saveReaderCache(
+      {
+        version: readerCacheVersion,
+        sessionId,
+        tail: view.tail,
+        epoch: view.epoch,
+        anchor,
+        projection: project.checkpoint()
+      },
+      true
+    )
+  } finally {
+    store.close()
+  }
+}
+
 test('position replay reads the checkpoint suffix and resets without loading pages', async () => {
   const { manager, path } = await fixture(root => {
     const store = DurableSessionStore.open(join(root, 'sessions', sessionId))
@@ -89,7 +118,7 @@ test('position replay reads the checkpoint suffix and resets without loading pag
       store.close()
     }
   })
-  await read(manager, { after: 'first' })
+  seedReader(path)
   const head = await read(manager, { types: ['notice'] })
   expect(head.entries.at(-1)?.id).toBe('prefix-1023')
   const history = createSessionHistory(
@@ -139,6 +168,73 @@ test('position replay reads the checkpoint suffix and resets without loading pag
     expect(reset).toMatchObject({ reset: true, entries: [] })
   } finally {
     open.mockRestore()
+  }
+})
+
+test('idle position reads and session views leave derived stores untouched', async () => {
+  const original = keeperHost.createKeeperHost
+  const write = vi.fn()
+  const repair = vi.fn()
+  const slots = vi.fn()
+  const spy = vi
+    .spyOn(keeperHost, 'createKeeperHost')
+    .mockImplementation(options => ({
+      ...original(options),
+      writeReaderCache: write,
+      prepareHistory: repair,
+      prepareMessageTailSlots: slots
+    }))
+  onTestFinished(() => spy.mockRestore())
+  const { manager } = await fixture()
+  const cold = await manager.getSession({ sessionId })
+  expect(cold).not.toHaveProperty('lastSeq')
+  const head = await read(manager)
+  expect(head.epoch).toBeDefined()
+  await read(manager, { after: { epoch: head.epoch!, seq: 0 } })
+  expect(await manager.getSession({ sessionId })).toHaveProperty('lastSeq')
+  await new Promise<void>(resolve => setImmediate(resolve))
+  expect(write).not.toHaveBeenCalled()
+  expect(repair).not.toHaveBeenCalled()
+  expect(slots).not.toHaveBeenCalled()
+})
+
+test('detach closes a joined position guard', async () => {
+  const original = keeperHost.createKeeperHost
+  const closed = vi.fn()
+  const spy = vi
+    .spyOn(keeperHost, 'createKeeperHost')
+    .mockImplementation(options => {
+      const host = original(options)
+      return {
+        ...host,
+        guardHistoryEpoch(...args) {
+          const guard = host.guardHistoryEpoch(...args)
+          return {
+            ...guard,
+            close() {
+              closed()
+              guard.close()
+            }
+          }
+        }
+      }
+    })
+  onTestFinished(() => spy.mockRestore())
+  const { manager } = await fixture()
+  const { epoch, through } = await read(manager)
+  if (epoch === undefined || through === undefined)
+    throw Error('Missing position')
+  closed.mockClear()
+  const stop = await manager.subscribe(
+    { sessionId, after: { epoch, seq: through } },
+    () => {}
+  )
+  try {
+    expect(closed).not.toHaveBeenCalled()
+    await manager.detach()
+    expect(closed).toHaveBeenCalledTimes(1)
+  } finally {
+    stop()
   }
 })
 
@@ -445,7 +541,7 @@ test.each([
 ] as const)('end-watch priming starts from the newest compatible %s checkpoint', async newest => {
   const { pages, publish } = observeEndWatch()
   const { manager, path } = await fixture()
-  await read(manager, { after: 'first' })
+  seedReader(path)
   const store = DurableSessionStore.open(path)
   const append = (id: string) =>
     store.appendHistory(id, [
@@ -634,10 +730,7 @@ test('getSession returns before reading history with an invalid reader cache', a
   expect(historyReads).toBe(1)
   const store = DurableSessionStore.open(path)
   try {
-    expect(store.readerCache()).toMatchObject({
-      anchor: { id: 'last' },
-      tail: { entry: 6, position: 6 }
-    })
+    expect(store.readerCache()).toBeUndefined()
   } finally {
     store.close()
   }
@@ -1259,8 +1352,7 @@ test('typed ID suffix does not use an epoch-invalid sequenced checkpoint', async
     }
   }
   append('old', [finish('old'), anchor])
-  const stop = await manager.subscribe({ sessionId, after: null }, () => {})
-  stop()
+  seedReader(path)
   const store = DurableSessionStore.open(path)
   try {
     expect(store.readerCache()?.anchor.id).toBe('stable')
@@ -1305,11 +1397,13 @@ test('typed ID suffix does not use an epoch-invalid sequenced checkpoint', async
   })
   expect(suffix.entries.map(entry => entry.id)).toEqual(['new'])
 
-  const stopReopened = await reopened.subscribe(
-    { sessionId, after: null },
-    () => {}
-  )
-  stopReopened()
+  const unchanged = DurableSessionStore.open(path)
+  try {
+    expect(unchanged.readerCache()?.epoch).not.toBe(full.epoch)
+  } finally {
+    unchanged.close()
+  }
+  seedReader(path)
   const rewritten = DurableSessionStore.open(path)
   try {
     const current = rewritten.readerCache()

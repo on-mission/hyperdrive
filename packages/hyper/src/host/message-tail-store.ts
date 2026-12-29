@@ -1,4 +1,5 @@
 import type { DatabaseSync } from 'node:sqlite'
+import { setImmediate } from 'node:timers/promises'
 import { deserialize, serialize } from 'node:v8'
 import type { SharedProjectionCheckpoint } from '../events/projection.js'
 import { rowEndSequence } from '../events/sequence.js'
@@ -150,25 +151,130 @@ export class MessageTailStore {
     )
   }
 
-  checkpointAtOrBefore(
+  async readSnapshot<T>(read: () => Promise<T>): Promise<T> {
+    this.db.exec('BEGIN')
+    try {
+      return await read()
+    } finally {
+      this.db.exec('ROLLBACK')
+    }
+  }
+
+  readHead(check: () => void): Promise<MessageTailHead | undefined> {
+    return this.readPoint('head', 'id', 1, check)
+  }
+
+  async checkpointAtOrBefore(
     cursor: number,
     epoch: string,
-    newerThan: number
-  ): MessageTailPoint | undefined {
+    newerThan: number,
+    check: () => void
+  ): Promise<MessageTailPoint | undefined> {
     const rows = this.prepare(`
-      SELECT value FROM message_tail_checkpoint WHERE cursor <= ? AND cursor > ?
+      SELECT cursor FROM message_tail_checkpoint WHERE cursor <= ? AND cursor > ?
       ORDER BY cursor DESC
     `).iterate(cursor, newerThan)
-    for (const row of rows) {
+    for (const { cursor } of rows) {
+      check()
       try {
-        const point = this.decode<MessageTailPoint>(row, checkpoint)
+        const point = await this.readPoint(
+          'checkpoint',
+          'cursor',
+          Number(cursor),
+          check
+        )
         if (point?.epoch === epoch && point.sequence?.overflow === false)
           return point
       } catch (error) {
         if (!(error instanceof UnreadableMessageTail)) throw error
       }
+      await setImmediate()
     }
     return undefined
+  }
+
+  async readCheckpointBefore(
+    message: number,
+    check: () => void
+  ): Promise<MessageTailPoint | undefined> {
+    const row = this.prepare(`
+      SELECT cursor FROM message_tail_checkpoint WHERE messages < ?
+      ORDER BY messages DESC, cursor DESC LIMIT 1
+    `).get(message)
+    return row === undefined
+      ? undefined
+      : this.readPoint('checkpoint', 'cursor', Number(row['cursor']), check)
+  }
+
+  private async readPoint<T extends MessageTailPoint>(
+    table: 'head' | 'checkpoint',
+    key: 'id' | 'cursor',
+    position: number,
+    check: () => void
+  ): Promise<T | undefined> {
+    const row = this.prepare(
+      `SELECT length(value) AS bytes FROM message_tail_${table} WHERE ${key} = ?`
+    ).get(position)
+    if (row === undefined) return undefined
+    const size = Number(row['bytes'])
+    const block = 128 * 1024
+    const bytes = Buffer.allocUnsafe(size)
+    const part = this.prepare(
+      `SELECT substr(value, ?, ?) AS bytes FROM message_tail_${table} WHERE ${key} = ?`
+    )
+    for (let offset = 0; offset < size; offset += block) {
+      check()
+      const chunk = part.get(offset + 1, block, position)?.['bytes'] as
+        | Uint8Array
+        | undefined
+      if (chunk?.byteLength !== Math.min(block, size - offset))
+        throw new UnreadableMessageTail(
+          'A message checkpoint changed while it was read.'
+        )
+      bytes.set(chunk, offset)
+      if (offset + block < size) await setImmediate()
+    }
+    const decode = (bytes: Uint8Array): unknown => {
+      try {
+        return deserialize(bytes)
+      } catch (cause) {
+        throw new UnreadableMessageTail('Could not decode the message index.', {
+          cause
+        })
+      }
+    }
+    let value = decode(bytes)
+    if (payloadPointer(value)) {
+      const id = value.messageTailPayload
+      const size = Number(
+        this.prepare(`
+        SELECT sum(length(bytes)) AS bytes FROM message_tail_payload WHERE payload = ?
+      `).get(id)?.['bytes']
+      )
+      const payload = Buffer.allocUnsafe(size)
+      let offset = 0
+      for (const row of this.prepare(`
+        SELECT part, bytes FROM message_tail_payload WHERE payload = ? ORDER BY part
+      `).iterate(id)) {
+        check()
+        const chunk = row['bytes'] as Uint8Array
+        if (row['part'] !== offset || offset + chunk.byteLength > size)
+          throw new UnreadableMessageTail(
+            'A message checkpoint has missing chunks.'
+          )
+        payload.set(chunk, offset)
+        offset += chunk.byteLength
+        if (offset < size) await setImmediate()
+      }
+      if (offset !== size)
+        throw new UnreadableMessageTail(
+          'A message checkpoint has missing chunks.'
+        )
+      value = decode(payload)
+    }
+    if (!checkpoint(value as T))
+      throw new UnreadableMessageTail('Could not decode the message index.')
+    return value as T
   }
 
   checkpointBefore(message: number): MessageTailPoint | undefined {

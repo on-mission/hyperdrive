@@ -374,10 +374,13 @@ export const createSharedProjection = (
   nameModel?: (provider: string, model: string) => NamedModel,
   report?: (message: string, entryId: string) => void,
   seed?: SessionState,
-  checkpoint?: SharedProjectionCheckpoint
+  checkpoint?: SharedProjectionCheckpoint,
+  takeCheckpoint = false
 ) => {
   const restored =
-    checkpoint === undefined ? undefined : structuredClone(checkpoint)
+    checkpoint === undefined || takeCheckpoint
+      ? checkpoint
+      : structuredClone(checkpoint)
   const projection = restored?.projection ?? createHistoryProjection()
   const order = restored?.order ?? initialApprovalOrder()
   const orderApprovals = createApprovalOrder(order)

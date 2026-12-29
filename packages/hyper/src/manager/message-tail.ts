@@ -40,6 +40,7 @@ type Host = Pick<
   | 'prepareMessageTailSlots'
   | 'readHistory'
   | 'withRecent'
+  | 'withRecentSnapshot'
 >
 type Project = ReturnType<typeof createSequencedProjection>
 type Page = ReturnType<Host['readHistory']>['entries']
@@ -138,12 +139,13 @@ const lastDelivered = (
   return last
 }
 
-const locate = (
+const locate = async (
   store: MessageTailStore,
   head: MessageTailHead,
   tail: MessageTailPositions,
   count: number,
-  input: Direction
+  input: Direction,
+  assertOpen: () => void
 ) => {
   const user = input.types === undefined || input.types.includes('message.user')
   const text =
@@ -178,7 +180,7 @@ const locate = (
       ? undefined
       : head.messages < first.number
         ? head
-        : store.checkpointBefore(first.number)
+        : await store.readCheckpointBefore(first.number, assertOpen)
   return { from: first?.entry ?? 0, last, newer: last.entry < end.entry, point }
 }
 
@@ -186,7 +188,7 @@ export const createMessageTail = (
   host: Host,
   nameModel: Parameters<typeof createSharedProjection>[1],
   reportRejectedEvent: Parameters<typeof createSharedProjection>[2],
-  assertOpen: () => void,
+  assertReadable: () => void,
   report: (message: string, id: SessionId) => void,
   timedStoreWork?: (
     step: string,
@@ -194,11 +196,20 @@ export const createMessageTail = (
     incarnation: string | (() => string | undefined)
   ) => StoreWork
 ) => {
+  let closed = false
+  let activeSaver: ReturnType<typeof createMessageTailSaver> | undefined
+  const assertOpen = () => {
+    if (closed) throw new Error('The message tail is closed.')
+    assertReadable()
+  }
   const pending = new Map<SessionId, Promise<void>>()
   const ready = new Map<SessionId, boolean>()
   const views = new Map<SessionId, HistorySnapshot>()
   const dirty = new Set<SessionId>()
-  const rebuilding = new Set<SessionId>()
+  const invalid = new Map<
+    SessionId,
+    { slot: MessageTailSlot; version: string }
+  >()
   const index = <T>(id: SessionId, read: (store: MessageTailStore) => T) =>
     host.withRecent(id, store => read(store.messageTailIndex()))
 
@@ -217,7 +228,8 @@ export const createMessageTail = (
           naming ? nameModel : undefined,
           naming ? reportRejectedEvent : undefined,
           undefined,
-          checkpoint
+          checkpoint,
+          true
         ),
       point?.sequence === undefined
         ? undefined
@@ -240,9 +252,9 @@ export const createMessageTail = (
     saved.cursor <= stableThrough(view) &&
     saved.prefix === prefixAt(view, saved.cursor)
 
-  const readableHead = (store: MessageTailStore) => {
+  const readableHead = async (store: MessageTailStore) => {
     try {
-      return store.head()
+      return await store.readHead(assertOpen)
     } catch (error) {
       if (!(error instanceof UnreadableMessageTail)) throw error
       return undefined
@@ -272,22 +284,31 @@ export const createMessageTail = (
     let saver: ReturnType<typeof createMessageTailSaver> | undefined
     const through = stableThrough(view)
     try {
-      const selection = index(id, store => {
+      index(id, store => {
         store.ensure()
-        const active = readableHead(store)
+        const broken = invalid.get(id)
+        if (broken !== undefined) {
+          store.at(broken.slot).invalidatePublished(broken.version)
+          invalid.delete(id)
+        }
+        if (store.hasHead()) store.other().ensure()
+      })
+      slice?.end('selectSlot')
+      slice = undefined
+      const selection = await host.withRecentSnapshot(id, async store => {
+        const active = await readableHead(store)
         if (validHead(view, active)) return { slot: store.slot, saved: active }
-        // Empty or invalidated indexes can rebuild in place. Leave any
-        // published checkpoint readable while preparing its replacement.
         if (!store.hasHead()) return { slot: store.slot, saved: undefined }
         const staged = store.other()
-        staged.ensure()
-        const saved = readableHead(staged)
+        const saved = await readableHead(staged)
         return {
           slot: staged.slot,
           retire: store.slot,
           saved: validHead(view, saved) ? saved : undefined
         }
       })
+      assertOpen()
+      slice = timing?.start()
       const { slot, retire } = selection
       const write = <T>(use: (store: MessageTailStore) => T) =>
         index(id, store => use(store.at(slot)))
@@ -413,6 +434,7 @@ export const createMessageTail = (
           slice = undefined
           assertOpen()
           saver ??= createMessageTailSaver()
+          activeSaver = saver
           const bytes = await saver.encode(saved, assertOpen)
           const chunk = 128 * 1024
           let value: Uint8Array | { messageTailPayload: string } = bytes
@@ -482,6 +504,7 @@ export const createMessageTail = (
       slice?.end('tailBookkeeping')
       timing?.finish()
       await saver?.close()
+      if (activeSaver === saver) activeSaver = undefined
     }
   }
 
@@ -510,7 +533,7 @@ export const createMessageTail = (
   }
 
   const committed = (id: SessionId): void => {
-    if (ready.get(id) === false) return
+    if (closed || ready.get(id) === false) return
     if (pending.has(id)) {
       dirty.add(id)
       return
@@ -546,16 +569,16 @@ export const createMessageTail = (
       await prepare(view)
       views.set(id, view)
       await cleanRetired(id)
-    }).catch(error =>
-      report(`Could not update message tail: ${String(error)}`, id)
-    )
+    }).catch(error => {
+      if (!closed) report(`Could not update message tail: ${String(error)}`, id)
+    })
   }
 
   const replayWindow = async (
     view: HistorySnapshot,
     direction: Direction,
     legacy: boolean,
-    range: NonNullable<ReturnType<typeof locate>>
+    range: NonNullable<Awaited<ReturnType<typeof locate>>>
   ) => {
     const id = view.sessionId
     const { from, last, point, newer } = range
@@ -653,49 +676,53 @@ export const createMessageTail = (
   ) => {
     assertOpen()
     const id = view.sessionId
-    // Capture the bounds and checkpoint from one published slot before
-    // yielding. Replay only needs the captured history after this point.
-    const prepared = index(id, store => {
-      store.ensure()
-      try {
-        const head = store.head()
-        const legacy =
-          head?.logic === legacyIndexLogic &&
-          head.prefix === prefixAt(view, head.cursor)
-        if (!legacy && !validHead(view, head)) return null
-        const tail = store.open(view.version)
-        if (tail === undefined || head === undefined) return null
-        const range = locate(store, head, tail, count, direction)
-        const point = range?.point
-        if (
-          !legacy &&
-          point !== undefined &&
-          (point.epoch !== view.epoch || point.sequence === undefined)
+    let slot: MessageTailSlot | undefined
+    let prepared: Awaited<ReturnType<typeof capture>>
+    async function capture(store: MessageTailStore) {
+      slot = store.slot
+      if (!store.hasHead()) return null
+      const tail = store.open(view.version)
+      if (tail === undefined) return null
+      const head = await store.readHead(assertOpen)
+      const legacy =
+        head?.logic === legacyIndexLogic &&
+        head.prefix === prefixAt(view, head.cursor)
+      if (head === undefined || (!legacy && !validHead(view, head))) return null
+      const range = await locate(
+        store,
+        head,
+        tail,
+        count,
+        direction,
+        assertOpen
+      )
+      const point = range?.point
+      if (
+        !legacy &&
+        point !== undefined &&
+        (point.epoch !== view.epoch || point.sequence === undefined)
+      )
+        throw new UnreadableMessageTail(
+          'The checkpoint does not match the sequence index.'
         )
-          throw new UnreadableMessageTail(
-            'The checkpoint does not match the sequence index.'
-          )
-        return { legacy, range, slot: store.slot, retired: store.retired() }
-      } catch (error) {
-        if (error instanceof UnreadableMessageTail) store.invalidate()
-        throw error
-      }
-    })
+      return { legacy, range }
+    }
+    try {
+      prepared = await host.withRecentSnapshot(id, capture)
+    } catch (error) {
+      if (error instanceof UnreadableMessageTail && slot !== undefined)
+        invalid.set(id, { slot, version: view.version })
+      throw error
+    }
     if (prepared === null) return null
     ready.set(id, true)
-    const { legacy, range, slot, retired } = prepared
-    if (retired !== undefined && !pending.has(id))
-      void serial(id, () => cleanRetired(id)).catch(error =>
-        report(`Could not retire message tail: ${String(error)}`, id)
-      )
+    const { legacy, range } = prepared
     if (range === undefined) return undefined
     try {
       return await replayWindow(view, direction, legacy, range)
     } catch (error) {
-      if (error instanceof UnreadableMessageTail) {
-        assertOpen()
-        index(id, store => store.at(slot).invalidatePublished(view.version))
-      }
+      if (error instanceof UnreadableMessageTail && slot !== undefined)
+        invalid.set(id, { slot, version: view.version })
       throw error
     }
   }
@@ -712,6 +739,12 @@ export const createMessageTail = (
 
   return {
     read,
+    async close() {
+      closed = true
+      dirty.clear()
+      await activeSaver?.close()
+      await Promise.all(pending.values())
+    },
     async readPrepared(
       view: HistorySnapshot,
       count: number,
@@ -729,15 +762,10 @@ export const createMessageTail = (
       }
     },
     committed,
-    rebuild(id: SessionId) {
-      if (rebuilding.has(id)) return
-      rebuilding.add(id)
-      void setImmediate().then(() => {
-        if (!rebuilding.delete(id)) return
-        ready.set(id, true)
-        views.delete(id)
-        committed(id)
-      })
+    rebuildOnCommit(id: SessionId) {
+      if (closed) return
+      ready.set(id, true)
+      views.delete(id)
     },
     created(id: SessionId) {
       ready.set(id, true)
@@ -746,7 +774,7 @@ export const createMessageTail = (
       ready.delete(id)
       views.delete(id)
       dirty.delete(id)
-      rebuilding.delete(id)
+      invalid.delete(id)
     }
   }
 }
