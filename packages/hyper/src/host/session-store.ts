@@ -545,7 +545,9 @@ const storeBusyTimeoutMs = 1_000
 const openStoreFile = (file: string): DatabaseSync => {
   const db = new DatabaseSync(file, { timeout: storeBusyTimeoutMs })
   try {
-    db.exec('PRAGMA journal_mode = PERSIST')
+    // Only the default mode changes; a store someone put in WAL stays there.
+    const mode = db.prepare('PRAGMA journal_mode').get()?.['journal_mode']
+    if (mode === 'delete') db.exec('PRAGMA journal_mode = PERSIST')
   } catch (error) {
     db.close()
     throw error
