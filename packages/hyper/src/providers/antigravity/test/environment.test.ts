@@ -4,8 +4,14 @@ import { expect, inject, test, vi } from 'vitest'
 import type { KeeperClient } from '../../../keeper/client.js'
 import { spawnKeeper } from '../../../keeper/client.js'
 import { prepareSocketRoot } from '../../../platform/host.js'
+import { windowsEnvironmentKeys } from '../../../platform/index.js'
 import { incarnation, stdioChannel } from '../../../test/fake-keeper.js'
-import { testSocketRoot, testTempRoot } from '../../../test/temp-root.js'
+import { stopTestKeeper } from '../../../test/stop-keeper.js'
+import {
+  testAgentEnvironment,
+  testSocketRoot,
+  testTempRoot
+} from '../../../test/temp-root.js'
 import { antigravityProcessEnvironment } from '../environment.js'
 
 const keeperBinary = inject('hyperKeeperBinary')
@@ -39,9 +45,13 @@ test.skipIf(keeperBinary === null)(
       GOOGLE_BASE_URL: 'https://example.test'
     }
     for (const [key, value] of Object.entries(fixture)) vi.stubEnv(key, value)
+    const allowedKeys = windowsEnvironmentKeys({
+      ...fixture,
+      ...testAgentEnvironment()
+    })
     const env = Object.fromEntries(
       Object.entries(antigravityProcessEnvironment()).filter(([key]) =>
-        Object.hasOwn(fixture, key)
+        Object.hasOwn(allowedKeys, key)
       )
     )
     try {
@@ -72,16 +82,8 @@ test.skipIf(keeperBinary === null)(
       })
     } finally {
       vi.unstubAllEnvs()
-      if (client !== undefined) {
-        try {
-          const { protocolVersion } = await client.identify()
-          const lease = await client.acquire(1, protocolVersion)
-          await client.stop(lease, 0)
-        } finally {
-          client.close()
-        }
-      }
-      await rm(directory, { recursive: true, force: true })
+      if (client !== undefined) await stopTestKeeper(client, 0)
+      await rm(directory, { recursive: true, force: true, maxRetries: 5 })
     }
   }
 )

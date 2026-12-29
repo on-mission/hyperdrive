@@ -1,4 +1,5 @@
 import { mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs'
+import { join } from 'node:path'
 import { expect, test } from 'vitest'
 import { sharedEntries } from '../../events/projection.js'
 import type { JsonValue } from '../../events/values.js'
@@ -22,6 +23,7 @@ import type {
 } from '../../providers/contract.js'
 import { incarnation, sessionId, stdio } from '../../test/fake-keeper.js'
 import { fixtureDefinition } from '../../test/fake-provider.js'
+import { testTempRoot } from '../../test/temp-root.js'
 
 type Frame = {
   [K in RecordEntry['kind']]: Omit<
@@ -599,7 +601,7 @@ test.each(
     undefined,
     message => rejected.push(message)
   )
-  const directory = mkdtempSync('/tmp/hyper-projection-')
+  const directory = mkdtempSync(join(testTempRoot(), 'hyper-projection-'))
   const store = DurableSessionStore.create<JsonValue>(directory, definition)
   try {
     for (const row of entries)

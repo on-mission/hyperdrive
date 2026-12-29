@@ -121,6 +121,75 @@ jobs:
           path: ${{ runner.temp }}/verify-report.json
           if-no-files-found: warn
 
+  windows:
+    name: windows
+    needs: gate
+    runs-on: windows-2022
+    defaults:
+      run:
+        shell: bash
+    # Hang cap, not a measured budget. The number to record on the first green
+    # run is this job's wall clock and which step dominates it. No dependency
+    # cache until that number exists: a cache key that misses an input ships
+    # a stale tree, and --frozen-lockfile on a cold install cannot.
+    # Verify adds the Keeper's cargo test and a release build to what
+    # `pnpm run check` ran, so the cap is above the old 20.
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      # Windows runners convert line endings on checkout; keep the committed
+      # bytes (verify compares generated files with the committed ones).
+      - name: Check out files exactly as committed
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+        with:
+          persist-credentials: false
+          # Verify reads HEAD and the tree's status, not history.
+          fetch-depth: 1
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+        with:
+          node-version-file: .nvmrc
+          # setup-node v5 defaults package-manager-cache on, which probes a
+          # package-manager binary during this step, before corepack has put
+          # pnpm on PATH. The probe fails the job. The install below is the
+          # install; this cache would be a second, earlier one.
+          package-manager-cache: false
+      - name: Enable Corepack
+        run: |
+          set -euo pipefail
+          # The version is the packageManager field. Corepack downloads that
+          # exact pnpm. A missing or non-pnpm field would float.
+          spec="$(node -p "require('./package.json').packageManager || ''")"
+          case "$spec" in
+            pnpm@*) echo "Corepack package manager: $spec" ;;
+            *)
+              echo "::error::package.json packageManager must be pnpm@<version> so the install cannot float. Got: ${spec:-<empty>}"
+              exit 1
+              ;;
+          esac
+          corepack enable
+      - name: Install
+        run: pnpm install --frozen-lockfile
+      # rust-toolchain.toml pins the compiler; the rustc proxy installs it on
+      # first use (rustup 1.28's `rustup show` no longer does), as in
+      # candidate.yml. Fail if anything else is active.
+      - name: Rust toolchain from rust-toolchain.toml
+        run: |
+          set -euo pipefail
+          rustc --version
+          pinned="$(sed -n 's/^channel *= *"\(.*\)"/\1/p' rust-toolchain.toml)"
+          case "$(rustc --version)" in "rustc $pinned "*) ;; *) echo "::error::rustc is not the pinned $pinned"; exit 1 ;; esac
+      - name: "Merge bar: pnpm run verify (lockfile, lint, type-check, Keeper, build, tests)"
+        run: pnpm run verify --report "$RUNNER_TEMP/verify-report.json"
+      - name: Upload the verify report
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: verify-report-windows
+          path: ${{ runner.temp }}/verify-report.json
+          if-no-files-found: warn
+
   hyper-linux:
     needs: gate
     name: hyper-linux (${{ matrix.leg }})

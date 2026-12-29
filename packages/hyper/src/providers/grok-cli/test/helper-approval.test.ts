@@ -1,9 +1,10 @@
 import { existsSync } from 'node:fs'
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdtemp, readFile, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { expect, inject, test, vi } from 'vitest'
 import { createSessionManager, type SharedEntry } from '../../../index.js'
+import { nodeStandIn } from '../../../test/node-stand-in.js'
 import { grok } from '../index.js'
 
 const keeperBinary = inject('hyperKeeperBinary')
@@ -12,14 +13,11 @@ test.skipIf(keeperBinary === null)(
   'a helper approval stays open after the turn ends and after a reattach',
   async () => {
     const folder = await mkdtemp(join(tmpdir(), 'hyper-grok-helper-approval-'))
-    const executable = join(folder, 'grok')
     const dataDirectory = join(folder, 'data')
     const stdinLog = join(folder, 'stdin.jsonl')
     const asked = join(folder, 'asked')
-    await writeFile(
-      executable,
-      `#!${process.execPath}
-const { appendFileSync, existsSync, writeFileSync } = require('node:fs')
+    const executable = nodeStandIn(join(folder, 'grok'), {
+      source: `const { appendFileSync, existsSync, writeFileSync } = require('node:fs')
 const lines = require('node:readline').createInterface({
   input: process.stdin
 })
@@ -98,9 +96,8 @@ lines.on('line', line => {
     result: { stopReason: 'end_turn' }
   })
 })
-`,
-      { mode: 0o700 }
-    )
+`
+    })
     const { models: _models, ...provider } = grok({
       clientName: 'test',
       dataDirectory,

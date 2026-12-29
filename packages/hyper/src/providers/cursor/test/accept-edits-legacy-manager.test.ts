@@ -20,11 +20,16 @@ const withTrimmedEnv = async <T>(run: () => Promise<T>): Promise<T> => {
     HOME: process.env['HOME'],
     USER: process.env['USER'],
     TMPDIR: process.env['TMPDIR'],
+    TEMP: process.env['TEMP'],
+    TMP: process.env['TMP'],
+    SystemRoot: process.env['SystemRoot'],
+    USERPROFILE: process.env['USERPROFILE'],
     HYPER_KEEPER_BINARY: process.env['HYPER_KEEPER_BINARY'],
     HYPER_KEEPER_TEST_BINARY: process.env['HYPER_KEEPER_TEST_BINARY']
   }
   for (const key of Object.keys(process.env)) delete process.env[key]
-  Object.assign(process.env, keep)
+  for (const [key, value] of Object.entries(keep))
+    if (value !== undefined) process.env[key] = value
   try {
     return await run()
   } finally {

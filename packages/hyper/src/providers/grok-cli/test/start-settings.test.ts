@@ -1,11 +1,13 @@
-import { mkdirSync } from 'node:fs'
-import { expect, test } from 'vitest'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { join } from 'node:path'
+import { afterAll, expect, test } from 'vitest'
 import type { SessionId, SessionSettings } from '../../../events/values.js'
 import type {
   ConnectionId,
   Incarnation,
   RecordEntry
 } from '../../../keeper/record.js'
+import { testSocketRoot, testTempRoot } from '../../../test/temp-root.js'
 import type { FoldContext } from '../../contract.js'
 import { ToolSocket } from '../../tool-socket.js'
 import { grok } from '../index.js'
@@ -36,7 +38,7 @@ const settings = {
       env: { MCP_TOKEN: 'value' }
     }
   ],
-  executablePath: '/bin/echo',
+  executablePath: process.execPath,
   env: { PATH: '/bin', PLAIN: 'kept' }
 }
 const tools = {
@@ -50,9 +52,9 @@ const tools = {
     }
   ]
 }
-const home = '/tmp/grok-home-settings'
-const socketRoot = '/tmp/grok-settings-sockets'
-mkdirSync(home, { recursive: true })
+const home = mkdtempSync(join(testTempRoot(), 'grok-settings-'))
+const socketRoot = testSocketRoot(home)
+afterAll(() => rmSync(home, { recursive: true, force: true }))
 const provider = grok({ clientName: 'Caller', home })
 
 const common = {
@@ -140,7 +142,7 @@ test.each([
 ] as const)('%s forwards the start fields Grok reads', async (_label, mode) => {
   const nodeBinary = mode === 'resume' ? '/c955/node' : '/updated/node'
   const launch = await provider.agent.launchSpec({ ...common, mode: 'new' })
-  expect(launch.command).toBe('/bin/echo')
+  expect(launch.command).toBe(process.execPath)
   expect(launch.cwd).toBe(folder)
   expect(launch.args).toEqual([
     '--permission-mode',

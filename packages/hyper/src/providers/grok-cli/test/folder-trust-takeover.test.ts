@@ -1,8 +1,9 @@
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdtemp, readFile, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { expect, inject, test, vi } from 'vitest'
 import { createSessionManager, type SharedEntry } from '../../../index.js'
+import { nodeStandIn } from '../../../test/node-stand-in.js'
 import { grok } from '../index.js'
 
 const keeperBinary = inject('hyperKeeperBinary')
@@ -11,15 +12,12 @@ test.skipIf(keeperBinary === null)(
   'an unanswered folder-trust question survives a takeover and can be answered after it',
   async () => {
     const folder = await mkdtemp(join(tmpdir(), 'hyper-grok-trust-takeover-'))
-    const executable = join(folder, 'grok')
     const dataDirectory = join(folder, 'data')
     const stdinLog = join(folder, 'stdin.jsonl')
     // A stand-in Grok: it asks its trust question while the session opens,
     // as Grok 1.0.116 does, and carries on without waiting for the answer.
-    await writeFile(
-      executable,
-      `#!${process.execPath}
-const { appendFileSync } = require('node:fs')
+    const executable = nodeStandIn(join(folder, 'grok'), {
+      source: `const { appendFileSync } = require('node:fs')
 const lines = require('node:readline').createInterface({ input: process.stdin })
 const send = body => process.stdout.write(JSON.stringify(body) + '\\n')
 lines.on('line', line => {
@@ -44,9 +42,8 @@ lines.on('line', line => {
   }
   send({ jsonrpc: '2.0', id: request.id, result: { stopReason: 'end_turn' } })
 })
-`,
-      { mode: 0o700 }
-    )
+`
+    })
     const { models: _models, ...provider } = grok({
       clientName: 'test',
       dataDirectory,

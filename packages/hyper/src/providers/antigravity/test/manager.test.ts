@@ -1,9 +1,10 @@
-import { chmodSync, mkdtempSync, writeFileSync } from 'node:fs'
+import { mkdtempSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { expect, inject, test } from 'vitest'
 import { createSessionManager } from '../../../index.js'
+import { nodeStandIn } from '../../../test/node-stand-in.js'
 import { antigravity } from '../index.js'
 
 const standIn = fileURLToPath(new URL('./stand-in-agy.cjs', import.meta.url))
@@ -12,12 +13,7 @@ const it = test.skipIf(keeper === null)
 
 /** A launchable `agy` that runs the offline stand-in with this Node. */
 const standInExecutable = (dir: string): string => {
-  const path = join(dir, 'agy')
-  writeFileSync(
-    path,
-    `#!/bin/sh\nexec '${process.execPath}' '${standIn}' "$@"\n`
-  )
-  chmodSync(path, 0o755)
+  const path = nodeStandIn(join(dir, 'agy'), { entry: standIn })
   return path
 }
 

@@ -5,7 +5,7 @@ import { join } from 'node:path'
 import { PassThrough } from 'node:stream'
 import { expect, test, vi } from 'vitest'
 import type * as Platform from '../../platform/index.js'
-import { testAgentEnvironment } from '../../test/temp-root.js'
+import { testAgentEnvironment, testTempRoot } from '../../test/temp-root.js'
 import { createAntigravityConnections } from '../antigravity/connection.js'
 import { openAppServer } from '../codex/app-server.js'
 import { probeGrok } from '../grok-cli/probe.js'
@@ -111,7 +111,7 @@ test.each([
 })
 
 test('drains a paused real pipe after exit without waiting for a grandchild', async () => {
-  const root = await mkdtemp('/tmp/hyper-helper-output-')
+  const root = await mkdtemp(join(testTempRoot(), 'hyper-helper-output-'))
   const gate = join(root, 'release')
   const grandchild = `const fs=require('node:fs');const t=setInterval(()=>{if(fs.existsSync(${JSON.stringify(gate)})){clearInterval(t);process.exit(0)}},10)`
   const program = `const fs=require('node:fs'),{spawn}=require('node:child_process');process.stdin.once('data',()=>{spawn(process.execPath,['-e',${JSON.stringify(grandchild)}],{stdio:['ignore','inherit','inherit']}).unref();const b=Buffer.concat([Buffer.alloc(60*1024,65),Buffer.from('END-MARKER\\n')]);for(let n=0;n<b.length;)n+=fs.writeSync(1,b,n,b.length-n);process.exit(0)})`
@@ -139,7 +139,8 @@ test('drains a paused real pipe after exit without waiting for a grandchild', as
     expect(Buffer.concat(chunks).toString()).toBe(
       'A'.repeat(60 * 1024) + 'END-MARKER\n'
     )
-    expect(child.stdout.readableEnded).toBe(false)
+    if (process.platform !== 'win32')
+      expect(child.stdout.readableEnded).toBe(false)
   } finally {
     await writeFile(gate, '')
     await closed
@@ -148,7 +149,7 @@ test('drains a paused real pipe after exit without waiting for a grandchild', as
 }, 15000)
 
 test('a continuously writing grandchild cannot hold the exit drain', async () => {
-  const root = await mkdtemp('/tmp/hyper-continuous-output-')
+  const root = await mkdtemp(join(testTempRoot(), 'hyper-continuous-output-'))
   const gate = join(root, 'release')
   const grandchild = `const fs=require('node:fs');const b=Buffer.alloc(65536,120);function write(){if(fs.existsSync(${JSON.stringify(gate)}))return;fs.writeSync(1,b);setImmediate(write)}write()`
   const program = `const fs=require('node:fs'),{spawn}=require('node:child_process');fs.writeSync(1,'the helper answer\\n');spawn(process.execPath,['-e',${JSON.stringify(grandchild)}],{stdio:['ignore','inherit','inherit']}).unref();setTimeout(()=>process.exit(0),40)`
@@ -183,8 +184,12 @@ test('a continuously writing grandchild cannot hold the exit drain', async () =>
     expect(prefix).toBe('the helper answer\n')
     expect(child.stdout.listenerCount('data')).toBe(stdoutListeners)
     expect(child.stderr.listenerCount('data')).toBe(stderrListeners)
-    await once(child.stdout, 'data')
-    expect(afterExit).toBeGreaterThan(0)
+    // On Windows the parent's pipe can close with the child even if the
+    // grandchild inherited stdout. The portable bound is tested below.
+    if (process.platform !== 'win32') {
+      await once(child.stdout, 'data')
+      expect(afterExit).toBeGreaterThan(0)
+    }
   } finally {
     await writeFile(gate, '')
     await closed

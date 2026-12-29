@@ -6,7 +6,7 @@ import {
   writeFileSync
 } from 'node:fs'
 import { mkdtemp, rm } from 'node:fs/promises'
-import { dirname, join } from 'node:path'
+import { dirname, join, relative, sep } from 'node:path'
 import { constants, DatabaseSync } from 'node:sqlite'
 import { fileURLToPath } from 'node:url'
 import { deserialize, serialize } from 'node:v8'
@@ -25,6 +25,11 @@ import type { Body } from '../../providers/grok-cli/state.js'
 import { stdio, stdioChannel } from '../../test/fake-keeper.js'
 import { fakeProvider } from '../../test/fake-provider.js'
 import { createTestSessionManager } from '../../test/session-manager.js'
+import {
+  testAgentEnvironment,
+  testSocketRoot,
+  testTempRoot
+} from '../../test/temp-root.js'
 import { createSessionFiles } from '../files/session-files.js'
 import { chunkedRawHistory, RawHistoryCodec } from '../raw-history-codec.js'
 import { decodeSavedValue, encodeSavedValue } from '../saved-value.js'
@@ -46,7 +51,7 @@ const keeperBinary = inject('hyperKeeperBinary')
 const fixture = fileURLToPath(new URL('./fixtures/store-v3', import.meta.url))
 
 const copyOfFixture = async (): Promise<string> => {
-  const base = await mkdtemp('/tmp/hyper-migrate-')
+  const base = await mkdtemp(join(testTempRoot(), 'hyper-migrate-'))
   onTestFinished(() => rm(base, { recursive: true, force: true }))
   cpSync(fixture, join(base, 'data'), { recursive: true })
   return join(base, 'data')
@@ -99,7 +104,7 @@ test('a store saved by the previous release is brought up to date at open, witho
   const progress: StoreMigrationProgress[] = []
   const manager = await createTestSessionManager({
     dataDirectory,
-    socketRoot: dirname(dataDirectory),
+    socketRoot: testSocketRoot(dirname(dataDirectory)),
     keeperBinary: 'unused',
     providers: [],
     onStoreMigration: step => progress.push(step)
@@ -231,8 +236,8 @@ test('newer, too old, and unreadable stores fail only their own sessions', async
     })
     const path = storePaths(dataDirectory).find(
       path =>
-        path.startsWith(join(sessions, id) + '/') &&
-        path.includes('/incarnations/') === (location === 'active')
+        relative(sessions, path).split(sep)[0] === id &&
+        path.split(sep).includes('incarnations') === (location === 'active')
     )!
     if (number === null) writeFileSync(path, 'not a database')
     else {
@@ -243,7 +248,7 @@ test('newer, too old, and unreadable stores fail only their own sessions', async
   }
   const manager = await createTestSessionManager({
     dataDirectory,
-    socketRoot: dirname(dataDirectory),
+    socketRoot: testSocketRoot(dirname(dataDirectory)),
     keeperBinary: 'unused',
     providers: []
   })
@@ -423,7 +428,7 @@ const standIn = (folder: string) => {
     args: ['-e', agent],
     cwd: folder,
     channels: [{ id: stdioChannel, type: 'stdio' }],
-    env: {}
+    env: testAgentEnvironment()
   })
   bundle.agent.driver.encode = (_state, command, id) =>
     command.type === 'prompt'
@@ -489,11 +494,11 @@ const backToVersion3 = (path: string): void => {
 test.skipIf(keeperBinary === null)(
   'an agent mid-turn across the update: its store migrates before the attach, and the turn completes once from the replay',
   async () => {
-    const base = await mkdtemp('/tmp/hyper-migrate-live-')
+    const base = await mkdtemp(join(testTempRoot(), 'hyper-migrate-live-'))
     const dataDirectory = join(base, 'data')
     const options = {
       dataDirectory,
-      socketRoot: base,
+      socketRoot: testSocketRoot(base),
       keeperBinary: keeperBinary!,
       providers: [standIn(base)]
     }
@@ -551,11 +556,11 @@ test.skipIf(keeperBinary === null)(
 test.skipIf(keeperBinary === null)(
   'a held legacy preface is delivered after release with its full text and sender',
   async () => {
-    const base = await mkdtemp('/tmp/hyper-migrate-held-')
+    const base = await mkdtemp(join(testTempRoot(), 'hyper-migrate-held-'))
     const dataDirectory = join(base, 'data')
     const options = {
       dataDirectory,
-      socketRoot: base,
+      socketRoot: testSocketRoot(base),
       keeperBinary: keeperBinary!,
       providers: [standIn(base)]
     }
@@ -673,11 +678,11 @@ test.skipIf(keeperBinary === null)(
 test.skipIf(keeperBinary === null)(
   'close stops the Keeper of a session with an unreadable store',
   async () => {
-    const base = await mkdtemp('/tmp/hyper-migrate-stop-')
+    const base = await mkdtemp(join(testTempRoot(), 'hyper-migrate-stop-'))
     const dataDirectory = join(base, 'data')
     const options = {
       dataDirectory,
-      socketRoot: base,
+      socketRoot: testSocketRoot(base),
       keeperBinary: keeperBinary!,
       providers: [standIn(base)]
     }
@@ -714,11 +719,11 @@ test.skipIf(keeperBinary === null)(
 test.skipIf(keeperBinary === null)(
   'an agent on another Keeper protocol is shown as failed, and restartAgent resumes it on a fresh harness',
   async () => {
-    const base = await mkdtemp('/tmp/hyper-restart-agent-')
+    const base = await mkdtemp(join(testTempRoot(), 'hyper-restart-agent-'))
     const dataDirectory = join(base, 'data')
     const options = {
       dataDirectory,
-      socketRoot: base,
+      socketRoot: testSocketRoot(base),
       keeperBinary: keeperBinary!,
       providers: [standIn(base)]
     }
@@ -1023,7 +1028,7 @@ test('step 6 drops a turn index built before it, so a ranged read sees the compl
   const dataDirectory = await copyOfFixture()
   // The active incarnation's store, which readers read.
   const file = storePaths(dataDirectory).find(path =>
-    path.includes('/incarnations/')
+    path.split(sep).includes('incarnations')
   )
   if (file === undefined) throw new Error('missing active store')
   const directory = dirname(file)
@@ -1032,7 +1037,7 @@ test('step 6 drops a turn index built before it, so a ranged read sees the compl
   const manager = () =>
     createTestSessionManager({
       dataDirectory,
-      socketRoot: dirname(dataDirectory),
+      socketRoot: testSocketRoot(dirname(dataDirectory)),
       keeperBinary: 'unused',
       providers: []
     })
@@ -1188,7 +1193,7 @@ test('step 7 keeps the turn index, and drops the reader caches only in every sto
   const dataDirectory = await copyOfFixture()
   const root = join(dataDirectory, 'sessions', 'fixture-session')
   const incarnation = storePaths(dataDirectory).find(path =>
-    path.includes('/incarnations/')
+    path.split(sep).includes('incarnations')
   )
   if (incarnation === undefined) throw new Error('missing incarnation store')
   const stores = [join(root, 'session.sqlite'), incarnation]
@@ -1275,7 +1280,7 @@ test('step 7 does not read the stores of a session without questions, and keeps 
   const dataDirectory = await copyOfFixture()
   const root = join(dataDirectory, 'sessions', 'fixture-session')
   const incarnation = storePaths(dataDirectory).find(path =>
-    path.includes('/incarnations/')
+    path.split(sep).includes('incarnations')
   )
   if (incarnation === undefined) throw new Error('missing incarnation store')
   const stores = [join(root, 'session.sqlite'), incarnation]
@@ -1396,7 +1401,7 @@ test('startup finds archived repair markers and first use skips sessions without
   }
 
   const archive = storePaths(dataDirectory).find(path =>
-    path.includes('/incarnations/')
+    path.split(sep).includes('incarnations')
   )
   if (archive === undefined) throw new Error('Fixture has no past incarnation.')
   const db = new DatabaseSync(archive)
@@ -1834,7 +1839,7 @@ test('a failed deferred attach appears in the session view and diagnostics', asy
   const messages: string[] = []
   const manager = await createTestSessionManager({
     dataDirectory,
-    socketRoot: dataDirectory,
+    socketRoot: testSocketRoot(dataDirectory),
     keeperBinary: '/nonexistent',
     providers: [],
     report(diagnostic) {
@@ -1864,13 +1869,13 @@ test('a failed deferred attach appears in the session view and diagnostics', asy
 test.skipIf(keeperBinary === null)(
   'a first Stop waits for the deferred Grok attach and interrupts the existing Keeper',
   async () => {
-    const base = await mkdtemp('/tmp/hyper-migrate-stop-')
+    const base = await mkdtemp(join(testTempRoot(), 'hyper-migrate-stop-'))
     const dataDirectory = join(base, 'data')
     const provider = { ...standIn(base), id: grokProviderId }
     const launch = vi.spyOn(provider.agent, 'launchSpec')
     const options = {
       dataDirectory,
-      socketRoot: base,
+      socketRoot: testSocketRoot(base),
       keeperBinary: keeperBinary!,
       providers: [provider]
     }
@@ -1922,7 +1927,7 @@ test.skipIf(keeperBinary === null)(
 test.skipIf(keeperBinary === null)(
   'the first record-backed work list reflects the deferred Keeper replay',
   async () => {
-    const base = await mkdtemp('/tmp/hyper-migrate-work-')
+    const base = await mkdtemp(join(testTempRoot(), 'hyper-migrate-work-'))
     const dataDirectory = join(base, 'data')
     const bundle = standIn(base)
     const provider = {
@@ -1944,7 +1949,7 @@ test.skipIf(keeperBinary === null)(
     } satisfies typeof bundle
     const options = {
       dataDirectory,
-      socketRoot: base,
+      socketRoot: testSocketRoot(base),
       keeperBinary: keeperBinary!,
       providers: [provider]
     }
@@ -2218,7 +2223,7 @@ test.each([
   const report = vi.fn()
   const manager = await createTestSessionManager({
     dataDirectory,
-    socketRoot: dirname(dataDirectory),
+    socketRoot: testSocketRoot(dirname(dataDirectory)),
     keeperBinary: 'unused',
     providers: [],
     report

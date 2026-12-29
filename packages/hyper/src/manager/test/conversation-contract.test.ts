@@ -110,7 +110,13 @@ const agent = String.raw`
   let context = [];
   const say = frame => process.stdout.write(JSON.stringify(frame) + '\n');
   const end = () => say({ type: 'end', turn, settled: true });
-  process.on('SIGUSR1', () => { if (helperTurn) say({type:'event', item:'helper-end', event:{type:'helper.completed',helperId:'helper-1',turnId:helperTurn,outcome:'completed'}}); else say({ type: 'raw', text: 'late-bookkeeping' }); });
+  const releaseHelper = 'release-helper-' + process.pid;
+  watchFile(releaseHelper, { interval: 10, persistent: false }, () => {
+    if (!existsSync(releaseHelper)) return;
+    unwatchFile(releaseHelper);
+    if (helperTurn) say({type:'event', item:'helper-end', event:{type:'helper.completed',helperId:'helper-1',turnId:helperTurn,outcome:'completed'}});
+    else say({ type: 'raw', text: 'late-bookkeeping' });
+  });
   process.on('SIGUSR2', end);
   if (startup === 'gated-id') {
     writeFileSync('fresh-agent-awaiting-id', '');
@@ -2073,7 +2079,7 @@ contractTest.each(
             (await audit()).find(row => row.id === 'waiting')?.handle
           ).toBe(parentHandle)
         } else {
-          process.kill(parentProcess.pid, 'SIGUSR1')
+          await writeFile(join(root, `release-helper-${parentProcess.pid}`), '')
           await vi.waitFor(async () =>
             expect(
               (await entries()).filter(

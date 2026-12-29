@@ -41,6 +41,7 @@ import {
   withTestServices
 } from '../../test/fake-provider.js'
 import { createTestSessionManager as createSessionManager } from '../../test/session-manager.js'
+import { stopTestKeeper } from '../../test/stop-keeper.js'
 import {
   testAgentEnvironment,
   testSocketRoot,
@@ -316,18 +317,9 @@ const cleanupFixture = async (base: string): Promise<void> => {
       throw error
     })
     if (client === null) continue
-    try {
-      const identity = await client.identify()
-      const lease = await client.acquire(
-        identity.maxEpochSeen + 1,
-        identity.protocolVersion
-      )
-      await client.stop(lease, 100)
-    } finally {
-      client.close()
-    }
+    await stopTestKeeper(client, 100)
   }
-  await rm(base, { recursive: true, force: true })
+  await rm(base, { recursive: true, force: true, maxRetries: 5 })
 }
 
 const fixture = async () => {

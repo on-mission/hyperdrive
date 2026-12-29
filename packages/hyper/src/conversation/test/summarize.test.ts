@@ -156,7 +156,8 @@ test('writes private JSONL before promotion and safely repeats the same transcri
     expect(path).toBe(
       join(sessionDirectory, 'transcripts', 'compaction-1-T1-to-T2.jsonl')
     )
-    expect((await stat(path)).mode & 0o777).toBe(0o600)
+    if (process.platform !== 'win32')
+      expect((await stat(path)).mode & 0o777).toBe(0o600)
     const content = await readFile(path, 'utf8')
     expect(content.endsWith('\n')).toBe(true)
     expect(
