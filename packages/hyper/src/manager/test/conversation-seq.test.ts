@@ -580,7 +580,9 @@ test('getSession retains the last turn sequence when the read snapshot falls beh
       ) as JsonValue
     ])
     let last: SharedEntry | undefined
+    let anchor: string | undefined
     await manager.read({ sessionId }, entry => {
+      anchor = entry.id
       if (entry.type !== 'turn.completed') return
       last = entry
       store.appendHistory('late', [
@@ -596,7 +598,7 @@ test('getSession retains the last turn sequence when the read snapshot falls beh
     const session = await manager.getSession({ sessionId })
     expect(session).toMatchObject({ lastTurn: last })
     expect(session).not.toHaveProperty('lastSeq')
-    expect(session.lastEntryId).toBe('late')
+    expect(session.lastEntryId).toBe(anchor)
 
     // Changes to saved history invalidate even a matching completion ID.
     const db = new DatabaseSync(join(path, 'session.sqlite'))
