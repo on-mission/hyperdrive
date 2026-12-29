@@ -22,6 +22,7 @@ export const drive = async (
     effects,
     onReady,
     canDispatchTool,
+    notifyStopWaiters,
     onHandoffDelivered,
     onExited
   }: {
@@ -33,6 +34,7 @@ export const drive = async (
     effects: PumpEffects<JsonValue>
     onReady: NonNullable<PumpInput['onReady']>
     canDispatchTool: () => boolean
+    notifyStopWaiters: () => void
     onHandoffDelivered: (handoff: PendingHandoff) => void
     onExited: NonNullable<PumpInput['onExited']>
   }
@@ -52,6 +54,7 @@ export const drive = async (
       )
         continue
       live.prompts.settle(commandId)
+      notifyStopWaiters()
     }
   }
   const result = await pump({
@@ -81,6 +84,7 @@ export const drive = async (
         store.recoverPromptStart(commandId, turnId, seq)
       ) {
         live.prompts.settle(commandId)
+        notifyStopWaiters()
       }
     },
     onState: state => {

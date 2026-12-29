@@ -184,8 +184,8 @@ test('stop-all during candidate identify closes each handle once and preserves t
   }
 })
 
-test('startup refuses while take-away owns a pump with a withheld final identify', async () => {
-  const directory = await mkdtemp(join(tmpdir(), 'hyper-withheld-identify-'))
+test('startup refuses while take-away owns a pump that has not settled', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'hyper-withheld-pump-'))
   const store = DurableSessionStore.create(
     directory,
     fixtureDefinition(
@@ -200,8 +200,7 @@ test('startup refuses while take-away owns a pump with a withheld final identify
   )
   const closeStore = vi.spyOn(store, 'close')
   const withholding = Promise.withResolvers<void>()
-  const withheld = Promise.withResolvers<never>()
-  void withheld.promise.catch(() => undefined)
+  const withheld = Promise.withResolvers<void>()
   let stopping: Promise<void> | undefined
   const port = new FakeKeeper().connect()
   const provider = fakeProvider()
@@ -214,14 +213,12 @@ test('startup refuses while take-away owns a pump with a withheld final identify
   } as never)
   const client = {
     ...port,
-    identify: () => {
-      if (stopping === undefined) return port.identify()
+    release: async (...args: Parameters<typeof port.release>) => {
       withholding.resolve()
-      return withheld.promise
+      await withheld.promise
+      await port.release(...args)
     },
-    close: vi.fn(() =>
-      withheld.reject(Error('Keeper control connection closed'))
-    )
+    close: vi.fn()
   }
   const runner = createAgentRunner({
     hooks: {
@@ -250,14 +247,15 @@ test('startup refuses while take-away owns a pump with a withheld final identify
     })
     await withholding.promise
     expect(closeStore).not.toHaveBeenCalled()
-    expect(client.close).not.toHaveBeenCalled()
+    expect(client.close).toHaveBeenCalledOnce()
     expect(stopping).toBeDefined()
+    withheld.resolve()
     await stopping
     expect(processes.connect).toHaveBeenCalledWith(directory)
     expect(client.close).toHaveBeenCalledOnce()
     expect(closeStore).toHaveBeenCalledOnce()
   } finally {
-    withheld.reject(Error('fixture cleanup'))
+    withheld.resolve()
     await stopping?.catch(() => undefined)
     if (closeStore.mock.calls.length === 0) store.close()
     await rm(directory, { recursive: true, force: true })

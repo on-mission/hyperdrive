@@ -74,6 +74,7 @@ export const createPrompts = ({
     if (terminalWrite(result)) return finish(result)
     if (before.resumeStatus !== 'pending-first-turn') return result
     for (;;) {
+      const observed = live.progress
       signal.throwIfAborted()
       if (requested(input)) return result
       const status = live.store.state().resumeStatus
@@ -112,7 +113,8 @@ export const createPrompts = ({
       if (current !== undefined && terminalWrite(current))
         return finish(current)
       if (status !== 'pending-first-turn') return current ?? result
-      const ended = await endedOrWait(live)
+      const ended = await endedOrWait(live, observed, roster, signal)
+      if (ended === 'removed') return finish(result)
       if (
         ended !== 'waiting' &&
         ended?.failure.code !== 'resume-target-missing'
@@ -141,6 +143,7 @@ export const createPrompts = ({
       if (roster.get(input.sessionId) !== live || terminalWrite(result))
         return finish(result)
       for (;;) {
+        const observed = live.progress
         signal.throwIfAborted()
         if (requested(input)) return finish(result)
         const current =
@@ -154,25 +157,23 @@ export const createPrompts = ({
           live.store.promptRejected(input.id, from)
         )
           return finish(current ?? result)
-        const stopped = await endedOrWait(live)
-        if (stopped !== 'waiting' || roster.get(input.sessionId) !== live)
+        const stopped = await endedOrWait(live, observed, roster, signal)
+        if (stopped === 'removed' || roster.get(input.sessionId) !== live)
+          return finish(result)
+        if (stopped !== 'waiting')
           return finish({
             ...result,
-            ...(stopped === 'waiting'
-              ? {}
-              : {
-                  refused:
-                    stopped?.failure ??
-                    failure(
-                      'keeper-exited',
-                      'The agent exited before starting the turn.',
-                      {
-                        kind: 'provider-unavailable',
-                        provider: live.store.definition.providerId,
-                        sessionId: input.sessionId
-                      }
-                    ).failure
-                })
+            refused:
+              stopped?.failure ??
+              failure(
+                'keeper-exited',
+                'The agent exited before starting the turn.',
+                {
+                  kind: 'provider-unavailable',
+                  provider: live.store.definition.providerId,
+                  sessionId: input.sessionId
+                }
+              ).failure
           })
       }
     } finally {

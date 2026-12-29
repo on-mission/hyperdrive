@@ -341,12 +341,11 @@ export const pump = async <
     }
     const take = async (
       delay?: number,
-      commandsReady = false,
-      abortable = true
+      commandsReady = false
     ): Promise<Next> => {
       const result = await waitFor(
         next(),
-        abortable ? signal : undefined,
+        signal,
         delay,
         commandsReady ? commands?.ready() : undefined
       )
@@ -868,11 +867,11 @@ export const pump = async <
     }
 
     let catchingUp = true
-    const through = async (target: Seq, abortable = true): Promise<void> => {
+    const through = async (target: Seq): Promise<void> => {
       await foldThrough(target)
       while (folded < target && !ended) {
-        const item = await take(undefined, false, abortable)
-        if ('aborted' in item) {
+        const item = await take()
+        if (signal?.aborted || 'aborted' in item) {
           ended = true
           return
         }
@@ -891,11 +890,11 @@ export const pump = async <
       }
     }
 
-    const refresh = async (abortable = true): Promise<void> => {
+    const refresh = async (): Promise<void> => {
       const current = await keeper.identify()
       monoNow = Math.max(monoNow, current.monoNowMs)
       durable = Math.max(durable, current.durableSeq ?? -1)
-      await through(durable, abortable)
+      await through(durable)
     }
     const activeTimers = () =>
       [...timers.values()].filter(timer => !notes.has(timer.id))
@@ -1988,79 +1987,79 @@ export const pump = async <
       await acknowledgeSettled()
     }
 
-    // One target sampled after taking the lease. A busy writer cannot keep moving it.
-    await through(durable)
-    catchingUp = false
-    if (!ended && !signal?.aborted) {
-      // Apply one bounded ordered tail sample before offering requests.
-      if (agentExit === undefined) await refresh()
-      await act()
-      if (!ended && agentExit === undefined && !signal?.aborted)
-        input.onReady?.(folded < 0 ? null : folded, head.child)
-    }
-    while (!ended && !signal?.aborted) {
-      // Acting can fold receipts and notes without receiving another watch wake.
-      if (agentExit === undefined && folded > actedThrough) {
+    try {
+      // One target sampled after taking the lease. A busy writer cannot keep moving it.
+      await through(durable)
+      catchingUp = false
+      if (!ended && !signal?.aborted) {
+        // Apply one bounded ordered tail sample before offering requests.
+        if (agentExit === undefined) await refresh()
         await act()
-        continue
+        if (!ended && agentExit === undefined && !signal?.aborted)
+          input.onReady?.(folded < 0 ? null : folded, head.child)
       }
-      const delay =
-        agentExit !== undefined
-          ? undefined
-          : activeTimers().reduce<number | undefined>(
-              (first, timer) =>
-                first === undefined ? timer.due : Math.min(first, timer.due),
-              undefined
-            )
-      const item = await take(
-        delay === undefined ? undefined : Math.max(0, delay - monoNow),
-        agentExit === undefined
-      )
-      if ('aborted' in item) break
-      if ('wake' in item || 'command' in item) {
-        await refresh()
-        await act()
-        continue
-      }
-      if (item.done && agentExit !== undefined) {
-        await onEof()
-        const failure = await input.onExited?.(agentExit, lease, {
-          stderr: Buffer.concat(stderr).toString(),
-          stopped: stoppedTurn !== null && stoppedTurn === activeTurnId
-        })
-        commands?.close(
-          failure === undefined
-            ? new Error('The agent exited before taking the command.', {
-                cause: agentExit
-              })
-            : operationFailure(failure, { sessionId: start.sessionId })
+      while (!ended && !signal?.aborted) {
+        // Acting can fold receipts and notes without receiving another watch wake.
+        if (agentExit === undefined && folded > actedThrough) {
+          await act()
+          continue
+        }
+        const delay =
+          agentExit !== undefined
+            ? undefined
+            : activeTimers().reduce<number | undefined>(
+                (first, timer) =>
+                  first === undefined ? timer.due : Math.min(first, timer.due),
+                undefined
+              )
+        const item = await take(
+          delay === undefined ? undefined : Math.max(0, delay - monoNow),
+          agentExit === undefined
         )
-        break
+        if (signal?.aborted || 'aborted' in item) break
+        if ('wake' in item || 'command' in item) {
+          await refresh()
+          await act()
+          continue
+        }
+        if (item.done && agentExit !== undefined) {
+          await onEof()
+          const failure = await input.onExited?.(agentExit, lease, {
+            stderr: Buffer.concat(stderr).toString(),
+            stopped: stoppedTurn !== null && stoppedTurn === activeTurnId
+          })
+          commands?.close(
+            failure === undefined
+              ? new Error('The agent exited before taking the command.', {
+                  cause: agentExit
+                })
+              : operationFailure(failure, { sessionId: start.sessionId })
+          )
+          break
+        }
+        if (item.done)
+          throw new PumpRefusal({
+            failed: {
+              code: 'watch-closed',
+              message: 'Keeper watch closed unexpectedly.'
+            },
+            options: ['restart-agent']
+          })
+        accept(item.value)
+        if (item.value.type === 'durable') {
+          await through(item.value.seq ?? -1)
+          await act()
+        }
       }
-      if (item.done)
-        throw new PumpRefusal({
-          failed: {
-            code: 'watch-closed',
-            message: 'Keeper watch closed unexpectedly.'
-          },
-          options: ['restart-agent']
-        })
-      accept(item.value)
-      if (item.value.type === 'durable') {
-        await through(item.value.seq ?? -1)
-        await act()
-      }
+    } catch (error) {
+      if (!signal?.aborted || error !== signal.reason) throw error
     }
     if (signal?.aborted && input.flushOnAbort) {
-      ended = false
-      try {
-        if (agentExit === undefined) await refresh(false)
-      } finally {
-        // A stalled Keeper can lose its control connection on shutdown.
-        // Persist the input already folded even if the final sample fails.
-        await commit()
-        await publishDispositions()
-      }
+      // Finish the durable input already received by this pump. The next
+      // attachment replays everything beyond the saved checkpoint.
+      await foldThrough(durable)
+      await commit()
+      await publishDispositions()
     }
     return { ok: true }
   } catch (error) {

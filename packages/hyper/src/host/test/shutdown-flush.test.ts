@@ -1,6 +1,7 @@
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { setImmediate } from 'node:timers/promises'
 import { expect, test, vi } from 'vitest'
 import type { KeeperClient } from '../../keeper/client.js'
 import { FakeKeeper, incarnation, sessionId } from '../../test/fake-keeper.js'
@@ -18,7 +19,7 @@ import { DurableSessionStore } from '../session-store.js'
 test.each([
   { waitAt: 'identify', savedOnShutdown: false },
   { waitAt: 'commit', savedOnShutdown: true }
-])('shutdown timeout at $waitAt preserves exactly one copy of each event', async ({
+])('shutdown at $waitAt preserves exactly one copy of each event', async ({
   waitAt,
   savedOnShutdown
 }) => {
@@ -69,21 +70,19 @@ test.each([
   const allowCommit = Promise.withResolvers<void>()
   const reachedCommit = Promise.withResolvers<void>()
   const clientClosed = Promise.withResolvers<void>()
+  const identifying = Promise.withResolvers<void>()
+  let stallIdentify = false
   let pending: number | undefined
   let stopping: Promise<void> | undefined
   const client = {
     ...port,
     identify: () => {
-      if (stopping === undefined) return port.identify()
-      // Add a durable row during the shutdown sample so the live pump could
-      // not have persisted it before aborting.
-      pending = keeper.inbound(
-        line({ type: 'event', item: 'during-shutdown', text: 'pending' })
-      )
-      return waitAt === 'identify' ? withheld.promise : port.identify()
+      if (!stallIdentify) return port.identify()
+      identifying.resolve()
+      return withheld.promise
     },
-    close: vi.fn(() => {
-      withheld.reject(Error('Keeper control connection closed'))
+    close: vi.fn((reason?: unknown) => {
+      withheld.reject(reason ?? Error('Keeper control connection closed'))
       clientClosed.resolve()
     })
   }
@@ -101,16 +100,22 @@ test.each([
         await allowCommit.promise
         return commit(...args)
       })
+    } else {
+      await setImmediate()
+      stallIdentify = true
+      const live = roster.get(sessionId, 'candidate')!
+      void live.commands
+        .send('interrupt', { type: 'interrupt' })
+        .catch(() => {})
+      await identifying.promise
     }
+    pending = keeper.inbound(
+      line({ type: 'event', item: 'during-shutdown', text: 'pending' })
+    )
+    if (waitAt === 'commit') await reachedCommit.promise
     stopping = stop()
     void stopping.catch(() => undefined)
     if (waitAt === 'commit') {
-      await Promise.race([
-        reachedCommit.promise,
-        stopping.then(() => {
-          throw Error('the shutdown flush did not reach commit')
-        })
-      ])
       await clientClosed.promise
       expect(closeStore).not.toHaveBeenCalled()
       expect(store.state().savedSeq).toBe(committed)

@@ -60,7 +60,6 @@ import { forkSupportFor } from './start-input.js'
 
 type Tool = Extract<OpenRequest, { kind: 'tool-call' }>
 type Exit = Extract<RecordEntry, { kind: 'exit' }>
-const shutdownFlushMs = 1_000
 export type HostHooks = {
   onAgentGone?(
     sessionId: SessionId,
@@ -134,6 +133,7 @@ export type LiveAgent = {
   readonly prompts: ReturnType<typeof createOpenPrompts>
   readonly steers: ReturnType<typeof createOpenSteers>
   readonly stopWaiters: Set<() => void>
+  progress: number
   readonly settingsReplies: Map<string, (result: SettingsResult) => void>
   readonly hostToolsReplies: Map<string, (result: HostToolsResult) => void>
   readonly hostToolsWaiters: Set<() => void>
@@ -179,7 +179,7 @@ export const createAgentRunner = ({
     keeper: KeeperClient,
     provider: Provider,
     cleanup: {
-      closeKeeper: () => void
+      closeKeeper: (reason?: unknown) => void
       dispose: () => void
       registered: () => void
     },
@@ -237,12 +237,14 @@ export const createAgentRunner = ({
       mcpReplies: new Map(),
       workReplies: new Map(),
       stateWaiters: new Set(),
+      progress: 0,
       visible: publish,
       child: null,
       ready: false,
       result: Promise.resolve(null)
     }
     const notifyStopWaiters = () => {
+      live.progress++
       for (const wake of live.stopWaiters) wake()
     }
     for (const id of outstanding.unreadable) {
@@ -255,14 +257,10 @@ export const createAgentRunner = ({
     const ready = Promise.withResolvers<'ready'>()
     let exitFailure: Failure | undefined
     let pumpError: { error: unknown } | undefined
-    // Give the pump a chance to flush durable input and release its lease.
-    // Closing the client at the deadline interrupts even a withheld control
-    // reply. The store stays open until the pump has finished.
-    let shutdownTimer: ReturnType<typeof setTimeout> | undefined
-    const stopWaitingForKeeper = () => {
-      shutdownTimer = setTimeout(cleanup.closeKeeper, shutdownFlushMs)
-    }
-    live.controller.signal.addEventListener('abort', stopWaitingForKeeper, {
+    // Control EOF releases the lease and interrupts any in-flight reply.
+    // The pump still saves its folded input before teardown closes the store.
+    const abortKeeper = () => cleanup.closeKeeper(live.controller.signal.reason)
+    live.controller.signal.addEventListener('abort', abortKeeper, {
       once: true
     })
     live.result = drive(provider, {
@@ -314,9 +312,15 @@ export const createAgentRunner = ({
         handoffDelivered(files, sessionId, handoff),
       canDispatchTool: () =>
         lifecycle.phase() !== 'releasing' && !gates.isChanging(sessionId),
+      notifyStopWaiters,
       effects: createEffects({ live, hooks, notifyStopWaiters })
     })
       .catch(error => {
+        if (
+          live.controller.signal.aborted &&
+          error === live.controller.signal.reason
+        )
+          return null
         pumpError = { error }
         return failure('pump-failed', String(error))
       })
@@ -365,11 +369,7 @@ export const createAgentRunner = ({
               : { failure: exitFailure, options: ['restart-agent'] as const })
           )
         } finally {
-          clearTimeout(shutdownTimer)
-          live.controller.signal.removeEventListener(
-            'abort',
-            stopWaitingForKeeper
-          )
+          live.controller.signal.removeEventListener('abort', abortKeeper)
         }
       })
     const slot: Slot = publish ? 'active' : 'candidate'
@@ -427,10 +427,10 @@ export const createAgentRunner = ({
     attachSignal?: AbortSignal
   ): Promise<Failed | null> => {
     let keeperClosed = false
-    const closeKeeper = () => {
+    const closeKeeper = (reason?: unknown) => {
       if (keeperClosed) return
       keeperClosed = true
-      keeper.close()
+      keeper.close(reason)
     }
     let disposed = false
     const dispose = () => {
