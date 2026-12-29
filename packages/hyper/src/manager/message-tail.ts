@@ -1164,12 +1164,12 @@ export const createMessageTail = (
   }
 
   const requestReleases = (id: SessionId): void => {
-    if (pending.has(id) || dirty.has(id)) {
-      // The current job may have begun before the first typed request.
-      if (!releaseRequests.has(id)) dirty.add(id)
-    } else committed(id)
+    // An index poll is demand, not a commit. It must not extend the quiet
+    // deadline or a consumer polling for readiness can prevent publication.
+    const alreadyRequested = releaseRequests.has(id)
     releaseRequests.add(id)
     priority.add(id)
+    if (!alreadyRequested || !pending.has(id)) request(id)
   }
 
   const decodeRelease = <Value>(bytes: Uint8Array): Value => {
@@ -1499,6 +1499,7 @@ export const createMessageTail = (
       dirty.clear()
       priority.clear()
       observedSlots.clear()
+      releaseRequests.clear()
       for (const timers of [quietTimers, retryTimers]) {
         for (const timer of timers.values()) clearTimeout(timer)
         timers.clear()
