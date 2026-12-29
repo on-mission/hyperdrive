@@ -1303,79 +1303,70 @@ export const createSessionManagerForKeeper = async (
     anchor?: Entry
   }
   const sequenceHeads = new Map<string, SequenceHead>()
-  const warmingHeads = new Set<string>()
-  const dirtyHeads = new Set<string>()
-  const warmSequenceHead = (
-    id: SessionId,
-    refreshReaderCache = false
-  ): void => {
-    if (warmingHeads.has(id)) return
-    warmingHeads.add(id)
+  const dirtyHeads = new Set<SessionId>()
+  let advancingHeads = false
+  const advanceSequenceHeadLater = (id: SessionId): void => {
+    dirtyHeads.add(id)
+    if (advancingHeads) return
+    advancingHeads = true
     setImmediate(async () => {
       try {
-        await liveCatchUps.get(id)
-        if (phase !== 'open' || !known.has(id)) return
-        const previous = sequenceHeads.get(id)
-        const extended =
-          previous === undefined
-            ? undefined
-            : host.extendHistorySnapshot(previous.view)
-        const epoch = host.historyEpoch(id)
-        const reuse = extended !== undefined && previous?.view.epoch === epoch
-        const view = reuse ? extended : host.historySnapshot(id)
-        const from = reuse ? previous.view.historyRevision : 0
-        if (rowEndSequence(view.historyRevision) === undefined) return
-        const project = createSequencedProjection(
-          checkpoint =>
-            createSharedProjection(
-              id,
-              nameModel,
-              reportRejectedEvent,
-              undefined,
-              checkpoint
-            ),
-          reuse ? previous.project.checkpoint() : undefined
-        )
-        let turn = reuse ? previous.turn : undefined
-        let anchor = reuse ? previous.anchor : undefined
-        const slice = timeSlice()
-        for (const entries of host.historyPages(view, {
-          raw: 'slots',
-          after: { entry: from, eventIndex: null }
-        })) {
-          if (phase !== 'open' || !known.has(id)) return
-          for (const entry of project.iterate({ ...view, entries })) {
-            anchor = entry
-            if (entry.type === 'turn.completed') turn = entry
-          }
-          await slice()
-          await liveCatchUps.get(id)
-        }
-        if (phase !== 'open' || !known.has(id)) return
-        const current = sequenceHeads.get(id)
-        if (current === previous || current === undefined) {
-          sequenceHeads.set(id, {
-            view,
-            project,
-            ...(anchor === undefined ? {} : { anchor }),
-            ...(turn === undefined ? {} : { turn })
-          })
+        for (const id of dirtyHeads) {
+          dirtyHeads.delete(id)
+          if (phase !== 'open' || !known.has(id)) continue
+          const previous = sequenceHeads.get(id)
+          if (previous?.anchor === undefined) continue
+          const view = host.extendHistorySnapshot(previous.view)
           if (
-            refreshReaderCache &&
-            anchor !== undefined &&
-            (anchor.type !== 'raw' || anchor.issue !== undefined) &&
-            host.historyEpoch(id) === view.epoch
-          ) {
-            const { seq: _, ...readerAnchor } = anchor
-            saveReader(id, view.tail, project, readerAnchor, view.epoch, true)
+            view === undefined ||
+            view.historyRevision - previous.view.historyRevision >
+              pageRows * 4 ||
+            rowEndSequence(view.historyRevision) === undefined
+          )
+            continue
+          const saved = previous.project.readerCheckpoint(previous.anchor)
+          if (saved === undefined) continue
+          const project = createSequencedProjection(
+            checkpoint =>
+              createSharedProjection(
+                id,
+                nameModel,
+                reportRejectedEvent,
+                undefined,
+                checkpoint
+              ),
+            { ...previous.project.position(), projection: saved }
+          )
+          let turn = previous.turn
+          let anchor = previous.anchor
+          for (const entries of host.historyPages(view, {
+            raw: 'slots',
+            after: { entry: previous.view.historyRevision, eventIndex: null }
+          })) {
+            for (const entry of project.iterate({ ...view, entries })) {
+              anchor = entry
+              if (entry.type === 'turn.completed') turn = entry
+            }
+            await new Promise<void>(resolve => setImmediate(resolve))
           }
+          if (
+            phase === 'open' &&
+            sequenceHeads.get(id) === previous &&
+            host.historyEpoch(id) === view.epoch
+          )
+            sequenceHeads.set(id, {
+              view,
+              project,
+              anchor,
+              ...(turn === undefined ? {} : { turn })
+            })
         }
       } catch (error) {
         report(`Could not read the last sequence position: ${String(error)}`)
       } finally {
-        warmingHeads.delete(id)
-        if (dirtyHeads.delete(id) && phase === 'open' && known.has(id))
-          warmSequenceHead(id)
+        advancingHeads = false
+        const next = dirtyHeads.values().next()
+        if (!next.done) advanceSequenceHeadLater(next.value)
       }
     })
   }
@@ -1405,8 +1396,8 @@ export const createSessionManagerForKeeper = async (
     }
     if (!opening && phase === 'open') {
       messageTail.committed(asId(sessionId))
-      if (warmingHeads.has(sessionId)) dirtyHeads.add(sessionId)
-      else if (sequenceHeads.has(sessionId)) warmSequenceHead(asId(sessionId))
+      if (sequenceHeads.has(sessionId))
+        advanceSequenceHeadLater(asId(sessionId))
     }
   }
   const publishLater = (sessionId: string): void => {
@@ -3366,7 +3357,6 @@ export const createSessionManagerForKeeper = async (
           report(`Could not read the last entry: ${String(error)}`)
         }
       }
-      if (current === undefined) warmSequenceHead(id, lastEntryId === null)
       return {
         ...view,
         historyVersion,
@@ -3697,6 +3687,17 @@ export const createSessionManagerForKeeper = async (
               ? {}
               : { turn: lastCompletedTurn })
           })
+        if (anchor !== undefined && guard.check()) {
+          const { seq: _, ...readerAnchor } = anchor
+          saveReader(
+            id,
+            view.tail,
+            project,
+            isRawSlot(anchor) ? anchor : readerAnchor,
+            epoch,
+            true
+          )
+        }
         if (window !== undefined) {
           const part = window.finish()
           if (part === undefined)

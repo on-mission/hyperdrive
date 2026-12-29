@@ -451,6 +451,7 @@ test('served session heads distinguish unknown, empty and known positions', asyn
       lastSeq: null,
       lastEntryId: null
     })
+    await read(remote)
     await expect
       .poll(() => remote.getSession({ sessionId }))
       .toMatchObject({
@@ -462,14 +463,15 @@ test('served session heads distinguish unknown, empty and known positions', asyn
   }
 })
 
-test('getSession warms its sequence head once and extends it after an append', async () => {
+test('getSession only reports a sequence head established by a position read', async () => {
   const { manager, path } = await fixture()
   const lastSeq = async () => {
     const view = await manager.getSession({ sessionId })
     return 'lastSeq' in view ? view.lastSeq : undefined
   }
   expect(await lastSeq()).toBeUndefined()
-  await expect.poll(lastSeq).toBe(4 * sequenceStride)
+  await read(manager)
+  expect(await lastSeq()).toBe(4 * sequenceStride)
   const store = DurableSessionStore.open(path)
   try {
     store.appendHistory('appended', [
@@ -483,7 +485,9 @@ test('getSession warms its sequence head once and extends it after an append', a
   } finally {
     store.close()
   }
-  await expect.poll(lastSeq).toBe(5 * sequenceStride)
+  expect(await lastSeq()).toBeUndefined()
+  await read(manager)
+  expect(await lastSeq()).toBe(5 * sequenceStride)
 })
 
 test('getSession returns before reading history with an invalid reader cache', async () => {
@@ -548,7 +552,11 @@ test('getSession returns before reading history with an invalid reader cache', a
   expect(cold).toMatchObject({ lastEntryId: null })
   expect(cold).not.toHaveProperty('lastSeq')
   expect(historyReads).toBe(0)
-  await expect.poll(get).toMatchObject({ lastEntryId: 'last' })
+  await new Promise<void>(resolve => setImmediate(resolve))
+  expect(await get()).toMatchObject({ lastEntryId: null })
+  expect(historyReads).toBe(0)
+  await read(manager)
+  expect(await get()).toMatchObject({ lastEntryId: 'last' })
   expect(historyReads).toBe(1)
   const store = DurableSessionStore.open(path)
   try {
@@ -785,6 +793,7 @@ test('archive loss warms the effective sequence head once and preserves the warm
   })
   const view = () => manager.getSession({ sessionId })
   expect(await view()).not.toHaveProperty('lastSeq')
+  await read(manager)
   await expect
     .poll(view)
     .toMatchObject({ lastSeq: 6 * sequenceStride, lastEntryId: 'active' })
