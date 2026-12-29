@@ -17,6 +17,7 @@ import {
   type ReplacementOutcome,
   type ReplacementPlan
 } from '../session-store.js'
+import { storeOpenFailure } from '../store-migrations/stores.js'
 import type { AbandonReplacement } from './abandon-replacement.js'
 import type { Attach } from './attach.js'
 import type { ChangeContext } from './context.js'
@@ -87,8 +88,33 @@ export const createCarryOutReplacement = ({
     )?.isFile()
     if (exists) {
       const signal = lifecycle.signal()
-      await files.prepareStores(sessionId, signal, true, plan.result.to)
-      signal.throwIfAborted()
+      const attachSignal = lifecycle.attachSignal()
+      const repairSignal =
+        attachSignal === undefined
+          ? signal
+          : AbortSignal.any([signal, attachSignal])
+      try {
+        await files.prepareHistory(
+          sessionId,
+          repairSignal,
+          true,
+          plan.result.to
+        )
+      } catch (cause) {
+        repairSignal.throwIfAborted()
+        if (
+          cause instanceof HyperFailure &&
+          (cause.kind === 'store-migration-failed' ||
+            cause.kind === 'cancelled')
+        )
+          throw cause
+        throw new HyperFailure(
+          'store-migration-failed',
+          storeOpenFailure(cause).failure.message,
+          { sessionId, cause }
+        )
+      }
+      repairSignal.throwIfAborted()
       if (lifecycle.phase() !== 'live')
         throw new HyperFailure('cancelled', 'The host is releasing the folder.')
     }

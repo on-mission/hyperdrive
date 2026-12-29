@@ -3,6 +3,7 @@ import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { basename, join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { setImmediate } from 'node:timers/promises'
+import { serialize } from 'node:v8'
 import { expect, test, vi } from 'vitest'
 import type { SessionId } from '../../events/values.js'
 import type { Incarnation } from '../../keeper/record.js'
@@ -224,7 +225,10 @@ test('a thrown store-open error is reported by identity during manager attach', 
   }
 })
 
-const savedCandidate = async (withArchive = false) => {
+const savedCandidate = async (
+  withArchive = false,
+  takeoverVersion?: number
+) => {
   const directory = await mkdtemp(join(testTempRoot(), 'hha-candidate-'))
   const id = 'saved-candidate' as SessionId
   const files = createSessionFiles({
@@ -287,7 +291,10 @@ const savedCandidate = async (withArchive = false) => {
     index.close()
   }
   const candidate = files.incarnation(id, incarnation)
-  DurableSessionStore.create(candidate, definition(incarnation)).close()
+  DurableSessionStore.create(candidate, {
+    ...definition(incarnation),
+    ...(takeoverVersion === undefined ? {} : { takeoverVersion })
+  }).close()
   return {
     directory,
     id,
@@ -302,6 +309,47 @@ const savedCandidate = async (withArchive = false) => {
     })
   }
 }
+
+test('versions in use reads an old running candidate before takeover without migrating it', async () => {
+  const { directory, candidate, host } = await savedCandidate(false, 17)
+  const file = join(candidate, 'session.sqlite')
+  const db = new DatabaseSync(file)
+  try {
+    db.prepare('UPDATE state SET value = ?').run(
+      serialize({ savedSeq: null, settled: [{ bodyVersion: 7 }] })
+    )
+    db.exec('PRAGMA user_version = 14')
+  } finally {
+    db.close()
+  }
+  const keeper = new FakeKeeper().connect()
+  const identity = await keeper.identify()
+  const close = vi.fn()
+  connectKeeper.mockReset()
+  connectKeeper.mockImplementation(async (path: string) =>
+    path === candidate ? { ...keeper, close } : null
+  )
+  try {
+    const versions = await host.versionsInUse()
+    expect(versions.keeperProtocol).toContain(identity.protocolVersion)
+    expect(versions.providers['fake']).toEqual({
+      takeover: [1, 17],
+      body: [1, 7]
+    })
+    expect(close).toHaveBeenCalledOnce()
+    const saved = new DatabaseSync(file, { readOnly: true })
+    try {
+      expect(saved.prepare('PRAGMA user_version').get()).toMatchObject({
+        user_version: 14
+      })
+    } finally {
+      saved.close()
+    }
+  } finally {
+    connectKeeper.mockReset()
+    await rm(directory, { recursive: true, force: true })
+  }
+})
 
 test.each([
   false,

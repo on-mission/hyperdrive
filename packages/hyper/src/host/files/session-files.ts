@@ -439,26 +439,41 @@ export const createSessionFiles = (options: {
   const prepareHistory = (
     id: SessionId,
     signal?: AbortSignal,
-    activeOnly = false
+    activeOnly = false,
+    candidate?: Incarnation
   ): Promise<void> => {
     assertAvailable(id)
     const pending = preparing.get(id)
     if (pending !== undefined)
-      return pending.then(() => prepareHistory(id, signal, activeOnly))
+      return pending.then(() =>
+        prepareHistory(id, signal, activeOnly, candidate)
+      )
     const ready = archivePaths.get(id)
-    if (!activeOnly && ready?.every(path => discovered.get(path)?.length === 0))
+    if (
+      candidate === undefined &&
+      !activeOnly &&
+      ready?.every(path => discovered.get(path)?.length === 0)
+    )
       return Promise.resolve()
+    const check = () => {
+      signal?.throwIfAborted()
+      assertAvailable(id)
+      if (options.releasing?.()) throw cancelled(id, 'released')
+    }
     const run = (async () => {
       // Register the repair before any synchronous batch can mutate an archive.
       await Promise.resolve()
-      signal?.throwIfAborted()
-      const paths = await prepareStores(id, signal, activeOnly)
+      check()
+      const prepared = await prepareStores(id, signal, activeOnly, candidate)
+      // A candidate is outside the published conversation until promotion.
+      const paths =
+        candidate === undefined ? prepared : [incarnation(id, candidate)]
       const seen: { directory: string; repairs: readonly HistoryRepair[] }[] =
         []
       let changed = false
       let grok = false
       for (const directory of paths) {
-        signal?.throwIfAborted()
+        check()
         const repairs = discovered.get(directory) ?? []
         if (repairs.length === 0) continue
         const store = openDirectory(directory)
@@ -491,8 +506,10 @@ export const createSessionFiles = (options: {
       // any marker, so a crash cannot leave a stale index looking current.
       if (changed) {
         clearPastViews(id)
-        for (const directory of await prepareArchives(id, signal)) {
-          signal?.throwIfAborted()
+        const affected =
+          candidate === undefined ? await prepareArchives(id, signal) : paths
+        for (const directory of affected) {
+          check()
           const store = openDirectory(directory)
           try {
             store.invalidateRepairedHistory(grok)
@@ -502,7 +519,7 @@ export const createSessionFiles = (options: {
         }
       }
       for (const { directory, repairs } of seen) {
-        signal?.throwIfAborted()
+        check()
         const store = openDirectory(directory)
         try {
           for (const repair of repairs) store.finishHistoryRepair(repair)

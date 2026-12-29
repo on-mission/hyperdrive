@@ -4,6 +4,7 @@ import type { KeeperClient } from '../keeper/client.js'
 import type { AnyProvider as Provider } from '../providers/contract.js'
 import { type HyperVersions, takeoverCompatibility } from '../versions.js'
 import type { SessionFiles } from './files/session-files.js'
+import { DurableSessionStore } from './session-store.js'
 
 export const versionsInUse = async (input: {
   sessionsRoot: string
@@ -45,29 +46,20 @@ export const versionsInUse = async (input: {
       try {
         const identity = await keeper.identify()
         if (identity.child === null) return
-        const store = files.openDirectory(directory)
-        try {
-          const { providerId, takeoverVersion, incarnation } = store.definition
-          if (
-            takeoverVersion === undefined ||
-            incarnation !== identity.incarnation
+        const saved = DurableSessionStore.takeoverMetadata(directory)
+        if (
+          saved.takeoverVersion === undefined ||
+          saved.incarnation !== identity.incarnation
+        )
+          throw new HyperFailure(
+            'hyper-unavailable',
+            'The running agent’s takeover version could not be identified.',
+            { sessionId: saved.sessionId }
           )
-            throw new HyperFailure(
-              'hyper-unavailable',
-              'The running agent’s takeover version could not be identified.',
-              { sessionId: store.definition.sessionId }
-            )
-          const current = ofProvider(providerId)
-          const state = store.state()
-          add(versions.keeperProtocol, identity.protocolVersion)
-          add(current.takeover, takeoverVersion)
-          add(
-            current.body,
-            state.settled.at(-1)?.bodyVersion ?? state.resumeBase?.bodyVersion
-          )
-        } finally {
-          store.close()
-        }
+        const current = ofProvider(saved.providerId)
+        add(versions.keeperProtocol, identity.protocolVersion)
+        add(current.takeover, saved.takeoverVersion)
+        add(current.body, saved.bodyVersion)
       } finally {
         keeper.close()
       }

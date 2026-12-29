@@ -575,6 +575,23 @@ const writePortableValues = false
  */
 export const sessionStoreVersion = 15
 
+const supportedStoreVersion = (db: DatabaseSync): number => {
+  const found = Number(
+    db.prepare('PRAGMA user_version').get()?.['user_version']
+  )
+  if (!Number.isSafeInteger(found) || found > sessionStoreVersion)
+    throw new HyperFailure(
+      'hyper-unavailable',
+      `This folder has session store version ${String(found)}. This build reads version ${sessionStoreVersion}.`
+    )
+  if (found < oldestMigratableVersion)
+    throw new HyperFailure(
+      'hyper-unavailable',
+      `This folder has session store version ${found}, from an older Hyper. This build can migrate store version ${oldestMigratableVersion} or newer.`
+    )
+  return found
+}
+
 const deferredViewFact = (
   command: DeferredCommand['command']
 ): DeferredViewFact | undefined =>
@@ -753,19 +770,7 @@ export class DurableSessionStore<Body extends JsonValue> {
     statSync(file)
     const db = openStoreFile(file)
     try {
-      const found = Number(
-        db.prepare('PRAGMA user_version').get()?.['user_version']
-      )
-      if (!Number.isSafeInteger(found) || found > sessionStoreVersion)
-        throw new HyperFailure(
-          'hyper-unavailable',
-          `This folder has session store version ${String(found)}. This build reads version ${sessionStoreVersion}.`
-        )
-      if (found < oldestMigratableVersion)
-        throw new HyperFailure(
-          'hyper-unavailable',
-          `This folder has session store version ${found}, from an older Hyper. This build can migrate store version ${oldestMigratableVersion} or newer.`
-        )
+      const found = supportedStoreVersion(db)
       const open = () => {
         const row = db
           .prepare(
@@ -805,6 +810,38 @@ export class DurableSessionStore<Body extends JsonValue> {
     } catch (error) {
       db.close()
       throw error
+    }
+  }
+
+  /** The binding and state fields that describe a running Keeper, across store steps. */
+  static takeoverMetadata(directory: string) {
+    const db = new DatabaseSync(join(directory, 'session.sqlite'), {
+      readOnly: true,
+      timeout: storeBusyTimeoutMs
+    })
+    try {
+      supportedStoreVersion(db)
+      const row = db
+        .prepare(
+          'SELECT bindings.value, state.value AS state FROM bindings JOIN state ON bindings.id = state.incarnation'
+        )
+        .get()
+      if (row === undefined)
+        throw new Error('Missing Keeper session definition.')
+      const { providerId, sessionId, incarnation, takeoverVersion } =
+        unpack<SessionDefinition>(row)
+      const { settled, resumeBase } = unpack<
+        Pick<SavedState<JsonValue>, 'settled' | 'resumeBase'>
+      >({ value: row['state'] })
+      return {
+        providerId,
+        sessionId,
+        incarnation,
+        takeoverVersion,
+        bodyVersion: settled.at(-1)?.bodyVersion ?? resumeBase?.bodyVersion
+      }
+    } finally {
+      db.close()
     }
   }
 

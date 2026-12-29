@@ -22,8 +22,12 @@ import type {
 import { grok } from '../../providers/grok-cli/index.js'
 import { grokProviderId } from '../../providers/grok-cli/provider-id.js'
 import type { Body } from '../../providers/grok-cli/state.js'
-import { stdio, stdioChannel } from '../../test/fake-keeper.js'
-import { fakeProvider } from '../../test/fake-provider.js'
+import {
+  incarnation as fakeIncarnation,
+  stdio,
+  stdioChannel
+} from '../../test/fake-keeper.js'
+import { fakeProvider, fixtureDefinition } from '../../test/fake-provider.js'
 import { createTestSessionManager } from '../../test/session-manager.js'
 import {
   testAgentEnvironment,
@@ -1913,6 +1917,132 @@ const eventsAt = (
   ) as { batch: { display: { event: Record<string, unknown> }[] } }
   return row.batch.display.map(item => item.event)
 }
+
+test.each([
+  false,
+  true
+])('Grok candidate recovery repairs saved tools before connecting (repair fails: %s)', async failRepair => {
+  const dataDirectory = await copyOfFixture()
+  await prepareHistory(dataDirectory)
+  const sessionId = 'fixture-session' as SessionId
+  const files = migrationFiles(dataDirectory)
+  const directory = files.incarnation(sessionId, fakeIncarnation)
+  const definition = {
+    ...fixtureDefinition(
+      sessionId,
+      fakeIncarnation,
+      { folder: dataDirectory },
+      { tools: [], hash: 'none' }
+    ),
+    providerId: grokProviderId
+  }
+  DurableSessionStore.create(directory, definition).close()
+  const file = join(directory, 'session.sqlite')
+  const db = new DatabaseSync(file)
+  try {
+    db.prepare('UPDATE history_head SET value = ?').run(serialize({}))
+    plantStuckTools(db)
+    db.exec('PRAGMA user_version = 10')
+  } finally {
+    db.close()
+  }
+  const { index, store, close } = files.openActive(sessionId)
+  const from = store.definition.incarnation
+  try {
+    index.saveReplacement({
+      input: {
+        sessionId,
+        operationId: fakeIncarnation,
+        expected: {
+          incarnation: from,
+          historyRevision: store.historyRevision()
+        },
+        mode: { kind: 'fresh' },
+        historyChange: null
+      },
+      definition,
+      result: { from, to: fakeIncarnation, status: 'confirmed' },
+      step: 'candidate-spawned'
+    })
+  } finally {
+    close()
+  }
+  const host = keeperHost.createKeeperHost({
+    directory: dataDirectory,
+    socketRoot: testSocketRoot(dataDirectory),
+    nodeBinary: process.execPath,
+    keeperBinary: 'unused',
+    providers: [{ ...fakeProvider(), id: grokProviderId }]
+  })
+  const stoppedAtReconnect = new Error('Fixture ends at the Keeper reconnect.')
+  let reachedReconnect = false
+  const connect = vi
+    .spyOn(keeperClient, 'connectKeeper')
+    .mockImplementation(async path => {
+      if (path !== directory || reachedReconnect) return null
+      reachedReconnect = true
+      const store = DurableSessionStore.open(directory)
+      try {
+        expect(store.pendingHistoryRepairs()).toEqual([])
+        expect(store.historySummary().openTools).toEqual(
+          new Set([stuckIds.open])
+        )
+      } finally {
+        store.close()
+      }
+      // This checks the handoff to the Keeper without starting a pump on
+      // the synthetic Grok history.
+      throw stoppedAtReconnect
+    })
+  const original = DurableSessionStore.prototype.repairSavedHistory
+  const repair = vi
+    .spyOn(DurableSessionStore.prototype, 'repairSavedHistory')
+    .mockImplementation(function (
+      this: DurableSessionStore<import('../../events/values.js').JsonValue>,
+      ...args
+    ) {
+      if (failRepair && this.directory === directory)
+        return Promise.reject(Error('injected candidate repair failure'))
+      return original.apply(this, args)
+    })
+  const input = { sessionId, operationId: fakeIncarnation }
+  try {
+    expect(await host.attach({ lockTimeoutMs: 100 })).toMatchObject({
+      restarting: [{ sessionId, step: 'new-spawned' }]
+    })
+    expect(version(file)).toBe(10)
+    if (failRepair) {
+      await expect(
+        host.continueConversationReplacement(input)
+      ).rejects.toMatchObject({
+        kind: 'store-migration-failed',
+        message: expect.stringContaining('injected candidate repair failure')
+      })
+      expect(connect.mock.calls.some(([path]) => path === directory)).toBe(
+        false
+      )
+      expect(host.getConversationReplacement(input)?.step).toBe(
+        'candidate-spawned'
+      )
+    } else {
+      await expect(
+        host.continueConversationReplacement(input)
+      ).resolves.toMatchObject({
+        refused: { message: stoppedAtReconnect.message }
+      })
+      expect(repair).toHaveBeenCalledWith(
+        'grok-finished-tools',
+        expect.any(AbortSignal),
+        expect.any(Function)
+      )
+    }
+    expect(version(file)).toBe(sessionStoreVersion)
+  } finally {
+    await host.release()
+    repair.mockRestore()
+    connect.mockRestore()
+  }
+})
 
 test('a failed deferred attach appears in the session view and diagnostics', async () => {
   const dataDirectory = await copyOfFixture()
