@@ -1,4 +1,4 @@
-import type { JsonValue } from '../../events/values.js'
+import type { JsonValue, SessionId } from '../../events/values.js'
 import type { Diagnostic } from '../../manager/public.js'
 import type { AnyProvider as Provider } from '../../providers/contract.js'
 import type { Failed } from '../failed.js'
@@ -20,6 +20,7 @@ export const drive = async (
     nodeBinary,
     epoch,
     effects,
+    onCommitActivity,
     onReady,
     canDispatchTool,
     onHandoffDelivered,
@@ -31,6 +32,7 @@ export const drive = async (
     nodeBinary: string
     epoch: number
     effects: PumpEffects<JsonValue>
+    onCommitActivity?: ((sessionId: SessionId) => () => void) | undefined
     onReady: NonNullable<PumpInput['onReady']>
     canDispatchTool: () => boolean
     onHandoffDelivered: (handoff: PendingHandoff) => void
@@ -112,6 +114,7 @@ export const drive = async (
           sessionId,
           incarnation
         )
+        const finishActivity = onCommitActivity?.(sessionId)
         try {
           await store.commit(
             { ...batch, unconfirmedSteers },
@@ -120,6 +123,7 @@ export const drive = async (
             timing
           )
         } finally {
+          finishActivity?.()
           timing?.finish()
         }
         if (pending != null && store.state().pendingHandoff === null)

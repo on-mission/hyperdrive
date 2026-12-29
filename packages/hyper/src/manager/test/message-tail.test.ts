@@ -154,7 +154,11 @@ test.each([
         .map(([note]) => note.message)
         .filter(message => message.startsWith('Slow store work message-page '))
     ).toEqual([
-      expect.stringMatching(new RegExp(`path=${path} rowsWalked=[1-9]\\d*$`))
+      expect.stringMatching(
+        new RegExp(
+          `path=${path}${path === 'whole-walk' ? ' reason=no-checkpoint' : ''} rowsWalked=[1-9]\\d*$`
+        )
+      )
     ])
   } finally {
     now.mockRestore()
@@ -227,6 +231,104 @@ test('lazy preparation yields, persists progress, and restarts from the last com
       .toBe(601)
   } finally {
     walk.mockRestore()
+  }
+})
+
+test('checkpoint preparation coalesces commits, pauses for active history work, and batches publishes', async () => {
+  const { append, host, reader, state, view } = fixture()
+  append('old', data(Array.from({ length: 1000 }, (_, i) => message(i))))
+  const tail = reader()
+  const snapshot = vi.spyOn(host, 'historySnapshot')
+  const save = MessageTailStore.prototype.save
+  const checkpoints: number[] = []
+  const first = Promise.withResolvers<void>()
+  let releaseDuringBuild: (() => void) | undefined
+  const publish = vi
+    .spyOn(MessageTailStore.prototype, 'save')
+    .mockImplementation(function (this: MessageTailStore, ...args) {
+      const result = save.apply(this, args)
+      checkpoints.push(args[0].cursor)
+      if (args[0].cursor === pageRows) {
+        releaseDuringBuild = tail.foreground(sessionId)
+        first.resolve()
+      }
+      return result
+    })
+  onTestFinished(() => {
+    snapshot.mockRestore()
+    publish.mockRestore()
+  })
+
+  const releaseRead = tail.foreground(sessionId)
+  const releaseCommit = tail.foreground(sessionId)
+  tail.firstUse(sessionId)
+  tail.committed(sessionId)
+  tail.committed(sessionId)
+  expect(snapshot).not.toHaveBeenCalled()
+  releaseRead()
+  await setImmediate()
+  expect(snapshot).not.toHaveBeenCalled()
+  expect(state()).toBeUndefined()
+
+  releaseCommit()
+  await first.promise
+  await setImmediate()
+  expect(checkpoints).toEqual([0, pageRows])
+  releaseDuringBuild?.()
+  const current = view()
+  await expect
+    .poll(() =>
+      host.withRecent(
+        sessionId,
+        store => store.messageTailIndex().open(current.version)?.cursor
+      )
+    )
+    .toBe(1000)
+  expect(checkpoints).toEqual([0, pageRows, 256, 512, 768, 960])
+  expect(current.historyRevision - state()!.cursor).toBeLessThanOrEqual(512)
+})
+
+test('checkpoint preparation discards an encoded point when the history epoch changes', async () => {
+  const { append, directory, reader, state, view } = fixture()
+  append('old', data(Array.from({ length: 80 }, (_, i) => message(i))))
+  const before = view()
+  const post = Worker.prototype.postMessage
+  let changed = false
+  const encoding = vi
+    .spyOn(Worker.prototype, 'postMessage')
+    .mockImplementation(function (this: Worker, value, transfer) {
+      if (value === null && !changed) {
+        changed = true
+        const db = new DatabaseSync(join(directory, 'session.sqlite'))
+        try {
+          db.exec(
+            "UPDATE history_generation SET rewrite = 'changed-during-encoding'"
+          )
+        } finally {
+          db.close()
+        }
+      }
+      post.call(this, value, transfer)
+    })
+  const save = MessageTailStore.prototype.save
+  const epochs: Array<string | undefined> = []
+  const publish = vi
+    .spyOn(MessageTailStore.prototype, 'save')
+    .mockImplementation(function (this: MessageTailStore, ...args) {
+      if (args[0].cursor > 0) epochs.push(args[0].epoch)
+      return save.apply(this, args)
+    })
+  const tail = reader()
+  try {
+    tail.firstUse(sessionId)
+    await expect.poll(() => state()?.cursor).toBe(pageRows)
+    const after = view()
+    expect(after.epoch).not.toBe(before.epoch)
+    expect(epochs).toEqual([after.epoch])
+  } finally {
+    await tail.close()
+    encoding.mockRestore()
+    publish.mockRestore()
   }
 })
 
@@ -467,7 +569,7 @@ test('approval holds keep the durable checkpoint before the hold and drain in sl
   )
 })
 
-test('a first idle message read uses the recent reader without writing an index', async () => {
+test('a first idle message read serves the recent result before preparation', async () => {
   const { directory, append, host, full, view } = fixture()
   append('legacy', data(Array.from({ length: 600 }, (_, i) => message(i))))
   const root = join(directory, '..', '..')
@@ -498,14 +600,15 @@ test('a first idle message read uses the recent reader without writing an index'
     const entries: SharedEntry[] = []
     const { older, newer } = await manager.read(
       { sessionId, messages: 5 },
-      entry => {
+      async entry => {
         entries.push(entry)
+        await setImmediate()
+        expect(indexed()).toBeUndefined()
       }
     )
     expect({ entries, older, newer }).toEqual(recentPart(full(), 5, {}))
     expect(usedRecentBeforePreparation).toBe(true)
-    await setImmediate()
-    expect(indexed()).toBeUndefined()
+    await expect.poll(() => indexed()?.messages).toBe(600)
   } finally {
     recent.mockRestore()
     await manager.close()
@@ -849,7 +952,7 @@ test('an out-of-row checkpoint cannot skip the remainder of a canonical row', as
 test.each([
   'unreadable',
   'missing sequence'
-] as const)('a %s checkpoint answers from the bounded reader without an idle write', async corruption => {
+] as const)('a %s checkpoint answers from the bounded reader while rebuilding', async corruption => {
   const { directory, append, host, full, view, reader } = fixture()
   append('legacy', data(Array.from({ length: 600 }, (_, i) => message(i))))
   const openHost = keeperHost.createKeeperHost
@@ -885,9 +988,6 @@ test.each([
   try {
     const expected = recentPart(full(), 80, {})
     const snapshot = view()
-    const cold = await read()
-    expect(cold).toMatchObject({ ...expected, epoch: snapshot.epoch })
-    expect(cold.through).toBeUndefined()
     await reader().read(snapshot, 80, {})
     const db = new DatabaseSync(join(directory, 'session.sqlite'))
     try {
@@ -915,9 +1015,7 @@ test.each([
     expect(repaired.through).toBeUndefined()
     expect(repaired.entries.every(({ seq }) => seq === undefined)).toBe(true)
     expect(feedReads).toBe(0)
-    await setImmediate()
-    const unchanged = await read()
-    expect(unchanged.through).toBeUndefined()
+    await expect.poll(async () => (await read()).through).toBeDefined()
     expect(feedReads).toBe(0)
   } finally {
     await manager.close()

@@ -459,7 +459,8 @@ export const createSessionManagerForKeeper = async (
               }
             },
       finish(path: 'prepared-index' | 'readRecent' | 'whole-walk') {
-        timing?.finish(`path=${path} rowsWalked=${rowsWalked}`)
+        const reason = path === 'whole-walk' ? ' reason=no-checkpoint' : ''
+        timing?.finish(`path=${path}${reason} rowsWalked=${rowsWalked}`)
       }
     }
   }
@@ -1666,6 +1667,7 @@ export const createSessionManagerForKeeper = async (
       openedSummaries.set(sessionId, summary)
     },
     onSteer: publishLater,
+    onCommitActivity: id => messageTail.foreground(id),
     onCommit(sessionId, batch, harnessAdvanced) {
       changedHistory.add(sessionId)
       if (
@@ -2315,6 +2317,11 @@ export const createSessionManagerForKeeper = async (
   const conversation = conversationMethods({
     host,
     reportRejectedEvent,
+    historyReadActivity(sessionId) {
+      const done = messageTail.foreground(sessionId)
+      messageTail.firstUse(asId(sessionId))
+      return done
+    },
     directory: dataDirectory,
     catalogue: services.selectionCatalogue,
     checkSettings: services.checkSettings,
@@ -2481,6 +2488,17 @@ export const createSessionManagerForKeeper = async (
       )
     )
   }
+
+  const trackRead =
+    (read: SessionManager['read']): SessionManager['read'] =>
+    async (input, onEntry) => {
+      const done = messageTail.foreground(input.sessionId)
+      try {
+        return await read(input, onEntry)
+      } finally {
+        done()
+      }
+    }
 
   const manager: SessionManager = {
     dataDirectory,
@@ -2673,7 +2691,6 @@ export const createSessionManagerForKeeper = async (
           }),
           declaredTools: declared
         })
-        messageTail.created(sessionId)
         known.add(sessionId)
         publishLater(sessionId)
         append(
@@ -3435,7 +3452,7 @@ export const createSessionManagerForKeeper = async (
       }
       return sessions
     },
-    async read(input, onEntry) {
+    read: trackRead(async (input, onEntry) => {
       admitRead()
       if (
         (input.before !== undefined &&
@@ -3483,6 +3500,8 @@ export const createSessionManagerForKeeper = async (
             : { after: input.after as string | null })
         }
         const view = host.historySnapshot(id)
+        if (indexed.messages === undefined && view.historyRevision > pageRows)
+          messageTail.firstUse(id)
         const historyVersion = view.version
         if (indexed.messages !== undefined) {
           const measured = measureMessagePage(view)
@@ -3513,7 +3532,7 @@ export const createSessionManagerForKeeper = async (
             part === null ||
             (part !== undefined && part.through === undefined)
           )
-            messageTail.rebuildOnCommit(id)
+            messageTail.firstUse(id)
           if (part === null) {
             // Keep using the untyped recent cache while the tail index catches up.
             path = 'readRecent'
@@ -3600,6 +3619,7 @@ export const createSessionManagerForKeeper = async (
         return { older: after !== null, newer: false, historyVersion }
       }
       const view = host.historySnapshot(id)
+      if (view.historyRevision > pageRows) messageTail.firstUse(id)
       const historyVersion = view.version
       const epoch = view.epoch
       const head = rowEndSequence(view.historyRevision)
@@ -3748,7 +3768,7 @@ export const createSessionManagerForKeeper = async (
         pages.return(undefined)
         guard.close()
       }
-    },
+    }),
     async subscribe(input, listener) {
       admitRead()
       const id = asId(input.sessionId)
@@ -3874,6 +3894,8 @@ export const createSessionManagerForKeeper = async (
         sub.appendInitial(entries)
         await sub.caughtUp()
       }
+      const done = messageTail.foreground(id)
+      messageTail.firstUse(id)
       try {
         // The replay goes to this subscription alone, a page at a time; live
         // entries reach it only once it has caught up and joined below.
@@ -3990,6 +4012,7 @@ export const createSessionManagerForKeeper = async (
         if (ended) return Object.assign(sub.close, position)
         throw error
       } finally {
+        done()
         waiting.delete(sub)
         if (waiting.size === 0 && replaying.get(input.sessionId) === waiting)
           replaying.delete(input.sessionId)

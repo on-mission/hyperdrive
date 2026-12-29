@@ -768,7 +768,8 @@ export const createSessionHistory = (
   const rawSlotWork = new Map<SessionId, Promise<void>>()
   const prepareRawSlots = async (
     view: HistorySnapshot,
-    assertOpen: () => void
+    assertOpen: () => void,
+    beforeSlice?: () => Promise<void>
   ): Promise<void> => {
     const id = view.sessionId
     for (;;) {
@@ -779,10 +780,13 @@ export const createSessionHistory = (
     const work = (async () => {
       for (const segment of view.segments) {
         if (preparedRawSlots.has(segment)) continue
+        if (beforeSlice !== undefined) await beforeSlice()
         assertOpen()
         const store = files.open(id, segment.incarnation)
         try {
-          if (await store.prepareRawSlots(segment.last, assertOpen))
+          if (
+            await store.prepareRawSlots(segment.last, assertOpen, beforeSlice)
+          )
             preparedRawSlots.add(segment)
         } finally {
           store.close()

@@ -3271,7 +3271,8 @@ export class DurableSessionStore<Body extends JsonValue> {
    */
   async prepareRawSlots(
     through: number,
-    assertOpen: () => void
+    assertOpen: () => void,
+    beforeSlice?: () => Promise<void>
   ): Promise<boolean> {
     const rewrite = this.historyGeneration().rewrite
     const progress = this.db
@@ -3298,6 +3299,7 @@ export class DurableSessionStore<Body extends JsonValue> {
       'INSERT OR REPLACE INTO history_raw_slots_progress VALUES (1, ?, ?)'
     )
     while (position < through) {
+      if (beforeSlice !== undefined) await beforeSlice()
       assertOpen()
       if (this.historyGeneration().rewrite !== rewrite) return false
       const rows = next.all(position, through)
