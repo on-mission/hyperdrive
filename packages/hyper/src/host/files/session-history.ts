@@ -361,12 +361,16 @@ export const createSessionHistory = (
       if (store.historyGeneration().rewrite !== previous.activeRewrite)
         return undefined
       if (local.position < last.last) return undefined
-      const counters = [...previous.counters]
-      counters[counters.length - 1] =
-        store === index ? root : store.historyVersion()
+      const localVersion = store === index ? root : store.historyVersion()
       const revision = last.base + local.position
+      if (
+        localVersion === previous.counters.at(-1) &&
+        revision === previous.historyRevision
+      )
+        return previous
+      const counters = [...previous.counters]
+      counters[counters.length - 1] = localVersion
       const version = historyVersion(counters, revision, local.incarnation)
-      if (version === previous.version) return previous
       const { resume } = store.snapshotState()
       return {
         ...previous,

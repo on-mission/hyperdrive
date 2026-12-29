@@ -322,7 +322,7 @@ test('a new epoch subscriber cannot inherit an old live fold', async () => {
     '../../host/saved-value.js'
   )
   const openHost = keeperHost.createKeeperHost
-  let notify!: () => void
+  let notify: (() => void) | undefined
   const spy = vi
     .spyOn(keeperHost, 'createKeeperHost')
     .mockImplementation(options => {
@@ -354,19 +354,20 @@ test('a new epoch subscriber cannot inherit an old live fold', async () => {
   }
   append('old', [finish('old')])
   const firstView = await read(manager)
+  if (firstView.epoch === undefined || firstView.through === undefined)
+    throw Error('Missing initial sequence position')
   const stopOld = await manager.subscribe(
     {
       sessionId,
-      after: { epoch: firstView.epoch!, seq: firstView.through! }
+      after: { epoch: firstView.epoch, seq: firstView.through }
     },
     () => {}
   )
   onTestFinished(stopOld)
   const db = new DatabaseSync(join(path, 'session.sqlite'))
   try {
-    const row = db
-      .prepare('SELECT value FROM history WHERE position = 5')
-      .get()!
+    const row = db.prepare('SELECT value FROM history WHERE position = 5').get()
+    if (row === undefined) throw Error('Missing old compaction row')
     const old = decodeSavedValue(row['value'] as Uint8Array) as {
       change: unknown
     }
@@ -385,13 +386,15 @@ test('a new epoch subscriber cannot inherit an old live fold', async () => {
     db.close()
   }
   const nextView = await read(manager)
+  if (nextView.epoch === undefined || nextView.through === undefined)
+    throw Error('Missing rewritten sequence position')
   expect(nextView.epoch).not.toBe(firstView.epoch)
   expect(nextView.entries.at(-1)?.id).toBe('rewrite')
   const received: SharedEntry[] = []
   const stopNew = await manager.subscribe(
     {
       sessionId,
-      after: { epoch: nextView.epoch!, seq: nextView.through! }
+      after: { epoch: nextView.epoch, seq: nextView.through }
     },
     entry => {
       received.push(entry)
@@ -407,10 +410,11 @@ test('a new epoch subscriber cannot inherit an old live fold', async () => {
       3
     ) as JsonValue
   ])
+  if (notify === undefined) throw Error('Missing host notification')
   notify()
   await expect.poll(() => received.at(-1)?.id).toBe('barrier')
   const suffix = await read(manager, {
-    after: { epoch: nextView.epoch!, seq: nextView.through! }
+    after: { epoch: nextView.epoch, seq: nextView.through }
   })
   expect(suffix.entries.map(entry => entry.id)).toEqual(['new', 'barrier'])
   expect(received).toEqual(suffix.entries)
