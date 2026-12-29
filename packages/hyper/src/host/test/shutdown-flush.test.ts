@@ -43,15 +43,6 @@ test.each([
   const keeper = new FakeKeeper()
   const provider = fakeProvider()
   const roster = createRoster<LiveAgent>()
-  const takeAway = createTakeAway({
-    processes: {
-      connect: async () => ({ ...keeper.connect(), close() {} }),
-      stop: async () => {}
-    },
-    stopSignals: { wait: (_id: string, stop: () => Promise<void>) => stop() },
-    roster,
-    providerFor: () => provider
-  } as never)
   const runner = createAgentRunner({
     hooks: {},
     roster,
@@ -61,6 +52,16 @@ test.each([
       epoch: () => 1,
       signal: () => new AbortController().signal
     }
+  } as never)
+  const takeAway = createTakeAway({
+    processes: {
+      connect: async () => ({ ...keeper.connect(), close() {} }),
+      stop: async () => {}
+    },
+    stopSignals: { wait: (_id: string, stop: () => Promise<void>) => stop() },
+    roster,
+    runner,
+    providerFor: () => provider
   } as never)
   const stop = async () => {
     if (!detaching) return takeAway(directory, sessionId, 'candidate')

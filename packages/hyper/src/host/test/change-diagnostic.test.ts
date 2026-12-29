@@ -57,6 +57,7 @@ test.each([
   const pending = Promise.withResolvers<null>()
   const lines: Diagnostic[] = []
   const live = {
+    recordSaved: true,
     tools: { cancelAll() {} },
     controller: new AbortController(),
     result: pending.promise,

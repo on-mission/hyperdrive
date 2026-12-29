@@ -355,13 +355,93 @@ test('stopAgent saves a row recorded during the commit in progress, then stops t
   expect(host.sessionSnapshot({ sessionId }).savedSeq).toBe(tail)
 })
 
-test('a stop fails and leaves the Keeper alone when the connection for the last save fails', async () => {
-  const { keeper, attach, stopKeeper } = await fixture()
+const texts = (session: string) => {
+  const store = DurableSessionStore.open<JsonValue>(session)
+  try {
+    return store
+      .history()
+      .flatMap(row => (row.type === 'batch' ? row.batch.display : []))
+      .map(({ event }) => event['text'])
+      .filter(text => text !== undefined)
+  } finally {
+    store.close()
+  }
+}
+
+test.each([
+  'the connection',
+  'the watch'
+])('a stop whose last save loses %s leaves the Keeper alone, and the next stop saves the rest', async lost => {
+  const { keeper, attach, session, stopKeeper } = await fixture()
   const { host } = await attach()
-  keeper.inbound(line({ type: 'event', item: 'first', text: 'first' }))
-  connectKeeper.mockRejectedValue(new Error('no connection'))
-  await expect(host.stopAgent({ sessionId })).resolves.toMatchObject({
-    refused: { message: 'no connection' }
+  const saved = keeper.inbound(
+    line({ type: 'event', item: 'first', text: 'first' })
+  )
+  await vi.waitFor(() =>
+    expect(host.sessionSnapshot({ sessionId }).savedSeq).toBe(saved)
+  )
+  const connect = connectKeeper.getMockImplementation()!
+  connectKeeper.mockImplementation(async () => {
+    // Recorded once the agent's own connection is no longer read.
+    keeper.inbound(line({ type: 'event', item: 'late', text: 'late' }))
+    if (lost === 'the connection') throw new Error('it was lost')
+    return {
+      ...(await connect()),
+      watch: () => ({
+        [Symbol.asyncIterator]: () => ({
+          next: () => Promise.reject(new Error('it was lost'))
+        })
+      })
+    }
   })
+  // The agent's own connection reads nothing more from here on.
+  const abort = vi.spyOn(AbortController.prototype, 'abort')
+  await expect(host.stopAgent({ sessionId })).resolves.toMatchObject({
+    refused: { message: expect.stringContaining('it was lost') }
+  })
+  expect(abort).toHaveBeenCalled()
   expect(stopKeeper).not.toHaveBeenCalled()
+  expect(texts(session)).toEqual(['first'])
+
+  connectKeeper.mockImplementation(connect)
+  stopKeeper.mockImplementation(async () => {
+    expect(texts(session)).toEqual(['first', 'late'])
+  })
+  await expect(host.stopAgent({ sessionId })).resolves.toEqual({ ok: true })
+  expect(stopKeeper).toHaveBeenCalledOnce()
+  expect(texts(session)).toEqual(['first', 'late'])
+})
+
+test('the last save reads only the rows not saved yet, however long the open turn is', async () => {
+  const { keeper, attach, session } = await fixture()
+  const { host } = await attach()
+  keeper.inbound(line({ type: 'start', turn: 'turn' }))
+  let saved = 0
+  for (let i = 0; i < 50; i++)
+    saved = keeper.inbound(
+      line({ type: 'event', item: `item-${i}`, text: `${i}` })
+    )
+  await vi.waitFor(() =>
+    expect(host.sessionSnapshot({ sessionId }).savedSeq).toBe(saved)
+  )
+  const connect = connectKeeper.getMockImplementation()!
+  const watched: number[] = []
+  let late: number | undefined
+  connectKeeper.mockImplementation(async () => {
+    const port = await connect()
+    late ??= keeper.inbound(line({ type: 'event', item: 'late', text: 'late' }))
+    return {
+      ...port,
+      watch: (from: number) => {
+        watched.push(from)
+        return port.watch(from)
+      }
+    }
+  })
+  await expect(host.stopAgent({ sessionId })).resolves.toMatchObject({
+    ok: true
+  })
+  expect(watched[0]).toBeGreaterThan(saved)
+  expect(watched).toHaveLength(1)
+  expect(texts(session).slice(-2)).toEqual(['49', 'late'])
 })

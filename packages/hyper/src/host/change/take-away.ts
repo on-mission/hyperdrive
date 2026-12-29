@@ -7,13 +7,15 @@ import type { ChangeDiagnostic } from './diagnostic.js'
 
 /** Ends one agent and its Keeper. A null slot has only a Keeper to end. */
 export const createTakeAway = ({
+  files,
   processes,
   roster,
+  runner,
   providerFor,
   stopSignals
 }: Pick<
   ChangeContext,
-  'processes' | 'roster' | 'providerFor' | 'stopSignals'
+  'files' | 'processes' | 'roster' | 'runner' | 'providerFor' | 'stopSignals'
 >) => {
   // An agent this host is not driving is known only by its saved session.
   const savedProvider = (directory: string): Provider | undefined => {
@@ -82,8 +84,19 @@ export const createTakeAway = ({
       const keeper = await (connection ?? connect(directory, diagnostic))
       if (keeper !== null)
         try {
-          // The provider ends what its agent is running before the agent stops.
           const provider = driven ?? savedProvider(directory)
+          // No pump did it: there was none, it had failed, or an earlier stop
+          // lost its connection.
+          if (provider !== undefined && live?.recordSaved !== true)
+            await runner.saveRest({
+              sessionId,
+              directory,
+              keeper,
+              provider,
+              visible: () =>
+                live?.visible ?? files.active(sessionId) === directory
+            })
+          // The provider ends what its agent is running before the agent stops.
           await stopSignals.wait(sessionId, signal =>
             processes.stop(keeper, diagnostic, provider, signal)
           )

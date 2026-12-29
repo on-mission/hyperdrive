@@ -1,7 +1,6 @@
 import type { JsonValue, SessionId } from '../../events/values.js'
 import type { Diagnostic } from '../../manager/public.js'
 import type { AnyProvider as Provider } from '../../providers/contract.js'
-import type { CommandInbox } from '../commands.js'
 import type { Failed } from '../failed.js'
 import { type PumpEffects, pump } from '../pump.js'
 import type { PendingHandoff } from '../session-store.js'
@@ -16,10 +15,6 @@ export const drive = async (
   provider: Provider,
   {
     live,
-    keeper = live.keeper,
-    commands = live.commands,
-    saveOnAbort = 'buffered',
-    onInterruptedWrite,
     report,
     socketRoot,
     nodeBinary,
@@ -33,10 +28,6 @@ export const drive = async (
     onExited
   }: {
     live: LiveAgent
-    keeper?: PumpInput['keeper']
-    commands?: CommandInbox
-    saveOnAbort?: PumpInput['saveOnAbort']
-    onInterruptedWrite?: PumpInput['onInterruptedWrite']
     report: ((diagnostic: Diagnostic) => void) | undefined
     socketRoot: string
     nodeBinary: string
@@ -51,7 +42,7 @@ export const drive = async (
   }
 ): Promise<Failed | null> => {
   const { agent } = provider
-  const { store } = live
+  const { store, keeper } = live
   const start = startInput({ provider, store, socketRoot, nodeBinary })
   if ('failure' in start) return start
   // Reattaching within one host tenure still requires a new Keeper lease.
@@ -73,7 +64,7 @@ export const drive = async (
     epoch: Math.max(epoch, identity.maxEpochSeen + 1),
     store: store.pumpStore(),
     ledger: store.ledger,
-    commands,
+    commands: live.commands,
     writeCommandBytes: (id, write) =>
       slowWork(report, 'keeper-write', store.definition.sessionId, write, id),
     queueHeld: live.queueHeld,
@@ -87,8 +78,11 @@ export const drive = async (
     images: provider.support.images,
     start,
     signal: live.controller.signal,
-    saveOnAbort,
-    ...(onInterruptedWrite === undefined ? {} : { onInterruptedWrite }),
+    saveOnAbort: true,
+    lastKeeper: () => live.lastKeeper,
+    onRecordSaved: () => {
+      live.recordSaved = true
+    },
     hasPendingHostOperations: () =>
       live.tools.any() || store.hasPendingDeferredCommands(),
     onReady,
