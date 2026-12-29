@@ -474,17 +474,29 @@ export type SessionManager = {
     input: {
       sessionId: string
       raw?: boolean
-      after?: string | ConversationCursor | null
-      before?: string
-      messages?: number
-      /** Only entries of these types, in log order. */
-      types?: readonly SharedEntry['type'][]
-    },
+    } & (
+      | {
+          after?: string | ConversationCursor | null
+          before?: string
+          messages?: number
+          entries?: never
+          types?: readonly SharedEntry['type'][]
+        }
+      | {
+          entries: number
+          before?: ConversationCursor
+          types: readonly [SharedEntry['type'], ...SharedEntry['type'][]]
+          messages?: never
+          after?: never
+        }
+    ),
     onEntry: (entry: SharedEntry) => void | Promise<void>
   ) => Promise<
     {
       older: boolean
       newer: boolean
+      /** Typed entry pages are delivered only when their coverage is ready. */
+      ready?: boolean
       /** The history version taken when the read began (see readTurns). */
       historyVersion?: HistoryVersion
     } & Partial<SequencePosition>

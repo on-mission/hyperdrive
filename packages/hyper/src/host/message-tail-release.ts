@@ -1,0 +1,170 @@
+import type { DatabaseSync } from 'node:sqlite'
+import { setImmediate } from 'node:timers/promises'
+import type { SharedEntry } from '../events/schema.js'
+
+export const releaseReplayRows = 512
+export const releasePayloadChunk = 128 * 1024
+
+export type TailRelease = {
+  seq: number
+  type: SharedEntry['type']
+  visible: boolean
+  mode: 'inline' | 'raw' | 'replay' | 'payload'
+  value: Uint8Array | null
+  provider: string | null
+}
+
+export type ReleasePublication = {
+  epoch: string
+  through: number
+  entries: readonly TailRelease[]
+}
+
+/** Entries in the active slot are visible only up to its published row end. */
+export class MessageTailReleases {
+  private readonly db: DatabaseSync
+  private readonly prefix: string
+
+  constructor(db: DatabaseSync, prefix: string) {
+    this.db = db
+    this.prefix = prefix
+  }
+
+  private prepare(statement: string) {
+    return this.db.prepare(statement.replaceAll('message_tail_', this.prefix))
+  }
+
+  private get exists(): boolean {
+    return (
+      this.db
+        .prepare(
+          "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?"
+        )
+        .get(`${this.prefix}release_progress`) !== undefined
+    )
+  }
+
+  ensure(): void {
+    if (this.exists) return
+    this.db.exec(
+      `CREATE TABLE IF NOT EXISTS message_tail_release (
+        seq INTEGER PRIMARY KEY, type TEXT NOT NULL, visible INTEGER NOT NULL,
+        mode TEXT NOT NULL, value BLOB, provider TEXT
+      );
+      CREATE INDEX IF NOT EXISTS message_tail_release_type
+        ON message_tail_release (type, seq);
+      CREATE INDEX IF NOT EXISTS message_tail_release_visible
+        ON message_tail_release (type, visible, seq);
+      CREATE TABLE IF NOT EXISTS message_tail_release_payload (
+        seq INTEGER NOT NULL, part INTEGER NOT NULL, bytes BLOB NOT NULL,
+        PRIMARY KEY (seq, part)
+      );
+      CREATE TABLE IF NOT EXISTS message_tail_release_progress (
+        id INTEGER PRIMARY KEY, epoch TEXT NOT NULL, through INTEGER NOT NULL
+      );`.replaceAll('message_tail_', this.prefix)
+    )
+  }
+
+  through(epoch: string): number | undefined {
+    if (!this.exists) return undefined
+    const row = this.prepare(
+      'SELECT through FROM message_tail_release_progress WHERE id = 1 AND epoch = ?'
+    ).get(epoch)
+    return row === undefined ? undefined : Number(row['through'])
+  }
+
+  invalidate(): void {
+    if (this.exists)
+      this.prepare('DELETE FROM message_tail_release_progress').run()
+  }
+
+  write(entries: readonly TailRelease[]): void {
+    if (entries.length === 0) return
+    const write = this.prepare(
+      'INSERT OR REPLACE INTO message_tail_release VALUES (?, ?, ?, ?, ?, ?)'
+    )
+    for (const entry of entries)
+      write.run(
+        entry.seq,
+        entry.type,
+        Number(entry.visible),
+        entry.mode,
+        entry.value,
+        entry.provider
+      )
+  }
+
+  publish({ epoch, through, entries }: ReleasePublication): void {
+    this.write(entries)
+    this.prepare(
+      'INSERT OR REPLACE INTO message_tail_release_progress VALUES (1, ?, ?)'
+    ).run(epoch, through)
+  }
+
+  before(
+    type: string,
+    raw: boolean,
+    bound: number,
+    count: number
+  ): TailRelease[] {
+    return this.prepare(`
+      SELECT seq, type, visible, mode, value, provider FROM message_tail_release
+      WHERE type = ? AND seq < ? ${raw ? '' : 'AND visible = 1'}
+      ORDER BY seq DESC LIMIT ?
+    `)
+      .all(type, bound, count)
+      .map(row => ({
+        seq: Number(row['seq']),
+        type: row['type'] as TailRelease['type'],
+        visible: row['visible'] === 1,
+        mode: row['mode'] as TailRelease['mode'],
+        value: row['value'] as TailRelease['value'],
+        provider: row['provider'] as TailRelease['provider']
+      }))
+  }
+
+  hasNewer(
+    type: string,
+    raw: boolean,
+    bound: number,
+    through: number
+  ): boolean {
+    return (
+      this.prepare(`
+      SELECT 1 FROM message_tail_release
+      WHERE type = ? AND seq >= ? AND seq <= ? ${raw ? '' : 'AND visible = 1'}
+      LIMIT 1
+    `).get(type, bound, through) !== undefined
+    )
+  }
+
+  stagePayload(seq: number, offset: number, bytes: Uint8Array): void {
+    this.prepare(
+      'INSERT OR REPLACE INTO message_tail_release_payload VALUES (?, ?, ?)'
+    ).run(seq, offset, bytes)
+  }
+
+  async payload(
+    seq: number,
+    size: number,
+    check: () => void
+  ): Promise<Uint8Array | undefined> {
+    if (!Number.isSafeInteger(size) || size <= 0) return undefined
+    const bytes = Buffer.allocUnsafe(size)
+    const read = this.prepare(
+      'SELECT bytes FROM message_tail_release_payload WHERE seq = ? AND part = ?'
+    )
+    for (let offset = 0; offset < size; offset += releasePayloadChunk) {
+      check()
+      const part = read.get(seq, offset)?.['bytes']
+      if (
+        !(part instanceof Uint8Array) ||
+        part.byteLength !== Math.min(releasePayloadChunk, size - offset)
+      )
+        return undefined
+      bytes.set(part, offset)
+      if (offset + releasePayloadChunk < size) await setImmediate()
+    }
+    return bytes
+  }
+}

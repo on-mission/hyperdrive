@@ -3648,6 +3648,81 @@ export const createSessionManagerForKeeper = async (
     },
     read: trackRead(async (input, onEntry) => {
       admitRead()
+      if (input.entries !== undefined) {
+        if (
+          !Number.isSafeInteger(input.entries) ||
+          input.entries <= 0 ||
+          !Array.isArray(input.types) ||
+          input.types.length === 0 ||
+          input.messages !== undefined ||
+          input.after !== undefined
+        )
+          throw new HyperFailure(
+            'invalid-request',
+            'Use a positive entry count and a nonempty type list, with an optional before position.',
+            { sessionId: input.sessionId }
+          )
+        const id = asId(input.sessionId)
+        if (!hasSession(id)) history(input.sessionId)
+        const before =
+          input.before === undefined
+            ? undefined
+            : conversationCursorSchema.parse(input.before)
+        const view = host.historySnapshot(id)
+        const through = rowEndSequence(view.historyRevision)
+        if (through === undefined) throw sequenceCapacity(id)
+        const result = {
+          older: false,
+          newer: false,
+          historyVersion: view.version,
+          epoch: view.epoch,
+          through
+        }
+        if (
+          before !== undefined &&
+          (before.epoch !== view.epoch || before.seq > through)
+        )
+          return { ...result, reset: true as const }
+        if (through === 0 || before?.seq === 0)
+          return { ...result, ready: true }
+        const guard = host.guardHistoryEpoch(id, view.epoch)
+        try {
+          const part = await messageTail.readEntries(
+            view,
+            input.entries,
+            input.types,
+            before?.seq,
+            input.raw === true
+          )
+          if (!guard.check())
+            throw new HyperFailure(
+              'other',
+              'The conversation changed during the read.',
+              { sessionId: id }
+            )
+          if (part === undefined) {
+            messageTail.requestReleases(id)
+            return { ...result, ready: false }
+          }
+          for (const entry of part.entries) {
+            if (!guard.check())
+              throw new HyperFailure(
+                'other',
+                'The conversation changed during the read.',
+                { sessionId: id }
+              )
+            await onEntry(entry)
+          }
+          return {
+            ...result,
+            older: part.older,
+            newer: part.newer,
+            ready: true
+          }
+        } finally {
+          guard.close()
+        }
+      }
       if (
         (input.before !== undefined &&
           (input.after !== undefined || input.messages === undefined)) ||

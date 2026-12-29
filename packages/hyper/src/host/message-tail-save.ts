@@ -1,6 +1,5 @@
 import { setImmediate } from 'node:timers/promises'
 import { Worker } from 'node:worker_threads'
-import type { MessageTailHead } from './message-tail-store.js'
 
 type Operation =
   | ['value', number, unknown]
@@ -12,7 +11,7 @@ type Operation =
 const chunkLength = 32 * 1024
 
 /** Flatten a checkpoint so no single structured-clone message carries a large record. */
-function* checkpointOperations(value: MessageTailHead): Generator<Operation> {
+function* checkpointOperations(value: unknown): Generator<Operation> {
   let next = 0
   const objects = new WeakMap<object, number>()
   function* visit(value: unknown): Generator<Operation, number> {
@@ -99,7 +98,7 @@ export const createMessageTailSaver = () => {
   )
 
   return {
-    async encode(head: MessageTailHead, beforeBatch: () => Promise<void>) {
+    async encode(head: unknown, beforeBatch: () => Promise<void>) {
       await beforeBatch()
       let batch: Operation[] = []
       let size = 0
