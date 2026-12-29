@@ -62,13 +62,15 @@ Restore, summarize and switch provider work everywhere because Hyper can carry t
 
 ## Account and usage
 
-| Provider | Sign-in status | Usage history | Plan limits | Reset time when a limit ends a turn |
-| --- | --- | --- | --- | --- |
-| Claude Code | Supported | Supported | Supported[^claude-limits] | Supported |
-| Codex | Supported | Supported | Supported[^codex-limits] | Supported[^derived] |
-| Cursor | Supported | Partial[^cursor-history] | Supported | Not supported[^cursor-reset] |
-| Grok CLI | Supported[^no-email] | Supported[^grok-history] | Supported | Not supported[^grok-reset] |
-| Antigravity | Supported[^no-email] | Supported | Partial[^agy-limits] | Supported[^derived] |
+Where `planLimits()` returns null, a consumer can still show the tokens used: `read({ sessionId, types: ['usage'], entries: N })` gives a conversation's latest usage entries, and `usageHistory()` covers all the usage the harness saved on this machine. Neither shows how much of a plan is left. When a turn has several usage entries, the latest one replaces the others.
+
+| Provider | Sign-in status | Token usage per turn | Usage history | Plan limits | Reset time when a limit ends a turn |
+| --- | --- | --- | --- | --- | --- |
+| Claude Code | Supported | Supported | Supported | Supported[^claude-limits] | Supported |
+| Codex | Supported | Supported | Supported | Supported[^codex-limits] | Supported[^derived] |
+| Cursor | Supported | Supported | Partial[^cursor-history] | Supported | Not supported[^cursor-reset] |
+| Grok CLI | Supported[^no-email] | Supported | Supported[^grok-history] | Supported | Not supported[^grok-reset] |
+| Antigravity | Supported[^no-email] | Supported[^agy-usage] | Supported | Partial[^agy-limits] | Supported[^derived] |
 
 ## Tools
 
@@ -179,7 +181,8 @@ An offline test proves how Hyper handles recorded or made-up harness output. A s
 [^grok-history]: A sub-agent that outlives its parent's turn is missing from Grok's usage files.
 [^claude-limits]: Returns nothing when Claude reports no plan limits for the account.
 [^codex-limits]: Needs a ChatGPT sign-in.
-[^agy-limits]: Not available on Gemini Enterprise accounts, which give Antigravity no quota data. `planLimits()` returns null there.
+[^agy-limits]: Personal Google accounts only, through `agy usage --json`, which has not been verified live. Not supported on Gemini Enterprise, where `planLimits()` returns null: Google keeps the quota call behind its own flag. Its [plans page](https://antigravity.google/docs/plans?app=cli) says quota bars are hidden for these accounts, and that administrators see usage in the Gemini Admin Console or Cloud Billing.
+[^agy-usage]: Seen live on Gemini Enterprise. Personal accounts use the same code. Turns that Antigravity starts by itself, such as a scheduled tick, and turns that end on its quota message carry no token counts, because Antigravity sends none.
 [^derived]: Hyper reads the time from the harness's message, which gives a clock time (Codex) or a duration (Antigravity).
 [^cursor-reset]: Cursor's message gives a date without a time. `planLimits()` has the end of the billing cycle.
 [^grok-reset]: Grok's error gives no time. `planLimits()` has the end of the billing period.
