@@ -995,13 +995,15 @@ export const buildRangeIndex = async (
     revision: view.historyRevision,
     end
   }
+  // An append leaves the captured prefix valid. Publishing it lets the
+  // next run resume even when the session is still committing new rows.
   const check = () => {
     signal.throwIfAborted()
     const current = host.historySequenceHead?.(id)
     return (
       current === undefined ||
       (current.epoch === view.epoch &&
-        current.tail.entry === view.historyRevision)
+        current.tail.entry >= view.historyRevision)
     )
   }
   const nextKeys = new Set(boundaries.map(item => item.messageId))
