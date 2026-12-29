@@ -215,7 +215,7 @@ test('idle position reads and session views leave derived stores untouched', asy
       ...original(options),
       writeReaderCache: write,
       prepareHistory: repair,
-      prepareMessageTailSlots: slots
+      messageTailPages: slots
     }))
   onTestFinished(() => spy.mockRestore())
   const { manager } = await fixture()

@@ -260,7 +260,7 @@ export class HistoryDecodeError extends Error {
 }
 
 // Only the public raw path receives payloads for ordinary vendor frames.
-export type HistoryRaw = boolean | 'slots' | 'display'
+export type HistoryRaw = boolean | 'slots' | 'display' | 'prepare-slots'
 
 export type HistoryEntry<Body extends JsonValue> = {
   cursor: HistoryCursor
@@ -3294,96 +3294,6 @@ export class DurableSessionStore<Body extends JsonValue> {
     )
   }
 
-  /**
-   * Lazily remember the ordering keys of legacy vendor batches, one large
-   * value at a time. Resume from the last durable position after a yield or
-   * restart. A null layout makes subsequent reads diagnose that raw row.
-   */
-  async prepareRawSlots(
-    through: number,
-    assertOpen: () => void,
-    beforeSlice?: () => Promise<void>
-  ): Promise<boolean> {
-    const rewrite = this.historyGeneration().rewrite
-    const progress = this.db
-      .prepare(
-        'SELECT position, rewrite FROM history_raw_slots_progress WHERE id = 1'
-      )
-      .get()
-    let position =
-      progress?.['rewrite'] === rewrite ? Number(progress?.['position']) : 0
-    const next = this.db.prepare(
-      'SELECT position FROM history_raw WHERE position > ? AND position <= ? ORDER BY position LIMIT 32'
-    )
-    const known = this.db.prepare(
-      'SELECT keys FROM history_raw_slots WHERE position = ?'
-    )
-    const read = this.db.prepare('SELECT value FROM history WHERE position = ?')
-    const readRaw = this.db.prepare(
-      'SELECT value AS raw, codec AS raw_codec FROM history_raw WHERE position = ?'
-    )
-    const write = this.db.prepare(
-      'INSERT OR REPLACE INTO history_raw_slots VALUES (?, ?)'
-    )
-    const mark = this.db.prepare(
-      'INSERT OR REPLACE INTO history_raw_slots_progress VALUES (1, ?, ?)'
-    )
-    while (position < through) {
-      if (beforeSlice !== undefined) await beforeSlice()
-      assertOpen()
-      if (this.historyGeneration().rewrite !== rewrite) return false
-      const rows = next.all(position, through)
-      const layouts: { position: number; keys: Uint8Array | null }[] = []
-      let decoded = 0
-      for (const row of rows) {
-        position = Number(row['position'])
-        const savedKeys = known.get(position)?.['keys']
-        if (
-          savedKeys === null ||
-          (savedKeys instanceof Uint8Array &&
-            readRawKeys(savedKeys) !== undefined)
-        )
-          continue
-        const saved = read.get(position)
-        if (saved === undefined) continue
-        const value = decodeHistoryBlob<LocalHistory<Body>>(
-          saved['value'] as Uint8Array,
-          'row',
-          readableHistoryRow
-        ).value
-        if (
-          value?.type !== 'batch' ||
-          (savedKeys === undefined && readableRawKeys(value.rawKeys))
-        )
-          continue
-        const frameRow = readRaw.get(position)
-        if (frameRow === undefined) continue
-        const raw = this.unpackRawFrames(frameRow, false, length => {
-          decoded += length
-        })
-        layouts.push({
-          position,
-          keys:
-            raw?.value === undefined
-              ? null
-              : encodeSavedValue(
-                  (raw.value as unknown as HistoryBatch<Body>['raw']).map(
-                    frame => frame.key
-                  )
-                )
-        })
-        if (raw?.issue !== undefined || decoded >= 1024 * 1024) break
-      }
-      if (rows.length === 0) position = through
-      this.transaction(() => {
-        for (const layout of layouts) write.run(layout.position, layout.keys)
-        mark.run(position, rewrite)
-      })
-      if (position < through) await setImmediate()
-    }
-    return true
-  }
-
   private unpackHistory(
     rows: Iterable<Record<string, unknown>>,
     bindings: ReturnType<
@@ -3444,6 +3354,7 @@ export class DurableSessionStore<Body extends JsonValue> {
             missingRawSlots = true
           const mustDecode =
             mode === 'slots' ||
+            mode === 'prepare-slots' ||
             isChange ||
             (row['slot_position'] != null && side === null) ||
             saved.issue !== undefined
@@ -3530,14 +3441,17 @@ export class DurableSessionStore<Body extends JsonValue> {
     raw: HistoryRaw,
     bindings?: ReturnType<DurableSessionStore<Body>['savedBindings']>
   ): readonly HistoryEntry<Body>[] {
-    return this.unpackHistory(
-      this.historyRows(
-        raw,
-        'WHERE position > ? AND position <= ? ORDER BY position'
-      ).iterate(after, through),
-      bindings,
-      raw
-    )
+    const rows = this.historyRows(
+      raw,
+      'WHERE position > ? AND position <= ? ORDER BY position'
+    ).iterate(after, through)
+    if (raw !== 'prepare-slots') return this.unpackHistory(rows, bindings, raw)
+    const page: HistoryEntry<Body>[] = []
+    for (const entry of this.iterateHistory(rows, bindings, raw)) {
+      page.push(entry)
+      if (entry.missingRawSlots === true) break
+    }
+    return page
   }
 
   /**

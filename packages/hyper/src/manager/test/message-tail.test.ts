@@ -17,7 +17,7 @@ import type { SharedEntry } from '../../events/schema.js'
 import { rowEndSequence } from '../../events/sequence.js'
 import { createSequencedProjection } from '../../events/sequenced-projection.js'
 import { deliversEntry } from '../../events/typed-read.js'
-import type { JsonValue } from '../../events/values.js'
+import type { JsonValue, SessionId } from '../../events/values.js'
 import { createSessionFiles } from '../../host/files/session-files.js'
 import { pageRows } from '../../host/files/session-history.js'
 import * as keeperHost from '../../host/host.js'
@@ -227,7 +227,7 @@ test('a stale message page combines the committed prefix and preserves canonical
     entries => [...project.iterate({ ...snapshot, entries })]
   )
   const range = vi.spyOn(DurableSessionStore.prototype, 'historyRange')
-  const prepare = vi.spyOn(host, 'prepareMessageTailSlots')
+  const prepare = vi.spyOn(MessageTailStore.prototype, 'save')
   onTestFinished(() => {
     range.mockRestore()
     prepare.mockRestore()
@@ -480,7 +480,27 @@ test('lazy preparation yields, persists progress, and restarts from the last com
 })
 
 test('checkpoint preparation coalesces commits, pauses for active history work, and batches publishes', async () => {
-  const { append, host, reader, state, view } = fixture()
+  const { append, files, host, reader, state, view } = fixture()
+  const other = 'other-session' as SessionId
+  const second = DurableSessionStore.create(
+    files.root(other),
+    fixtureDefinition(other, incarnation, {}, { hash: '', tools: [] })
+  )
+  try {
+    second.appendHistory(
+      'other',
+      data([
+        makeEntry(
+          other,
+          { type: 'message.user', text: 'other', steer: false },
+          'm-other',
+          1
+        )
+      ])
+    )
+  } finally {
+    second.close()
+  }
   append('old', data(Array.from({ length: 1000 }, (_, i) => message(i))))
   const tail = reader()
   const snapshot = vi.spyOn(host, 'historySnapshot')
@@ -492,8 +512,9 @@ test('checkpoint preparation coalesces commits, pauses for active history work, 
     .spyOn(MessageTailStore.prototype, 'save')
     .mockImplementation(function (this: MessageTailStore, ...args) {
       const result = save.apply(this, args)
+      if (args[0].checkpoint.state.record.sessionId !== sessionId) return result
       checkpoints.push(args[0].cursor)
-      if (args[0].cursor === pageRows) {
+      if (args[0].cursor === pageRows && releaseDuringBuild === undefined) {
         releaseDuringBuild = tail.foreground(sessionId)
         first.resolve()
       }
@@ -519,7 +540,21 @@ test('checkpoint preparation coalesces commits, pauses for active history work, 
   await first.promise
   await setImmediate()
   expect(checkpoints).toEqual([0, pageRows])
-  releaseDuringBuild?.()
+  const otherView = host.historySnapshot(other)
+  tail.firstUse(other)
+  try {
+    await expect
+      .poll(() =>
+        host.withRecent(
+          other,
+          store => store.messageTailIndex().open(otherView.version)?.messages
+        )
+      )
+      .toBe(1)
+    expect(checkpoints).toEqual([0, pageRows])
+  } finally {
+    releaseDuringBuild?.()
+  }
   const current = view()
   await expect
     .poll(() =>
@@ -531,6 +566,125 @@ test('checkpoint preparation coalesces commits, pauses for active history work, 
     .toBe(1000)
   expect(checkpoints).toEqual([0, pageRows, 256, 512, 768, 960])
   expect(current.historyRevision - state()!.cursor).toBeLessThanOrEqual(512)
+})
+
+test('sub-point commits coalesce until the session goes idle', async () => {
+  const { append, host, reader, view } = fixture()
+  append('seed', data(Array.from({ length: 64 }, (_, i) => message(i))))
+  const tail = reader()
+  await tail.read(view(), 1, {})
+  const save = vi.spyOn(MessageTailStore.prototype, 'saveOpen')
+  vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] })
+  try {
+    for (let i = 0; i < 4; i++) {
+      append(`append-${i}`, data([message(64 + i)]))
+      tail.committed(sessionId)
+      await setImmediate()
+      await vi.advanceTimersByTimeAsync(100)
+      expect(save).not.toHaveBeenCalled()
+    }
+    await vi.advanceTimersByTimeAsync(200)
+    vi.useRealTimers()
+    const current = view()
+    await expect
+      .poll(() =>
+        host.withRecent(
+          sessionId,
+          store => store.messageTailIndex().open(current.version)?.messages
+        )
+      )
+      .toBe(68)
+    expect(save).toHaveBeenCalledTimes(1)
+  } finally {
+    await tail.close()
+    save.mockRestore()
+    vi.useRealTimers()
+  }
+})
+
+test('a checkpoint and its root and incarnation raw layouts publish or roll back together', async () => {
+  const { append, definition, directory, files, reader, state, view } =
+    fixture()
+  append('seed', data(Array.from({ length: 64 }, (_, i) => message(i))))
+  await reader().read(view(), 1, {})
+  const head = state()!
+  const archived = 'archived-slots' as Incarnation
+  const source = files.incarnation(sessionId, archived)
+  DurableSessionStore.create(source, {
+    ...definition,
+    incarnation: archived
+  }).close()
+  const file = join(source, 'session.sqlite')
+  const db = new DatabaseSync(join(directory, 'session.sqlite'))
+  const sibling = new DatabaseSync(file)
+  try {
+    const index = new MessageTailStore(db)
+    const keys = encodeSavedValue(['legacy-key'])
+    const layouts = [
+      { position: 10, keys },
+      { file, position: 10, keys }
+    ]
+    const layout = (store: DatabaseSync) =>
+      store
+        .prepare('SELECT keys FROM history_raw_slots WHERE position = 10')
+        .get()
+    db.exec(`CREATE TRIGGER refuse_point BEFORE INSERT ON message_tail_head
+      BEGIN SELECT RAISE(ABORT, 'refused checkpoint'); END;`)
+    expect(() => index.save(head, [], undefined, layouts)).toThrow(
+      'refused checkpoint'
+    )
+    expect(layout(db)).toBeUndefined()
+    expect(layout(sibling)).toBeUndefined()
+    db.exec('DROP TRIGGER refuse_point')
+    index.save(head, [], undefined, layouts)
+    expect(layout(db)?.['keys']).toEqual(new Uint8Array(keys))
+    expect(layout(sibling)?.['keys']).toEqual(new Uint8Array(keys))
+  } finally {
+    sibling.close()
+    db.close()
+  }
+})
+
+test('a suspended repair retries checkpoint work with backoff', async () => {
+  const { append, host, reader, state } = fixture()
+  append('old', data(Array.from({ length: 80 }, (_, i) => message(i))))
+  const tail = reader()
+  const original = host.guardHistoryEpoch
+  const started = Promise.withResolvers<void>()
+  let suspended = true
+  let attempts = 0
+  const guard = vi
+    .spyOn(host, 'guardHistoryEpoch')
+    .mockImplementation((...args) => {
+      const epoch = original(...args)
+      attempts++
+      started.resolve()
+      return { ...epoch, check: () => !suspended && epoch.check() }
+    })
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+  try {
+    tail.firstUse(sessionId)
+    await started.promise
+    for (let i = 0; i < 12; i++) await setImmediate()
+    expect(attempts).toBe(1)
+    await vi.advanceTimersByTimeAsync(49)
+    expect(attempts).toBe(1)
+    await vi.advanceTimersByTimeAsync(1)
+    await setImmediate()
+    await setImmediate()
+    expect(attempts).toBe(2)
+    await vi.advanceTimersByTimeAsync(99)
+    expect(attempts).toBe(2)
+    suspended = false
+    await vi.advanceTimersByTimeAsync(1)
+    vi.useRealTimers()
+    await expect.poll(() => state()?.cursor).toBe(pageRows)
+    expect(attempts).toBe(3)
+  } finally {
+    await tail.close()
+    guard.mockRestore()
+    vi.useRealTimers()
+  }
 })
 
 test('checkpoint preparation discards an encoded point when the history epoch changes', async () => {
@@ -1797,13 +1951,9 @@ test.each([
     .mockImplementation((view, from, through) =>
       pages(view, from, through, true)
     )
-  const oldPreparation = vi
-    .spyOn(host, 'prepareMessageTailSlots')
-    .mockResolvedValue(undefined)
   try {
     await reader().read(snapshot, 2, {})
   } finally {
-    oldPreparation.mockRestore()
     oldPages.mockRestore()
   }
 
@@ -1849,7 +1999,7 @@ test.each([
       entries: [{ id: 'm0' }, { id: 'm1' }],
       through: rowEndSequence(snapshot.historyRevision)
     })
-    expect(decode).toHaveBeenCalledTimes(1)
+    expect(decode).not.toHaveBeenCalled()
     decode.mockClear()
     expect(await reader().readPrepared(snapshot, 2, {})).toMatchObject({
       through: rowEndSequence(snapshot.historyRevision)
