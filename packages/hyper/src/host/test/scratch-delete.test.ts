@@ -1,5 +1,5 @@
 import { existsSync } from 'node:fs'
-import { mkdtemp, rm } from 'node:fs/promises'
+import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { expect, test, vi } from 'vitest'
 import type { SessionId } from '../../events/values.js'
@@ -8,6 +8,7 @@ import { incarnation } from '../../test/fake-keeper.js'
 import { fakeProvider, fixtureDefinition } from '../../test/fake-provider.js'
 import { testTempRoot } from '../../test/temp-root.js'
 import { type HistoryRecord, historyRecordReader } from '../../usage/history.js'
+import { createScratch } from '../change/scratch.js'
 import { createKeeperHost } from '../host.js'
 import { DurableSessionStore } from '../session-store.js'
 
@@ -125,3 +126,54 @@ test.each<Case>(['deleted'])(
   'deletes the precise scratch target once and repeats the saved %s result',
   exercise
 )
+
+test('deletes a copy its agent names only while it stops', async () => {
+  const directory = await mkdtemp(join(testTempRoot(), 'hyper-scratch-late-'))
+  const settings = { folder: directory }
+  const declaredTools = { tools: [], hash: 'none' }
+  const store = DurableSessionStore.create(
+    directory,
+    fixtureDefinition(scratchId, incarnation, settings, declaredTools)
+  )
+  await writeFile(join(directory, 'keeper.json'), '')
+  const deleted: string[] = []
+  type Args = Parameters<typeof createScratch>
+  const context = {
+    directory,
+    nodeBinary: process.execPath,
+    files: {
+      root: () => directory,
+      active: () => directory,
+      withActive: (_id: string, read: (from: typeof store) => unknown) =>
+        read(store)
+    },
+    gates: { isChanging: () => false, startChange() {}, endChange() {} },
+    lifecycle: { phase: () => 'live' },
+    roster: { get: () => ({ ready: true, commands: { notify() {} } }) },
+    providerFor: () => ({
+      ...fakeProvider(),
+      deleteScratch: async (input: { vendorSessionId: string }) => {
+        deleted.push(input.vendorSessionId)
+        return 'deleted'
+      }
+    })
+  } as unknown as Args[0]
+  const stop: Args[2] = async () => {
+    store.setInitialResume({ vendorSessionId: scratchVendorId })
+  }
+  try {
+    store.stageCreation(
+      { sessionId: scratchId, providerId: 'fake', settings, declaredTools },
+      [],
+      { operationId, incarnation, sourceVendorSessionId: sourceVendorId }
+    )
+    const deleteScratch = createScratch(context, {} as Args[1], stop)
+    await expect(deleteScratch({ scratchId, operationId })).resolves.toEqual({
+      status: 'deleted'
+    })
+    expect(deleted).toEqual([scratchVendorId])
+  } finally {
+    store.close()
+    await rm(directory, { recursive: true, force: true })
+  }
+})

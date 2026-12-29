@@ -44,6 +44,8 @@ export const createScratch = (
   takeAway: TakeAway
 ) => {
   const { files, gates, lifecycle, roster, providerFor } = context
+  const savedId = (id: SessionId) =>
+    files.withActive(id, store => store.state().resume?.vendorSessionId)
   const saved = (id: SessionId) =>
     existsSync(join(files.root(id), 'session.sqlite'))
 
@@ -60,11 +62,7 @@ export const createScratch = (
     if (!existsSync(join(directory, 'keeper.json'))) return { status: 'none' }
     const running = () =>
       roster.get(scratchId) ?? roster.get(scratchId, 'candidate')
-    const reported = () =>
-      files.withActive(
-        scratchId,
-        store => store.state().resume?.vendorSessionId
-      )
+    const reported = () => savedId(scratchId)
     if (running() === undefined) {
       const failed = await attach.open(
         directory,
@@ -192,8 +190,11 @@ export const createScratch = (
           index.saveScratchDeletion(owned, result)
           return result
         }
-        const copy = await findCopy(index)
+        const found = await findCopy(index)
         await stop()
+        // What the agent said last is saved while it stops.
+        const last = 'id' in found ? undefined : savedId(scratchId)
+        const copy = last === undefined ? found : { id: last }
         if (!('id' in copy)) return copy
         if (provider?.deleteScratch === undefined)
           return refused(
