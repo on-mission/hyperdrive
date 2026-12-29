@@ -23,7 +23,8 @@ export const readRecent = async (
   report: (message: string) => void,
   sectionSize = 128,
   sectionRows = recentBuildRows,
-  persist = true
+  persist = true,
+  checkpoint: <T>(work: () => T) => T = work => work()
 ) => {
   const { sessionId } = view
   // A section ends after `sectionSize` messages, or sooner once `sectionRows`
@@ -34,7 +35,7 @@ export const readRecent = async (
   const due = (messages: number, rows: number) =>
     messages >= sectionSize || (messages > 0 && rows >= sectionRows)
   const revision = Math.min(view.historyRevision, view.through ?? Infinity)
-  const slice = timeSlice()
+  const slice = timeSlice(view.measureYield)
   /**
    * The view's rows after `after` through `through`, `sectionSize` at a
    * time, read a page at a time. The event loop gets a turn between chunks,
@@ -64,10 +65,12 @@ export const readRecent = async (
     rows.some(row => (row.decodeIssues?.length ?? 0) > 0) ||
     entries.some(entry => entry.type === 'raw' && entry.issue !== undefined)
 
-  const saved = host.withRecent(sessionId, store =>
-    store.recentAllowed()
-      ? { latest: store.recentSection(Number.MAX_SAFE_INTEGER, 'before') }
-      : undefined
+  const saved = checkpoint(() =>
+    host.withRecent(sessionId, store =>
+      store.recentAllowed()
+        ? { latest: store.recentSection(Number.MAX_SAFE_INTEGER, 'before') }
+        : undefined
+    )
   )
   if (saved === undefined) return undefined
   const latest =
@@ -134,8 +137,8 @@ export const readRecent = async (
       if (index >= 0) return section.count - section.ids.length + index + 1
     }
     if (reset && !persist) return undefined
-    const number = host.withRecent(sessionId, store =>
-      store.recentNumber(value)
+    const number = checkpoint(() =>
+      host.withRecent(sessionId, store => store.recentNumber(value))
     )
     return number !== undefined && number <= total ? number : undefined
   }
@@ -156,27 +159,29 @@ export const readRecent = async (
       : anchor + count < total
         ? anchor + count
         : undefined
-  const { first, last } = host.withRecent(sessionId, store => {
-    const first =
-      start === 0
-        ? undefined
-        : (sections.findLast(section => section.count < start) ??
-          (reset && !persist
-            ? undefined
-            : store.recentSection(start, 'before')))
-    const last =
-      end === undefined
-        ? undefined
-        : ((reset && !persist
-            ? undefined
-            : store.recentSection(end, 'after')) ??
-          sections.find(section => section.count > end))
-    return {
-      first:
-        first !== undefined && first.position <= revision ? first : undefined,
-      last: last !== undefined && last.position <= revision ? last : undefined
-    }
-  })
+  const { first, last } = checkpoint(() =>
+    host.withRecent(sessionId, store => {
+      const first =
+        start === 0
+          ? undefined
+          : (sections.findLast(section => section.count < start) ??
+            (reset && !persist
+              ? undefined
+              : store.recentSection(start, 'before')))
+      const last =
+        end === undefined
+          ? undefined
+          : ((reset && !persist
+              ? undefined
+              : store.recentSection(end, 'after')) ??
+            sections.find(section => section.count > end))
+      return {
+        first:
+          first !== undefined && first.position <= revision ? first : undefined,
+        last: last !== undefined && last.position <= revision ? last : undefined
+      }
+    })
+  )
   const through = last?.position ?? revision
   // A span longer than `sectionRows`, saved by an older reader, gains the
   // sections it lacks as it is projected, so the next page read is short.

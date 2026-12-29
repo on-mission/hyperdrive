@@ -166,6 +166,50 @@ test.each([
   }
 })
 
+test('a message page reports awaited delivery at 500 ms of wall time', async () => {
+  const { directory, append, reader, view } = fixture()
+  append('messages', data(Array.from({ length: 64 }, (_, i) => message(i))))
+  await reader().read(view(), 2, {})
+  const root = join(directory, '..', '..')
+  const report = vi.fn()
+  const manager = await createTestSessionManager({
+    dataDirectory: root,
+    socketRoot: root,
+    keeperBinary: '/nonexistent',
+    providers: [],
+    report
+  })
+  onTestFinished(() => manager.close())
+  let clock = 0
+  const now = vi.spyOn(performance, 'now').mockImplementation(() => clock)
+  const pageNotes = () =>
+    report.mock.calls
+      .map(([note]) => note.message)
+      .filter(message => message.startsWith('Slow store work message-page '))
+  const read = (deliveryMs: number) => {
+    let first = true
+    return manager.read({ sessionId, messages: 2 }, async () => {
+      await Promise.resolve()
+      if (first) {
+        first = false
+        clock += deliveryMs
+      }
+    })
+  }
+  try {
+    await read(499)
+    expect(pageNotes()).toEqual([])
+    await read(500)
+    expect(pageNotes()).toEqual([
+      expect.stringMatching(
+        /syncMs=0\.0 .*historyPagesMs=0\.0 wallMs=500\.0 checkpointMs=0\.0 suffixFoldMs=0\.0 windowReplayMs=0\.0 schedulerYieldsMs=0\.0 deliveryMs=500\.0 otherMs=0\.0 path=prepared-index rowsWalked=[1-9]\d*/
+      )
+    ])
+  } finally {
+    now.mockRestore()
+  }
+})
+
 test('a stale message page combines the committed prefix and preserves canonical sequence numbers', async () => {
   const { host, directory, append, reader, state, view } = fixture()
   append('old', data(Array.from({ length: 1100 }, (_, i) => message(i))))

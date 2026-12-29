@@ -53,8 +53,11 @@ export const storeWork = (
   }
   return {
     start,
-    finish(details?: string) {
-      if (total < 500) return
+    finish(
+      details?: string,
+      wall?: { startedAt: number; endedAt: number; elapsedMs: number }
+    ) {
+      if ((wall?.elapsedMs ?? total) < 500) return
       const times = [...phases]
         .map(([name, ms]) => `${name}Ms=${ms.toFixed(1)}`)
         .join(' ')
@@ -63,7 +66,7 @@ export const storeWork = (
           sessionId,
           message:
             `Slow store work ${step} session=${sessionId} incarnation=${(typeof incarnation === 'function' ? incarnation() : incarnation) ?? 'unknown'} ` +
-            `startedAt=${new Date(startedAt!).toISOString()} endedAt=${new Date(endedAt).toISOString()} ` +
+            `startedAt=${new Date(wall?.startedAt ?? startedAt!).toISOString()} endedAt=${new Date(wall?.endedAt ?? endedAt).toISOString()} ` +
             `syncMs=${total.toFixed(1)} cpuMs=${totalCpu.toFixed(1)} maxSliceMs=${maxSlice.toFixed(1)} maxSliceCpuMs=${maxSliceCpu.toFixed(1)} ${times}` +
             (details === undefined ? '' : ` ${details}`)
         })

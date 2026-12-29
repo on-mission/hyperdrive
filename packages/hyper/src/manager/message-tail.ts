@@ -166,6 +166,14 @@ const lastDelivered = (
   return last
 }
 
+export type MeasureMessagePhase = <T>(
+  phase: 'checkpoint' | 'suffixFold' | 'windowReplay' | 'delivery',
+  work: () => Promise<T>
+) => Promise<T>
+
+const yieldRead = (view: HistorySnapshot) =>
+  view.measureYield?.(setImmediate) ?? setImmediate()
+
 type MessagePositions = Pick<
   MessageTailStore,
   'anchor' | 'seek' | 'readCheckpointBefore'
@@ -199,8 +207,8 @@ const withSuffix = (
       pivot < head.messages ? store.countAfter(pivot, head.messages, type) : 0
     return matching[offset - prefixCount]
   },
-  readCheckpointBefore: (number, check) =>
-    store.readCheckpointBefore(number, check)
+  readCheckpointBefore: (number, check, yieldPage) =>
+    store.readCheckpointBefore(number, check, yieldPage)
 })
 
 const locate = async (
@@ -210,7 +218,8 @@ const locate = async (
   count: number,
   input: Direction,
   assertOpen: () => void,
-  loadHead: () => Promise<MessageTailHead>
+  loadHead: () => Promise<MessageTailHead>,
+  yieldPage: () => Promise<void>
 ) => {
   const user = input.types === undefined || input.types.includes('message.user')
   const text =
@@ -245,7 +254,7 @@ const locate = async (
       ? undefined
       : headMessages < first.number
         ? await loadHead()
-        : await store.readCheckpointBefore(first.number, assertOpen)
+        : await store.readCheckpointBefore(first.number, assertOpen, yieldPage)
   return { from: first?.entry ?? 0, last, newer: last.entry < end.entry, point }
 }
 
@@ -999,10 +1008,10 @@ export const createMessageTail = (
             entries.push(entry)
           if (++work === entryChunk) {
             work = 0
-            await setImmediate()
+            await yieldRead(view)
           }
         }
-        await setImmediate()
+        await yieldRead(view)
       }
       if (number < last.entry)
         throw new UnreadableMessageTail(
@@ -1040,10 +1049,10 @@ export const createMessageTail = (
           }
           if (++work === entryChunk) {
             work = 0
-            await setImmediate()
+            await yieldRead(view)
           }
         }
-        if (number < last.entry) await setImmediate()
+        if (number < last.entry) await yieldRead(view)
       }
       if (covered === 0)
         throw new UnreadableMessageTail(
@@ -1285,11 +1294,11 @@ export const createMessageTail = (
         if (message !== undefined) messages.push(message)
         if (++work === entryChunk) {
           work = 0
-          await setImmediate()
+          await yieldRead(view)
           assertOpen()
         }
       }
-      if (tail.cursor < through) await setImmediate()
+      if (tail.cursor < through) await yieldRead(view)
     }
     return { tail, messages }
   }
@@ -1297,10 +1306,12 @@ export const createMessageTail = (
   const readWindow = async (
     view: HistorySnapshot,
     count: number,
-    direction: Direction
+    direction: Direction,
+    measure: MeasureMessagePhase = (_phase, work) => work()
   ) => {
     assertOpen()
     const id = view.sessionId
+    const yieldPage = () => yieldRead(view)
     let slot: MessageTailSlot | undefined
     async function capture(store: MessageTailStore) {
       slot = store.slot
@@ -1322,7 +1333,7 @@ export const createMessageTail = (
       let captured: MessageTailHead | undefined
       const loadHead = async (): Promise<MessageTailHead> => {
         if (captured !== undefined) return captured
-        const head = await store.readHead(assertOpen)
+        const head = await store.readHead(assertOpen, undefined, yieldPage)
         if (
           head === undefined ||
           (!legacyHead(view, head) && !validHead(view, head)) ||
@@ -1355,37 +1366,45 @@ export const createMessageTail = (
         assertOpen,
         metadata === undefined
           ? async () => header as MessageTailHead
-          : loadHead
+          : loadHead,
+        yieldPage
       )
       if (store.open(view.version) === undefined) return null
       return { legacy, range }
     }
     try {
-      const prepared = await host.withRecentReader(id, capture)
+      const prepared = await measure('checkpoint', () =>
+        host.withRecentReader(id, capture)
+      )
       if (prepared === null) return null
       const { legacy } = prepared
       let { range } = prepared
       if ('head' in prepared && prepared.head !== undefined) {
         const { head, generation } = prepared
-        const { tail, messages } = await extendForRead(view, head, direction)
+        const { tail, messages } = await measure('suffixFold', () =>
+          extendForRead(view, head, direction)
+        )
         assertOpen()
-        range = await host.withRecentReader(id, async store => {
-          const stillPublished = () =>
-            store.isActive() &&
-            store.hasHead() &&
-            store.generation() === generation
-          if (store.slot !== slot || !stillPublished()) return null
-          const located = await locate(
-            withSuffix(store, head, messages),
-            head.messages,
-            tail,
-            count,
-            direction,
-            assertOpen,
-            async () => head
-          )
-          return stillPublished() ? located : null
-        })
+        range = await measure('checkpoint', () =>
+          host.withRecentReader(id, async store => {
+            const stillPublished = () =>
+              store.isActive() &&
+              store.hasHead() &&
+              store.generation() === generation
+            if (store.slot !== slot || !stillPublished()) return null
+            const located = await locate(
+              withSuffix(store, head, messages),
+              head.messages,
+              tail,
+              count,
+              direction,
+              assertOpen,
+              async () => head,
+              yieldPage
+            )
+            return stillPublished() ? located : null
+          })
+        )
       }
       if (range == null) return range
       const point = range.point
@@ -1397,7 +1416,10 @@ export const createMessageTail = (
         throw new UnreadableMessageTail(
           'The checkpoint does not match the sequence index.'
         )
-      return await replayWindow(view, direction, legacy, range)
+      const window = range
+      return await measure('windowReplay', () =>
+        replayWindow(view, direction, legacy, window)
+      )
     } catch (error) {
       if (error instanceof UnreadableMessageTail && slot !== undefined)
         invalid.set(id, { slot, version: view.version })
@@ -1499,11 +1521,12 @@ export const createMessageTail = (
     async readPrepared(
       view: HistorySnapshot,
       count: number,
-      direction: Direction
+      direction: Direction,
+      measure?: MeasureMessagePhase
     ) {
       const id = view.sessionId
       try {
-        return await readWindow(view, count, direction)
+        return await readWindow(view, count, direction, measure)
       } catch (error) {
         if (error instanceof UnreadableMessageTail) {
           views.delete(id)
