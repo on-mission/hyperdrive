@@ -87,7 +87,6 @@ test("a hook annotation keeps Grok's sentence and its kind", () => {
   expect(fold(annotation)).toEqual([
     {
       type: 'notice',
-      kind: 'hooks',
       message: annotation.message,
       vendorKind: 'load_errors'
     }
@@ -99,7 +98,6 @@ test("changed hooks pass on Grok's list of load errors", () => {
   expect(rest).toEqual([])
   expect(notice).toEqual({
     type: 'notice',
-    kind: 'hooks',
     message: changed.load_errors[0],
     errors: changed.load_errors
   })

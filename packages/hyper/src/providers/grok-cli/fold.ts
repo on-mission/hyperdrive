@@ -3179,7 +3179,8 @@ const onCompactReply = (
  * Grok's words about its hooks. `hook_annotation` is a sentence with Grok's
  * own kind (`load_errors`); `hooks_changed` lists the errors themselves and
  * has no sentence, so its message is those errors, one per line. A change
- * without errors says nothing to the user and stays raw.
+ * without errors says nothing to the user and stays raw. The notice has no
+ * `kind`, so an older Hyper still reads it and shows its message.
  */
 const showHooks = (
   state: State,
@@ -3203,7 +3204,6 @@ const showHooks = (
       'notice',
       {
         type: 'notice',
-        kind: 'hooks',
         message,
         ...(vendorKind === null ? {} : { vendorKind }),
         ...(errors.length === 0 ? {} : { errors }),

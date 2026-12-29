@@ -1476,11 +1476,13 @@ const errorEntrySchema = z.object({
 // changes no state and is never a failure. `kind` is Hyper's word,
 // `vendorKind` the harness's own. `errors` is the harness's list of what
 // went wrong, one string each, unchanged. Each is absent when not given.
+// An older reader refuses a `kind` it does not know but ignores a new field,
+// so new facts go in optional fields.
 const noticeSchema = z.object({
   ...envelope,
   type: z.literal('notice'),
   kind: z
-    .enum(['turn-summary', 'conversation-summary', 'goal-not-met', 'hooks'])
+    .enum(['turn-summary', 'conversation-summary', 'goal-not-met'])
     .optional(),
   vendorKind: z.string().exactOptional(),
   errors: z.array(z.string()).exactOptional(),

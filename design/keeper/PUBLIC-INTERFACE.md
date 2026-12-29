@@ -553,13 +553,13 @@ Harnesses can hold work outside the turn being watched: a command left running i
 
 ### What a harness says about its hooks
 
-A harness loads the person's own hooks, and Hyper does not manage them. What the harness says about them is a `notice` of kind `hooks`. It is never a failure and changes no state; whether and how to show it is the consumer's choice.
+A harness loads the person's own hooks, and Hyper does not manage them. What the harness says about them is a `notice` with no `kind`. It is never a failure and changes no state; whether and how to show it is the consumer's choice.
 
 - **`message`** is the harness's sentence, word for word. When the harness gave only a list of errors, it is those errors, one per line.
 - **`vendorKind`** is the harness's own kind for the message, absent when it gave none.
 - **`errors`** is the harness's list of errors, one string each, unchanged and absent when it gave none.
 
-Only Grok sends these (seen in 1.0.116). While a session opens it may say `Hooks loaded with 1 error. See /hooks or grok inspect.` with `vendorKind: 'load_errors'` and no list. The list comes when Grok reports that its hooks changed, such as after the folder is trusted: `errors: ["plugin stripe: skipped unsupported event 'PostToolBatch'"]`. There is one notice per report, and Grok can report the same list twice. A report without errors gives no notice; it stays available as `raw`.
+Only Grok sends these (seen in 1.0.116). While a session opens it may say `Hooks loaded with 1 error. See /hooks or grok inspect.` with `vendorKind: 'load_errors'` and no list. The list comes when Grok reports that its hooks changed, such as after the folder is trusted: `errors: ["plugin stripe: skipped unsupported event 'PostToolBatch'"]`. That report has no `vendorKind`. There is one notice per report, and Grok can report the same list twice. A report without errors gives no notice; it stays available as `raw`. `vendorKind` and `errors` are optional fields, so an older Hyper reading the same log still gives the notice with its `message`.
 
 ### File changes made by a shell command
 
