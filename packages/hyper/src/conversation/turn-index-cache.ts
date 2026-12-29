@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto'
 import type { NamedModel } from '../events/model-name.js'
 import type { LogEntry } from '../events/schema.js'
 import { TurnId } from '../events/turn-id.js'
@@ -16,6 +17,7 @@ import {
   type RangeHead,
   type RangeTurn,
   rangeBoundaries,
+  rangeHeadSchema,
   rangeIndexVersion
 } from './range-size.js'
 import {
@@ -59,72 +61,60 @@ const TAIL_ROW = -1
 // A small row for session metadata. Reading the head blob would deserialize
 // every turn span, message lookup and checkpoint just to count the turns.
 const TURN_COUNT_ROW = -2
-const RANGE_FACTS_ROW = -3
-export const RANGE_HEAD_ROW = -4
 const RANGE_BATCH_ROWS = 128
 
-type SavedRangeFacts = {
-  version: typeof rangeIndexVersion
-  epoch: string
+type RangeCheckpoint = {
+  from: TurnIndexCheckpointRow
+  range: RangeFacts
+}
+type SavedRangeCheckpoint = {
+  from: TurnIndexCheckpointRow
   revision: number
-  cursor: number | null
+  prefix?: RangeFacts['prefix']
   context: RangeFacts['context']
-  parts: number
+  turns: number
+  texts: number
 }
 
-type RangeFactsPart =
-  | { turns: RangeFacts['turns'] }
-  | { texts: RangeFacts['texts'] }
-  | { hidden: RangeFacts['hidden'] }
-
-const readRangeFacts = async (
+const readRangeCheckpoint = async (
   host: Host,
   id: SessionId,
-  checkpoint: SavedRangeFacts,
-  signal: AbortSignal | undefined
-): Promise<RangeFacts | undefined> => {
+  head: RangeHead,
+  signal: AbortSignal
+): Promise<RangeCheckpoint | undefined> => {
+  const saved = host.readRangeRow?.(id, 'checkpoint', head) as
+    | SavedRangeCheckpoint
+    | undefined
   if (
-    !Number.isSafeInteger(checkpoint.parts) ||
-    checkpoint.parts < 0 ||
-    !isObject(checkpoint.context)
+    saved === undefined ||
+    !Number.isSafeInteger(saved.turns) ||
+    !Number.isSafeInteger(saved.texts)
   )
     return undefined
-  const slice = timeSlice()
-  const facts: RangeFacts = {
+  const range: RangeFacts = {
+    ...(saved.prefix === undefined ? {} : { prefix: saved.prefix }),
+    context: saved.context,
     turns: [],
     texts: [],
-    hidden: [],
-    context: checkpoint.context
+    hidden: []
   }
-  for (let index = 0; index < checkpoint.parts; index++) {
-    signal?.throwIfAborted()
-    let value: RangeFactsPart | undefined
-    try {
-      value = host.readRangeRow?.(
+  const slice = timeSlice()
+  for (const kind of ['turns', 'texts'] as const) {
+    for (let part = 0; part < saved[kind]; part++) {
+      signal.throwIfAborted()
+      const chunk = host.readRangeRow?.(
         id,
-        `facts/${index}`,
-        checkpoint.epoch,
-        checkpoint.revision
-      ) as RangeFactsPart | undefined
-    } catch {
-      return undefined
+        `checkpoint/${saved.revision}/${kind}/${part}`,
+        head
+      )
+      if (!Array.isArray(chunk) || chunk.length > RANGE_BATCH_ROWS)
+        return undefined
+      if (kind === 'turns') range.turns.push(...chunk)
+      else range.texts.push(...chunk)
+      await slice()
     }
-    if (value === undefined) return undefined
-    if ('turns' in value) facts.turns.push(...value.turns)
-    else if ('texts' in value) facts.texts.push(...value.texts)
-    else facts.hidden.push(...value.hidden)
-    await slice()
   }
-  return facts
-}
-
-function* splitRangeFacts(facts: RangeFacts): Generator<RangeFactsPart> {
-  for (let offset = 0; offset < facts.turns.length; offset += RANGE_BATCH_ROWS)
-    yield { turns: facts.turns.slice(offset, offset + RANGE_BATCH_ROWS) }
-  for (let offset = 0; offset < facts.texts.length; offset += RANGE_BATCH_ROWS)
-    yield { texts: facts.texts.slice(offset, offset + RANGE_BATCH_ROWS) }
-  for (let offset = 0; offset < facts.hidden.length; offset += RANGE_BATCH_ROWS)
-    yield { hidden: facts.hidden.slice(offset, offset + RANGE_BATCH_ROWS) }
+  return { from: saved.from, range }
 }
 
 export const indexedTurnCount = (
@@ -173,7 +163,11 @@ type Host = Pick<
   Partial<
     Pick<
       ReturnType<typeof createKeeperHost>,
-      'readRangeRow' | 'saveRangeRows' | 'historySequenceHead'
+      | 'readRangeRow'
+      | 'readRangeHead'
+      | 'saveRangeRows'
+      | 'publishRangeHead'
+      | 'historySequenceHead'
     >
   >
 type Names = (provider: string, model: string) => NamedModel
@@ -379,24 +373,10 @@ export const extendTurnIndex = async (
       ? row
       : undefined
   const from = tailFrom ?? checkpointFrom
-  const savedFacts =
-    host.saveRangeRows === undefined
-      ? undefined
-      : (host.readTurnIndexRow(id, RANGE_FACTS_ROW) as
-          | SavedRangeFacts
-          | undefined)
-  const rangeFrom =
-    from !== undefined &&
-    savedFacts !== undefined &&
-    savedFacts.version === rangeIndexVersion &&
-    savedFacts.epoch === view.epoch &&
-    savedFacts.cursor === from.cursor
-      ? await readRangeFacts(host, id, savedFacts, options.signal)
-      : undefined
   const resumed =
     from === undefined || usable === undefined
       ? undefined
-      : { head: usable, from, rangeFrom }
+      : { head: usable, from }
   const run = await feed(host, view, current, resumed, every, options)
   // A cut of an entry fed before the checkpoint is only exact from the start.
   const result =
@@ -405,72 +385,11 @@ export const extendTurnIndex = async (
       : run
   if (result === 'from-start')
     throw new Error('A fresh turn index cannot need a fresh start.')
-  const rangeRows: { id: number; position: number; value: unknown }[] = []
-  const stillCurrent = () => {
-    const current = host.historySequenceHead?.(id)
-    return (
-      current === undefined ||
-      (current.epoch === view.epoch &&
-        current.tail.entry === view.historyRevision)
-    )
-  }
-  if (result.range !== undefined && host.saveRangeRows !== undefined) {
-    const { facts } = result.range
-    const { end, boundaries } = await rangeBoundaries(facts)
-    const head = {
-      version: rangeIndexVersion,
-      epoch: view.epoch,
-      revision: view.historyRevision,
-      end
-    } as const
-    const slice = timeSlice()
-    for (
-      let offset = 0;
-      offset < boundaries.length;
-      offset += RANGE_BATCH_ROWS
-    ) {
-      options.signal?.throwIfAborted()
-      if (!stillCurrent()) return result.head
-      host.saveRangeRows(
-        id,
-        head,
-        boundaries.slice(offset, offset + RANGE_BATCH_ROWS).map(value => ({
-          key: `message/${value.messageId}`,
-          value
-        }))
-      )
-      await slice()
-    }
-    let parts = 0
-    for (const value of splitRangeFacts(facts)) {
-      options.signal?.throwIfAborted()
-      if (!stillCurrent()) return result.head
-      host.saveRangeRows(id, head, [{ key: `facts/${parts++}`, value }])
-      await slice()
-    }
-    if (!stillCurrent()) return result.head
-    rangeRows.push(
-      {
-        id: RANGE_FACTS_ROW,
-        position: result.head.position,
-        value: {
-          version: rangeIndexVersion,
-          epoch: view.epoch,
-          revision: view.historyRevision,
-          cursor: result.head.cursor,
-          context: facts.context,
-          parts
-        } satisfies SavedRangeFacts
-      },
-      { id: RANGE_HEAD_ROW, position: result.head.position, value: head }
-    )
-  }
   options.signal?.throwIfAborted()
   host.saveTurnIndex(
     id,
     [
       ...result.rows,
-      ...rangeRows,
       {
         id: TAIL_ROW,
         position: result.tail.position,
@@ -504,11 +423,11 @@ const feed = async (
     | {
         head: TurnIndexHead
         from: TurnIndexCheckpointRow
-        rangeFrom: RangeFacts | undefined
+        rangeFrom?: RangeFacts
       }
     | undefined,
   every: number,
-  options: { name: Names; signal?: AbortSignal }
+  options: { name: Names; signal?: AbortSignal; range?: true }
 ): Promise<
   | 'from-start'
   | {
@@ -519,17 +438,19 @@ const feed = async (
     }
 > => {
   const { from } = resumed ?? {}
-  const range =
-    host.saveRangeRows === undefined ||
-    (resumed !== undefined && resumed.rangeFrom === undefined)
-      ? undefined
-      : (resumed?.rangeFrom ??
-        ({
-          turns: [],
-          hidden: [],
-          texts: [],
-          context: { used: null, compactions: 0 }
-        } satisfies RangeFacts))
+  const range: RangeFacts | undefined = options.range
+    ? (resumed?.rangeFrom ?? {
+        turns: [],
+        hidden: [],
+        texts: [],
+        context: { used: null, compactions: 0 }
+      })
+    : undefined
+  const resumedVendors = new Set(
+    from?.turnIndex.vendorTurns.map(([vendor]) => vendor)
+  )
+  const unknownVendors = new Set<string>()
+  const carriedMessages = new Set(from?.turnIndex.messages.map(([key]) => key))
   const aliases = new Map<string, string>()
   const helperItems = new Set<string>()
   const rangeTurns = new Map<TurnId, RangeTurn>(
@@ -644,6 +565,37 @@ const feed = async (
           part.initialBindingId ?? view.definition.incarnation
         )
         for (const entry of part.entries) {
+          if (range?.prefix !== undefined && from !== undefined) {
+            if (
+              entry.type === 'session.compacted' ||
+              entry.type === 'session.restored' ||
+              entry.type === 'session.rebound' ||
+              entry.type === 'session.switched' ||
+              entry.type === 'session.forked'
+            )
+              return 'from-start'
+            if (entry.type === 'turn.started' && entry.turnId !== undefined) {
+              resumedVendors.add(entry.turnId)
+              unknownVendors.delete(entry.turnId)
+            }
+            if (
+              (entry.type === 'message.user' ||
+                entry.type === 'text.completed' ||
+                entry.type === 'question.answered' ||
+                entry.type === 'usage') &&
+              entry.turnId !== undefined &&
+              !resumedVendors.has(entry.turnId)
+            )
+              unknownVendors.add(entry.turnId)
+            if (entry.type === 'message.user' && entry.messageId !== undefined)
+              carriedMessages.add(entry.messageId)
+            if (
+              entry.type === 'message.resolved' &&
+              entry.outcome === 'delivered' &&
+              !carriedMessages.has(entry.messageId)
+            )
+              return 'from-start'
+          }
           if (entry.type === 'session.compacted')
             cutEntries.set(position, {
               eventIds: entry.collapsedEventIds,
@@ -673,7 +625,10 @@ const feed = async (
           }
           const attributed = facts.push(entry, position)
           if (range !== undefined) {
-            const helper = entry.helperId !== undefined
+            const helper =
+              entry.helperId !== undefined ||
+              (attributed != null &&
+                rangeTurns.get(attributed)?.helper === true)
             if (helper) helperItems.add(entry.id)
             if (entry.type === 'message.user' && entry.messageId !== undefined)
               aliases.set(entry.id, entry.messageId)
@@ -703,10 +658,12 @@ const feed = async (
               entry.type === 'usage' &&
               entry.context.used !== null
             ) {
-              range.context = { ...range.context, used: entry.context.used }
               const turn =
                 attributed == null ? undefined : rangeTurns.get(attributed)
-              if (turn !== undefined) turn.measured = entry.context.used
+              if (turn?.helper !== true) {
+                range.context = { ...range.context, used: entry.context.used }
+                if (turn !== undefined) turn.measured = entry.context.used
+              }
             }
           }
           position++
@@ -735,6 +692,7 @@ const feed = async (
   } finally {
     pages.return(undefined)
   }
+  if (unknownVendors.size > 0) return 'from-start'
   const settled = openIndex(view.definition.incarnation)
   const spans = new Map<TurnId, TurnSpan>(
     (resumed?.head.turns ?? []).map(span => [span.id, { ...span }])
@@ -787,7 +745,11 @@ const feed = async (
       await slice()
     }
     for (const item of built.items) {
-      if (helperItems.has(item.item.id)) continue
+      if (
+        helperItems.has(item.item.id) ||
+        (item.turn !== null && rangeTurns.get(item.turn.id)?.helper === true)
+      )
+        continue
       const measured = measureRangeItem(item, aliases.get(item.item.id))
       if (measured !== undefined) range.texts.push(measured)
       await slice()
@@ -935,6 +897,186 @@ const feed = async (
     tail: { position, value: tailValue },
     ...(range === undefined ? {} : { range: { facts: range } })
   }
+}
+
+/**
+ * The range producer has its own published prefix and never runs from
+ * extendTurnIndex. Old boundary rows are reused on an append. A rewrite
+ * or a late entry which could change a sealed prefix starts a new build.
+ */
+export const buildRangeIndex = async (
+  host: Host,
+  id: SessionId,
+  name: Names,
+  signal: AbortSignal,
+  rebuild = false
+): Promise<void> => {
+  if (host.saveRangeRows === undefined || host.publishRangeHead === undefined)
+    return
+  const view = host.historySnapshot(id)
+  const segments = segmentsOf(view)
+  let previous: RangeHead | undefined
+  if (!rebuild) {
+    try {
+      const parsed = rangeHeadSchema.safeParse(host.readRangeHead?.(id))
+      if (parsed.success) previous = parsed.data
+    } catch {
+      // The head is derived data and can be rebuilt from the log.
+    }
+  }
+  if (
+    previous?.epoch === view.epoch &&
+    previous.revision === view.historyRevision
+  )
+    return
+  type BuildOptions = Parameters<typeof feed>[5]
+  const options: BuildOptions = { name, signal, range: true }
+  let from: RangeCheckpoint | undefined
+  if (
+    previous?.epoch === view.epoch &&
+    previous.revision < view.historyRevision
+  ) {
+    try {
+      from = await readRangeCheckpoint(host, id, previous, signal)
+    } catch {
+      // An unreadable derived checkpoint is rebuilt from saved history.
+    }
+  }
+  // This head supplies only carried metadata. The range producer never
+  // loads the foreground index's history-sized span and message arrays.
+  const oldBoundaries =
+    from === undefined ? [] : (await rangeBoundaries(from.range)).boundaries
+  const carried: TurnIndexHead | undefined =
+    from === undefined
+      ? undefined
+      : {
+          version,
+          segments,
+          position: from.from.position,
+          cursor: from.from.cursor,
+          initialBindingId: from.from.initialBindingId,
+          turns: [],
+          cuts: [],
+          checkpoints: [],
+          messages: [],
+          tail: {
+            row: TAIL_ROW,
+            position: from.from.position,
+            cursor: from.from.cursor
+          },
+          logic: TURN_INDEX_LOGIC,
+          model: modelOf(view)
+        }
+  let append = from !== undefined && carried !== undefined
+  let built = await feed(
+    host,
+    view,
+    segments,
+    from === undefined || carried === undefined
+      ? undefined
+      : { head: carried, from: from.from, rangeFrom: from.range },
+    Infinity,
+    options
+  )
+  if (built === 'from-start') {
+    append = false
+    built = await feed(host, view, segments, undefined, Infinity, options)
+  }
+  if (built === 'from-start' || built.range === undefined) return
+  const { end, boundaries, suffix } = await rangeBoundaries(built.range.facts)
+  const head: RangeHead = {
+    version: rangeIndexVersion,
+    generation:
+      append && previous !== undefined ? previous.generation : randomUUID(),
+    epoch: view.epoch,
+    revision: view.historyRevision,
+    end
+  }
+  const check = () => {
+    signal.throwIfAborted()
+    const current = host.historySequenceHead?.(id)
+    return (
+      current === undefined ||
+      (current.epoch === view.epoch &&
+        current.tail.entry === view.historyRevision)
+    )
+  }
+  const nextKeys = new Set(boundaries.map(item => item.messageId))
+  const oldByKey = new Map(oldBoundaries.map(item => [item.messageId, item]))
+  const outgoing: { key: string; value: unknown }[] = boundaries
+    .filter(
+      item =>
+        !append ||
+        JSON.stringify(item) !== JSON.stringify(oldByKey.get(item.messageId))
+    )
+    .map(value => ({ key: `message/${value.messageId}`, value }))
+  if (append)
+    for (const { messageId } of oldBoundaries)
+      if (!nextKeys.has(messageId))
+        outgoing.push({ key: `message/${messageId}`, value: null })
+  const slice = timeSlice()
+  for (let offset = 0; offset < outgoing.length; offset += RANGE_BATCH_ROWS) {
+    if (!check()) return
+    host.saveRangeRows(
+      id,
+      head,
+      outgoing.slice(offset, offset + RANGE_BATCH_ROWS)
+    )
+    await slice()
+  }
+  const last = built.tail.value
+  const retained = new Set(suffix.turns.map(turn => turn.id))
+  if (last.turnIndex.active !== null) retained.add(last.turnIndex.active)
+  const retain = (turn: TurnId | null) => turn === null || retained.has(turn)
+  const checkpoint: SavedRangeCheckpoint = {
+    revision: head.revision,
+    ...(suffix.prefix === undefined ? {} : { prefix: suffix.prefix }),
+    context: suffix.context,
+    turns: Math.ceil(suffix.turns.length / RANGE_BATCH_ROWS),
+    texts: Math.ceil(suffix.texts.length / RANGE_BATCH_ROWS),
+    from: {
+      ...last,
+      turnIndex: {
+        ...last.turnIndex,
+        turns: last.turnIndex.turns.filter(turn => retained.has(turn.id)),
+        vendorTurns: last.turnIndex.vendorTurns.filter(([, turn]) =>
+          retained.has(turn)
+        ),
+        messages: last.turnIndex.messages.filter(([, message]) =>
+          retain(message.turn)
+        ),
+        latest: retain(last.turnIndex.latest?.turn ?? null)
+          ? last.turnIndex.latest
+          : null,
+        tools: [],
+        requests: [],
+        settledBatches: []
+      },
+      facts: {
+        ...last.facts,
+        vendorTurns: last.facts.vendorTurns.filter(([, turn]) =>
+          retained.has(turn)
+        ),
+        openTools: []
+      }
+    }
+  }
+  for (const kind of ['turns', 'texts'] as const) {
+    for (let part = 0; part < checkpoint[kind]; part++) {
+      if (!check()) return
+      const offset = part * RANGE_BATCH_ROWS
+      host.saveRangeRows(id, head, [
+        {
+          key: `checkpoint/${head.revision}/${kind}/${part}`,
+          value: suffix[kind].slice(offset, offset + RANGE_BATCH_ROWS)
+        }
+      ])
+      await slice()
+    }
+  }
+  if (!check()) return
+  host.saveRangeRows(id, head, [{ key: 'checkpoint', value: checkpoint }])
+  if (check()) host.publishRangeHead(id, head)
 }
 
 /** A part of the log a bounded turn read needs, read from a checkpoint. */

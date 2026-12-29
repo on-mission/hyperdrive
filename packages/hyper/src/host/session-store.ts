@@ -2024,37 +2024,69 @@ export class DurableSessionStore<Body extends JsonValue> {
     }
   }
 
-  /** One keyed boundary from the index build that covers the read snapshot. */
-  turnIndexRange(key: string, epoch: string, revision: number): unknown {
-    if (!exists(this.db, 'turn_index_ranges')) return undefined
+  turnRangeHead(): unknown {
+    if (!exists(this.db, 'turn_range_head')) return undefined
+    const row = this.db
+      .prepare('SELECT value FROM turn_range_head WHERE id = 1')
+      .get()
+    return row === undefined
+      ? undefined
+      : deserialize(row['value'] as Uint8Array)
+  }
+
+  /** Staged rows are invisible until their revision is published. */
+  turnIndexRange(
+    key: string,
+    head: Pick<RangeHead, 'generation' | 'revision'>
+  ): unknown {
+    if (!exists(this.db, 'turn_range_revisions')) return undefined
     const row = this.db
       .prepare(`
-      SELECT value FROM turn_index_ranges
-      WHERE id = ? AND epoch = ? AND revision = ?
+      SELECT value FROM turn_range_rows
+      JOIN turn_range_revisions USING (generation, revision)
+      WHERE generation = ? AND id = ? AND revision <= ?
+      ORDER BY revision DESC LIMIT 1
     `)
-      .get(key, epoch, revision)
+      .get(head.generation, key, head.revision)
     return row === undefined
       ? undefined
       : deserialize(row['value'] as Uint8Array)
   }
 
   saveRangeRows(
-    head: Pick<RangeHead, 'epoch' | 'revision'>,
+    head: Pick<RangeHead, 'generation' | 'revision'>,
     rows: readonly { key: string; value: unknown }[]
   ): void {
     this.db.exec(`
-      CREATE TABLE IF NOT EXISTS turn_index_ranges (
-        id TEXT PRIMARY KEY, epoch TEXT NOT NULL, revision INTEGER NOT NULL, value BLOB NOT NULL
-      )
+      CREATE TABLE IF NOT EXISTS turn_range_rows (
+        generation TEXT NOT NULL, id TEXT NOT NULL, revision INTEGER NOT NULL,
+        value BLOB NOT NULL, PRIMARY KEY (generation, id, revision)
+      ) WITHOUT ROWID
     `)
-    const write = this.db.prepare(`
-      INSERT INTO turn_index_ranges VALUES (?, ?, ?, ?)
-      ON CONFLICT(id) DO UPDATE SET
-        epoch = excluded.epoch, revision = excluded.revision, value = excluded.value
-    `)
+    const write = this.db.prepare(
+      'INSERT OR REPLACE INTO turn_range_rows VALUES (?, ?, ?, ?)'
+    )
     this.transaction(() => {
       for (const { key, value } of rows)
-        write.run(key, head.epoch, head.revision, serialize(value))
+        write.run(head.generation, key, head.revision, serialize(value))
+    })
+  }
+
+  publishRangeHead(head: RangeHead): void {
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS turn_range_head (id INTEGER PRIMARY KEY, value BLOB NOT NULL);
+      CREATE TABLE IF NOT EXISTS turn_range_revisions (
+        generation TEXT NOT NULL, revision INTEGER NOT NULL,
+        PRIMARY KEY (generation, revision)
+      ) WITHOUT ROWID
+    `)
+    this.transaction(() => {
+      this.db
+        .prepare('INSERT OR REPLACE INTO turn_range_revisions VALUES (?, ?)')
+        .run(head.generation, head.revision)
+      this.db
+        .prepare('INSERT OR REPLACE INTO turn_range_head VALUES (1, ?)')
+        .run(serialize(head))
     })
   }
 

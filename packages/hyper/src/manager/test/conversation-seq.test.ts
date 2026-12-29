@@ -5,6 +5,7 @@ import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { serialize } from 'node:v8'
 import { expect, onTestFinished, test, vi } from 'vitest'
+import { rangeHeadSchema } from '../../conversation/range-size.js'
 import { entry, turns } from '../../conversation/test/history-fixture.js'
 import { connectSessionManager } from '../../endpoint/client.js'
 import { serveSessionManager } from '../../endpoint/server.js'
@@ -769,7 +770,7 @@ test('range size is read-only until indexed, and reports the same positions loca
       ...event,
       id: `helper-${event.id}`,
       turnId: 'vendor-helper',
-      helperId: 'helper'
+      ...(event.type === 'text.completed' ? {} : { helperId: 'helper' })
     })
   const append = (id: string, events: readonly (typeof log)[number][]) => {
     const store = DurableSessionStore.open(path)
@@ -790,10 +791,13 @@ test('range size is read-only until indexed, and reports the same positions loca
     const remote = await connectSessionManager({ dataDirectory: root })
     const pages = vi.spyOn(DurableSessionStore.prototype, 'historyRange')
     onTestFinished(() => pages.mockRestore())
-    expect(await remote.rangeSize(above)).toEqual({ ready: false })
-    expect(await remote.getSession({ sessionId })).not.toHaveProperty('turns')
+    expect(await manager.rangeSize(above)).toEqual({ ready: false })
     expect(pages).not.toHaveBeenCalled()
+    expect(await remote.getSession({ sessionId })).not.toHaveProperty('turns')
     await manager.readConversation({ sessionId, fromTurn: TurnId.nth(1) })
+    await vi.waitFor(async () =>
+      expect(await remote.rangeSize(above)).toMatchObject({ ready: true })
+    )
     pages.mockClear()
     const prefix = await remote.rangeSize(above)
     // The original fixture seeds three turnless messages before these turns.
@@ -834,16 +838,18 @@ test('range size is read-only until indexed, and reports the same positions loca
     ])
     expect(await remote.rangeSize(below)).toEqual({ ready: false })
     await manager.readConversation({ sessionId, fromTurn: TurnId.nth(1) })
-    expect(await remote.rangeSize(below)).toMatchObject({
-      ready: true,
-      turns: 2,
-      userMessages: 3,
-      vendorUserMessages: 1,
-      answers: 1,
-      summaries: 0,
-      assistantTurnsWithText: 1,
-      characters: 38
-    })
+    await vi.waitFor(async () =>
+      expect(await remote.rangeSize(below)).toMatchObject({
+        ready: true,
+        turns: 2,
+        userMessages: 3,
+        vendorUserMessages: 1,
+        answers: 1,
+        summaries: 0,
+        assistantTurnsWithText: 1,
+        characters: 38
+      })
+    )
   } finally {
     await server.close()
   }
@@ -888,6 +894,14 @@ test('range sizes count folded summary characters without a turn or message', as
   })
   expect(checkpoint.turns).toHaveLength(1)
   expect(checkpoint.items.some(item => item.kind === 'compaction')).toBe(true)
+  await vi.waitFor(async () =>
+    expect(
+      await manager.rangeSize({
+        sessionId,
+        above: { messageId: 'message-2' }
+      })
+    ).toMatchObject({ ready: true })
+  )
   const result = await manager.rangeSize({
     sessionId,
     above: { messageId: 'message-2' }
@@ -905,6 +919,90 @@ test('range sizes count folded summary characters without a turn or message', as
   await expect(
     manager.rangeSize({ sessionId, above: { messageId: 'message-1' } })
   ).rejects.toMatchObject({ kind: 'invalid-request' })
+})
+
+test('range production stays off turn reads, stages safely, and retries from the published suffix', async () => {
+  const { manager, path } = await fixture()
+  const append = (id: string, log: ReturnType<typeof turns>) => {
+    const store = DurableSessionStore.open(path)
+    try {
+      store.appendHistory(
+        id,
+        log.map(event => ({ ...event, sessionId })) as JsonValue[]
+      )
+    } finally {
+      store.close()
+    }
+  }
+  append(
+    'prefix-turns',
+    turns(Array.from({ length: 140 }, (_, i) => `turn ${i}`))
+  )
+  const early = { sessionId, above: { messageId: 'message-2' } }
+  const narrow = {
+    sessionId,
+    fromTurn: TurnId.nth(140),
+    toTurn: TurnId.nth(140)
+  }
+  // Build a legacy turn index first, without any range rows.
+  await manager.readConversation(narrow)
+  expect(await manager.rangeSize(early)).toEqual({ ready: false })
+  await vi.waitFor(async () =>
+    expect(await manager.rangeSize(early)).toMatchObject({ ready: true })
+  )
+  const prefix = await manager.rangeSize(early)
+  const readPublished = () => {
+    const store = DurableSessionStore.open(path)
+    try {
+      const head = rangeHeadSchema.parse(store.turnRangeHead())
+      return { head, checkpoint: store.turnIndexRange('checkpoint', head) }
+    } finally {
+      store.close()
+    }
+  }
+  const previous = readPublished()
+  expect(previous.checkpoint).toBeDefined()
+
+  append(
+    'one-new-turn',
+    turns(['new turn']).map(event => ({
+      ...event,
+      id: `new-${event.id}`,
+      turnId: 'vendor-141',
+      ...(event.type === 'message.user' ? { messageId: 'new-message' } : {})
+    }))
+  )
+  const save = DurableSessionStore.prototype.saveRangeRows
+  const stage = vi.spyOn(DurableSessionStore.prototype, 'saveRangeRows')
+  onTestFinished(() => stage.mockRestore())
+  // The requested old turn does its normal index extension and never runs
+  // the range producer, even though that producer has an old checkpoint.
+  await manager.readConversation(narrow)
+  expect(stage).not.toHaveBeenCalled()
+  stage.mockImplementationOnce(function (this: DurableSessionStore, ...args) {
+    save.apply(this, args)
+    throw new Error('Interrupted after staging a batch')
+  })
+  const newest = { sessionId, below: { messageId: 'new-message' } }
+  expect(await manager.rangeSize(newest)).toEqual({ ready: false })
+  await vi.waitFor(() => expect(stage).toHaveBeenCalledTimes(1))
+  expect(readPublished()).toEqual(previous)
+  const pages = vi.spyOn(DurableSessionStore.prototype, 'historyRange')
+  onTestFinished(() => pages.mockRestore())
+  await vi.waitFor(async () =>
+    expect(await manager.rangeSize(newest)).toMatchObject({
+      ready: true,
+      turns: 1,
+      userMessages: 1,
+      assistantTurnsWithText: 1
+    })
+  )
+  expect(await manager.rangeSize(early)).toEqual(prefix)
+  expect(readPublished().head.generation).toBe(previous.head.generation)
+  expect(stage.mock.calls.flatMap(([, rows]) => rows).length).toBeLessThan(10)
+  expect(pages).toHaveBeenCalled()
+  for (const [from] of pages.mock.calls)
+    expect(from).toBeGreaterThanOrEqual(previous.head.revision)
 })
 
 test('getSession only reports a sequence head established by a position read', async () => {

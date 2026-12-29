@@ -396,6 +396,12 @@ export const createKeeperHost = (options: KeeperHostOptions) => {
       rows: readonly { id: number; position: number; value: unknown }[],
       fresh: boolean
     ) => files.withIndex(sessionId, store => store.saveTurnIndex(rows, fresh)),
+    readRangeHead: (sessionId: SessionId) =>
+      files.withIndex(sessionId, store => store.turnRangeHead()),
+    publishRangeHead: (
+      sessionId: SessionId,
+      head: Parameters<DurableSessionStore<JsonValue>['publishRangeHead']>[0]
+    ) => files.withIndex(sessionId, store => store.publishRangeHead(head)),
     readRangeRow: (
       sessionId: SessionId,
       ...args: Parameters<DurableSessionStore<JsonValue>['turnIndexRange']>

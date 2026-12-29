@@ -36,14 +36,15 @@ export const rangeSizeResultSchema = z.union([
 export type RangeSizeResult = z.infer<typeof rangeSizeResultSchema>
 
 export type RangeContext = { used: number | null; compactions: number }
-type RangePoint = Counts & RangeContext
+export type RangePoint = Counts & RangeContext
 const pointSchema = countsSchema.extend({
   used: z.number().nonnegative().nullable(),
   compactions: z.number().int().nonnegative()
 })
-export const rangeIndexVersion = 2
+export const rangeIndexVersion = 3
 export const rangeHeadSchema = z.object({
   version: z.literal(rangeIndexVersion),
+  generation: identifierSchema,
   epoch: z.string(),
   revision: z.number().int().nonnegative(),
   end: pointSchema
@@ -77,6 +78,7 @@ type TextItem = {
   | { kind: 'compaction'; turns: readonly TurnId[] }
 )
 export type RangeFacts = {
+  prefix?: RangePoint
   turns: RangeTurn[]
   hidden: TurnId[]
   texts: TextItem[]
@@ -162,6 +164,15 @@ export const rangeBoundaries = async (facts: RangeFacts) => {
     turn => !turn.helper && !cutTurns.has(turn.id)
   )
   const atById = new Map(facts.turns.map(turn => [turn.id, turn.start]))
+  const placement = (text: TextItem): number | undefined => {
+    const turn =
+      text.kind === 'compaction'
+        ? text.turns[0]
+        : text.late || text.turn === null || cutTurns.has(text.turn)
+          ? undefined
+          : text.turn
+    return turn === undefined ? undefined : atById.get(turn)
+  }
   const texts = new Map<number, Counts>()
   const turnsWithText = new Set<TurnId>()
   const floating: TextItem[] = []
@@ -172,13 +183,7 @@ export const rangeBoundaries = async (facts: RangeFacts) => {
       text.turn !== null
     )
       turnsWithText.add(text.turn)
-    const turn =
-      text.kind === 'compaction'
-        ? text.turns[0]
-        : text.late || text.turn === null || cutTurns.has(text.turn)
-          ? undefined
-          : text.turn
-    const at = turn === undefined ? undefined : atById.get(turn)
+    const at = placement(text)
     if (at === undefined) floating.push(text)
     else {
       const count = texts.get(at) ?? { ...zeroCounts }
@@ -190,7 +195,7 @@ export const rangeBoundaries = async (facts: RangeFacts) => {
   const positions = [...texts.entries()].sort(([a], [b]) => a - b)
   floating.sort((a, b) => a.at - b.at)
   const byTurn = new Map<TurnId, RangePoint>()
-  const total = { ...zero }
+  const total = { ...(facts.prefix ?? zero) }
   let grouped = 0
   let free = 0
   const through = async (position: number) => {
@@ -238,7 +243,22 @@ export const rangeBoundaries = async (facts: RangeFacts) => {
     if (point !== undefined) boundaries.push({ messageId, point })
     await slice()
   }
-  return { end: { ...total, ...facts.context }, boundaries }
+  // A subsequent append can still change the last turn. Keep its numeric
+  // items and any waiting messages; earlier prefixes already have keyed rows.
+  const last = visible.at(-1)
+  const suffix: RangeFacts =
+    last === undefined
+      ? facts
+      : {
+          prefix: byTurn.get(last.id) ?? zero,
+          turns: facts.turns.filter(turn => turn.start >= last.start),
+          texts: facts.texts.filter(
+            text => (placement(text) ?? text.at) >= last.start
+          ),
+          hidden: [],
+          context: facts.context
+        }
+  return { end: { ...total, ...facts.context }, boundaries, suffix }
 }
 
 export const sizeBetween = (

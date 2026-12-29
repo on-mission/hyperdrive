@@ -18,8 +18,8 @@ import {
   sizeBetween
 } from '../conversation/range-size.js'
 import {
-  indexedTurnCount,
-  RANGE_HEAD_ROW
+  buildRangeIndex,
+  indexedTurnCount
 } from '../conversation/turn-index-cache.js'
 import { assertIdentifier, createId, identifierSchema } from '../events/id.js'
 import { jsonValueSchema } from '../events/json.js'
@@ -1516,6 +1516,7 @@ export const createSessionManagerForKeeper = async (
     }
     if (committed && !opening && phase === 'open') {
       messageTail.committed(asId(sessionId))
+      if (rangeInterested.has(sessionId)) scheduleRange(asId(sessionId))
       if (sequenceHeads.has(sessionId))
         advanceSequenceHeadLater(asId(sessionId))
     }
@@ -1890,6 +1891,43 @@ export const createSessionManagerForKeeper = async (
     (message, sessionId) => report(message, { sessionId }),
     options.report === undefined ? undefined : timedStoreWork
   )
+  const rangeInterested = new Set<string>()
+  const rangePending = new Map<SessionId, boolean>()
+  const rangeWork = new AbortController()
+  let rangeJob: Promise<void> | undefined
+  const scheduleRange = (id: SessionId, rebuild = false): void => {
+    if (rangeWork.signal.aborted) return
+    rangeInterested.add(id)
+    rangePending.set(id, rebuild || rangePending.get(id) === true)
+    if (rangeJob !== undefined) return
+    rangeJob = (async () => {
+      while (rangePending.size > 0 && !rangeWork.signal.aborted) {
+        await new Promise<void>(resolve => setImmediate(resolve))
+        if (rangeWork.signal.aborted) return
+        const next = rangePending.entries().next()
+        if (next.done) return
+        const [id, rebuild] = next.value
+        rangePending.delete(id)
+        try {
+          await buildRangeIndex(host, id, nameModel, rangeWork.signal, rebuild)
+        } catch (error) {
+          if (!rangeWork.signal.aborted)
+            report(
+              `Could not build conversation range sizes: ${String(error)}`,
+              { sessionId: id }
+            )
+        }
+      }
+    })().finally(() => {
+      rangeJob = undefined
+    })
+  }
+  const closeRange = async () => {
+    rangeWork.abort()
+    rangePending.clear()
+    rangeInterested.clear()
+    await rangeJob
+  }
   const savedSettings = (sessionId: string, value: unknown) => {
     if (value === undefined) return {}
     const parsed = settingsSchema.safeParse(value)
@@ -2472,7 +2510,7 @@ export const createSessionManagerForKeeper = async (
     if (phase === 'detached' || phase === 'closed') throw releasedFolder()
     if (releasing !== undefined) return releasing
     phase = 'releasing'
-    const tailClosed = messageTail.close()
+    const tailClosed = Promise.all([messageTail.close(), closeRange()])
     for (const listeners of [...subscriptions.values(), ...replaying.values()])
       for (const listener of [...listeners]) listener.close()
     pendingReaderSaves.clear()
@@ -3412,37 +3450,45 @@ export const createSessionManagerForKeeper = async (
           { sessionId: id }
         )
       const { epoch, tail } = host.historySequenceHead(id)
-      return host.withRecent(id, store => {
-        const head = rangeHeadSchema.safeParse(
-          store.turnIndexRow(RANGE_HEAD_ROW)
+      let head: ReturnType<typeof rangeHeadSchema.safeParse>
+      try {
+        head = rangeHeadSchema.safeParse(host.readRangeHead(id))
+      } catch {
+        scheduleRange(id)
+        return { ready: false }
+      }
+      rangeInterested.add(id)
+      if (
+        !head.success ||
+        head.data.epoch !== epoch ||
+        head.data.revision !== tail.entry
+      ) {
+        scheduleRange(id)
+        return { ready: false }
+      }
+      let savedBoundary: unknown
+      try {
+        savedBoundary = host.readRangeRow(
+          id,
+          `message/${message.messageId}`,
+          head.data
         )
-        if (
-          !head.success ||
-          head.data.epoch !== epoch ||
-          head.data.revision !== tail.entry
+      } catch {
+        scheduleRange(id, true)
+        return { ready: false }
+      }
+      if (savedBoundary == null)
+        throw new HyperFailure(
+          'invalid-request',
+          'The message has no visible turn in this conversation.',
+          { sessionId: id }
         )
-          return { ready: false }
-        let savedBoundary: unknown
-        try {
-          savedBoundary = store.turnIndexRange(
-            `message/${message.messageId}`,
-            epoch,
-            tail.entry
-          )
-        } catch {
-          return { ready: false }
-        }
-        if (savedBoundary === undefined)
-          throw new HyperFailure(
-            'invalid-request',
-            'The message has no visible turn in this conversation.',
-            { sessionId: id }
-          )
-        const boundary = rangeBoundarySchema.safeParse(savedBoundary)
-        if (!boundary.success || boundary.data.messageId !== message.messageId)
-          return { ready: false }
-        return sizeBetween(head.data, boundary.data, input.above !== undefined)
-      })
+      const boundary = rangeBoundarySchema.safeParse(savedBoundary)
+      if (!boundary.success || boundary.data.messageId !== message.messageId) {
+        scheduleRange(id, true)
+        return { ready: false }
+      }
+      return sizeBetween(head.data, boundary.data, input.above !== undefined)
     },
     async getSession(input) {
       admitRead()
@@ -4699,7 +4745,7 @@ export const createSessionManagerForKeeper = async (
       routing.clearQueueRetries()
       services.cancel()
       releaseShell()
-      const tailClosed = messageTail.close()
+      const tailClosed = Promise.all([messageTail.close(), closeRange()])
       const task = (async () => {
         await tailClosed
         await releasing
