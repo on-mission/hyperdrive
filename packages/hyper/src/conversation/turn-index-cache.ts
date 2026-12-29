@@ -74,6 +74,7 @@ type SavedRangeCheckpoint = {
   context: RangeFacts['context']
   turns: number
   texts: number
+  hidden: number
 }
 
 const readRangeCheckpoint = async (
@@ -88,7 +89,8 @@ const readRangeCheckpoint = async (
   if (
     saved === undefined ||
     !Number.isSafeInteger(saved.turns) ||
-    !Number.isSafeInteger(saved.texts)
+    !Number.isSafeInteger(saved.texts) ||
+    !Number.isSafeInteger(saved.hidden)
   )
     return undefined
   const range: RangeFacts = {
@@ -99,7 +101,7 @@ const readRangeCheckpoint = async (
     hidden: []
   }
   const slice = timeSlice()
-  for (const kind of ['turns', 'texts'] as const) {
+  for (const kind of ['turns', 'texts', 'hidden'] as const) {
     for (let part = 0; part < saved[kind]; part++) {
       signal.throwIfAborted()
       const chunk = host.readRangeRow?.(
@@ -110,7 +112,8 @@ const readRangeCheckpoint = async (
       if (!Array.isArray(chunk) || chunk.length > RANGE_BATCH_ROWS)
         return undefined
       if (kind === 'turns') range.turns.push(...chunk)
-      else range.texts.push(...chunk)
+      else if (kind === 'texts') range.texts.push(...chunk)
+      else range.hidden.push(...chunk)
       await slice()
     }
   }
@@ -1034,6 +1037,7 @@ export const buildRangeIndex = async (
     context: suffix.context,
     turns: Math.ceil(suffix.turns.length / RANGE_BATCH_ROWS),
     texts: Math.ceil(suffix.texts.length / RANGE_BATCH_ROWS),
+    hidden: Math.ceil(suffix.hidden.length / RANGE_BATCH_ROWS),
     from: {
       ...last,
       turnIndex: {
@@ -1061,7 +1065,7 @@ export const buildRangeIndex = async (
       }
     }
   }
-  for (const kind of ['turns', 'texts'] as const) {
+  for (const kind of ['turns', 'texts', 'hidden'] as const) {
     for (let part = 0; part < checkpoint[kind]; part++) {
       if (!check()) return
       const offset = part * RANGE_BATCH_ROWS

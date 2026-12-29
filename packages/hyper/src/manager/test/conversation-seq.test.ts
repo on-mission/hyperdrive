@@ -955,13 +955,21 @@ test('range production stays off turn reads, stages safely, and retries from the
     const store = DurableSessionStore.open(path)
     try {
       const head = rangeHeadSchema.parse(store.turnRangeHead())
-      return { head, checkpoint: store.turnIndexRange('checkpoint', head) }
+      return {
+        head,
+        checkpoint: store.turnIndexRange('checkpoint', head),
+        firstFacts: store.turnIndexRange(
+          `checkpoint/${head.revision}/turns/0`,
+          head
+        )
+      }
     } finally {
       store.close()
     }
   }
   const previous = readPublished()
   expect(previous.checkpoint).toBeDefined()
+  expect(previous.firstFacts).toBeDefined()
 
   append(
     'one-new-turn',
@@ -979,13 +987,20 @@ test('range production stays off turn reads, stages safely, and retries from the
   // the range producer, even though that producer has an old checkpoint.
   await manager.readConversation(narrow)
   expect(stage).not.toHaveBeenCalled()
-  stage.mockImplementationOnce(function (this: DurableSessionStore, ...args) {
+  let interrupted = false
+  stage.mockImplementation(function (this: DurableSessionStore, ...args) {
     save.apply(this, args)
-    throw new Error('Interrupted after staging a batch')
+    if (
+      !interrupted &&
+      args[1].some(row => row.key.startsWith('checkpoint/'))
+    ) {
+      interrupted = true
+      throw new Error('Interrupted after staging the first checkpoint part')
+    }
   })
   const newest = { sessionId, below: { messageId: 'new-message' } }
   expect(await manager.rangeSize(newest)).toEqual({ ready: false })
-  await vi.waitFor(() => expect(stage).toHaveBeenCalledTimes(1))
+  await vi.waitFor(() => expect(interrupted).toBe(true))
   expect(readPublished()).toEqual(previous)
   const pages = vi.spyOn(DurableSessionStore.prototype, 'historyRange')
   onTestFinished(() => pages.mockRestore())
@@ -1003,6 +1018,62 @@ test('range production stays off turn reads, stages safely, and retries from the
   expect(pages).toHaveBeenCalled()
   for (const [from] of pages.mock.calls)
     expect(from).toBeGreaterThanOrEqual(previous.head.revision)
+})
+
+test('a suffix folded into a summary remains hidden when the range index advances', async () => {
+  const { manager, path } = await fixture()
+  const log = turns(['first', 'second', 'third'])
+  log.push(
+    entry('folded-suffix', {
+      type: 'session.compacted',
+      compactionId: 'folded-suffix',
+      direction: 'down',
+      pivotTurn: TurnId.nth(2),
+      collapsedTurns: { from: TurnId.nth(2), to: TurnId.nth(3) },
+      collapsedTurnIds: [TurnId.nth(2), TurnId.nth(3)],
+      collapsedEventIds: log.slice(4).map(event => event.id),
+      summary: 'recap',
+      composedText: 'recap',
+      handoff: 'recap',
+      userMessages: [],
+      filesChanged: [],
+      transcriptPath: null,
+      fromBindingId: incarnation,
+      toBindingId: incarnation,
+      nativePrefix: false
+    })
+  )
+  const store = DurableSessionStore.open(path)
+  try {
+    store.appendHistory(
+      'folded-suffix',
+      log.map(event => ({ ...event, sessionId })) as JsonValue[]
+    )
+    const below = { sessionId, below: { messageId: 'message-1' } }
+    expect(await manager.rangeSize(below)).toEqual({ ready: false })
+    await vi.waitFor(async () =>
+      expect(await manager.rangeSize(below)).toMatchObject({
+        ready: true,
+        turns: 1,
+        summaries: 1
+      })
+    )
+    const before = await manager.rangeSize(below)
+    store.appendHistory('suffix-after-fold', [
+      makeEntry(
+        sessionId,
+        { type: 'notice', message: 'after fold' },
+        'after-fold',
+        4
+      ) as JsonValue
+    ])
+    expect(await manager.rangeSize(below)).toEqual({ ready: false })
+    await vi.waitFor(async () =>
+      expect(await manager.rangeSize(below)).toEqual(before)
+    )
+  } finally {
+    store.close()
+  }
 })
 
 test('getSession only reports a sequence head established by a position read', async () => {
