@@ -2340,6 +2340,24 @@ export const createSessionManagerForKeeper = async (
     // opening other entry points.
     listSeedFailure = { error }
   }
+  let retryListSeed: Promise<void> | undefined
+  const scheduleListSeed = () => {
+    if (retryListSeed !== undefined) return
+    retryListSeed = new Promise<void>(resolve => setImmediate(resolve))
+      .then(async () => {
+        if (phase !== 'open') return
+        const sessions = await ids()
+        if (phase !== 'open') return
+        host.seedSessionList(sessions)
+        listSeedFailure = undefined
+      })
+      .catch(error => {
+        listSeedFailure = { error }
+      })
+      .finally(() => {
+        retryListSeed = undefined
+      })
+  }
   opening = false
   const requireImages = (
     provider: string,
@@ -3526,7 +3544,10 @@ export const createSessionManagerForKeeper = async (
 
     async listSessions() {
       admitRead()
-      if (listSeedFailure !== undefined) throw listSeedFailure.error
+      if (listSeedFailure !== undefined) {
+        scheduleListSeed()
+        throw listSeedFailure.error
+      }
       const started =
         options.report === undefined ? undefined : performance.now()
       const sessions = host

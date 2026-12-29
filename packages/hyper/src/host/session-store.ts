@@ -67,6 +67,7 @@ import type { DeferredCommand } from './commands.js'
 import { carriesMessage, isHeldQueueCommand, isPrompt } from './commands.js'
 import {
   type DeferredViewFact,
+  type DeferredViewFacts,
   type StoreViewUpdate,
   sessionViewObserver
 } from './files/session-view-updates.js'
@@ -1702,26 +1703,65 @@ export class DurableSessionStore<Body extends JsonValue> {
   queueCommand(input: DeferredCommand, epoch: number): CommandResult {
     const existing = this.deferredResult(input)
     if (existing !== undefined) return existing
-    this.write(() =>
+    const fact = deferredViewFact(input.command)
+    const save = () => {
       this.db
         .prepare('INSERT INTO deferred_commands(id, value) VALUES (?, ?)')
         .run(input.id, this.encode({ input, epoch }))
-    )
-    const fact = deferredViewFact(input.command)
-    if (fact !== undefined) this.updateDeferredView(input.id, fact)
+      // This derived column lives in a separate table so older stores and
+      // older readers keep using their existing deferred command format.
+      this.db.exec(
+        'CREATE TABLE IF NOT EXISTS deferred_view_facts (id TEXT PRIMARY KEY, fact)'
+      )
+      this.db
+        .prepare('INSERT OR REPLACE INTO deferred_view_facts VALUES (?, ?)')
+        .run(input.id, fact === true ? 1 : (fact ?? null))
+      if (fact !== undefined) this.updateDeferredView(input.id, fact)
+    }
+    if (this.db.isTransaction) save()
+    else this.transaction(save)
     return { delivery: 'queued' }
   }
 
-  deferredViewFacts(): Map<string, DeferredViewFact> {
-    const facts = new Map<string, DeferredViewFact>()
-    for (const row of this.db
-      .prepare('SELECT value FROM deferred_commands WHERE finished = 0')
-      .iterate()) {
-      const { input } = unpack<DeferredRow>(row)
-      const fact = deferredViewFact(input.command)
-      if (fact !== undefined) facts.set(input.id, fact)
+  deferredViewFacts(): DeferredViewFacts {
+    const items = new Map<string, DeferredViewFact>()
+    const indexed = exists(this.db, 'deferred_view_facts')
+    const legacy = this.db.prepare(
+      'SELECT value FROM deferred_commands WHERE id = ?'
+    )
+    const rows = this.db.prepare(
+      indexed
+        ? `SELECT deferred_commands.id, deferred_view_facts.id AS known, fact
+           FROM deferred_commands LEFT JOIN deferred_view_facts USING (id)
+           WHERE finished = 0 ORDER BY deferred_commands.rowid`
+        : 'SELECT id FROM deferred_commands WHERE finished = 0 ORDER BY rowid'
+    )
+    for (const row of rows.iterate()) {
+      const id = String(row['id'])
+      let fact: DeferredViewFact | undefined
+      try {
+        if (row['known'] !== undefined && row['known'] !== null) {
+          const stored = row['fact']
+          fact =
+            stored === 1
+              ? true
+              : typeof stored === 'string'
+                ? (stored as RequestId)
+                : undefined
+        } else {
+          // Existing V8-serialized rows have no separately readable command
+          // kind. Read only the legacy rows the old short-circuit would reach.
+          const saved = legacy.get(id)
+          if (saved === undefined) continue
+          fact = deferredViewFact(unpack<DeferredRow>(saved).input.command)
+        }
+      } catch (cause) {
+        return { items, barrier: id, unreadable: { cause } }
+      }
+      if (fact !== undefined) items.set(id, fact)
+      if (fact === true) return { items, barrier: id }
     }
-    return facts
+    return { items }
   }
 
   async unsentDeferredPrompts(): Promise<DeferredCommand[]> {

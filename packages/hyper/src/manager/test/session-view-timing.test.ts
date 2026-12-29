@@ -435,7 +435,10 @@ test('tail and type index writes keep the past views warm across session lists',
   }
 })
 
-test('an unreadable store on refresh replaces the cached view with the normal failure', async () => {
+test.each([
+  'read',
+  'update'
+])('a transient list refresh failure recovers after a %s', async retryBy => {
   const base = await mkdtemp(join(tmpdir(), 'hyper-list-unreadable-'))
   onTestFinished(() => rm(base, { recursive: true, force: true }))
   const dataDirectory = join(base, 'data')
@@ -493,6 +496,22 @@ test('an unreadable store on refresh replaces the cached view with the normal fa
         open.mockRestore()
       }
     })
+    if (retryBy === 'update') {
+      const replacement = DurableSessionStore.open(
+        files.incarnation(sessionId, to)
+      )
+      try {
+        replacement.setInitialResume({ vendorSessionId: 'recovered' })
+      } finally {
+        replacement.close()
+      }
+      // Let the update-triggered retry run before calling list again.
+      await new Promise<void>(resolve => setImmediate(resolve))
+      expect(await manager.listSessions()).toMatchObject([
+        { sessionId, vendorSessionId: 'recovered' }
+      ])
+      return
+    }
     const open = vi.spyOn(DurableSessionStore, 'open')
     try {
       await expect(manager.listSessions()).rejects.toMatchObject({
@@ -501,9 +520,122 @@ test('an unreadable store on refresh replaces the cached view with the normal fa
         cause: expect.objectContaining({ message: 'unreadable replacement' })
       })
       expect(open).not.toHaveBeenCalled()
+      await vi.waitFor(async () =>
+        expect(await manager.listSessions()).toMatchObject([{ sessionId }])
+      )
     } finally {
       open.mockRestore()
     }
+  } finally {
+    await manager.close()
+  }
+})
+
+test('one failed initial list enumeration can recover without enumeration in the request', async () => {
+  const base = await mkdtemp(join(tmpdir(), 'hyper-list-enumeration-retry-'))
+  onTestFinished(() => rm(base, { recursive: true, force: true }))
+  const dataDirectory = join(base, 'data')
+  createViewStore(dataDirectory, 'recover-list')
+  const cause = new Error('transient enumeration failure')
+  let attempted = 0
+  enumeration.onRead = () => {
+    if (!new Error().stack?.includes('at ids (')) return
+    if (++attempted === 1) throw cause
+  }
+  try {
+    const manager = await createTestSessionManager({
+      dataDirectory,
+      socketRoot: base,
+      keeperBinary: 'unused',
+      providers: []
+    })
+    try {
+      expect(attempted).toBe(2)
+      await expect(manager.listSessions()).rejects.toBe(cause)
+      expect(attempted).toBe(2)
+      await vi.waitFor(async () =>
+        expect(await manager.listSessions()).toMatchObject([
+          { sessionId: 'recover-list' }
+        ])
+      )
+      expect(attempted).toBe(3)
+    } finally {
+      await manager.close()
+    }
+  } finally {
+    enumeration.onRead = undefined
+  }
+})
+
+test.each([
+  'indexed',
+  'legacy'
+])('a held %s prompt shields a later corrupt deferred row', async format => {
+  const base = await mkdtemp(join(tmpdir(), 'hyper-list-deferred-'))
+  onTestFinished(() => rm(base, { recursive: true, force: true }))
+  const dataDirectory = join(base, 'data')
+  const sessionId = 'deferred' as SessionId
+  const directory = join(dataDirectory, 'sessions', sessionId)
+  createViewStore(dataDirectory, sessionId)
+  const store = DurableSessionStore.open(directory)
+  try {
+    store.appendHistory('hold', [
+      makeEntry(sessionId, { type: 'message.held' }) as JsonValue
+    ])
+    store.queueCommand(
+      {
+        id: 'eligible',
+        command: { type: 'prompt', text: 'held' },
+        owningTurnId: undefined,
+        queued: true
+      },
+      0
+    )
+  } finally {
+    store.close()
+  }
+  const database = new DatabaseSync(join(directory, 'session.sqlite'))
+  try {
+    if (format === 'legacy') database.exec('DROP TABLE deferred_view_facts')
+    database.exec(
+      "INSERT INTO deferred_commands(id, value) VALUES ('corrupt', x'00')"
+    )
+  } finally {
+    database.close()
+  }
+  const manager = await createTestSessionManager({
+    dataDirectory,
+    socketRoot: base,
+    keeperBinary: 'unused',
+    providers: []
+  })
+  try {
+    const view = await manager.getSession({ sessionId })
+    expect(view.queueHold).toBe('stopped')
+    const open = vi.spyOn(DurableSessionStore, 'open')
+    try {
+      expect(await manager.listSessions()).toMatchObject([
+        { sessionId, queueHold: view.queueHold }
+      ])
+      expect(open).not.toHaveBeenCalled()
+    } finally {
+      open.mockRestore()
+    }
+
+    const active = DurableSessionStore.open(directory)
+    try {
+      active.finishDeferredCommand('eligible', { delivery: 'not-written' }, 0)
+    } finally {
+      active.close()
+    }
+    await expect(manager.getSession({ sessionId })).rejects.toMatchObject({
+      kind: 'other',
+      sessionId
+    })
+    await expect(manager.listSessions()).rejects.toMatchObject({
+      kind: 'other',
+      sessionId
+    })
   } finally {
     await manager.close()
   }

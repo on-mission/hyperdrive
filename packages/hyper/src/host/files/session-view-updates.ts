@@ -9,6 +9,11 @@ import type {
 
 type Store = DurableSessionStore<JsonValue>
 export type DeferredViewFact = true | RequestId
+export type DeferredViewFacts = {
+  items: Map<string, DeferredViewFact>
+  barrier?: string
+  unreadable?: { cause: unknown }
+}
 export type StoreViewUpdate = {
   definition?: SessionDefinition
   state?: ReturnType<Store['snapshotState']>

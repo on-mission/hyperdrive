@@ -7,6 +7,7 @@ import { isSessionId, type SessionFiles } from './session-files.js'
 import { savedListSnapshot } from './session-snapshot.js'
 import {
   type DeferredViewFact,
+  type DeferredViewFacts,
   observeSessionViews,
   type StoreViewUpdate
 } from './session-view-updates.js'
@@ -54,7 +55,18 @@ const countDeferred = (entry: Entry, fact: DeferredViewFact, by: 1 | -1) => {
   }
 }
 
-const patch = (entry: Entry, change: StoreViewUpdate): void => {
+const replaceDeferred = (entry: Entry, facts: DeferredViewFacts) => {
+  entry.deferred = facts
+  entry.deferredMessages = 0
+  entry.deferredReplies.clear()
+  for (const fact of facts.items.values()) countDeferred(entry, fact, 1)
+}
+
+const patch = (
+  entry: Entry,
+  change: StoreViewUpdate,
+  reloadDeferred: () => DeferredViewFacts
+): void => {
   if (change.definition !== undefined) entry.definition = change.definition
   if (change.state !== undefined) {
     entry.resume = change.state.resume
@@ -62,12 +74,17 @@ const patch = (entry: Entry, change: StoreViewUpdate): void => {
   }
   if (change.summary !== undefined)
     Object.assign(entry, factsFrom(change.summary))
+  const barrier = entry.deferred.barrier
+  if (barrier !== undefined && change.deferred?.get(barrier) === null) {
+    replaceDeferred(entry, reloadDeferred())
+    return
+  }
   for (const [id, fact] of change.deferred ?? []) {
-    const previous = entry.deferred.get(id)
+    const previous = entry.deferred.items.get(id)
     if (previous !== undefined) countDeferred(entry, previous, -1)
-    if (fact === null) entry.deferred.delete(id)
-    else {
-      entry.deferred.set(id, fact)
+    if (fact === null) entry.deferred.items.delete(id)
+    else if (entry.deferred.barrier === undefined) {
+      entry.deferred.items.set(id, fact)
       countDeferred(entry, fact, 1)
     }
   }
@@ -82,6 +99,7 @@ export const createSessionList = (
   const entries = new Map<SessionId, Entry | HyperFailure>()
   const ordered: SessionId[] = []
   let stop: (() => void) | undefined
+  const retries = new Map<SessionId, NodeJS.Immediate>()
   const search = (id: SessionId): number => {
     let low = 0
     let high = ordered.length
@@ -98,6 +116,9 @@ export const createSessionList = (
     entries.set(id, entry)
   }
   const forget = (id: SessionId) => {
+    const retry = retries.get(id)
+    if (retry !== undefined) clearImmediate(retry)
+    retries.delete(id)
     if (entries.delete(id)) ordered.splice(search(id), 1)
   }
   const load = (id: SessionId) => {
@@ -113,7 +134,7 @@ export const createSessionList = (
         deferredMessages: 0,
         deferredReplies: new Map()
       }
-      for (const fact of saved.deferred.values()) countDeferred(entry, fact, 1)
+      replaceDeferred(entry, saved.deferred)
       put(id, entry)
     } catch (cause) {
       put(
@@ -126,6 +147,17 @@ export const createSessionList = (
     }
   }
 
+  const retry = (id: SessionId) => {
+    if (retries.has(id)) return
+    retries.set(
+      id,
+      setImmediate(() => {
+        retries.delete(id)
+        if (entries.get(id) instanceof HyperFailure) load(id)
+      })
+    )
+  }
+
   return {
     start() {
       stop ??= observeSessionViews(sessionsRoot, {
@@ -134,7 +166,11 @@ export const createSessionList = (
           const key = id as SessionId
           const entry = entries.get(key)
           const root = store.directory === files.root(id)
-          if (entry === undefined || entry instanceof HyperFailure) {
+          if (entry instanceof HyperFailure) {
+            retry(key)
+            return
+          }
+          if (entry === undefined) {
             if (root && update.refresh) load(key)
             return
           }
@@ -148,7 +184,8 @@ export const createSessionList = (
             load(key)
             return
           }
-          if (entry.base.directory === store.directory) patch(entry, update)
+          if (entry.base.directory === store.directory)
+            patch(entry, update, () => store.deferredViewFacts())
         },
         remove(id) {
           forget(id as SessionId)
@@ -165,7 +202,10 @@ export const createSessionList = (
       requests: ReadonlyMap<RequestId, OpenRequest> | undefined
     ) {
       const entry = entries.get(id)
-      if (entry instanceof HyperFailure) throw entry
+      if (entry instanceof HyperFailure) {
+        retry(id)
+        throw entry
+      }
       if (entry === undefined)
         throw new HyperFailure(
           'session-not-found',
@@ -186,6 +226,15 @@ export const createSessionList = (
                 entry.deferredReplies.has(requestId)
             ))
         if (hasWork) queueHold = queue.stopped ? 'stopped' : 'opened'
+        else if (entry.deferred.unreadable !== undefined)
+          throw new HyperFailure(
+            'other',
+            'The session log could not be read.',
+            {
+              cause: entry.deferred.unreadable.cause,
+              sessionId: id
+            }
+          )
       }
       return {
         definition: {
@@ -206,6 +255,8 @@ export const createSessionList = (
       }
     },
     close() {
+      for (const retry of retries.values()) clearImmediate(retry)
+      retries.clear()
       stop?.()
       stop = undefined
       entries.clear()
