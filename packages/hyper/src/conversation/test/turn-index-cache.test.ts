@@ -11,7 +11,11 @@ import type {
 import type { Incarnation, SourceKey } from '../../keeper/record.js'
 import { projectHistory } from '../history.js'
 import { TurnIndex } from '../turn-index.js'
-import { extendTurnIndex, type TurnIndexHead } from '../turn-index-cache.js'
+import {
+  extendTurnIndex,
+  indexedTurnCount,
+  type TurnIndexHead
+} from '../turn-index-cache.js'
 import { turnFacts } from '../turns.js'
 import {
   definition,
@@ -102,6 +106,36 @@ const expectHolds = (
     expect(span?.last).toBeGreaterThanOrEqual(turn.last)
   }
 }
+
+test('turn count reads one small index row and requires the current epoch and revision', async () => {
+  const { host, state } = fakeHost(generated(5, 400))
+  const view = host.historySnapshot(sessionId)
+  const count = () =>
+    indexedTurnCount(host, sessionId, view.epoch, view.historyRevision)
+  expect(count()).toBeUndefined()
+  expect(state.writes).toBe(0)
+  const head = await extendTurnIndex(host, sessionId, { name, every: 40 })
+  expect(count()).toBe(head.turns.length)
+  expect(
+    indexedTurnCount(host, sessionId, 'new-epoch', view.historyRevision)
+  ).toBeUndefined()
+  expect(
+    indexedTurnCount(host, sessionId, view.epoch, view.historyRevision + 1)
+  ).toBeUndefined()
+  const readRows: number[] = []
+  const countingHost = {
+    readTurnIndexRow(id: SessionId, row: number) {
+      readRows.push(row)
+      return host.readTurnIndexRow(id, row)
+    }
+  }
+  expect(
+    indexedTurnCount(countingHost, sessionId, view.epoch, view.historyRevision)
+  ).toBe(head.turns.length)
+  expect(readRows).toHaveLength(1)
+  expect(readRows).not.toContain(0)
+  expect(state.writes).toBe(1)
+})
 
 const seeds = Array.from(
   { length: Number(process.env['SEEDS'] ?? 12) },

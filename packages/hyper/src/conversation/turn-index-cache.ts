@@ -48,6 +48,32 @@ const version = 2
 /** The rolling tail checkpoint. Never a window start, so not 0 or 1, 2, ... */
 const TAIL_ROW = -1
 
+// A small row for session metadata. Reading the head blob would deserialize
+// every turn span, message lookup and checkpoint just to count the turns.
+const TURN_COUNT_ROW = -2
+
+export const indexedTurnCount = (
+  host: Pick<Host, 'readTurnIndexRow'>,
+  sessionId: SessionId,
+  epoch: string,
+  revision: number
+): number | undefined => {
+  const value = host.readTurnIndexRow(sessionId, TURN_COUNT_ROW)
+  if (value === null || typeof value !== 'object') return undefined
+  const count = value as {
+    epoch?: unknown
+    revision?: unknown
+    turns?: unknown
+  }
+  return count.epoch === epoch &&
+    count.revision === revision &&
+    typeof count.turns === 'number' &&
+    Number.isSafeInteger(count.turns) &&
+    count.turns >= 0
+    ? count.turns
+    : undefined
+}
+
 /**
  * The behaviour the index was built with. Bump it with any change to what
  * the projection, the turn index builder, the facts pass or model naming
@@ -95,6 +121,7 @@ export type TurnIndexCut = {
 
 export type TurnIndexHead = {
   version: typeof version
+  epoch?: string
   segments: Segment[]
   /** Projected entries covered. */
   position: number
@@ -241,6 +268,7 @@ export const extendTurnIndex = async (
   const usable =
     stored !== undefined &&
     stored.model === modelOf(view) &&
+    (stored.epoch === undefined || stored.epoch === view.epoch) &&
     prefixOf(stored.segments, current)
       ? stored
       : undefined
@@ -291,6 +319,19 @@ export const extendTurnIndex = async (
         position: result.tail.position,
         value: result.tail.value
       },
+      ...(result.head.epoch === undefined
+        ? []
+        : [
+            {
+              id: TURN_COUNT_ROW,
+              position: result.head.position,
+              value: {
+                epoch: result.head.epoch,
+                revision: view.historyRevision,
+                turns: result.head.turns.length
+              }
+            }
+          ]),
       { id: 0, position: result.head.position, value: result.head }
     ],
     resumed === undefined || run === 'from-start'
@@ -601,6 +642,9 @@ const feed = async (
   })
   const head: TurnIndexHead = {
     version,
+    ...(resumed === undefined || resumed.head.epoch !== undefined
+      ? { epoch: view.epoch }
+      : {}),
     segments,
     position,
     cursor,

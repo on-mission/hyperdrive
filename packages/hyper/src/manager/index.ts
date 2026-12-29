@@ -12,6 +12,7 @@ import {
   stopOpenTool,
   withSessionSelection
 } from '../conversation/history.js'
+import { indexedTurnCount } from '../conversation/turn-index-cache.js'
 import { assertIdentifier, createId, identifierSchema } from '../events/id.js'
 import { jsonValueSchema } from '../events/json.js'
 import type { NamedModel } from '../events/model-name.js'
@@ -3371,6 +3372,7 @@ export const createSessionManagerForKeeper = async (
           report(`Could not read the last entry: ${String(error)}`)
         }
       }
+      const turns = indexedTurnCount(host, id, epoch, revision)
       return {
         ...view,
         historyVersion,
@@ -3381,7 +3383,8 @@ export const createSessionManagerForKeeper = async (
             ? { lastSeq: null }
             : {}),
         lastEntryId,
-        lastTurn: turn ?? null
+        lastTurn: turn ?? null,
+        ...(turns === undefined ? {} : { turns })
       }
     },
     async versionsInUse() {

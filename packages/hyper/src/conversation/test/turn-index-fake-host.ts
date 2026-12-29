@@ -53,6 +53,7 @@ export const fakeHost = (log: readonly LogEntry[]) => {
         }
       ],
       historyRevision: state.through,
+      epoch: 'fixture-epoch',
       through: undefined,
       definition,
       resume: undefined,
