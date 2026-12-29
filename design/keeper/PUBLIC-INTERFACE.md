@@ -644,7 +644,10 @@ The last row is the provider's, by its harness's rule. Cursor refuses by itself 
 - **Nobody is there to answer it.** If it asks a question or for permission, the call throws.
 - **`usage` is the only place the question's cost is reported,** in the shape a summary's usage has. It is absent when the harness reported none.
 
-**Temporary sessions**, for side questions and for summaries, are never in `listSessions()`. They are deleted afterwards, with the harness's own copy where the provider can delete it. One left by a crash is deleted in the background at the next open. When the harness's copy can't be deleted, the failure goes to `report` and is tried again at each open until it succeeds. When the harness may have made a copy and nothing says which one, that goes to `report` too, and Hyper deletes only its own part.
+**Temporary sessions**, for side questions and for summaries, are never in `listSessions()`. They are deleted afterwards, with the harness's own copy where the provider can delete it. One left by a crash is deleted in the background at the next open. When the harness's copy can't be deleted, the failure goes to `report` and is tried again at each open until it succeeds. When the harness may have made a copy and nothing says which one, that goes to `report` too, and Hyper deletes only its own part. Two waits are not reported when they begin:
+
+- **A harness that hasn't answered the fork.** Cancelling returns at once and frees the session, and the hidden session stays until the harness answers or its agent ends. Opening again waits again while that agent still runs. Hyper sets no time limit: ending an agent in the middle of a fork can leave a copy nothing can name.
+- **A fork that was recorded but not sent** (Claude and Grok, after a crash between the two). It can't be told from one the agent has yet to answer, so cleanup waits while the main agent runs. When that agent ends, the copy is reported as one nothing can name, and the hidden session is removed.
 
 ### Calls and options not described elsewhere
 
