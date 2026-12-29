@@ -282,6 +282,7 @@ const createApprovalOrder = (state = initialApprovalOrder()) => {
   return {
     drain,
     pending: () => pending.slice(offset) as SharedEntry[],
+    retained: () => [pending, closures],
     hasPending: () => offset < pending.length,
     hasPendingIssue: () =>
       pending.some(entry => entry?.type === 'raw' && entry.issue !== undefined)
@@ -573,6 +574,20 @@ export const createSharedProjection = (
     sessionState: () => state.record,
     hasPending: orderApprovals.hasPending,
     hasPendingIssue: orderApprovals.hasPendingIssue,
+    fitsRetainedBytes(extra: unknown, budget: number): boolean {
+      return fitsProjectionBytes(
+        [
+          projection,
+          order,
+          state,
+          quit,
+          usageProviders,
+          orderApprovals.retained(),
+          extra
+        ],
+        budget
+      )
+    },
     checkpoint: (copy = true): SharedProjectionCheckpoint => {
       const snapshot = {
         projection,
