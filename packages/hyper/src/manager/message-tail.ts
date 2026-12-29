@@ -49,6 +49,7 @@ type Direction = {
 }
 
 const checkpointRows = 256
+export const maxEntrySeekRows = 2 * checkpointRows + pageRows
 const entryChunk = 128
 const legacyIndexLogic = `${projectionVersion}:2`
 const indexLogic = `${legacyIndexLogic}:seq:${sequenceProjectionVersion}`
@@ -686,7 +687,7 @@ export const createMessageTail = (
         point.sequence === undefined ||
         point.sequence.overflow ||
         point.checkpoint.order.pending.length > 0 ||
-        (!indexed && through - point.cursor > 2 * checkpointRows + pageRows)
+        through - point.cursor > maxEntrySeekRows
       )
         return undefined
       return point

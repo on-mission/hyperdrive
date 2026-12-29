@@ -106,7 +106,7 @@ import type { ProviderSupport } from '../providers/index.js'
 import { conversationMethods } from './conversation.js'
 import { checkHarnessOptions } from './harness-options.js'
 import { requireMessageKind } from './message-kind.js'
-import { createMessageTail } from './message-tail.js'
+import { createMessageTail, maxEntrySeekRows } from './message-tail.js'
 import { createProviderServices } from './provider-services.js'
 import type { Diagnostic } from './public.js'
 import { readRecent } from './recent.js'
@@ -683,15 +683,14 @@ export const createSessionManagerForKeeper = async (
       checkpoint: Parameters<typeof createSharedProjection>[4],
       anchor?: Entry
     ) => {
-      if (after === null) return undefined
-      let delivered = false
-      const cached = afterAnchor(after, entries => {
-        delivered = true
-        return onEntries(entries)
-      })
-      if (anchor?.id === after) cached.state.found = true
-      let usable = true
-      let project: ReturnType<typeof createSharedProjection> | undefined
+      if (
+        after === null ||
+        (view.through ?? view.historyRevision) - from > maxEntrySeekRows
+      )
+        return undefined
+      let found = anchor?.id === after
+      const pages: Entry[][] = []
+      let project: ReturnType<typeof createSharedProjection>
       let last: Entry | undefined
       try {
         project = createSharedProjection(
@@ -706,7 +705,15 @@ export const createSessionManagerForKeeper = async (
           view,
           project,
           from,
-          cached.handle,
+          entries => {
+            const match = entries.findLastIndex(entry => entry.id === after)
+            if (match >= 0) {
+              found = true
+              pages.length = 0
+              entries = entries.slice(match + 1)
+            }
+            if (found && entries.length > 0) pages.push(entries)
+          },
           undefined,
           undefined,
           undefined,
@@ -715,21 +722,20 @@ export const createSessionManagerForKeeper = async (
           raw
         )
       } catch (error) {
-        // An unusable cache is never authoritative; once entries went out, the error stands.
-        if (delivered) throw error
         if (error instanceof HyperFailure && error.kind === 'session-not-found')
           throw error
-        usable = false
+        return undefined
       }
-      if (usable && cached.state.found && project !== undefined)
-        return {
-          project,
-          epoch: view.epoch,
-          tail: current,
-          found: true,
-          last: last ?? anchor
-        }
-      return undefined
+      if (!found) return undefined
+      // The suffix has been completely walked, including any later duplicate.
+      for (const page of pages) await onEntries(page)
+      return {
+        project,
+        epoch: view.epoch,
+        tail: current,
+        found: true,
+        last: last ?? anchor
+      }
     }
     if (after !== null && !input.live) {
       // An exact reader anchor is cheapest. Otherwise try a stable checkpoint

@@ -255,6 +255,39 @@ test('entry-ID reads use the stable tail checkpoint when the reader cache is col
   expect(from).toEqual([1024, undefined])
 })
 
+test.each([
+  false,
+  true
+])('a warm ID seek resumes after the last duplicate (raw: %s)', async raw => {
+  const { directory, append, reader, view } = fixture()
+  const rows = Array.from({ length: 1200 }, (_, index) => {
+    const row = index + 1
+    if (row === 1041 || row === 1131)
+      return item('duplicate-id', { type: 'notice', message: `row ${row}` })
+    return item(`row-${row}`, { type: 'notice', message: `row ${row}` })
+  })
+  append('notices', data(rows))
+  await reader().read(view(), 1, { raw })
+
+  const manager = await createTestSessionManager({
+    dataDirectory: join(directory, '..', '..'),
+    socketRoot: join(directory, '..', '..'),
+    keeperBinary: '/nonexistent',
+    providers: []
+  })
+  onTestFinished(() => manager.close())
+
+  const range = vi.spyOn(DurableSessionStore.prototype, 'historyRange')
+  onTestFinished(() => range.mockRestore())
+  const received: string[] = []
+  await manager.read({ sessionId, after: 'duplicate-id', raw }, entry => {
+    received.push(entry.id)
+  })
+  expect(received).toEqual(rows.slice(1131).map(row => row.id))
+  expect(range.mock.calls.length).toBeGreaterThan(0)
+  expect(range.mock.calls.every(([after]) => after >= 1024)).toBe(true)
+})
+
 test('lazy preparation yields, persists progress, and restarts from the last committed page', async () => {
   const { host, directory, append, reader, state, view, full } = fixture()
   append('legacy', data(Array.from({ length: 600 }, (_, i) => message(i))))
