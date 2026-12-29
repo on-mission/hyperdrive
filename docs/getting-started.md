@@ -15,6 +15,7 @@ This guide walks through one program, from installing Hyper to handling errors. 
 - [Read history](#read-history)
 - [Check usage](#check-usage)
 - [Handle errors](#handle-errors)
+- [Ship Hyper in your app](#ship-hyper-in-your-app)
 
 ## Install
 
@@ -26,7 +27,7 @@ Hyper needs Node.js 24 or later, on macOS, Linux (x64 or arm64) or Windows (x64)
 
 npm also installs a small program called the Keeper for your system. Hyper starts one beside each agent, and it is what keeps the agent running when your program exits. It is an optional dependency, so don't install with `--omit=optional`.
 
-If you run Hyper inside Electron, Bun or Deno, pass `nodeBinary`, the path of a Node.js executable, to `createSessionManager`.
+If you bundle your app, or run it in Electron, Bun or Deno, see [Ship Hyper in your app](#ship-hyper-in-your-app).
 
 ## Pick a provider
 
@@ -379,6 +380,14 @@ When you're done and don't want the agents to keep running:
 ```ts
 await reopened.close()
 ```
+
+## Ship Hyper in your app
+
+Hyper finds the files it needs next to its own code in `node_modules`. If your app is packaged differently, three things need care:
+
+- **Node.js.** Hyper runs some of its parts as separate Node.js processes. Under Electron, Bun or Deno, pass `nodeBinary`, the path of a Node.js executable, to `createSessionManager`.
+- **The Keeper.** If npm's `@on-mission/hyperdrive-keeper-<platform>-<arch>` package isn't there, pass the path of the program as `keeperBinary`. The Windows one isn't signed, so Windows 11 blocks it where Smart App Control is on. Sign the copy you ship.
+- **Workers.** Claude and Cursor run in `worker-main.js` and `cursor-worker-main.js`. If you bundle Hyper, emit both as separate files, in the same folder as the chunk that holds Hyper.
 
 ## Next
 

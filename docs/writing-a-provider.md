@@ -1,5 +1,7 @@
 # Writing a provider
 
+This is a tutorial. The full list of rules is in [Building a provider](../packages/hyper/docs/building-a-provider.md). Read it before you use your provider for real. It is written for the providers inside this repository, and the rules apply to yours as well.
+
 A provider teaches Hyper to drive one harness: a program that runs an AI agent. If your harness can be started as a process and spoken to over standard input and output, you can write a provider for it.
 
 A provider is a plain object. You don't register it, extend a class or change Hyper. You pass it to `createSessionManager` next to the built-in ones, and it works the same way: the built-in providers use nothing that yours can't.
@@ -366,17 +368,6 @@ Add what your harness can do, one piece at a time. For each piece, set the `supp
 | fail beyond recovery | | `problem` |
 
 Optional parts of the provider object add more: `setup` (install steps), `models` (a model list), `commands` (slash commands and skills), `usageHistory`, and `close` (release what your provider holds). A sign-in goes in `account.signIn`, and plan limits in `account.limits`.
-
-## Rules worth following
-
-- **Pass everything on.** Send each message from the harness once as `raw`, unchanged, next to the events you make from it. Pass on what you don't recognise too.
-- **Keep the harness's own errors.** Say what an error means with one of the shared failure kinds, such as `signed-out` or `limit-reached`, and attach the original as `raw`.
-- **Never answer for the user.** Every approval and question reaches your user, with every choice the harness offered.
-- **Don't add timeouts.** A slow agent is working. Wait for an answer, an exit or a stop.
-- **Don't copy the harness's limits.** Pass the message on and let the harness refuse it.
-- **Test replay first.** Record a session, then fold it whole and split at every entry. The events must be the same.
-
-[Building a provider](../packages/hyper/docs/building-a-provider.md) has the full list, with the bugs behind it. It is written for the providers inside this repository, and the rules apply to yours as well.
 
 ## What Hyper does with a broken provider
 
