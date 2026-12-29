@@ -1,3 +1,4 @@
+import { existsSync } from 'node:fs'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { join } from 'node:path'
 import { afterEach, expect, test, vi } from 'vitest'
@@ -410,6 +411,36 @@ test.each([
   await expect(host.stopAgent({ sessionId })).resolves.toEqual({ ok: true })
   expect(stopKeeper).toHaveBeenCalledOnce()
   expect(texts(session)).toEqual(['first', 'late'])
+})
+
+test('deleting after a failed stop saves the late row before the Keeper stops', async () => {
+  const { keeper, attach, session, stopKeeper } = await fixture()
+  const { host } = await attach()
+  const saved = keeper.inbound(
+    line({ type: 'event', item: 'first', text: 'first' })
+  )
+  await vi.waitFor(() =>
+    expect(host.sessionSnapshot({ sessionId }).savedSeq).toBe(saved)
+  )
+  const connect = connectKeeper.getMockImplementation()!
+  connectKeeper.mockImplementation(async () => {
+    keeper.inbound(line({ type: 'event', item: 'late', text: 'late' }))
+    throw new Error('it was lost')
+  })
+  await expect(host.stopAgent({ sessionId })).resolves.toMatchObject({
+    refused: { message: 'it was lost' }
+  })
+  expect(texts(session)).toEqual(['first'])
+
+  connectKeeper.mockImplementation(connect)
+  let atStop: unknown
+  stopKeeper.mockImplementation(async () => {
+    atStop = texts(session)
+  })
+  await expect(host.deleteSession({ sessionId })).resolves.toEqual({ ok: true })
+  expect(stopKeeper).toHaveBeenCalledOnce()
+  expect(atStop).toEqual(['first', 'late'])
+  expect(existsSync(session)).toBe(false)
 })
 
 test('the last save reads only the rows not saved yet, however long the open turn is', async () => {
