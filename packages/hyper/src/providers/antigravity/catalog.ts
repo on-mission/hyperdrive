@@ -291,7 +291,8 @@ const catalogueFrom = (
         if (offered.some(item => item.id === row.id)) startable.add(row.id)
         else onSkip(`a model row: ${row.id} lists effort variants beside it`)
       }
-      // The variant agy is on, else the first it lists: Hyper prefers none.
+      // Where a start without an effort begins: the variant agy is on, or
+      // else the first it lists. Only the first is agy's own default.
       const selected =
         listed.find(row => row.id === currentId) ?? listed[0] ?? null
       const shown = selected ?? first

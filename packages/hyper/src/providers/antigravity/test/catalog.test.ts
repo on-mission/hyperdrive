@@ -69,7 +69,7 @@ test('Carbon variants resolve to one model and exact vendor ids', () => {
 test.each([
   { levels: ['low', 'medium', 'high'], expected: 'gemini-4-carbon-low' },
   { levels: ['high', 'low', 'medium'], expected: 'gemini-4-carbon-high' }
-])('with the current model elsewhere, Carbon $levels defaults to $expected', ({
+])('with the current model elsewhere, Carbon $levels starts at $expected', ({
   levels,
   expected
 }) => {
@@ -94,4 +94,8 @@ test.each([
       Catalogue.resolve(catalogue, { model: 'gemini-4-carbon' })
     )
   ).toBe(expected)
+  expect(catalogue.models.map(model => model.vendorDefault)).toEqual([
+    true,
+    undefined
+  ])
 })

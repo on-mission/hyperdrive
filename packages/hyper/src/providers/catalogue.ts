@@ -110,6 +110,12 @@ export const selectOptionSchema = z.object({
   ...optionBase,
   kind: z.literal('select'),
   choices: z.array(choiceSchema).min(1),
+  /**
+   * The choice a start uses when none is given. With `unset: 'send-default'`
+   * Hyper sends it, so it can be a starting choice the vendor did not name:
+   * an Antigravity effort is the vendor's own only on the model marked
+   * `vendorDefault`.
+   */
   default: z.string().min(1).optional()
 })
 

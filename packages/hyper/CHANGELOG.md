@@ -36,7 +36,7 @@ Breaking changes to behavior.
 - Values Hyper never produced are gone from the types: `buffer-full` as a reason a subscriber was dropped, and `timeout` as a reason `install()` failed.
 - A call the running agent can't do until it is restarted, such as listing commands an older agent never announced, is refused with `refusal: 'restart-required'` and kind `invalid-request`. So is a `changeSelection()` that needs a restart while the session is busy. The kind was `other`, with the reason only in `cause`.
 - When Claude lists one model in several rows, its first row describes the model. Hyper used to choose the row by its own ranking of aliases.
-- An Antigravity model started without an `effort` uses the variant agy is currently on, or else the first one agy lists. It used to prefer `medium`. Pass `effort` for a particular level.
+- An Antigravity model started without an `effort` uses the variant agy is currently on, or else the first one agy lists. It used to prefer `medium`. The first one listed is where Hyper starts, not a default agy names: only the model agy is on is marked `vendorDefault`. Pass `effort` for a particular level.
 - `summarize()` with another provider as `summarizer` and no `model` is refused when that provider names no default model. It used to take the first model listed.
 - `ask()` is a side question. It is asked in a temporary copy of the conversation and leaves the conversation unchanged; it used to add an ordinary turn. It returns `{ text, usage? }` (was a string) and takes a `signal`. To add a turn, use `send()`.
 - `ask()` and `summarize()` don't start a stopped agent, and `forkSession()` doesn't on Codex and Antigravity. `summarize()` and `forkSession()` used to start it first.

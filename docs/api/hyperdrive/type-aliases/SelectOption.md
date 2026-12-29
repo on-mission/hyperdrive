@@ -77,6 +77,11 @@ provider's mapping builds it from the model and settings.
 
 > `optional` **default?**: `string`
 
+The choice a start uses when none is given. With `unset: 'send-default'`
+Hyper sends it, so it can be a starting choice the vendor did not name:
+an Antigravity effort is the vendor's own only on the model marked
+`vendorDefault`.
+
 ***
 
 ### description?
