@@ -649,7 +649,7 @@ export const createSessionManagerForKeeper = async (
       } else {
         view = host.historySnapshot(id)
       }
-      if (savedCache !== undefined && !input.live)
+      if (savedCache?.epoch === view.epoch && !input.live)
         rememberReaderTail(sessionId, savedCache.tail, view.tail)
     } catch (cause) {
       throw unreadable(sessionId, cause)
@@ -662,7 +662,7 @@ export const createSessionManagerForKeeper = async (
       after !== null &&
       saved !== undefined &&
       !input.live &&
-      (input.canonical === false || saved.epoch === view.epoch) &&
+      saved.epoch === view.epoch &&
       saved.tail.incarnation === current.incarnation &&
       saved.tail.entry <= (view.through ?? view.historyRevision) &&
       saved.tail.position <= current.position &&
@@ -736,7 +736,7 @@ export const createSessionManagerForKeeper = async (
       input.canonical
     )
     const tail = view.tail
-    if (input.live && savedCache !== undefined)
+    if (input.live && savedCache?.epoch === view.epoch)
       rememberReaderTail(sessionId, savedCache.tail, tail)
     if (input.canonical !== false && !indexed.value)
       saveReader(

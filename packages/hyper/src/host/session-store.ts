@@ -112,7 +112,7 @@ import {
   storeSession
 } from './store-migrations/index.js'
 import { exists } from './store-migrations/values.js'
-import { type StoreSlice, type StoreWork } from './store-work.js'
+import type { StoreSlice, StoreWork } from './store-work.js'
 
 const legacyConversationEnd =
   '[Conversation context restored. Reply with "Ready." only and do not call any tools until the next message.]'
@@ -1490,10 +1490,6 @@ export class DurableSessionStore<Body extends JsonValue> {
           prior.result.to !== plan.result.to ||
           (plan.historyBase !== undefined &&
             prior.historyBase !== plan.historyBase) ||
-          (prior.historyBase === undefined &&
-            plan.historyBase === undefined &&
-            prior.input.expected.historyRevision !==
-              plan.input.expected.historyRevision) ||
           !isDeepStrictEqual(prior.definition, plan.definition) ||
           !isDeepStrictEqual(prior.resume, plan.resume) ||
           !isDeepStrictEqual(
@@ -2034,7 +2030,11 @@ export class DurableSessionStore<Body extends JsonValue> {
       return
     if (replaceInvalid) {
       const valid = this.readerCache()
-      if (valid !== undefined && valid.tail.position >= value.tail.position)
+      if (
+        valid !== undefined &&
+        valid.epoch === value.epoch &&
+        valid.tail.position >= value.tail.position
+      )
         return
     }
     if (this.readerCacheWrite === undefined) {
@@ -2677,12 +2677,11 @@ export class DurableSessionStore<Body extends JsonValue> {
           manifest === undefined ? literalRawHistory : chunkedRawHistory
         )
     }
-    timing?.phase('historyRows')
-
     this.insertHistory ??= this.db.prepare(
       'INSERT INTO history(position, binding, source, seq, value) VALUES (?, ?, ?, ?, ?)'
     )
     this.insertHistory.run(position, binding, source, seq, this.encode(value))
+    timing?.phase('historyRows')
 
     const lookupDisplay = (
       event: Record<string, unknown> | undefined,

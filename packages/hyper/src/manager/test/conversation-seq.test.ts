@@ -614,3 +614,102 @@ test('a served listener receives admission before replay and can fail without ha
     await server.close()
   }
 })
+
+test('typed ID suffix does not use an epoch-invalid sequenced checkpoint', async () => {
+  const { decodeSavedValue, encodeSavedValue } = await import(
+    '../../host/saved-value.js'
+  )
+  const { root, manager, path } = await fixture()
+  const finish = (id: string) =>
+    makeEntry(
+      sessionId,
+      {
+        type: 'compaction.finished',
+        attemptId: 'one-compaction',
+        turnId: null,
+        outcome: 'completed',
+        message: null
+      },
+      id,
+      2
+    ) as JsonValue
+  const anchor = makeEntry(
+    sessionId,
+    { type: 'notice', message: 'stable' },
+    'stable',
+    3
+  ) as JsonValue
+  const append = (id: string, entries: JsonValue[]) => {
+    const store = DurableSessionStore.open(path)
+    try {
+      store.appendHistory(id, entries)
+    } finally {
+      store.close()
+    }
+  }
+  append('old', [finish('old'), anchor])
+  const stop = await manager.subscribe({ sessionId, after: null }, () => {})
+  stop()
+  const store = DurableSessionStore.open(path)
+  try {
+    expect(store.readerCache()?.anchor.id).toBe('stable')
+  } finally {
+    store.close()
+  }
+  await manager.close()
+  const db = new DatabaseSync(join(path, 'session.sqlite'))
+  try {
+    const row = db.prepare('SELECT value FROM history WHERE position = 5').get()
+    if (row === undefined) throw Error('Missing compaction row')
+    const old = decodeSavedValue(row['value'] as Uint8Array) as {
+      change: unknown
+    }
+    db.prepare('UPDATE history SET value = ? WHERE position = 5').run(
+      encodeSavedValue({
+        ...old,
+        change: makeEntry(
+          sessionId,
+          { type: 'notice', message: 'rewritten' },
+          'rewrite',
+          2
+        )
+      })
+    )
+  } finally {
+    db.close()
+  }
+  append('new', [finish('new')])
+  const reopened = await createTestSessionManager({
+    dataDirectory: root,
+    socketRoot: root,
+    keeperBinary: '/nonexistent',
+    providers: []
+  })
+  onTestFinished(() => reopened.close())
+  const full = await read(reopened)
+  expect(full.entries.some(entry => entry.id === 'new')).toBe(true)
+  const suffix = await read(reopened, {
+    after: 'stable',
+    types: ['compaction.finished']
+  })
+  expect(suffix.entries.map(entry => entry.id)).toEqual(['new'])
+
+  const stopReopened = await reopened.subscribe(
+    { sessionId, after: null },
+    () => {}
+  )
+  stopReopened()
+  const rewritten = DurableSessionStore.open(path)
+  try {
+    const current = rewritten.readerCache()
+    if (current === undefined) throw Error('Missing rewritten checkpoint')
+    expect(current.epoch).toBe(full.epoch)
+    // Replacement must be possible at the exact same persisted cursor.
+    rewritten.saveReaderCache({ ...current, epoch: 'stale' }, true)
+    expect(rewritten.readerCache()?.epoch).toBe('stale')
+    rewritten.saveReaderCache(current, true)
+    expect(rewritten.readerCache()).toEqual(current)
+  } finally {
+    rewritten.close()
+  }
+})
