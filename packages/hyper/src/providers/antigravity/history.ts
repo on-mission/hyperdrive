@@ -2,6 +2,7 @@ import { readdir, realpath, stat } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { basename, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
+import { setImmediate as yieldTurn } from 'node:timers/promises'
 import { parallel } from 'radash'
 import { z } from 'zod'
 import type { JsonValue } from '../../events/json.js'
@@ -176,101 +177,179 @@ const asBlob = (value: unknown): Uint8Array => {
   return value
 }
 
+// One synchronous page. The next page waits a turn only after this query
+// has finished, so a rollback-journal read lock is not held across the wait.
+const rowBatch = 1024
+
+const dataVersion = (db: DatabaseSync): number => {
+  const version = db.prepare('PRAGMA data_version').get()?.['data_version']
+  if (typeof version === 'bigint') return Number(version)
+  if (typeof version !== 'number') throw new Error('Invalid data version')
+  return version
+}
+
+type IndexedRow = { idx: number; rowId: number; entry: Metadata }
+type SqlRow = Record<string, unknown>
+
 const readDatabase = async (
   path: string,
   fallbackMs: number,
   stopIfCancelled: () => void
 ): Promise<DerivedDatabase | null> => {
   const db = new DatabaseSync(path, { readOnly: true, allowExtension: false })
-  let malformed = 0
-  let incomplete = false
+  let closed = false
+  const close = () => {
+    if (closed) return
+    closed = true
+    db.close()
+  }
   try {
     db.exec('PRAGMA busy_timeout = 100')
-    db.exec('BEGIN')
-    const tables = new Set(
-      db
-        .prepare(
-          "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('gen_metadata', 'steps') LIMIT 2"
-        )
-        .all()
-        .map(row => row['name'])
-    )
-    if (!tables.has('gen_metadata') && !tables.has('steps')) return null
-    const yieldBatch = HistoryCache.batchYield(stopIfCancelled)
-    const readRows = async (
-      table: 'gen_metadata' | 'steps',
-      column: 'data' | 'metadata'
-    ) => {
-      const entries: { idx: number; rowId: number; entry: Metadata }[] = []
-      const statement = db.prepare(
-        `SELECT rowid AS row_id, idx, ${column} AS data FROM ${table} ORDER BY rowid DESC`
+    // A writer between pages makes those pages disagree. Read the file
+    // again. A file that keeps changing is an incomplete view, not a mix.
+    for (let attempt = 0; attempt < 4; attempt++) {
+      const version = dataVersion(db)
+      let malformed = 0
+      let incomplete = false
+      let changed = false
+      const tables = new Set(
+        db
+          .prepare(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('gen_metadata', 'steps') LIMIT 2"
+          )
+          .all()
+          .map(row => row['name'])
       )
-      for (const row of statement.iterate()) {
-        const pause = yieldBatch()
-        if (pause !== undefined) await pause
-        const rowId = row['row_id']
+      if (dataVersion(db) !== version) continue
+      if (!tables.has('gen_metadata') && !tables.has('steps')) {
+        close()
+        return null
+      }
+      const page = (sql: string, before: number | null): SqlRow[] =>
+        (before === null
+          ? db.prepare(`${sql} ORDER BY rowid DESC LIMIT ?`).all(rowBatch)
+          : db
+              .prepare(`${sql} WHERE rowid < ? ORDER BY rowid DESC LIMIT ?`)
+              .all(before, rowBatch)) as SqlRow[]
+      const stale = () => {
+        if (dataVersion(db) === version) return false
+        changed = true
+        return true
+      }
+      const nextPage = async (last: SqlRow): Promise<number | null> => {
+        const rowId = last['row_id']
         if (typeof rowId !== 'number') throw new Error('Invalid row ID')
-        if (row['data'] === null && table === 'steps') continue
-        try {
-          const idx = row['idx']
-          if (typeof idx !== 'number' || !Number.isSafeInteger(idx))
-            throw new Error('Invalid metadata idx')
-          const entry = decodeMetadata(asBlob(row['data']), table === 'steps')
-          malformed += entry.malformedRetries
-          if (entry.incomplete) incomplete = true
-          entries.push({ idx, rowId, entry })
-        } catch {
-          malformed += 1
+        if (stale()) return null
+        await yieldTurn()
+        stopIfCancelled()
+        if (stale()) return null
+        return rowId
+      }
+      const readIndexed = async (
+        table: 'gen_metadata' | 'steps',
+        column: 'data' | 'metadata'
+      ) => {
+        const entries: IndexedRow[] = []
+        const sql = `SELECT rowid AS row_id, idx, ${column} AS data FROM ${table}`
+        let before: number | null = null
+        for (;;) {
+          const batch = page(sql, before)
+          for (const row of batch) {
+            const rowId = row['row_id']
+            if (typeof rowId !== 'number') throw new Error('Invalid row ID')
+            if (row['data'] === null && table === 'steps') continue
+            try {
+              const idx = row['idx']
+              if (typeof idx !== 'number' || !Number.isSafeInteger(idx))
+                throw new Error('Invalid metadata idx')
+              const entry = decodeMetadata(
+                asBlob(row['data']),
+                table === 'steps'
+              )
+              malformed += entry.malformedRetries
+              if (entry.incomplete) incomplete = true
+              entries.push({ idx, rowId, entry })
+            } catch {
+              malformed += 1
+            }
+          }
+          if (batch.length < rowBatch) {
+            stale()
+            return entries
+          }
+          const last = batch[batch.length - 1]
+          if (last === undefined) return entries
+          const cursor = await nextPage(last)
+          if (cursor === null) return entries
+          before = cursor
         }
       }
-      return entries.sort((a, b) => a.idx - b.idx || a.rowId - b.rowId)
-    }
-    const generations = tables.has('gen_metadata')
-      ? await readRows('gen_metadata', 'data')
-      : []
-    let trajectoryMs: number | null = null
-    if (
-      db
-        .prepare(
-          "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'trajectory_metadata_blob' LIMIT 1"
-        )
-        .get()
-    ) {
-      const trajectoryRows = db.prepare(
-        'SELECT data FROM trajectory_metadata_blob'
+      const generations = tables.has('gen_metadata')
+        ? await readIndexed('gen_metadata', 'data')
+        : []
+      if (changed) continue
+      let trajectoryMs: number | null = null
+      if (
+        db
+          .prepare(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'trajectory_metadata_blob' LIMIT 1"
+          )
+          .get()
+      ) {
+        if (stale()) continue
+        const sql = 'SELECT rowid AS row_id, data FROM trajectory_metadata_blob'
+        let before: number | null = null
+        let found = false
+        while (!found) {
+          const batch = page(sql, before)
+          for (const row of batch) {
+            try {
+              trajectoryMs = trajectoryTimestamp(asBlob(row['data']))
+              if (trajectoryMs !== null) {
+                found = true
+                break
+              }
+            } catch {
+              malformed += 1
+            }
+          }
+          if (found || batch.length < rowBatch) {
+            stale()
+            break
+          }
+          const last = batch[batch.length - 1]
+          if (last === undefined) break
+          const cursor = await nextPage(last)
+          if (cursor === null) break
+          before = cursor
+        }
+      }
+      if (changed) continue
+      const steps = tables.has('steps')
+        ? await readIndexed('steps', 'metadata')
+        : []
+      if (changed) continue
+      generations.sort((a, b) => a.idx - b.idx || a.rowId - b.rowId)
+      steps.sort((a, b) => a.idx - b.idx || a.rowId - b.rowId)
+      close()
+      const built = await candidatesOf(
+        basename(path, '.db'),
+        generations,
+        steps,
+        trajectoryMs,
+        fallbackMs,
+        stopIfCancelled
       )
-      for (const row of trajectoryRows.iterate()) {
-        const pause = yieldBatch()
-        if (pause !== undefined) await pause
-        try {
-          trajectoryMs = trajectoryTimestamp(asBlob(row['data']))
-          if (trajectoryMs !== null) break
-        } catch {
-          malformed += 1
-        }
+      return {
+        candidates: built.candidates,
+        malformed: malformed + built.malformed,
+        incomplete
       }
     }
-    const steps = tables.has('steps') ? await readRows('steps', 'metadata') : []
-    const built = await candidatesOf(
-      basename(path, '.db'),
-      generations,
-      steps,
-      trajectoryMs,
-      fallbackMs,
-      stopIfCancelled
-    )
-    return {
-      candidates: built.candidates,
-      malformed: malformed + built.malformed,
-      incomplete
-    }
+    close()
+    return { candidates: [], malformed: 0, incomplete: true }
   } finally {
-    try {
-      db.exec('ROLLBACK')
-    } catch {
-      /* Read may have failed. */
-    }
-    db.close()
+    close()
   }
 }
 
