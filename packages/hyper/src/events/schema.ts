@@ -4,6 +4,7 @@ import {
   failureDataSchema,
   failureKindSchema,
   HyperFailure,
+  hyperFailureFieldsSchema,
   hyperRefusalSchema,
   unreachable
 } from '../failure.js'
@@ -818,6 +819,7 @@ const messageUserSchema = z.object({
 const messageQueuedSchema = z.object({
   ...envelope,
   type: z.literal('message.queued'),
+  actNow: z.literal(true).exactOptional(),
   messageId: identifierSchema,
   text: z.string(),
   images: z.array(imageInputSchema).exactOptional(),
@@ -837,14 +839,16 @@ const messageResolvedSchema = z.discriminatedUnion('outcome', [
     type: z.literal('message.resolved'),
     messageId: identifierSchema,
     outcome: z.literal('failed'),
-    reason: z.string().min(1)
+    reason: z.string().min(1),
+    failure: hyperFailureFieldsSchema.exactOptional()
   }),
   z.object({
     ...envelope,
     type: z.literal('message.resolved'),
     messageId: identifierSchema,
     outcome: z.literal('unknown'),
-    reason: z.string().min(1)
+    reason: z.string().min(1),
+    failure: hyperFailureFieldsSchema.exactOptional()
   })
 ])
 

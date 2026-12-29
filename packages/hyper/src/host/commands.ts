@@ -121,6 +121,7 @@ export type PendingCommand = {
   readonly owningTurnId: string | null | undefined
   /** Sent with `queue: true`, or taken from the queue. */
   readonly queued: true | undefined
+  readonly stopRequested?: () => boolean
   readonly resolve: (result: CommandResult) => void
   readonly reject: (error: Error) => void
 }
@@ -165,7 +166,8 @@ export class CommandInbox {
     command: HostCommand,
     owningTurnId?: string | null,
     queued?: true,
-    messageId?: string
+    messageId?: string,
+    stopRequested?: () => boolean
   ): Promise<CommandResult> {
     if (this.closed) return Promise.reject(new Error('Session is closed.'))
     if (id.length === 0)
@@ -179,6 +181,7 @@ export class CommandInbox {
         command,
         owningTurnId,
         queued,
+        ...(stopRequested === undefined ? {} : { stopRequested }),
         resolve,
         reject
       })
@@ -186,6 +189,15 @@ export class CommandInbox {
     }).finally(() => {
       if (interactive) this.interactive--
     })
+  }
+  hasCancellableSend(id: string): boolean {
+    return (
+      (this.waitingForAgent?.command.id === id &&
+        this.waitingForAgent.command.stopRequested !== undefined) ||
+      this.pending.some(
+        command => command.id === id && command.stopRequested !== undefined
+      )
+    )
   }
   get hasAgentWait(): boolean {
     return this.waitingForAgent !== undefined

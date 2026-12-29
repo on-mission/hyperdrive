@@ -18,7 +18,7 @@ const pathNotFound = {
 }
 
 test.skipIf(keeperBinary === null)(
-  'a gone conversation throws once, keeps its id, and the next send asks again',
+  'a gone conversation reports the failure, keeps its id, and the next send asks again',
   async () => {
     const folder = await mkdtemp(join(tmpdir(), 'hyper-grok-gone-'))
     const dataDirectory = join(folder, 'data')
@@ -98,7 +98,20 @@ lines.on('line', line => {
       const before = await asked()
       const send = (commandId: string) =>
         manager.send({ queue: false, sessionId, commandId, text: 'Again' })
-      await expect(send('again')).rejects.toMatchObject({
+      const failed = async (messageId: string, failure: object) => {
+        await expect(send(messageId)).resolves.toBe('queued')
+        await vi.waitFor(async () => {
+          expect(await read()).toContainEqual(
+            expect.objectContaining({
+              type: 'message.resolved',
+              messageId,
+              outcome: 'failed',
+              failure: expect.objectContaining(failure)
+            })
+          )
+        })
+      }
+      await failed('again', {
         message: 'Path not found.',
         kind: 'conversation-missing',
         vendorCode: -32603,
@@ -116,7 +129,7 @@ lines.on('line', line => {
       )
       const afterFirst = await asked()
       expect(afterFirst).toBeGreaterThan(before)
-      await expect(send('later')).rejects.toMatchObject({
+      await failed('later', {
         message: 'Path not found.'
       })
       expect(await asked()).toBeGreaterThan(afterFirst)

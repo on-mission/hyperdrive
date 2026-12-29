@@ -288,7 +288,7 @@ export const createSend = ({
     }
     // A Stop that came after this send was made stops it here, before it
     // releases that Stop's hold.
-    if (input.command.type === 'prompt' && input.stopRequested?.())
+    if (input.stopRequested?.())
       return {
         delivery: 'not-written',
         refused: failure(

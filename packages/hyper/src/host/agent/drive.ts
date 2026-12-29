@@ -4,7 +4,7 @@ import type { AnyProvider as Provider } from '../../providers/contract.js'
 import type { Failed } from '../failed.js'
 import { type PumpEffects, pump } from '../pump.js'
 import type { PendingHandoff } from '../session-store.js'
-import { storeWork } from '../store-work.js'
+import { slowWork, storeWork } from '../store-work.js'
 import type { LiveAgent } from './live.js'
 import { startInput } from './start-input.js'
 
@@ -62,6 +62,8 @@ export const drive = async (
     store: store.pumpStore(),
     ledger: store.ledger,
     commands: live.commands,
+    writeCommandBytes: (id, write) =>
+      slowWork(report, 'keeper-write', store.definition.sessionId, write, id),
     queueHeld: live.queueHeld,
     promptBlocked: live.promptBlocked,
     deferredCommands: {

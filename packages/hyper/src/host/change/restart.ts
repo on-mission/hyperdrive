@@ -13,6 +13,7 @@ import {
 import { requestHoldsSession } from '../commands.js'
 import { type AgentResult, failure } from '../failed.js'
 import { DurableSessionStore, type RestartPlan } from '../session-store.js'
+import { slowWork } from '../store-work.js'
 import type { ChangeContext } from './context.js'
 import type { Exclusive } from './exclusively.js'
 import { pendingHandoffRestart } from './handoff-restart.js'
@@ -40,6 +41,7 @@ export const createRestart = ({
     ChangeContext,
     | 'files'
     | 'hooks'
+    | 'hooks'
     | 'lifecycle'
     | 'nodeBinary'
     | 'providerFor'
@@ -51,12 +53,14 @@ export const createRestart = ({
   takeAway: TakeAway
   launchAgent: LaunchAgent
 }) => {
-  const { files, lifecycle, roster, providerFor, runner } = context
+  const { files, hooks, lifecycle, roster, providerFor, runner } = context
   const { run } = runner
   function restartAgent(input: RestartInput): Promise<AgentResult> {
     return change(input.sessionId, async root => {
       if (lifecycle.phase() !== 'attaching')
-        await files.prepareHistory(input.sessionId, lifecycle.hostSignal())
+        await slowWork(hooks.report, 'prepareHistory', input.sessionId, () =>
+          files.prepareHistory(input.sessionId, lifecycle.hostSignal())
+        )
       const index = DurableSessionStore.open<JsonValue>(root)
       const promotion = index.promotion()
       const directory = files.active(input.sessionId)
@@ -212,7 +216,12 @@ export const createRestart = ({
         store.saveRestart({ ...plan, step: 'new-spawned' })
         // The pump owns the store and client from here, including on run refusal.
         running = true
-        const result = await run(store, keeper, provider)
+        const result = await slowWork(
+          hooks.report,
+          'run-ready',
+          input.sessionId,
+          () => run(store, keeper, provider)
+        )
         if (result !== null) return { refused: result.failure }
         const newLive = roster.get(input.sessionId)!
         for (;;) {
