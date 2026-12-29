@@ -173,8 +173,16 @@ const collect = async (
 
 const filtered = (
   entries: readonly SharedEntry[],
-  types: readonly SharedEntry['type'][]
-) => entries.filter(entry => types.includes(entry.type))
+  types: readonly SharedEntry['type'][],
+  sequenced = false
+) =>
+  entries
+    .filter(entry => types.includes(entry.type))
+    .map(entry => {
+      if (sequenced) return entry
+      const { seq: _, ...unsequenced } = entry
+      return unsequenced
+    })
 
 const sessionDatabases = (dataDirectory: string) => {
   const root = join(dataDirectory, 'sessions', sessionId)
@@ -323,7 +331,7 @@ test('a typed read equals the full read filtered, including backfill, fallback, 
     expect(typedWindow.older).toBe(expectedWindow.older)
     expect(typedWindow.newer).toBe(expectedWindow.newer)
 
-    const notices = filtered(full.entries, ['notice'])
+    const notices = filtered(full.entries, ['notice'], true)
     const got: SharedEntry[] = []
     const stop = await manager.subscribe(
       { sessionId, after: null, types: ['notice'] },
@@ -341,7 +349,6 @@ test('a typed read equals the full read filtered, including backfill, fallback, 
       join(sessionDir, 'incarnations', incarnation)
     )
     try {
-      await indexed.ensureHistoryTypes()
       expect(indexed.typedThrough()).toBe(indexed.historyRevision())
       expect(
         indexed.historyTypePositions(['notice'], 0, indexed.typedThrough())
@@ -501,7 +508,6 @@ test.each([
 
   const indexed = DurableSessionStore.open<JsonValue>(directory)
   try {
-    await indexed.ensureHistoryTypes()
     expect(indexed.typedThrough()).toBe(indexed.historyRevision())
   } finally {
     indexed.close()
@@ -624,7 +630,7 @@ test('a typed live subscription replays the whole log and filters its listener',
   const manager = await openManager(dataDirectory)
   try {
     const full = await collect(manager, {})
-    const notices = filtered(full.entries, ['notice'])
+    const notices = filtered(full.entries, ['notice'], true)
     expect(
       notices.some(
         entry => entry.type === 'notice' && entry.message === 'live notice'
@@ -643,8 +649,8 @@ test('a typed live subscription replays the whole log and filters its listener',
       expect(typedWalks).toBe(0)
       typedWalks = 0
       const typed = await collect(manager, { types: ['notice'] })
-      expect(typed.entries).toEqual(notices)
-      expect(typedWalks).toBe(0)
+      expect(typed.entries).toEqual(filtered(notices, ['notice']))
+      expect(typedWalks).toBeGreaterThan(0)
     } finally {
       stop()
     }

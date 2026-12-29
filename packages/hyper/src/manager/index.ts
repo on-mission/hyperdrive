@@ -80,6 +80,7 @@ import {
   initialObservedQueue,
   observeQueueEntry
 } from '../host/message-queue.js'
+import { UnreadableMessageTail } from '../host/message-tail-store.js'
 import type { SendResult } from '../host/send/types.js'
 import type { StoreMigrationProgress } from '../host/store-migrations/stores.js'
 import { storeOpenFailure } from '../host/store-migrations/stores.js'
@@ -102,6 +103,7 @@ import { requireMessageKind } from './message-kind.js'
 import { createMessageTail } from './message-tail.js'
 import { createProviderServices } from './provider-services.js'
 import type { Diagnostic } from './public.js'
+import { readRecent } from './recent.js'
 import { checkCommandKind, createRouting } from './routing.js'
 import { sessionSettings } from './session-settings.js'
 import type { AnyHostTools } from './tools.js'
@@ -529,7 +531,8 @@ export const createSessionManagerForKeeper = async (
     onEntries: (entries: Entry[]) => void | Promise<void>,
     observe?: (entries: readonly LogEntry[]) => void,
     types?: readonly Entry['type'][] | undefined,
-    indexed?: { value: boolean } | undefined
+    indexed?: { value: boolean } | undefined,
+    canonical = true
   ): Promise<Entry | undefined> => {
     // A typed walk is only a whole read. A suffix continues a projection that
     // already saw every row, and an `after` anchor may be a type nobody asked
@@ -555,17 +558,20 @@ export const createSessionManagerForKeeper = async (
         try {
           const page = pages.next()
           if (page.done) break
-          entries = [
-            ...createSequencedProjection(() => project).iterate(
-              {
-                entries: page.value,
-                historyRevision: view.historyRevision,
-                definition: view.definition,
-                resume: view.resume
-              },
-              observe
-            )
-          ]
+          const history = {
+            entries: page.value,
+            historyRevision: view.historyRevision,
+            definition: view.definition,
+            resume: view.resume
+          }
+          entries = canonical
+            ? [
+                ...createSequencedProjection(() => project).iterate(
+                  history,
+                  observe
+                )
+              ]
+            : project(history, true, observe)
         } catch (cause) {
           throw unreadable(sessionId, cause)
         }
@@ -608,6 +614,7 @@ export const createSessionManagerForKeeper = async (
     input: {
       after: string | null
       live?: boolean
+      canonical?: boolean
       types?: readonly Entry['type'][]
     },
     onEntries: (entries: Entry[]) => void | Promise<void>
@@ -676,7 +683,11 @@ export const createSessionManagerForKeeper = async (
           view,
           project,
           saved.tail.entry,
-          cached.handle
+          cached.handle,
+          undefined,
+          undefined,
+          undefined,
+          input.canonical
         )
       } catch (error) {
         // An unusable cache is never authoritative; once entries went out, the error stands.
@@ -712,12 +723,13 @@ export const createSessionManagerForKeeper = async (
       anchored.handle,
       undefined,
       input.live === true || input.after !== null ? undefined : input.types,
-      indexed
+      indexed,
+      input.canonical
     )
     const tail = current ?? view.tail
     if (input.live && savedCache !== undefined)
       rememberReaderTail(sessionId, savedCache.tail, tail)
-    if (!indexed.value)
+    if (input.canonical !== false && !indexed.value)
       saveReader(sessionId, tail, project, last, savedCache === undefined)
     return { project, tail, found: anchored.state.found, last }
   }
@@ -3041,14 +3053,105 @@ export const createSessionManagerForKeeper = async (
       const id = asId(input.sessionId)
       if (!hasSession(id)) history(input.sessionId)
       await host.prepareHistory(id)
-      const { expected } = host.sessionSnapshot({ sessionId: id })
-      const view = host.historySnapshot(id, expected.historyRevision)
-      const historyVersion = view.version
-      const epoch = view.epoch
       const cursor =
         input.after !== null && typeof input.after === 'object'
           ? conversationCursorSchema.parse(input.after)
           : undefined
+      if (
+        cursor === undefined &&
+        (input.messages !== undefined ||
+          input.types !== undefined ||
+          typeof input.after === 'string')
+      ) {
+        const { after: _after, ...selection } = input
+        const indexed = {
+          ...selection,
+          ...(input.after === undefined
+            ? {}
+            : { after: input.after as string | null })
+        }
+        const view = host.historySnapshot(id)
+        const historyVersion = view.version
+        if (indexed.messages !== undefined) {
+          let part: ReturnType<typeof recentPart> | null
+          try {
+            part = await messageTail.readPrepared(
+              view,
+              indexed.messages,
+              indexed
+            )
+          } catch (error) {
+            if (!(error instanceof UnreadableMessageTail)) throw error
+            part = null
+          }
+          if (part === null) {
+            messageTail.rebuild(id)
+            // Keep using the untyped recent cache while the tail index catches up.
+            part =
+              indexed.raw || indexed.types !== undefined
+                ? undefined
+                : await readRecent(
+                    host,
+                    view,
+                    indexed.messages,
+                    indexed,
+                    nameModel,
+                    reportRejectedEvent,
+                    report
+                  )
+            if (part === undefined) {
+              const entries: Entry[] = []
+              await projectPages(
+                id,
+                view,
+                createSharedProjection(id, nameModel, reportRejectedEvent),
+                undefined,
+                page => {
+                  for (const entry of page)
+                    if (deliversEntry(entry, input)) entries.push(entry)
+                },
+                undefined,
+                indexed.types,
+                undefined,
+                false
+              )
+              part = recentPart(entries, indexed.messages, indexed)
+            }
+          }
+          if (part === undefined)
+            throw new HyperFailure(
+              'invalid-request',
+              'That message id is not in this session.',
+              { sessionId: input.sessionId }
+            )
+          for (const entry of part.entries) await onEntry(entry)
+          return { older: part.older, newer: part.newer, historyVersion }
+        }
+        const after = typeof input.after === 'string' ? input.after : null
+        const { found } = await replay(
+          input.sessionId,
+          {
+            after,
+            canonical: false,
+            ...(indexed.types === undefined ? {} : { types: indexed.types })
+          },
+          async page => {
+            for (const entry of page)
+              if (deliversEntry(entry, input)) await onEntry(entry)
+          }
+        )
+        if (!found)
+          throw new HyperFailure(
+            'invalid-request',
+            'That event id is not in this session.',
+            { sessionId: input.sessionId }
+          )
+        return { older: after !== null, newer: false, historyVersion }
+      }
+      const { expected } = host.sessionSnapshot({ sessionId: id })
+      const view = host.historySnapshot(id, expected.historyRevision)
+      const historyVersion = view.version
+      const epoch = view.epoch
       const project = createSequencedProjection(() =>
         createSharedProjection(id, nameModel, reportRejectedEvent)
       )
@@ -3071,8 +3174,6 @@ export const createSessionManagerForKeeper = async (
 
       const window: Entry[] = []
       const lastInRow = new Map<number, number>()
-      const after = typeof input.after === 'string' ? input.after : undefined
-      let found = after === undefined || input.messages !== undefined
       const pages = host.historyPages(view, { raw: true })
       const slice = timeSlice()
       try {
@@ -3080,10 +3181,6 @@ export const createSessionManagerForKeeper = async (
           for (const entry of project.iterate({ ...view, entries })) {
             if (input.messages !== undefined && entry.seq !== undefined)
               lastInRow.set(Math.floor(entry.seq / sequenceStride), entry.seq)
-            if (!found) {
-              if (entry.id === after) found = true
-              continue
-            }
             if (cursor !== undefined) {
               if (entry.seq === undefined) throw sequenceCapacity(id)
               if (entry.seq <= cursor.seq) continue
@@ -3097,17 +3194,13 @@ export const createSessionManagerForKeeper = async (
       } finally {
         pages.return(undefined)
       }
-      const { through } = project.position()
+      const { through, overflow } = project.position()
+      if (cursor !== undefined && overflow) throw sequenceCapacity(id)
       if (input.messages !== undefined) {
         const part = recentPart(
           window,
           input.messages,
-          cursor === undefined
-            ? {
-                ...(input.before === undefined ? {} : { before: input.before }),
-                ...(input.after === undefined ? {} : { after: after ?? null })
-              }
-            : { after: null }
+          cursor === undefined ? {} : { after: null }
         )
         if (part === undefined)
           throw new HyperFailure(
@@ -3131,14 +3224,8 @@ export const createSessionManagerForKeeper = async (
           through: part.newer ? (pageThrough ?? cursor?.seq ?? 0) : through
         }
       }
-      if (!found)
-        throw new HyperFailure(
-          'invalid-request',
-          'That event id is not in this session.',
-          { sessionId: input.sessionId }
-        )
       return {
-        older: after !== undefined || (cursor?.seq ?? 0) > 0,
+        older: (cursor?.seq ?? 0) > 0,
         newer: false,
         historyVersion,
         epoch,

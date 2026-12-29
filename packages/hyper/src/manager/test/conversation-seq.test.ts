@@ -61,7 +61,7 @@ const read = async (
   return { ...result, entries }
 }
 
-test('sequence suffixes, windows, raw and types share the canonical positions', async () => {
+test('sequence suffixes share canonical positions and indexed reads omit sequence metadata', async () => {
   const { manager } = await fixture()
   const full = await read(manager, { raw: true })
   const epoch = full.epoch
@@ -84,11 +84,16 @@ test('sequence suffixes, windows, raw and types share the canonical positions', 
   }
   const typed = await read(manager, { types: ['notice'] })
   expect(typed.entries).toEqual(
-    full.entries.filter(entry => entry.type === 'notice')
+    full.entries
+      .filter(entry => entry.type === 'notice')
+      .map(({ seq: _, ...entry }) => entry)
   )
   const before = await read(manager, { before: 'third', messages: 1 })
-  expect(before.entries).toEqual(full.entries.slice(1, 3))
-  expect(before.through).toBe(rowEndSequence(3))
+  expect(before.entries).toEqual(
+    full.entries.slice(1, 3).map(({ seq: _, ...entry }) => entry)
+  )
+  expect(before.through).toBeUndefined()
+  expect(typed.epoch).toBeUndefined()
   const page = await read(manager, { after: { epoch, seq: 0 }, messages: 1 })
   expect(page.entries).toEqual(full.entries.slice(0, 1))
   expect(page.through).toBe(rowEndSequence(1))
@@ -251,11 +256,17 @@ test('a page cut inside a batch resumes after its last covered entry', async () 
   ).toEqual(full.entries.slice(-1))
 })
 
-test('capacity failures leave ID-based reads available', async () => {
+test('an empty row beyond sequence capacity leaves ID-based reads available', async () => {
   const { manager, path } = await fixture()
+  const store = DurableSessionStore.open(path)
+  try {
+    store.appendHistory('hidden', [{ kind: 'quit-turn', turnId: 'unused' }])
+  } finally {
+    store.close()
+  }
   const db = new DatabaseSync(join(path, 'session.sqlite'))
   try {
-    db.prepare('UPDATE history SET position = ? WHERE position = 4').run(
+    db.prepare('UPDATE history SET position = ? WHERE position = 5').run(
       Math.floor(Number.MAX_SAFE_INTEGER / sequenceStride) + 1
     )
   } finally {
@@ -266,6 +277,12 @@ test('capacity failures leave ID-based reads available', async () => {
   })
   await expect(
     read(manager, { after: { epoch: 'previous', seq: 0 } })
+  ).rejects.toMatchObject({ kind: 'sequence-capacity' })
+  await expect(
+    manager.subscribe(
+      { sessionId, after: { epoch: 'previous', seq: 0 } },
+      () => {}
+    )
   ).rejects.toMatchObject({ kind: 'sequence-capacity' })
   const legacy = await read(manager, { after: 'second' })
   expect(legacy.entries.map(entry => entry.id)).toEqual(['third'])

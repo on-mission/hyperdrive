@@ -283,7 +283,7 @@ test('approval holds keep the durable checkpoint before the hold and drain in sl
   )
 })
 
-test('a first message read covers the canonical tail before the index is built', async () => {
+test('a first message read uses the recent reader and starts tail preparation in the background', async () => {
   const { directory, append, host, full, view } = fixture()
   append('legacy', data(Array.from({ length: 600 }, (_, i) => message(i))))
   const root = join(directory, '..', '..')
@@ -294,32 +294,43 @@ test('a first message read covers the canonical tail before the index is built',
     providers: []
   })
   const snapshot = view()
+  const indexed = () =>
+    host.withRecent(sessionId, store =>
+      store.messageTailIndex().open(snapshot.version)
+    )
+  const recentSection = DurableSessionStore.prototype.recentSection
+  let usedRecentBeforePreparation = false
+  const recent = vi
+    .spyOn(DurableSessionStore.prototype, 'recentSection')
+    .mockImplementation(function (
+      this: DurableSessionStore<JsonValue>,
+      ...args
+    ) {
+      if (indexed() === undefined) usedRecentBeforePreparation = true
+      return recentSection.apply(this, args)
+    })
   try {
+    expect(indexed()).toBeUndefined()
     const entries: SharedEntry[] = []
-    const { older, newer, epoch, through } = await manager.read(
+    const { older, newer } = await manager.read(
       { sessionId, messages: 5 },
       entry => {
         entries.push(entry)
       }
     )
-    expect({ entries, older, newer }).toMatchObject(recentPart(full(), 5, {})!)
-    expect(entries.every(entry => entry.seq !== undefined)).toBe(true)
-    expect(epoch).toBe(snapshot.epoch)
-    expect(through).toBeGreaterThan(entries.at(-1)?.seq ?? 0)
-    expect(
-      host.withRecent(sessionId, store =>
-        store.messageTailIndex().open(snapshot.version)
-      )
-    ).toBeUndefined()
+    expect({ entries, older, newer }).toEqual(recentPart(full(), 5, {}))
+    expect(usedRecentBeforePreparation).toBe(true)
+    await vi.waitFor(() => expect(indexed()?.messages).toBe(600))
   } finally {
+    recent.mockRestore()
     await manager.close()
   }
 })
 
 test.each([
-  { mode: 'default filter', filter: {} },
-  { mode: 'raw filter', filter: { raw: true } },
-  { mode: 'type filter', filter: { types: ['message.user'] as const } }
+  { mode: 'recent reader', filter: {} },
+  { mode: 'raw replay', filter: { raw: true } },
+  { mode: 'typed replay', filter: { types: ['message.user'] as const } }
 ])('a cold read through the $mode keeps its snapshot when a message is appended', async ({
   filter
 }) => {
@@ -368,14 +379,14 @@ test.each([
     )
     expect(historyVersion).toBe(captured.version)
     expect(view().version).not.toBe(captured.version)
-    expect({ entries, older, newer }).toMatchObject(expected!)
+    expect({ entries, older, newer }).toEqual(expected)
   } finally {
     await manager.close()
   }
 })
 
-test('an unreadable checkpoint does not change the canonical public feed', async () => {
-  const { directory, append, host, full, view, reader } = fixture()
+test('an unreadable checkpoint falls back to the full feed and rebuilds the index', async () => {
+  const { directory, append, host, full, view } = fixture()
   append('legacy', data(Array.from({ length: 600 }, (_, i) => message(i))))
   const root = join(directory, '..', '..')
   const manager = await createTestSessionManager({
@@ -394,9 +405,8 @@ test('an unreadable checkpoint does not change the canonical public feed', async
   }
   try {
     const expected = recentPart(full(), 80, {})
-    expect(await read()).toMatchObject(expected!)
+    expect(await read()).toEqual(expected)
     const snapshot = view()
-    reader().rebuild(sessionId)
     await vi.waitFor(() =>
       expect(
         host.withRecent(sessionId, store =>
@@ -416,9 +426,14 @@ test('an unreadable checkpoint does not change the canonical public feed', async
     } finally {
       db.close()
     }
-    expect(await read()).toMatchObject(expected!)
-    // A canonical public read does not depend on a damaged checkpoint.
-    await expect(reader().readPrepared(snapshot, 80, {})).rejects.toThrow()
+    expect(await read()).toEqual(expected)
+    await vi.waitFor(() => {
+      const checkpoint = host.withRecent(sessionId, store =>
+        store.messageTailIndex().checkpointBefore(520)
+      )
+      expect(checkpoint?.cursor).toBe(512)
+    })
+    expect(await read()).toEqual(expected)
   } finally {
     await manager.close()
   }
