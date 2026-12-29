@@ -3187,7 +3187,12 @@ export const createSessionManagerForKeeper = async (
         const view = host.historySnapshot(id)
         const historyVersion = view.version
         if (indexed.messages !== undefined) {
-          let part: ReturnType<typeof recentPart> | null
+          let part:
+            | (NonNullable<ReturnType<typeof recentPart>> & {
+                through?: number
+              })
+            | null
+            | undefined
           try {
             part = await messageTail.readPrepared(
               view,
@@ -3198,8 +3203,12 @@ export const createSessionManagerForKeeper = async (
             if (!(error instanceof UnreadableMessageTail)) throw error
             part = null
           }
-          if (part === null) {
+          if (
+            part === null ||
+            (part !== undefined && part.through === undefined)
+          )
             messageTail.rebuild(id)
+          if (part === null) {
             // Keep using the untyped recent cache while the tail index catches up.
             part =
               indexed.raw || indexed.types !== undefined
@@ -3246,7 +3255,13 @@ export const createSessionManagerForKeeper = async (
               { sessionId: input.sessionId }
             )
           for (const entry of part.entries) await onEntry(entry)
-          return { older: part.older, newer: part.newer, historyVersion }
+          return {
+            older: part.older,
+            newer: part.newer,
+            historyVersion,
+            epoch: view.epoch,
+            ...(part.through === undefined ? {} : { through: part.through })
+          }
         }
         const after = typeof input.after === 'string' ? input.after : null
         const { found } = await replay(

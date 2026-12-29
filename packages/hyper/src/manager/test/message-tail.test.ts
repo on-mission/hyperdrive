@@ -3,11 +3,18 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { setImmediate } from 'node:timers/promises'
+import { deserialize, serialize } from 'node:v8'
 import { expect, onTestFinished, test, vi } from 'vitest'
 import { stopOpenTool } from '../../conversation/history.js'
-import { createSharedProjection, makeEntry } from '../../events/projection.js'
+import {
+  createSharedProjection,
+  makeEntry,
+  projectionVersion
+} from '../../events/projection.js'
 import { recentPart } from '../../events/recent.js'
 import type { SharedEntry } from '../../events/schema.js'
+import { rowEndSequence } from '../../events/sequence.js'
+import { createSequencedProjection } from '../../events/sequenced-projection.js'
 import { deliversEntry } from '../../events/typed-read.js'
 import type { JsonValue } from '../../events/values.js'
 import { createSessionFiles } from '../../host/files/session-files.js'
@@ -31,6 +38,24 @@ const message = (i: number) =>
   i % 2 === 0
     ? item(`m${i}`, { type: 'message.user', text: 'question', steer: false })
     : item(`m${i}`, { type: 'text.completed', text: 'answer', turnId: 'turn' })
+
+const expectWindow = (
+  actual: Awaited<ReturnType<ReturnType<typeof createMessageTail>['read']>>,
+  expected: ReturnType<typeof recentPart>
+): void => {
+  if (expected === undefined) {
+    expect(actual).toBeUndefined()
+    return
+  }
+  if (actual == null) throw Error('Missing indexed window')
+  const { through, entries, ...bounds } = actual
+  expect({
+    ...bounds,
+    entries: entries.map(({ seq: _, ...entry }) => entry)
+  }).toEqual(expected)
+  expect(Number.isSafeInteger(through)).toBe(true)
+  expect(entries.every(({ seq }) => Number.isSafeInteger(seq))).toBe(true)
+}
 
 const fixture = () => {
   const root = mkdtempSync(join(tmpdir(), 'hyper-message-tail-'))
@@ -120,12 +145,12 @@ test('lazy preparation yields, persists progress, and restarts from the last com
   const walk = vi.spyOn(host, 'messageTailPages')
   const resumed = reader()
   try {
-    expect(await resumed.read(view(), 5, {})).toEqual(expected)
+    expectWindow(await resumed.read(view(), 5, {}), expected)
     expect(walk.mock.calls[0]?.[1]).toBe(pageRows)
     const saved = state()?.cursor ?? 0
     expect(saved).toBeGreaterThan(pageRows)
     walk.mockClear()
-    expect(await resumed.read(view(), 5, {})).toEqual(expected)
+    expectWindow(await resumed.read(view(), 5, {}), expected)
     expect(walk.mock.calls).toHaveLength(1)
     expect(walk.mock.calls[0]?.[1]).toBeGreaterThan(0)
 
@@ -183,7 +208,7 @@ test('approval holds keep the durable checkpoint before the hold and drain in sl
     5,
     {}
   )
-  expect(await tail.read(held, 5, {})).toEqual(expected)
+  expectWindow(await tail.read(held, 5, {}), expected)
   expect(state()?.cursor).toBe(pageRows)
   expect(state()?.checkpoint.order.pending).toEqual([])
   const db = new DatabaseSync(join(directory, 'session.sqlite'), {
@@ -207,7 +232,7 @@ test('approval holds keep the durable checkpoint before the hold and drain in sl
   append('more held work', data([message(999)]))
   const walk = vi.spyOn(host, 'messageTailPages')
   try {
-    expect(await tail.read(view(), 5, {})).toEqual(expected)
+    expectWindow(await tail.read(view(), 5, {}), expected)
     expect(walk.mock.calls[0]?.[1]).toBe(held.historyRevision)
   } finally {
     walk.mockRestore()
@@ -215,7 +240,7 @@ test('approval holds keep the durable checkpoint before the hold and drain in sl
 
   // A fresh reader resumes at the durable boundary if an append releases the hold.
   const resumed = reader()
-  expect(await resumed.read(view(), 5, {})).toEqual(expected)
+  expectWindow(await resumed.read(view(), 5, {}), expected)
   append(
     'resolve hold',
     data([
@@ -277,7 +302,8 @@ test('approval holds keep the durable checkpoint before the hold and drain in sl
     writes.mockRestore()
     lastWrite.mockRestore()
   }
-  expect(await resumed.read(released, 5, {})).toEqual(
+  expectWindow(
+    await resumed.read(released, 5, {}),
     recentPart(
       full().filter(entry => deliversEntry(entry, {})),
       5,
@@ -388,9 +414,292 @@ test.each([
   }
 })
 
-test('an unreadable checkpoint falls back to the full feed and rebuilds the index', async () => {
+test('a warm page reports the last covered slot inside a canonical row', async () => {
+  const { directory, view, host, reader } = fixture()
+  const store = DurableSessionStore.open(directory)
+  try {
+    await store.commit({
+      savedSeq: 1,
+      activeTurnId: null,
+      resume: undefined,
+      starts: [],
+      ends: [],
+      raw: [],
+      display: [
+        { type: 'message.user', text: 'first', steer: false },
+        { type: 'notice', message: 'filtered' },
+        { type: 'message.user', text: 'second', steer: false }
+      ].map((event, index) => ({
+        type: 'event',
+        key: `batch-${index}` as SourceKey,
+        event: { ...event, at: 2 }
+      }))
+    })
+  } finally {
+    store.close()
+  }
+  const snapshot = view()
+  const canonical = createSequencedProjection(() =>
+    createSharedProjection(sessionId)
+  )
+  const full = [...host.historyPages(snapshot)].flatMap(entries => [
+    ...canonical.iterate({ ...snapshot, entries })
+  ])
+  const tail = reader()
+  const first = await tail.read(snapshot, 1, {
+    after: null,
+    types: ['message.user']
+  })
+  const messages = full.filter(entry => entry.type === 'message.user')
+  expect(first).toMatchObject({
+    entries: messages.slice(0, 1),
+    newer: true,
+    through: messages[0]?.seq
+  })
+  await expect
+    .poll(() => tail.readPrepared(snapshot, 1, { types: ['message.user'] }))
+    .toMatchObject({
+      entries: messages.slice(1),
+      newer: false,
+      through: rowEndSequence(snapshot.historyRevision)
+    })
+})
+
+test('a legacy tail stays readable while a sequenced index is staged and retired in chunks', async () => {
+  const { directory, append, reader, state, view, full, host } = fixture()
+  append('legacy', data(Array.from({ length: 600 }, (_, i) => message(i))))
+  const snapshot = view()
+  await reader().read(snapshot, 5, {})
+  const db = new DatabaseSync(join(directory, 'session.sqlite'))
+  try {
+    for (const table of ['message_tail_head', 'message_tail_checkpoint']) {
+      const update = db.prepare(`UPDATE ${table} SET value = ? WHERE rowid = ?`)
+      for (const row of db
+        .prepare(`SELECT rowid AS stored_rowid, value FROM ${table}`)
+        .all()) {
+        const {
+          epoch: _,
+          sequence: __,
+          ...legacy
+        } = deserialize(row['value'] as Uint8Array)
+        update.run(
+          serialize({ ...legacy, logic: `${projectionVersion}:2` }),
+          row['stored_rowid'] as number
+        )
+      }
+    }
+  } finally {
+    db.close()
+  }
+  const writing = Promise.withResolvers<void>()
+  const saved = MessageTailStore.prototype.save
+  const watchSave = vi
+    .spyOn(MessageTailStore.prototype, 'save')
+    .mockImplementation(function (this: MessageTailStore, ...args) {
+      saved.apply(this, args)
+      if (this.slot !== 0 && args[0].cursor > 0) writing.resolve()
+    })
+  onTestFinished(() => watchSave.mockRestore())
+  const retired = MessageTailStore.prototype.clearRows
+  let retireBatches = 0
+  const watchRetirement = vi
+    .spyOn(MessageTailStore.prototype, 'clearRows')
+    .mockImplementation(function (this: MessageTailStore) {
+      if (this.slot === 0 && this.retired() === 0) retireBatches++
+      return retired.call(this)
+    })
+  onTestFinished(() => watchRetirement.mockRestore())
+  const openHost = keeperHost.createKeeperHost
+  let fullReads = 0
+  const watchHost = vi
+    .spyOn(keeperHost, 'createKeeperHost')
+    .mockImplementation(options => {
+      const host = openHost(options)
+      return {
+        ...host,
+        historyPages(...args) {
+          fullReads++
+          return host.historyPages(...args)
+        }
+      }
+    })
+  onTestFinished(() => watchHost.mockRestore())
+  const root = join(directory, '..', '..')
+  const manager = await createTestSessionManager({
+    dataDirectory: root,
+    socketRoot: root,
+    keeperBinary: '/nonexistent',
+    providers: []
+  })
+  onTestFinished(() => manager.close())
+  const read = async () => {
+    const entries: SharedEntry[] = []
+    const result = await manager.read(
+      { sessionId, messages: 5, raw: true },
+      entry => {
+        entries.push(entry)
+      }
+    )
+    return { entries, ...result }
+  }
+  const expected = recentPart(full(), 5, {})
+  const cold = await read()
+  expect(cold).toMatchObject({ ...expected, epoch: snapshot.epoch })
+  expect(cold.through).toBeUndefined()
+  expect(cold.entries.every(({ seq }) => seq === undefined)).toBe(true)
+  await writing.promise
+  expect(state()?.epoch).toBeUndefined()
+  const during = await read()
+  expect(during).toEqual(cold)
+  expect(fullReads).toBe(0)
+  await vi.waitFor(() => expect(state()?.epoch).toBe(snapshot.epoch))
+  await vi.waitFor(async () => {
+    const warm = await read()
+    expect(warm).toMatchObject({
+      ...expected,
+      epoch: snapshot.epoch,
+      through: rowEndSequence(snapshot.historyRevision)
+    })
+    expect(warm.entries.every(({ seq }) => Number.isSafeInteger(seq))).toBe(
+      true
+    )
+  })
+  await vi.waitFor(() => {
+    const legacy = new DatabaseSync(join(directory, 'session.sqlite'), {
+      readOnly: true
+    })
+    try {
+      expect(
+        legacy
+          .prepare('SELECT count(*) AS rows FROM message_tail_message')
+          .get()?.['rows']
+      ).toBe(0)
+    } finally {
+      legacy.close()
+    }
+  })
+  expect(retireBatches).toBeGreaterThan(1)
+  host.withRecent(sessionId, root => {
+    const store = root.messageTailIndex()
+    expect(store.slot).toBe(1)
+    store.at(0).invalidatePublished(snapshot.version)
+    store.invalidatePublished('stale-history-version')
+    expect(store.head()?.epoch).toBe(snapshot.epoch)
+    expect(store.open(snapshot.version)).toBeDefined()
+  })
+  expect(fullReads).toBe(0)
+})
+
+test('an out-of-row checkpoint cannot skip the remainder of a canonical row', async () => {
+  const { directory, append, reader, view } = fixture()
+  append('prefix', data(Array.from({ length: 256 }, (_, i) => message(i))))
+  const store = DurableSessionStore.open(directory)
+  try {
+    await store.commit({
+      savedSeq: 1,
+      activeTurnId: null,
+      resume: undefined,
+      starts: [],
+      ends: [],
+      raw: [],
+      display: ['row-first', 'row-middle', 'row-last'].map(text => ({
+        type: 'event',
+        key: text as SourceKey,
+        event: { type: 'message.user', text, steer: false, at: 2 }
+      }))
+    })
+  } finally {
+    store.close()
+  }
+  append('suffix', data(Array.from({ length: 64 }, (_, i) => message(256 + i))))
+  const snapshot = view()
+  await reader().read(snapshot, 5, {})
+  const root = join(directory, '..', '..')
+  const manager = await createTestSessionManager({
+    dataDirectory: root,
+    socketRoot: root,
+    keeperBinary: '/nonexistent',
+    providers: []
+  })
+  onTestFinished(() => manager.close())
+  const canonical: SharedEntry[] = []
+  await manager.read({ sessionId }, entry => {
+    canonical.push(entry)
+  })
+  const row = canonical.filter(
+    entry => entry.type === 'message.user' && entry.text.startsWith('row-')
+  )
+  const [first, middle, last] = row
+  if (
+    first === undefined ||
+    middle?.seq === undefined ||
+    last?.seq === undefined
+  )
+    throw Error('Missing fixture messages')
+  const db = new DatabaseSync(join(directory, 'session.sqlite'))
+  try {
+    const checkpoint = db
+      .prepare('SELECT value FROM message_tail_checkpoint WHERE cursor = 256')
+      .get()
+    if (checkpoint === undefined) throw Error('Missing fixture checkpoint')
+    const value = deserialize(checkpoint['value'] as Uint8Array)
+    value.sequence.through = Number.MAX_SAFE_INTEGER
+    db.prepare(
+      'UPDATE message_tail_checkpoint SET value = ? WHERE cursor = 256'
+    ).run(serialize(value))
+  } finally {
+    db.close()
+  }
+  const window = async () => {
+    const entries: SharedEntry[] = []
+    const result = await manager.read(
+      { sessionId, after: first.id, messages: 1 },
+      entry => {
+        entries.push(entry)
+      }
+    )
+    return { entries, ...result }
+  }
+  const cold = await window()
+  expect(cold.epoch).toBe(snapshot.epoch)
+  expect(cold.through).toBeUndefined()
+  expect(cold.entries.map(entry => entry.id)).toEqual([middle.id])
+  await vi.waitFor(async () => {
+    const warm = await window()
+    expect(warm.entries).toEqual([middle])
+    expect(warm.through).toBe(middle.seq)
+  })
+  const resumed: SharedEntry[] = []
+  await manager.read(
+    { sessionId, after: { epoch: snapshot.epoch, seq: middle.seq } },
+    entry => {
+      resumed.push(entry)
+    }
+  )
+  expect(resumed[0]).toEqual(last)
+})
+
+test.each([
+  'unreadable',
+  'missing sequence'
+] as const)('a %s checkpoint answers from the bounded reader and rebuilds in the background', async corruption => {
   const { directory, append, host, full, view } = fixture()
   append('legacy', data(Array.from({ length: 600 }, (_, i) => message(i))))
+  const openHost = keeperHost.createKeeperHost
+  let feedReads = 0
+  const watchHost = vi
+    .spyOn(keeperHost, 'createKeeperHost')
+    .mockImplementation(options => {
+      const host = openHost(options)
+      return {
+        ...host,
+        historyPages(view, options) {
+          if (options?.raw) feedReads++
+          return host.historyPages(view, options)
+        }
+      }
+    })
+  onTestFinished(() => watchHost.mockRestore())
   const root = join(directory, '..', '..')
   const manager = await createTestSessionManager({
     dataDirectory: root,
@@ -401,15 +710,17 @@ test('an unreadable checkpoint falls back to the full feed and rebuilds the inde
   const input = { sessionId, messages: 80 }
   const read = async () => {
     const entries: SharedEntry[] = []
-    const { older, newer } = await manager.read(input, entry => {
+    const result = await manager.read(input, entry => {
       entries.push(entry)
     })
-    return { entries, older, newer }
+    return { entries, ...result }
   }
   try {
     const expected = recentPart(full(), 80, {})
-    expect(await read()).toEqual(expected)
     const snapshot = view()
+    const cold = await read()
+    expect(cold).toMatchObject({ ...expected, epoch: snapshot.epoch })
+    expect(cold.through).toBeUndefined()
     await vi.waitFor(() =>
       expect(
         host.withRecent(sessionId, store =>
@@ -419,24 +730,49 @@ test('an unreadable checkpoint falls back to the full feed and rebuilds the inde
     )
     const db = new DatabaseSync(join(directory, 'session.sqlite'))
     try {
+      const column = db
+        .prepare('SELECT value FROM message_tail_checkpoint WHERE cursor = 512')
+        .get()
+      if (column === undefined) throw Error('Missing fixture checkpoint')
+      const { sequence: _, ...legacy } = deserialize(
+        column['value'] as Uint8Array
+      )
+      const value =
+        corruption === 'unreadable' ? Buffer.from([0]) : serialize(legacy)
       expect(
         db
           .prepare(
-            "UPDATE message_tail_checkpoint SET value = X'00' WHERE cursor = 512"
+            'UPDATE message_tail_checkpoint SET value = ? WHERE cursor = 512'
           )
-          .run().changes
+          .run(value).changes
       ).toBe(1)
     } finally {
       db.close()
     }
-    expect(await read()).toEqual(expected)
+    const repaired = await read()
+    expect(repaired).toMatchObject({ ...expected, epoch: snapshot.epoch })
+    expect(repaired.through).toBeUndefined()
+    expect(repaired.entries.every(({ seq }) => seq === undefined)).toBe(true)
+    expect(feedReads).toBe(0)
     await vi.waitFor(() => {
       const checkpoint = host.withRecent(sessionId, store =>
         store.messageTailIndex().checkpointBefore(520)
       )
-      expect(checkpoint?.cursor).toBe(512)
+      expect(checkpoint).toMatchObject({
+        cursor: 512,
+        epoch: snapshot.epoch,
+        sequence: { through: rowEndSequence(512) }
+      })
     })
-    expect(await read()).toEqual(expected)
+    await vi.waitFor(async () => {
+      const warm = await read()
+      expect(warm).toMatchObject({ ...expected, epoch: snapshot.epoch })
+      expect(warm.through).toBe(rowEndSequence(snapshot.historyRevision))
+      expect(warm.entries.every(({ seq }) => Number.isSafeInteger(seq))).toBe(
+        true
+      )
+    })
+    expect(feedReads).toBe(0)
   } finally {
     await manager.close()
   }
@@ -508,7 +844,8 @@ test('a message window preserves approvals, raw diagnostics, compaction and tool
         { after: 'unknown' }
       ]) {
         const input = { ...filter, ...direction }
-        expect(await tail.read(view(), 5, input)).toEqual(
+        expectWindow(
+          await tail.read(view(), 5, input),
           recentPart(delivered, 5, input)
         )
       }
@@ -584,7 +921,8 @@ test('the message index follows a fork seed and then a replacement', async () =>
   const verify = async () => {
     const expected = full().filter(entry => deliversEntry(entry, {}))
     for (const direction of [{}, { before: 'm78' }, { after: 'm78' }])
-      expect(await tail.read(view(), 5, direction)).toEqual(
+      expectWindow(
+        await tail.read(view(), 5, direction),
         recentPart(expected, 5, direction)
       )
   }
