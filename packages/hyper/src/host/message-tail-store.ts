@@ -1,6 +1,7 @@
 import type { DatabaseSync } from 'node:sqlite'
 import { deserialize, serialize } from 'node:v8'
 import type { SharedProjectionCheckpoint } from '../events/projection.js'
+import type { SequencedProjectionCheckpoint } from '../events/sequenced-projection.js'
 import { messageTailSchema } from './store-migrations/12-message-tail.js'
 
 export type TailPosition = { page: number; entry: number }
@@ -16,6 +17,8 @@ export type OpenMessageTail = MessageTailPositions & { held: boolean }
 
 export type MessageTailPoint = MessageTailPositions & {
   checkpoint: SharedProjectionCheckpoint
+  epoch?: string
+  sequence?: Omit<SequencedProjectionCheckpoint, 'projection'>
 }
 
 export type MessageTailHead = MessageTailPoint & {
@@ -46,7 +49,13 @@ const checkpoint = (value: MessageTailPoint | undefined): boolean =>
   value?.checkpoint?.projection?.tools instanceof Map &&
   value.checkpoint.order?.open instanceof Map &&
   Array.isArray(value.checkpoint.order.pending) &&
-  value.checkpoint.state?.record != null
+  value.checkpoint.state?.record != null &&
+  (value.sequence === undefined ||
+    (typeof value.epoch === 'string' &&
+      Number.isSafeInteger(value.sequence.through) &&
+      (value.sequence.lastSeq === null ||
+        Number.isSafeInteger(value.sequence.lastSeq)) &&
+      typeof value.sequence.overflow === 'boolean'))
 
 /** The session-wide message index lives beside the turn index in the root store. */
 export class MessageTailStore {

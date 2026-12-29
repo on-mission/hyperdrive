@@ -4,8 +4,15 @@ import {
   projectionVersion
 } from '../events/projection.js'
 import type { SharedEntry } from '../events/schema.js'
+import {
+  rowEndSequence,
+  sequenceProjectionVersion,
+  sequenceStride
+} from '../events/sequence.js'
+import { createSequencedProjection } from '../events/sequenced-projection.js'
 import { deliversEntry } from '../events/typed-read.js'
 import type { SessionId } from '../events/values.js'
+import { HyperFailure } from '../failure.js'
 import {
   type HistorySnapshot,
   pageRows
@@ -30,7 +37,7 @@ type Host = Pick<
   | 'readHistory'
   | 'withRecent'
 >
-type Project = ReturnType<typeof createSharedProjection>
+type Project = ReturnType<typeof createSequencedProjection>
 type Page = ReturnType<Host['readHistory']>['entries']
 type Direction = {
   before?: string
@@ -41,7 +48,9 @@ type Direction = {
 
 const checkpointRows = 256
 const entryChunk = 128
-const indexLogic = `${projectionVersion}:2`
+const legacyIndexLogic = `${projectionVersion}:2`
+const indexLogic = `${legacyIndexLogic}:seq:${sequenceProjectionVersion}`
+const coldMessageWindowRows = 2048
 const vendorRaw = 'vendor-raw'
 
 // Full pages are immutable once written. Re-project the active store's last
@@ -70,16 +79,15 @@ const prefixAt = (view: HistorySnapshot, cursor: number): string =>
       ])
   )
 
-const empty = (id: SessionId): MessageTailPoint => ({
-  cursor: 0,
-  messages: 0,
-  entries: 0,
-  lastByType: new Map(),
-  checkpoint: createSharedProjection(id).checkpoint()
-})
-
 const projectPage = (project: Project, view: HistorySnapshot, entries: Page) =>
-  project.iterate({ ...view, entries }, true)
+  project.iterate({ ...view, entries })
+
+const sequenceCapacity = (sessionId: SessionId) =>
+  new HyperFailure(
+    'sequence-capacity',
+    'This conversation exceeds the available sequence positions.',
+    { sessionId }
+  )
 
 const resolvesApproval = (row: Page[number]): boolean => {
   if (row.type === 'batch')
@@ -195,6 +203,26 @@ export const createMessageTail = (
     through = view.historyRevision
   ) => host.messageTailPages(view, from, through)
 
+  const projection = (id: SessionId, point?: MessageTailPoint, naming = true) =>
+    createSequencedProjection(
+      checkpoint =>
+        createSharedProjection(
+          id,
+          naming ? nameModel : undefined,
+          naming ? reportRejectedEvent : undefined,
+          undefined,
+          checkpoint
+        ),
+      point?.sequence === undefined
+        ? undefined
+        : { ...point.sequence, projection: point.checkpoint }
+    )
+
+  const checkpoint = (project: Project, epoch: string) => {
+    const { projection, ...sequence } = project.checkpoint()
+    return { checkpoint: projection, sequence, epoch }
+  }
+
   const prepare = async (view: HistorySnapshot, preparedOnly = false) => {
     const id = view.sessionId
     const timing = timedStoreWork?.('message-tail', id, view.tail.incarnation)
@@ -209,8 +237,16 @@ export const createMessageTail = (
       const valid =
         saved !== undefined &&
         saved.logic === indexLogic &&
+        saved.epoch === view.epoch &&
+        saved.sequence !== undefined &&
         saved.cursor <= through &&
         saved.prefix === prefixAt(view, saved.cursor)
+      if (preparedOnly && saved?.logic === legacyIndexLogic) {
+        // Keep serving matching legacy checkpoints until the sequence upgrade starts.
+        const tail = index(id, store => store.open(view.version))
+        if (tail !== undefined && saved.prefix === prefixAt(view, saved.cursor))
+          return { head: saved, tail }
+      }
       let head: MessageTailHead
       if (valid) {
         head = saved
@@ -258,7 +294,11 @@ export const createMessageTail = (
       } else {
         if (preparedOnly) return null
         head = {
-          ...empty(id),
+          cursor: 0,
+          messages: 0,
+          entries: 0,
+          lastByType: new Map(),
+          ...checkpoint(projection(id, undefined, false), view.epoch),
           logic: indexLogic,
           prefix: prefixAt(view, 0),
           savedCheckpoint: 0
@@ -273,13 +313,7 @@ export const createMessageTail = (
         messages: head.messages,
         lastByType: new Map(head.lastByType)
       }
-      const project = createSharedProjection(
-        id,
-        undefined,
-        undefined,
-        undefined,
-        head.checkpoint
-      )
+      const project = projection(id, head, false)
       const messages: TailMessage[] = []
       const flush = () => {
         assertOpen()
@@ -323,7 +357,7 @@ export const createMessageTail = (
               cursor - head.savedCheckpoint >= checkpointRows
                 ? cursor
                 : head.savedCheckpoint,
-            checkpoint: project.checkpoint()
+            ...checkpoint(project, view.epoch)
           }
           slice?.phase('cloneCheckpoint')
           assertOpen()
@@ -430,7 +464,9 @@ export const createMessageTail = (
     if (range === undefined) return undefined
     const { from, last, point, newer } = range
     const entries: SharedEntry[] = []
-    if (from < last.entry) {
+    if (head.logic === legacyIndexLogic) {
+      const start = point?.cursor ?? 0
+      if (last.page - start > coldMessageWindowRows) return null
       const project = createSharedProjection(
         id,
         nameModel,
@@ -439,13 +475,48 @@ export const createMessageTail = (
         point?.checkpoint
       )
       let number = point?.entries ?? 0
+      legacyWindow: for (const page of pages(view, start, last.page)) {
+        for (const entry of project.iterate({ ...view, entries: page }, true)) {
+          if (number === last.entry) break legacyWindow
+          if (
+            entry !== undefined &&
+            ++number > from &&
+            deliversEntry(entry, direction)
+          )
+            entries.push(entry)
+        }
+        await setImmediate()
+      }
+      return { entries, older: from > 0, newer }
+    }
+    if (rowEndSequence(view.historyRevision) === undefined)
+      throw sequenceCapacity(id)
+    let covered = 0
+    let rowEnd = 0
+    if (last.entry > 0) {
+      if (
+        point !== undefined &&
+        (point.epoch !== view.epoch || point.sequence === undefined)
+      )
+        throw new UnreadableMessageTail(
+          'The checkpoint does not match the sequence index.'
+        )
+      const project = projection(id, point)
+      let number = point?.entries ?? 0
       let work = 0
       window: for (const page of pages(view, point?.cursor ?? 0, last.page)) {
         for (const entry of projectPage(project, view, page)) {
-          if (entry !== undefined) {
-            if (++number > from && deliversEntry(entry, direction))
-              entries.push(entry)
-            if (number === last.entry) break window
+          // One look-ahead distinguishes a cut inside this row from a
+          // completed row without advancing the returned position further.
+          if (number === last.entry) break window
+          if (entry.seq === undefined) throw sequenceCapacity(id)
+          number++
+          if (number > from && deliversEntry(entry, direction))
+            entries.push(entry)
+          if (number === last.entry) {
+            covered = entry.seq
+            rowEnd =
+              rowEndSequence(Math.floor(covered / sequenceStride)) ?? covered
           }
           if (++work === entryChunk) {
             work = 0
@@ -454,8 +525,13 @@ export const createMessageTail = (
         }
         if (number < last.entry) await setImmediate()
       }
+      if (covered === 0)
+        throw new UnreadableMessageTail(
+          'The message boundary is missing from the sequence index.'
+        )
+      covered = Math.max(covered, Math.min(rowEnd, project.position().through))
     }
-    return { entries, older: from > 0, newer }
+    return { entries, older: from > 0, newer, through: covered }
   }
 
   const read = (
@@ -493,6 +569,7 @@ export const createMessageTail = (
       void setImmediate().then(() => {
         if (!rebuilding.delete(id)) return
         ready.set(id, true)
+        views.delete(id)
         committed(id)
       })
     },
