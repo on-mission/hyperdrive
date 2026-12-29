@@ -29,6 +29,11 @@ export type MessageTailHead = MessageTailPoint & {
   savedCheckpoint: number
 }
 
+export type MessageTailSeekPoint = Pick<
+  MessageTailHead,
+  'cursor' | 'epoch' | 'logic' | 'prefix' | 'messages'
+> & { complete: boolean }
+
 export type TailMessage = TailPosition & {
   number: number
   id: string
@@ -161,6 +166,23 @@ export class MessageTailStore {
       this.prepare('SELECT 1 FROM message_tail_head WHERE id = 1').get() !==
       undefined
     )
+  }
+
+  seekMetadata(key: number): MessageTailSeekPoint | undefined {
+    if (!this.exists(`${prefix(this.slot)}seek_metadata`)) return undefined
+    const row = this.prepare(`
+      SELECT cursor, epoch, logic, prefix, complete, messages
+      FROM message_tail_seek_metadata WHERE key = ?
+    `).get(key)
+    if (row === undefined) return undefined
+    return {
+      cursor: Number(row['cursor']),
+      ...(typeof row['epoch'] === 'string' ? { epoch: row['epoch'] } : {}),
+      logic: String(row['logic']),
+      prefix: String(row['prefix']),
+      complete: row['complete'] === 1,
+      messages: Number(row['messages'])
+    }
   }
 
   readHead(check: () => void): Promise<MessageTailHead | undefined> {
@@ -426,6 +448,7 @@ export class MessageTailStore {
       for (const [table, key] of [
         ['message', 'number'],
         ['checkpoint', 'cursor'],
+        ['seek_metadata', 'key'],
         ['payload', 'rowid'],
         ['payload_ref', 'rowid']
       ]) {
@@ -524,6 +547,37 @@ export class MessageTailStore {
       this.db.exec(this.sql('DELETE FROM message_tail_open'))
       this.writeMessages(messages)
       const checkpoint = head.savedCheckpoint === head.cursor && head.cursor > 0
+      // Keep the small admission facts beside the checkpoint and publish
+      // them atomically with its payload.
+      if (!this.exists(`${prefix(this.slot)}seek_metadata`))
+        this.db.exec(
+          this.sql(`
+          CREATE TABLE IF NOT EXISTS message_tail_seek_metadata (
+            key INTEGER PRIMARY KEY, cursor INTEGER NOT NULL, epoch TEXT,
+            logic TEXT NOT NULL, prefix TEXT NOT NULL, complete INTEGER NOT NULL,
+            messages INTEGER NOT NULL
+          )
+        `)
+        )
+      const saveMetadata = this.prepare(`
+        INSERT OR REPLACE INTO message_tail_seek_metadata VALUES (?, ?, ?, ?, ?, ?, ?)
+      `)
+      const complete =
+        head.sequence?.overflow === false &&
+        head.sequence.through === rowEndSequence(head.cursor) &&
+        head.checkpoint.order.pending.length === 0
+      const saveSeekPoint = (key: number) =>
+        saveMetadata.run(
+          key,
+          head.cursor,
+          head.epoch ?? null,
+          head.logic,
+          head.prefix,
+          Number(complete),
+          head.messages
+        )
+      saveSeekPoint(0)
+      if (checkpoint) saveSeekPoint(head.cursor)
       const value =
         prepared instanceof Uint8Array ? prepared : serialize(prepared ?? head)
       const payload = payloadPointer(prepared)

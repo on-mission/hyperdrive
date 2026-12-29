@@ -335,6 +335,53 @@ test.each([
   await check({ after: 'new-user' })
 })
 
+test('a stale head beyond the suffix limit is declined without decoding it', async () => {
+  const { append, reader, view } = fixture()
+  append('old', data(Array.from({ length: 64 }, (_, i) => message(i))))
+  const tail = reader()
+  await tail.read(view(), 1, {})
+  append('gap', data(Array.from({ length: 2050 }, (_, i) => message(i + 64))))
+
+  const head = vi.spyOn(MessageTailStore.prototype, 'readHead')
+  const range = vi.spyOn(DurableSessionStore.prototype, 'historyRange')
+  onTestFinished(() => {
+    head.mockRestore()
+    range.mockRestore()
+  })
+  await expect(tail.readPrepared(view(), 1, {})).resolves.toBeNull()
+  expect(head).not.toHaveBeenCalled()
+  expect(range).not.toHaveBeenCalled()
+})
+
+test('a caught-up deep before page decodes the historical point instead of the head', async () => {
+  const { append, reader, view, host } = fixture()
+  append('messages', data(Array.from({ length: 1200 }, (_, i) => message(i))))
+  const snapshot = view()
+  const tail = reader()
+  await tail.read(snapshot, 1, {})
+  const project = createSequencedProjection(() =>
+    createSharedProjection(sessionId)
+  )
+  const canonical = [...host.historyPages(snapshot, { raw: true })].flatMap(
+    entries => [...project.iterate({ ...snapshot, entries })]
+  )
+  const direction = { before: 'm698' }
+  const head = vi.spyOn(MessageTailStore.prototype, 'readHead')
+  const range = vi.spyOn(DurableSessionStore.prototype, 'historyRange')
+  onTestFinished(() => {
+    head.mockRestore()
+    range.mockRestore()
+  })
+  expect(await tail.readPrepared(snapshot, 5, direction)).toMatchObject(
+    recentPart(canonical, 5, direction)!
+  )
+  expect(range.mock.calls[0]?.[0]).toBe(512)
+  expect(
+    range.mock.calls.every(([from, through]) => from >= 512 && through < 750)
+  ).toBe(true)
+  expect(head).not.toHaveBeenCalled()
+})
+
 test('a stale page discards a prefix invalidated during its suffix fold', async () => {
   const { host, append, reader, state, view } = fixture()
   append('old', data(Array.from({ length: 64 }, (_, i) => message(i))))
@@ -463,6 +510,7 @@ test('closing the tail cancels and awaits an active checkpoint worker', async ()
 test('a large checkpoint publishes staged chunks and restores open tool output', async () => {
   const { append, reader, view, state, directory } = fixture()
   const text = 'output'.repeat(100_000)
+  const count = pageRows * 5
   append(
     'staged-checkpoint',
     data([
@@ -480,12 +528,12 @@ test('a large checkpoint publishes staged chunks and restores open tool output',
         turnId: 'turn',
         text
       }),
-      ...Array.from({ length: pageRows }, (_, index) => message(index))
+      ...Array.from({ length: count }, (_, index) => message(index))
     ])
   )
   const snapshot = view()
   const part = await reader().read(snapshot, 2, {})
-  expect(part?.entries.at(-1)?.id).toBe(`m${pageRows - 1}`)
+  expect(part?.entries.at(-1)?.id).toBe(`m${count - 1}`)
   const output = [...state()!.checkpoint.projection.tools.values()][0]?.output
   expect(output?.length).toBe(1)
   expect(output?.[0] === text).toBe(true)
@@ -503,15 +551,15 @@ test('a large checkpoint publishes staged chunks and restores open tool output',
   } finally {
     db.close()
   }
-  const original = MessageTailStore.prototype.readHead
+  const original = MessageTailStore.prototype.readCheckpointBefore
   let appended = false
   const concurrentWrite = vi
-    .spyOn(MessageTailStore.prototype, 'readHead')
-    .mockImplementation(function (this: MessageTailStore, check) {
-      const reading = original.call(this, check)
+    .spyOn(MessageTailStore.prototype, 'readCheckpointBefore')
+    .mockImplementation(function (this: MessageTailStore, number, check) {
+      const reading = original.call(this, number, check)
       if (!appended) {
         appended = true
-        append('during-checkpoint-read', data([message(pageRows)]))
+        append('during-checkpoint-read', data([message(count)]))
       }
       return reading
     })
@@ -826,6 +874,7 @@ test('a legacy tail stays readable while a sequenced index is staged and retired
   await reader().read(snapshot, 5, {})
   const db = new DatabaseSync(join(directory, 'session.sqlite'))
   try {
+    db.exec('DROP TABLE message_tail_seek_metadata')
     for (const table of ['message_tail_head', 'message_tail_checkpoint']) {
       const update = db.prepare(`UPDATE ${table} SET value = ? WHERE rowid = ?`)
       for (const row of db
@@ -985,6 +1034,7 @@ test('a wide legacy window replays from its own checkpoint', async () => {
       sequence: __,
       ...legacy
     } = deserialize(row['value'] as Uint8Array)
+    db.exec('DROP TABLE message_tail_seek_metadata')
     db.prepare('UPDATE message_tail_head SET value = ?').run(
       serialize({ ...legacy, logic: `${projectionVersion}:2` })
     )

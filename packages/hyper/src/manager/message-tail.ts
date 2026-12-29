@@ -177,11 +177,12 @@ const withSuffix = (
 
 const locate = async (
   store: MessagePositions,
-  head: MessageTailHead,
+  headMessages: number,
   tail: MessageTailPositions,
   count: number,
   input: Direction,
-  assertOpen: () => void
+  assertOpen: () => void,
+  loadHead: () => Promise<MessageTailHead>
 ) => {
   const user = input.types === undefined || input.types.includes('message.user')
   const text =
@@ -214,8 +215,8 @@ const locate = async (
   const point =
     first === undefined
       ? undefined
-      : head.messages < first.number
-        ? head
+      : headMessages < first.number
+        ? await loadHead()
         : await store.readCheckpointBefore(first.number, assertOpen)
   return { from: first?.entry ?? 0, last, newer: last.entry < end.entry, point }
 }
@@ -282,15 +283,28 @@ export const createMessageTail = (
     return { checkpoint: projection, sequence, epoch }
   }
 
+  const validHeadPrefix = (
+    view: HistorySnapshot,
+    saved: Pick<MessageTailHead, 'cursor' | 'epoch' | 'logic' | 'prefix'>
+  ): boolean =>
+    saved.logic === indexLogic &&
+    saved.epoch === view.epoch &&
+    saved.cursor <= stableThrough(view) &&
+    saved.prefix === prefixAt(view, saved.cursor)
+
   const validHead = (
     view: HistorySnapshot,
     saved: MessageTailHead | undefined
   ): saved is MessageTailHead =>
     saved !== undefined &&
-    saved.logic === indexLogic &&
-    saved.epoch === view.epoch &&
     saved.sequence !== undefined &&
-    saved.cursor <= stableThrough(view) &&
+    validHeadPrefix(view, saved)
+
+  const legacyHead = (
+    view: HistorySnapshot,
+    saved: Pick<MessageTailHead, 'cursor' | 'logic' | 'prefix'>
+  ): boolean =>
+    saved.logic === legacyIndexLogic &&
     saved.prefix === prefixAt(view, saved.cursor)
 
   const readableHead = async (store: MessageTailStore) => {
@@ -749,36 +763,68 @@ export const createMessageTail = (
       slot = store.slot
       if (!store.hasHead()) return null
       const published = store.open(view.version)
+      const metadata = store.seekMetadata(0)
       const generation =
         published === undefined ? store.generation() : undefined
-      const head = await store.readHead(assertOpen)
-      const legacy =
-        head?.logic === legacyIndexLogic &&
-        head.prefix === prefixAt(view, head.cursor)
-      if (head === undefined || (!legacy && !validHead(view, head))) return null
       const through = view.through ?? view.historyRevision
       if (
         published === undefined &&
-        (legacy ||
-          head.cursor > through ||
-          through - head.cursor > maxUnindexedRows)
+        (metadata === undefined ||
+          !metadata.complete ||
+          !validHeadPrefix(view, metadata) ||
+          metadata.cursor > through ||
+          through - metadata.cursor > maxUnindexedRows)
       )
         return null
-      const range =
-        published === undefined
-          ? null
-          : await locate(store, head, published, count, direction, assertOpen)
-      if (published !== undefined && store.open(view.version) === undefined)
-        return null
-      return { head, legacy, range, generation }
+      let captured: MessageTailHead | undefined
+      const loadHead = async (): Promise<MessageTailHead> => {
+        if (captured !== undefined) return captured
+        const head = await store.readHead(assertOpen)
+        if (
+          head === undefined ||
+          (!legacyHead(view, head) && !validHead(view, head)) ||
+          (metadata !== undefined &&
+            (head.cursor !== metadata.cursor ||
+              head.messages !== metadata.messages ||
+              head.logic !== metadata.logic))
+        )
+          throw new UnreadableMessageTail(
+            'The message head does not match its saved position.'
+          )
+        captured = head
+        return head
+      }
+      if (published === undefined) {
+        const head = await loadHead()
+        return { head, legacy: false, range: null, generation }
+      }
+      // Old stores have an exact index without the side metadata. Preserve
+      // their warm reads, but only new heads can serve a speculative suffix.
+      const header = metadata ?? (await loadHead())
+      const legacy = legacyHead(view, header)
+      if (!legacy && !validHeadPrefix(view, header)) return null
+      const range = await locate(
+        store,
+        header.messages,
+        published,
+        count,
+        direction,
+        assertOpen,
+        metadata === undefined
+          ? async () => header as MessageTailHead
+          : loadHead
+      )
+      if (store.open(view.version) === undefined) return null
+      return { legacy, range }
     }
     try {
       const prepared = await host.withRecentReader(id, capture)
       if (prepared === null) return null
       ready.set(id, true)
-      const { head, legacy, generation } = prepared
+      const { legacy } = prepared
       let { range } = prepared
-      if (range === null) {
+      if ('head' in prepared && prepared.head !== undefined) {
+        const { head, generation } = prepared
         const { tail, messages } = await extendForRead(view, head, direction)
         assertOpen()
         range = await host.withRecentReader(id, async store => {
@@ -789,11 +835,12 @@ export const createMessageTail = (
           if (store.slot !== slot || !stillPublished()) return null
           const located = await locate(
             withSuffix(store, head, messages),
-            head,
+            head.messages,
             tail,
             count,
             direction,
-            assertOpen
+            assertOpen,
+            async () => head
           )
           return stillPublished() ? located : null
         })
