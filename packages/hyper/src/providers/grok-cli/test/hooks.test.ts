@@ -115,5 +115,22 @@ test("changed hooks pass on Grok's list of load errors", () => {
     vendorKind: 'hooks_changed',
     errors: changed.load_errors
   })
-  expect(fold({ ...changed, load_errors: [] })).toEqual([])
+  const clean = {
+    type: 'notice',
+    message: 'hooks_changed',
+    vendorKind: 'hooks_changed',
+    errors: []
+  }
+  const { load_errors: _listed, ...omitted } = changed
+  expect(fold(omitted)).toEqual([clean])
+  expect(fold({ ...changed, load_errors: [] })).toEqual([clean])
+  expect(
+    logEntrySchema.parse({
+      id: 'entry',
+      sessionId: 'live',
+      formatVersion: 1,
+      at: 1,
+      ...clean
+    })
+  ).toMatchObject(clean)
 })
