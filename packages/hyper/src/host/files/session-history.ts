@@ -504,8 +504,9 @@ export const createSessionHistory = (
   }
 
   /**
-   * The snapshot's rows in log order, a page at a time. Each page is read and
-   * decoded only when it is reached, from a store opened for that page alone.
+   * The snapshot's rows in log order, a page at a time. Reuse one store
+   * connection per segment. Each page is materialized before yielding, so
+   * no SQLite statement or transaction stays active between pages.
    */
   function* historyPages(
     view: HistorySnapshot,
@@ -548,16 +549,17 @@ export const createSessionHistory = (
               after.entry - segment.base - (after.eventIndex === null ? 0 : 1)
             )
       if (start >= end) continue
-      for (let from = start; from < end; ) {
-        // A deleted session ends the read before another page is opened.
-        if (!existsSync(join(files.root(view.sessionId), 'session.sqlite')))
-          throw new HyperFailure(
-            'session-not-found',
-            'No session exists with that id.',
-            { sessionId: view.sessionId }
-          )
-        const store = files.open(view.sessionId, segment.incarnation)
-        try {
+      let store: DurableSessionStore<JsonValue> | undefined
+      try {
+        for (let from = start; from < end; ) {
+          // A deleted session ends the read before another page is opened.
+          if (!existsSync(join(files.root(view.sessionId), 'session.sqlite')))
+            throw new HyperFailure(
+              'session-not-found',
+              'No session exists with that id.',
+              { sessionId: view.sessionId }
+            )
+          store ??= files.open(view.sessionId, segment.incarnation)
           // One page: chunks of rows until the page holds enough events.
           let rows = 0
           while (from < end && rows < pageRows && events < pageEvents) {
@@ -594,12 +596,12 @@ export const createSessionHistory = (
             from = next
             if (decodedLegacy) break
           }
-        } finally {
-          store.close()
+          yield pending
+          pending = []
+          events = 0
         }
-        yield pending
-        pending = []
-        events = 0
+      } finally {
+        store?.close()
       }
     }
     if (pending.length > 0) yield pending
