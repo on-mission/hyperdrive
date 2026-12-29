@@ -4,6 +4,56 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest'
+
+const scanTrace = vi.hoisted(() => ({
+  armHold: false,
+  holdOnce: false,
+  release: [] as Array<() => void>
+}))
+
+vi.mock('node:timers/promises', async importOriginal => {
+  const actual = await importOriginal<typeof import('node:timers/promises')>()
+  return {
+    ...actual,
+    setImmediate: (...args: unknown[]) => {
+      if (scanTrace.holdOnce && scanTrace.armHold) {
+        scanTrace.armHold = false
+        scanTrace.holdOnce = false
+        return new Promise<void>(resolve => {
+          scanTrace.release.push(resolve)
+        })
+      }
+      return actual.setImmediate(...(args as []))
+    }
+  }
+})
+
+vi.mock('node:sqlite', async importOriginal => {
+  const actual = await importOriginal<typeof import('node:sqlite')>()
+  return {
+    ...actual,
+    DatabaseSync: class extends actual.DatabaseSync {
+      override prepare(sql: string) {
+        const statement = super.prepare(sql)
+        return new Proxy(statement, {
+          get(target, property, receiver) {
+            if (property === 'all') {
+              return (...args: unknown[]) => {
+                const rows = target.all(...(args as []))
+                if (Array.isArray(rows) && rows.length === 1024)
+                  scanTrace.armHold = true
+                return rows
+              }
+            }
+            const value = Reflect.get(target, property, receiver)
+            return typeof value === 'function' ? value.bind(target) : value
+          }
+        })
+      }
+    }
+  }
+})
+
 import type { HistoryRecordCache } from '../../../usage/history.js'
 import { readAntigravityHistory } from '../history.js'
 
@@ -180,6 +230,9 @@ beforeEach(async () => {
   fsTrace.afterReaddir = undefined
   fsTrace.rejectReaddir = undefined
   fsTrace.rejectStat = undefined
+  scanTrace.armHold = false
+  scanTrace.holdOnce = false
+  scanTrace.release.length = 0
   folder = await mkdtemp(join(tmpdir(), 'hyper-ag-history-'))
   root = join(folder, 'vendor')
   originalPlatform = Object.getOwnPropertyDescriptor(process, 'platform')
@@ -555,5 +608,52 @@ describe('Antigravity history metadata reader', () => {
       files: 2,
       unreadableFiles: 2
     })
+  })
+
+  test('a writer commits while a batch of the same file is paused', async () => {
+    await mkdir(root)
+    const db = openDb('session-a')
+    db.exec('PRAGMA journal_mode = DELETE')
+    addGeneration(
+      db,
+      0,
+      generation({
+        usage: usage({ uncached: 10, output: 4, id11: 'kept' }),
+        model: 'gemini-4-hydrogen',
+        modelId: 1,
+        seconds: 1_780_000_000
+      })
+    )
+    const insert = db.prepare(
+      'INSERT INTO gen_metadata (idx, data) VALUES (?, ?)'
+    )
+    const padding = new Uint8Array([0])
+    db.exec('BEGIN')
+    for (let row = 0; row < 1024; row++) insert.run(row + 1, padding)
+    db.exec('COMMIT')
+    db.close()
+    const file = realpathSync(join(root, 'session-a.db'))
+    scanTrace.holdOnce = true
+    const reading = read()
+    await vi.waitFor(() => {
+      if (scanTrace.release.length === 0) throw new Error('still reading')
+    })
+    const writer = new DatabaseSync(file)
+    writer.exec('PRAGMA busy_timeout = 0')
+    writer.exec('BEGIN IMMEDIATE')
+    writer.exec('CREATE TABLE writer_proof (n INTEGER)')
+    writer.exec('INSERT INTO writer_proof (n) VALUES (1)')
+    writer.exec('COMMIT')
+    writer.close()
+    const resume = scanTrace.release[0]
+    if (resume === undefined) throw new Error('missing pause')
+    resume()
+    const result = await reading
+    expect(result.records.map(record => record.dedupeKey)).toContain(
+      'antigravity:11:kept'
+    )
+    const check = new DatabaseSync(file, { readOnly: true })
+    expect(check.prepare('SELECT n FROM writer_proof').get()).toEqual({ n: 1 })
+    check.close()
   })
 })
