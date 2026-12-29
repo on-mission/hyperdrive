@@ -2505,10 +2505,25 @@ export class DurableSessionStore<Body extends JsonValue> {
   historyTypePositions(
     types: readonly string[],
     after: number,
-    through: number
+    through: number,
+    limit?: number
   ): number[] {
     if (!this.hasHistoryType() || types.length === 0 || after >= through)
       return []
+    if (limit !== undefined) {
+      // Each type has its own contiguous index range. Read at most a page
+      // from each range before merging them in conversation order.
+      const read = this.db.prepare(`
+        SELECT DISTINCT position FROM history_type
+        WHERE type = ? AND position > ? AND position <= ?
+        ORDER BY position LIMIT ?
+      `)
+      const positions = new Set<number>()
+      for (const type of types)
+        for (const row of read.all(type, after, through, limit))
+          positions.add(Number(row['position']))
+      return [...positions].sort((a, b) => a - b).slice(0, limit)
+    }
     const marks = types.map(() => '?').join(', ')
     return this.db
       .prepare(
