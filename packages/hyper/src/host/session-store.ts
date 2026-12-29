@@ -588,6 +588,12 @@ const deferredViewFact = (
       ? command.request
       : undefined
 
+/** Rows up to a byte bound. `more` tells that it stopped before the last one. */
+type HistoryPart<Body extends JsonValue> = {
+  entries: HistoryEntry<Body>[]
+  more: boolean
+}
+
 export class DurableSessionStore<Body extends JsonValue> {
   private currentDefinition: SessionDefinition
   private readonly viewObserver: ReturnType<typeof sessionViewObserver>
@@ -3585,6 +3591,66 @@ export class DurableSessionStore<Body extends JsonValue> {
     return page
   }
 
+  /** As historyRange, but stops after the row that reaches `maxBytes`. */
+  historyPart(
+    after: number,
+    through: number,
+    raw: HistoryRaw,
+    maxBytes: number,
+    bindings?: ReturnType<DurableSessionStore<Body>['savedBindings']>
+  ): HistoryPart<Body> {
+    return this.takeRows(
+      this.historyRows(
+        raw,
+        'WHERE position > ? AND position <= ? ORDER BY position'
+      ).iterate(after, through),
+      through,
+      raw,
+      maxBytes,
+      bindings
+    )
+  }
+
+  /** As historyAt, but stops after the row that reaches `maxBytes`. */
+  historyPartAt(
+    positions: readonly number[],
+    raw: HistoryRaw,
+    maxBytes: number,
+    bindings?: ReturnType<DurableSessionStore<Body>['savedBindings']>
+  ): HistoryPart<Body> {
+    const marks = positions.map(() => '?').join(', ')
+    return this.takeRows(
+      this.historyRows(
+        raw,
+        `WHERE position IN (${marks}) ORDER BY position`
+      ).iterate(...positions),
+      positions.at(-1),
+      raw,
+      maxBytes,
+      bindings
+    )
+  }
+
+  /** The statement behind `rows` is closed by the time this returns. */
+  private takeRows(
+    rows: Iterable<Record<string, unknown>>,
+    last: number | undefined,
+    raw: HistoryRaw,
+    maxBytes: number,
+    bindings?: ReturnType<DurableSessionStore<Body>['savedBindings']>
+  ): HistoryPart<Body> {
+    const entries: HistoryEntry<Body>[] = []
+    let bytes = 0
+    for (const entry of this.iterateHistory(rows, bindings, raw, length => {
+      bytes += length
+    })) {
+      entries.push(entry)
+      if (bytes >= maxBytes && entry.cursor.entry !== last)
+        return { entries, more: true }
+    }
+    return { entries, more: false }
+  }
+
   /**
    * The fork seed rows whose resume may still be rewritten in place, with the
    * resume saved now, by position. That happens only before a fork's first
@@ -3592,9 +3658,10 @@ export class DurableSessionStore<Body extends JsonValue> {
    */
   seedResumes(): Map<number, ResumeHandle | undefined> {
     const resumes = new Map<number, ResumeHandle | undefined>()
-    const state = this.state()
-    if (state.forkBase === undefined || state.resume !== undefined)
-      return resumes
+    // Every page read asks this of every store. The resume has its own column;
+    // the rest of the state can be large, so decode it only when it matters.
+    if (this.snapshotState().resume !== undefined) return resumes
+    if (this.state().forkBase === undefined) return resumes
     for (const row of this.db
       .prepare(
         "SELECT position, value FROM history WHERE source = 'seed' AND binding = ?"

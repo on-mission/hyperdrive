@@ -5,7 +5,10 @@ import {
   readRecentWindow
 } from '../events/recent.js'
 import type { SharedEntry } from '../events/schema.js'
-import type { HistorySnapshot } from '../host/files/session-history.js'
+import {
+  type HistorySnapshot,
+  wholePages
+} from '../host/files/session-history.js'
 import type { createKeeperHost } from '../host/host.js'
 import { timeSlice } from '../host/time-slice.js'
 
@@ -42,14 +45,18 @@ export const readRecent = async (
    * so a long read never holds up the host's other work.
    */
   async function* chunks(after: number | undefined, through: number) {
-    for (const page of host.historyPages(
-      { ...view, through },
-      {
-        raw: false,
-        ...(after === undefined
-          ? {}
-          : { after: { entry: after, eventIndex: null } })
-      }
+    for await (const page of wholePages(
+      host.historyPages(
+        { ...view, through },
+        {
+          raw: false,
+          parts: true,
+          ...(after === undefined
+            ? {}
+            : { after: { entry: after, eventIndex: null } })
+        }
+      ),
+      slice
     ))
       for (let index = 0; index < page.length; index += sectionSize) {
         yield {
@@ -60,6 +67,17 @@ export const readRecent = async (
         }
         await slice()
       }
+  }
+  /** Projects a whole chunk, handing the loop back between its rows. */
+  const projectRows = async (
+    projection: ReturnType<typeof createSharedProjection>,
+    chunk: Parameters<typeof projection>[0]
+  ) => {
+    const entries: SharedEntry[] = []
+    for (const entry of projection.iterate(chunk, false))
+      if (entry === undefined) await slice()
+      else entries.push(entry)
+    return entries
   }
   const damaged = (rows: Rows, entries: readonly SharedEntry[]) =>
     rows.some(row => (row.decodeIssues?.length ?? 0) > 0) ||
@@ -95,7 +113,7 @@ export const readRecent = async (
   let open = false
   for await (const chunk of chunks(latest?.position, revision)) {
     const rows = chunk.entries
-    const entries = project(chunk, false)
+    const entries = await projectRows(project, chunk)
     if (damaged(rows, entries) || project.hasPendingIssue()) return undefined
     open ||= entries.length > 0
     ids.push(...entries.filter(isMessage).map(entry => entry.id))
@@ -207,7 +225,7 @@ export const readRecent = async (
       let pendingRows = 0
       for await (const chunk of chunks(first?.position, through)) {
         const rows = chunk.entries
-        const projected = portionProject(chunk, false)
+        const projected = await projectRows(portionProject, chunk)
         if (damaged(rows, projected)) return false
         for (const entry of projected) if (!consume(entry)) return true
         if (!refineThisWalk) continue
