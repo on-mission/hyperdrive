@@ -560,6 +560,7 @@ export const createMessageTail = (
             // Appends with no closure cannot release this hold. Avoid re-reading
             // its entire suffix on each commit; the durable restart point stays put.
             let released = false
+            let checkedThrough = previous.historyRevision
             for (const page of pages(
               view,
               previous.historyRevision,
@@ -570,7 +571,8 @@ export const createMessageTail = (
                 released = true
                 break
               }
-              if ((page.at(-1)?.cursor.entry ?? 0) < view.historyRevision) {
+              checkedThrough = page.at(-1)?.cursor.entry ?? checkedThrough
+              if (checkedThrough < foldThrough) {
                 slice?.end('checkHold')
                 slice = undefined
                 await yieldPage()
@@ -578,8 +580,9 @@ export const createMessageTail = (
               }
             }
             if (!released) {
-              if (!publishOpen()) return true
-              const tail = { ...held, cursor: view.historyRevision }
+              if (checkedThrough !== view.historyRevision || !publishOpen())
+                return true
+              const tail = { ...held, cursor: checkedThrough }
               assertOpen()
               slice?.phase('checkHold')
               write(store =>
@@ -770,7 +773,9 @@ export const createMessageTail = (
           slice?.phase('saveCheckpoint')
         }
       }
-      if (!publishOpen()) return true
+      // The quiet deadline can pass while folding a stable prefix. Only
+      // a complete fold can publish an open tail for this snapshot version.
+      if (tail.cursor !== view.historyRevision || !publishOpen()) return true
       assertOpen()
       while (write(store => store.trimMessages(tail.messages))) {
         slice?.end('trimMessages')

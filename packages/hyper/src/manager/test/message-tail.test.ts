@@ -933,6 +933,102 @@ test('sub-point commits coalesce until the session goes idle', async () => {
   }
 })
 
+test.each([
+  false,
+  true
+])('a quiet deadline expiring mid-fold cannot publish a partial tail (held: %s)', async held => {
+  const { append, host, reader, view } = fixture()
+  const prefix = Array.from({ length: 64 }, (_, i) => message(i))
+  if (held)
+    prefix.push(
+      item('turn-start', { type: 'turn.started', turnId: 'turn' }),
+      item('request', {
+        type: 'approval.requested',
+        turnId: 'turn',
+        approvalId: 'hold',
+        subject: { kind: 'command', command: 'pwd' },
+        choices: [
+          { id: 'allow', origin: 'request', effect: 'approve', scope: 'once' }
+        ]
+      }),
+      item('turn-end', {
+        type: 'turn.completed',
+        turnId: 'turn',
+        outcome: 'completed'
+      })
+    )
+  append('prefix', data(prefix))
+  const tail = reader()
+  await tail.read(view(), 1, {})
+
+  append(
+    'next',
+    data(
+      Array.from({ length: 665 - prefix.length }, (_, offset) => {
+        const i = prefix.length + offset
+        return held && i === 640
+          ? item('release', {
+              type: 'approval.resolved',
+              turnId: 'turn',
+              approvalId: 'hold',
+              outcome: 'withdrawn'
+            })
+          : message(i)
+      })
+    )
+  )
+  const captured = view()
+  let now = Date.now()
+  const clock = vi.spyOn(Date, 'now').mockImplementation(() => now)
+  const readHead = MessageTailStore.prototype.readHead
+  const load = vi
+    .spyOn(MessageTailStore.prototype, 'readHead')
+    .mockImplementationOnce(async function (this: MessageTailStore, ...args) {
+      const head = await readHead.apply(this, args)
+      append('during head load', data([message(665)]))
+      tail.committed(sessionId)
+      return head
+    })
+  const pages = host.messageTailPages
+  const walk = vi
+    .spyOn(host, 'messageTailPages')
+    .mockImplementation((...args) => {
+      const rows = pages(...args)
+      if (args[0].version === captured.version && args[2] === 640) now += 251
+      return rows
+    })
+  const save = vi.spyOn(MessageTailStore.prototype, 'saveOpen')
+  try {
+    tail.firstUse(sessionId)
+    await expect
+      .poll(() => {
+        const current = view()
+        return host.withRecent(
+          sessionId,
+          store => store.messageTailIndex().open(current.version)?.cursor
+        )
+      })
+      .toBe(666)
+    expect(
+      walk.mock.calls.some(
+        ([snapshot, , through]) =>
+          snapshot.version === captured.version && through === 640
+      )
+    ).toBe(true)
+    expect(
+      save.mock.calls.filter(([version]) => version === captured.version)
+    ).toEqual([])
+    const result = await tail.readPrepared(view(), 1, {})
+    expect(result?.entries.map(entry => entry.id)).toContain('m665')
+  } finally {
+    await tail.close()
+    clock.mockRestore()
+    load.mockRestore()
+    walk.mockRestore()
+    save.mockRestore()
+  }
+})
+
 test('a checkpoint and its root and incarnation raw layouts publish or roll back together', async () => {
   const { append, definition, directory, files, reader, state, view } =
     fixture()
