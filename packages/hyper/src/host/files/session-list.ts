@@ -22,6 +22,7 @@ type Entry = Pick<
   summary: Summary
   since: number | undefined
   queue: QueueFacts
+  deferredDirty: boolean
   deferredMessages: number
   deferredReplies: Map<RequestId, number>
 }
@@ -46,6 +47,12 @@ const factsFrom = (summary: Seed['summary']) => {
   }
 }
 
+const unreadable = (sessionId: SessionId, cause: unknown) =>
+  new HyperFailure('other', 'The session log could not be read.', {
+    cause,
+    sessionId
+  })
+
 const countDeferred = (entry: Entry, fact: DeferredViewFact, by: 1 | -1) => {
   if (fact === true) entry.deferredMessages += by
   else {
@@ -57,6 +64,7 @@ const countDeferred = (entry: Entry, fact: DeferredViewFact, by: 1 | -1) => {
 
 const replaceDeferred = (entry: Entry, facts: DeferredViewFacts) => {
   entry.deferred = facts
+  entry.deferredDirty = false
   entry.deferredMessages = 0
   entry.deferredReplies.clear()
   for (const fact of facts.items.values()) countDeferred(entry, fact, 1)
@@ -65,7 +73,7 @@ const replaceDeferred = (entry: Entry, facts: DeferredViewFacts) => {
 const patch = (
   entry: Entry,
   change: StoreViewUpdate,
-  reloadDeferred: () => DeferredViewFacts
+  scheduleDeferred: () => void
 ): void => {
   if (change.definition !== undefined) entry.definition = change.definition
   if (change.state !== undefined) {
@@ -74,9 +82,14 @@ const patch = (
   }
   if (change.summary !== undefined)
     Object.assign(entry, factsFrom(change.summary))
+  if (entry.deferredDirty) {
+    if (change.deferred !== undefined) scheduleDeferred()
+    return
+  }
   const barrier = entry.deferred.barrier
   if (barrier !== undefined && change.deferred?.get(barrier) === null) {
-    replaceDeferred(entry, reloadDeferred())
+    entry.deferredDirty = true
+    scheduleDeferred()
     return
   }
   for (const [id, fact] of change.deferred ?? []) {
@@ -131,19 +144,14 @@ export const createSessionList = (
         deferred: saved.deferred,
         resume: saved.resume,
         activeTurnId: saved.activeTurnId,
+        deferredDirty: false,
         deferredMessages: 0,
         deferredReplies: new Map()
       }
       replaceDeferred(entry, saved.deferred)
       put(id, entry)
     } catch (cause) {
-      put(
-        id,
-        new HyperFailure('other', 'The session log could not be read.', {
-          cause,
-          sessionId: id
-        })
-      )
+      put(id, unreadable(id, cause))
     }
   }
 
@@ -153,7 +161,19 @@ export const createSessionList = (
       id,
       setImmediate(() => {
         retries.delete(id)
-        if (entries.get(id) instanceof HyperFailure) load(id)
+        const entry = entries.get(id)
+        if (entry instanceof HyperFailure) load(id)
+        else if (entry?.deferredDirty) {
+          try {
+            const facts = files.withActive(id, store =>
+              store.deferredViewFacts()
+            )
+            replaceDeferred(entry, facts)
+          } catch {
+            // Keep the entry dirty. A held view uses the current store and
+            // schedules another refresh if the store becomes readable.
+          }
+        }
       })
     )
   }
@@ -185,7 +205,7 @@ export const createSessionList = (
             return
           }
           if (entry.base.directory === store.directory)
-            patch(entry, update, () => store.deferredViewFacts())
+            patch(entry, update, () => retry(key))
         },
         remove(id) {
           forget(id as SessionId)
@@ -215,26 +235,32 @@ export const createSessionList = (
       const { summary, base, definition, queue } = entry
       let queueHold: 'stopped' | 'opened' | null = null
       if (queue.stopped || queue.parked || held) {
-        const hasWork =
-          queue.queued ||
-          entry.deferredMessages > 0 ||
-          (requests !== undefined &&
-            [...requests].some(
-              ([requestId, request]) =>
-                request.kind === 'question' &&
-                requestTurn(request) === null &&
-                entry.deferredReplies.has(requestId)
-            ))
-        if (hasWork) queueHold = queue.stopped ? 'stopped' : 'opened'
-        else if (entry.deferred.unreadable !== undefined)
-          throw new HyperFailure(
-            'other',
-            'The session log could not be read.',
-            {
-              cause: entry.deferred.unreadable.cause,
-              sessionId: id
+        let hasWork = queue.queued
+        if (!hasWork) {
+          if (entry.deferredDirty) {
+            retry(id)
+            try {
+              hasWork = files.withActive(id, store =>
+                store.hasHeldDeferredCommands(requests)
+              )
+            } catch (cause) {
+              throw unreadable(id, cause)
             }
-          )
+          } else {
+            hasWork =
+              entry.deferredMessages > 0 ||
+              (requests !== undefined &&
+                [...requests].some(
+                  ([requestId, request]) =>
+                    request.kind === 'question' &&
+                    requestTurn(request) === null &&
+                    entry.deferredReplies.has(requestId)
+                ))
+            if (!hasWork && entry.deferred.unreadable !== undefined)
+              throw unreadable(id, entry.deferred.unreadable.cause)
+          }
+        }
+        if (hasWork) queueHold = queue.stopped ? 'stopped' : 'opened'
       }
       return {
         definition: {

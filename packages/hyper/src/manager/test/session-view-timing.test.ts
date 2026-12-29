@@ -622,20 +622,53 @@ test.each([
       open.mockRestore()
     }
 
-    const active = DurableSessionStore.open(directory)
+    const scan = vi.spyOn(DurableSessionStore.prototype, 'deferredViewFacts')
+    const lookup = vi.spyOn(
+      DurableSessionStore.prototype,
+      'hasHeldDeferredCommands'
+    )
     try {
-      active.finishDeferredCommand('eligible', { delivery: 'not-written' }, 0)
+      const active = DurableSessionStore.open(directory)
+      try {
+        await active.commit({
+          savedSeq: 1,
+          activeTurnId: 'deferred-turn',
+          resume: undefined,
+          display: [],
+          raw: [],
+          ends: [],
+          starts: [{ turnId: 'deferred-turn', commandId: 'eligible' }]
+        })
+      } finally {
+        active.close()
+      }
+      expect(scan).not.toHaveBeenCalled()
+      expect(lookup).not.toHaveBeenCalled()
+
+      // Before the refresh, the same short-circuiting lookup as getSession
+      // sees the newly exposed corruption without serving the old hold.
+      await expect(manager.listSessions()).rejects.toMatchObject({
+        kind: 'other',
+        sessionId
+      })
+      expect(lookup).toHaveBeenCalledTimes(1)
+      expect(scan).not.toHaveBeenCalled()
+
+      await new Promise<void>(resolve => setImmediate(resolve))
+      expect(scan).toHaveBeenCalledTimes(1)
+      await expect(manager.listSessions()).rejects.toMatchObject({
+        kind: 'other',
+        sessionId
+      })
+      expect(lookup).toHaveBeenCalledTimes(1)
+      await expect(manager.getSession({ sessionId })).rejects.toMatchObject({
+        kind: 'other',
+        sessionId
+      })
     } finally {
-      active.close()
+      scan.mockRestore()
+      lookup.mockRestore()
     }
-    await expect(manager.getSession({ sessionId })).rejects.toMatchObject({
-      kind: 'other',
-      sessionId
-    })
-    await expect(manager.listSessions()).rejects.toMatchObject({
-      kind: 'other',
-      sessionId
-    })
   } finally {
     await manager.close()
   }
