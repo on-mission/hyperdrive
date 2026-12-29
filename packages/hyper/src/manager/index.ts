@@ -30,7 +30,11 @@ import {
   subscribeEntries
 } from '../events/projection.js'
 import { readerCacheVersion } from '../events/reader-cache.js'
-import { readRecentWindow, recentPart, recentWindow } from '../events/recent.js'
+import {
+  readRecentWindow,
+  type recentPart,
+  recentWindow
+} from '../events/recent.js'
 import type {
   GoalAction,
   GoalResult,
@@ -3278,7 +3282,11 @@ export const createSessionManagerForKeeper = async (
         ...view,
         historyVersion,
         epoch,
-        lastSeq: position?.lastSeq ?? null,
+        ...(position !== undefined
+          ? { lastSeq: position.lastSeq }
+          : revision === 0
+            ? { lastSeq: null }
+            : {}),
         lastEntryId,
         lastTurn: turn ?? null
       }

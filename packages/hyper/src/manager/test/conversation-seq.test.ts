@@ -15,7 +15,7 @@ import {
   sequenceStride
 } from '../../events/sequence.js'
 import type { SubscriberDrop } from '../../events/session-types.js'
-import type { JsonValue } from '../../events/values.js'
+import type { JsonValue, SessionId } from '../../events/values.js'
 import { createSessionFiles } from '../../host/files/session-files.js'
 import { createSessionHistory } from '../../host/files/session-history.js'
 import * as keeperHost from '../../host/host.js'
@@ -433,13 +433,42 @@ test('an end watch drops on epoch change even without a matching entry', async (
   }
 })
 
+test('served session heads distinguish unknown, empty and known positions', async () => {
+  const emptyId = 'empty-sequence-head' as SessionId
+  const { manager, root } = await fixture(root => {
+    DurableSessionStore.create(
+      join(root, 'sessions', emptyId),
+      fixtureDefinition(emptyId, incarnation, {}, { hash: '', tools: [] })
+    ).close()
+  })
+  const server = await serveSessionManager(manager)
+  try {
+    const remote = await connectSessionManager({ dataDirectory: root })
+    const cold = await remote.getSession({ sessionId })
+    expect(cold).not.toHaveProperty('lastSeq')
+    expect(cold.lastEntryId).toBeNull()
+    expect(await remote.getSession({ sessionId: emptyId })).toMatchObject({
+      lastSeq: null,
+      lastEntryId: null
+    })
+    await expect
+      .poll(() => remote.getSession({ sessionId }))
+      .toMatchObject({
+        lastSeq: 4 * sequenceStride,
+        lastEntryId: 'third'
+      })
+  } finally {
+    await server.close()
+  }
+})
+
 test('getSession warms its sequence head once and extends it after an append', async () => {
   const { manager, path } = await fixture()
   const lastSeq = async () => {
     const view = await manager.getSession({ sessionId })
     return 'lastSeq' in view ? view.lastSeq : undefined
   }
-  expect(await lastSeq()).toBeNull()
+  expect(await lastSeq()).toBeUndefined()
   await expect.poll(lastSeq).toBe(4 * sequenceStride)
   const store = DurableSessionStore.open(path)
   try {
@@ -515,7 +544,9 @@ test('getSession returns before reading history with an invalid reader cache', a
     }
   })
   const get = () => manager.getSession({ sessionId })
-  expect(await get()).toMatchObject({ lastEntryId: null, lastSeq: null })
+  const cold = await get()
+  expect(cold).toMatchObject({ lastEntryId: null })
+  expect(cold).not.toHaveProperty('lastSeq')
   expect(historyReads).toBe(0)
   await expect.poll(get).toMatchObject({ lastEntryId: 'last' })
   expect(historyReads).toBe(1)
@@ -563,7 +594,9 @@ test('getSession retains the last turn sequence when the read snapshot falls beh
     })
     expect(last).toMatchObject({ id: 'completed', seq: 6 * sequenceStride })
     const session = await manager.getSession({ sessionId })
-    expect(session).toMatchObject({ lastTurn: last, lastSeq: null })
+    expect(session).toMatchObject({ lastTurn: last })
+    expect(session).not.toHaveProperty('lastSeq')
+    expect(session.lastEntryId).toBe('late')
 
     // Changes to saved history invalidate even a matching completion ID.
     const db = new DatabaseSync(join(path, 'session.sqlite'))
@@ -749,7 +782,7 @@ test('archive loss warms the effective sequence head once and preserves the warm
     rmSync(files.incarnation(sessionId, archived), { recursive: true })
   })
   const view = () => manager.getSession({ sessionId })
-  expect(await view()).toMatchObject({ lastSeq: null })
+  expect(await view()).not.toHaveProperty('lastSeq')
   await expect
     .poll(view)
     .toMatchObject({ lastSeq: 6 * sequenceStride, lastEntryId: 'active' })
