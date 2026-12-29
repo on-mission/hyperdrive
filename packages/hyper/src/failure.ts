@@ -67,11 +67,13 @@ const capabilitySchema = z.custom<FailureCapability>(
  * never reads the message: `already-on-provider` refuses a switch to the
  * provider the session is already on, which a caller may read as already
  * switched. `stale-handoff` refuses a switch whose handoff no longer matches
- * the conversation; build a new one.
+ * the conversation; build a new one. `restart-required` refuses what the
+ * running agent can't do: restart it with `restartAgent()` and call again.
  */
 export const hyperRefusalSchema = z.enum([
   'already-on-provider',
   'command-id-conflict',
+  'restart-required',
   'stale-handoff',
   'turn-running'
 ])
@@ -232,14 +234,18 @@ export const operationFailure = (
 ): HyperFailure => {
   const { code, message, detail } = failure
   const parsed = failureKindSchema.safeParse(code)
+  const restart = code === 'restart-required'
   const kind =
     failure.kind ??
-    (code === 'resume-target-missing' || code === 'resume-unavailable'
-      ? 'conversation-missing'
-      : parsed.success
-        ? parsed.data
-        : 'other')
+    (restart
+      ? 'invalid-request'
+      : code === 'resume-target-missing' || code === 'resume-unavailable'
+        ? 'conversation-missing'
+        : parsed.success
+          ? parsed.data
+          : 'other')
   return new HyperFailure(kind, message, {
+    ...(restart ? { refusal: 'restart-required' as const } : {}),
     ...context,
     ...failure,
     cause: context.cause ?? detail ?? code

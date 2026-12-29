@@ -34,6 +34,7 @@ Breaking changes to behavior.
 - `summarize()` saves a transcript file only with `writeTranscriptFile: true`.
 - `hostTools.messages` is `{ thrown?, timeout? }`. The other overrides were never sent. The `HostToolCutoff` type is gone.
 - Values Hyper never produced are gone from the types: `buffer-full` as a reason a subscriber was dropped, and `timeout` as a reason `install()` failed.
+- A call the running agent can't do until it is restarted, such as listing commands an older agent never announced, is refused with `refusal: 'restart-required'` and kind `invalid-request`. The kind was `other`, with the reason only in `cause`.
 
 ## 0.1.1
 

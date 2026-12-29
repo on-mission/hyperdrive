@@ -80,4 +80,4 @@ You also write, for your own harness:
 - Never commit raw recordings, account details or machine paths.
 - After a live run, check that no agent was left running.
 
-Set `agent.unconfirmedSteer: 'missed'` only if the harness confirms every steer it takes. Hyper will hold an unconfirmed queued message for delivery again once that agent is gone.
+Set `agent.steerMayStaySilent: true` if the harness may accept a steer and never report it again. Stop then doesn't wait for that report once the interrupted turn has ended.

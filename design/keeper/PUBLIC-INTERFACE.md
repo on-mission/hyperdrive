@@ -366,8 +366,8 @@ type CommandEntry = {
 - **Running one is sending a message.** `send()` a message whose text is `invoke`, then any arguments. Claude Code and Grok run `/name` only at the start of a message; Codex runs `$name` anywhere in it. An entry without `invoke` can't be run from message text: a Codex skill whose name is listed twice, or a disabled one.
 - **It asks the harness each time.** Hyper keeps no copy and sends no event when the list changes: read it when it's needed.
 - **With `sessionId`** it is the harness's list for that session.
-  - **Grok:** the session's agent is asked. **Antigravity** can't be asked: the call answers with the last list the session's agent announced. For both, the agent is started if it isn't running, as every call that needs the agent does. No turn starts. If a running Antigravity agent's announcement isn't known (it was made before this Hyper took the agent over), the call refuses at once with `restart-required`: it never waits for one that isn't coming.
-  - **Claude Code:** a running agent is asked, so the list has what that session alone knows (plugins and MCP servers it was given, a skill it found since it started). When the agent isn't running the call does not start it: Claude Code is asked in a short-lived process started with the session's own harness options, setting sources and MCP servers. That answer can lack a skill the session found while it ran. The same happens if the agent exits as it is asked. An agent started by a Hyper from before this call existed refuses with `restart-required`; Hyper never returns a different list in its place.
+  - **Grok:** the session's agent is asked. **Antigravity** can't be asked: the call answers with the last list the session's agent announced. For both, the agent is started if it isn't running, as every call that needs the agent does. No turn starts. If a running Antigravity agent's announcement isn't known (it was made before this Hyper took the agent over), the call refuses at once with `refusal: 'restart-required'`: it never waits for one that isn't coming.
+  - **Claude Code:** a running agent is asked, so the list has what that session alone knows (plugins and MCP servers it was given, a skill it found since it started). When the agent isn't running the call does not start it: Claude Code is asked in a short-lived process started with the session's own harness options, setting sources and MCP servers. That answer can lack a skill the session found while it ran. The same happens if the agent exits as it is asked. An agent started by a Hyper from before this call existed refuses with `refusal: 'restart-required'`; Hyper never returns a different list in its place.
   - **Codex** lists by folder: it is asked for the session's folder in a short-lived process, and the session's agent is neither needed nor started.
   - Asking a running agent is a read: nothing is saved with the session.
 - **With `provider` and `folder`** it is a folder's list with no session, for a picker before a conversation's first message. It is offered only where the harness can be asked without creating a conversation in its own session list: Claude Code, Codex and Grok. Hyper opens no hidden session to get a list. Claude Code's process reads the person's user settings and the folder's project and local settings, with hooks off; for a stopped session it reads the session's `settingSources` instead when the session set them. Grok's answer without a session leaves out the commands of its own that need one (`hooks-*`, `plugins`, `reload-plugins`, `feedback`, `loop`); Hyper does not add them.
@@ -384,8 +384,8 @@ type CommandEntry = {
 
 | Situation | What happens |
 |---|---|
-| A call names a provider that wasn't given | throws `provider-not-registered` |
-| The provider has no code for this call | throws `not-available` |
+| A call names a provider that wasn't given | throws `invalid-request`, naming the provider |
+| The provider has no code for this call | throws `provider-unavailable`, naming the provider, or `unsupported-by-provider` with a `capability` when `support` declares it |
 | The provider's code throws, or returns something unusable | that call throws, with the provider's own error as the cause |
 | Two providers were given the same id | throws `invalid-request` when that id is used, not on open |
 | A stored session's provider wasn't given | the session is still listed, its history can be read, and it can be deleted. Calls that need the provider throw. If its agent is running, it is left running. |
@@ -415,16 +415,13 @@ If a harness cannot run a command, that call or turn reports the harness's error
 | `planLimits()` returns limits | A report was understood. | `windows` lists what Hyper understood; an empty list does not prove there are none, and `raw` carries the provider's full answer where available. |
 | `planLimits()` throws | The provider is signed out or not installed, or the read failed or could not be understood. | Setup and sign-in information remain available, and the read can be retried. |
 | `refusal: stale-handoff` | The conversation moved on after the handoff was built. | `handoff()` builds a new one. |
+| `refusal: restart-required` | The running agent can't do this until it is restarted. | `restartAgent()` starts it again in the same conversation; then repeat the call. |
 | `refusal: command-id-conflict` | That command id was already used with different input. | A different request can use a new command id. |
 | `delivery: unknown` | Hyper can't say whether the message arrived. | Repeating with the same command id never delivers it twice. |
 | `hyper-unavailable` on `send()` | The manager let go before the outcome was known. | Reopening and repeating with the same command id delivers it once or reports that its arrival is unknown. |
 | `version-too-old` | The harness reports its version is too old. | `checkForUpdate()` reports whether a newer version exists. |
 
 A consumer can recover a send after an update by passing its own `commandId`.
-
-### `validateProvider`
-
-A consumer will be able to call `validateProvider` to ask whether a provider can be used right now. It will run on request, retain no result, and never run automatically. Until it is available, use `status()` for current account information.
 
 ### Providers explain their harness's errors
 
@@ -620,7 +617,16 @@ The last row is the provider's, by its harness's rule. Cursor refuses by itself 
 - One manager at a time controls a data folder. Keeper ownership, the ordered record, and durable message dispositions let a later manager replay work without repeating it.
 - **A conversation is a log.** A read, subscribe, send or session query costs what it returns plus a bounded walk from the newest end, an index or a checkpoint, never the length of the whole history. Work that must touch all of a history (a store migration, an index build) runs in the background, resumes where it stopped, and nothing waits for it. A whole read the consumer asks for (`read()` with no bound, `readTurns()` with no range, `summarizeRange()` over everything) costs the history it returns. Paths that still grow with the whole history are bugs, listed here until fixed: an `after` id older than the newest checkpoint or missing from the conversation, a page or position read on a store with no usable checkpoint, and the first live delivery to an `after: 'end'` watch on a session with no saved checkpoint.
 
-Ray’s account-status decision is “I don't want Hyper to try and keep some stateful understanding of a provider because it just will never be accurate or in sync.”
+### Calls and options not described elsewhere
+
+- **`planSwitch({ sessionId, provider, model? })`** says what a switch would hand over, without building any text: `mode` (`full`, or `delta` when the target provider has already seen part of the conversation), the first and last turn, the last entry the plan was read through (`throughEventId`), and the target model's context window, null when it isn't known.
+- **`switchSession({ throughEventId })`** is required: pass the one `handoff()` or `planSwitch()` returned. If the conversation has moved on since, the switch is refused with `refusal: 'stale-handoff'`.
+- **`forkSession({ sessionId, throughTurn?, ephemeral? })`** copies the conversation into a new session on the same provider and returns its ID, leaving the source as it is. `throughTurn` ends the copy with that turn; without it the copy has everything. `ephemeral: true` asks the harness not to keep the copy in its own saved conversations; the result's `ephemeral` says what the harness did. A running turn can't be forked.
+- **`summarize({ summarizer })`** chooses who writes the summary: `{ provider?, model?, settings? }` for a temporary agent of your choice, or a function that gets the turns and returns the text. A function can't be sent over an endpoint. `summary` skips the summarizer and uses your text.
+- **`usageHistory({ timeZone, since? })`** reads the harnesses' own history files when called. `timeZone` is an IANA name; days are counted in it.
+- **`hostTools.helpers`** says what a harness's own helper gets when it calls one of your tools: `'allow'` runs the call, `{ refuse: text }` answers it with your text.
+- **`hostTools.timeoutMs`** and `toolTimeoutsMs` set a deadline for a call. Without them there is none. At the deadline the call's `signal` aborts and the model is told that the tool did not finish; `messages.timeout` replaces that sentence.
+- **`loginShellEnvironment: true`** reads the environment of the person's login shell and merges it into this process's environment. Use it in an app started from a desktop, which doesn't get what the shell's profile sets, such as `PATH`. It has no effect on Windows.
 
 ## Verification
 

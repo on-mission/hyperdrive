@@ -10,7 +10,7 @@ import type {
 import type { ResourceRead, ToolCallResult } from '../events/tool-ui.js'
 
 // THE PROVIDER CONTRACT
-// What a provider author writes. Every member is required (D7).
+// What a provider author writes. Every member is required.
 //
 // During a turn we are only listening, so the listening part of a provider
 // is a fold over ONE ordered stream (the record: agent bytes, our writes,
@@ -26,7 +26,7 @@ import type { ResourceRead, ToolCallResult } from '../events/tool-ui.js'
 //
 // Purity: the type cannot force it (a body can still call Date.now()).
 // Lint bans clocks, randomness and I/O in provider fold code, and CI
-// replays every fixture twice and across bundle versions (D8). "Pure"
+// replays every fixture twice and across bundle versions. "Pure"
 // means same input → same output; it may use mutable state internally.
 //
 // For an SDK harness, the SDK runs
@@ -34,7 +34,7 @@ import type { ResourceRead, ToolCallResult } from '../events/tool-ui.js'
 // other agent program. The worker's stdio protocol IS the vendor protocol
 // for this contract. It must report everything as frames, including the
 // disposition of every reply we give it (accepted / rejected / cancelled),
-// so the record is complete (D30). An SDK version change is a new agent
+// so the record is complete. An SDK version change is a new agent
 // process, like a CLI version change.
 
 import type { AskEvent, QuestionReply } from '../events/question-answers.js'
@@ -380,11 +380,11 @@ export interface Fold<
    *                  at start that it doesn't persist itself, e.g. Grok's
    *                  MCP server entry for our tool socket goes on
    *                  session/resume and session/load too, not only
-   *                  session/new (r4, Grok reviewer r3).
+   *                  session/new.
    *   mode 'continue': rebuilding from a settled turn end within the SAME
    *                  process. No sends: the process is already running.
    * Startup is a state machine driven by replies in the record, so a host
-   * that attaches halfway through a handshake simply continues it (D22).
+   * that attaches halfway through a handshake simply continues it.
    */
   initial(input: Start): {
     state: State
@@ -399,7 +399,7 @@ export interface Fold<
    * catching up, nothing is sent, armed, run or shown; only state is built.
    * The first entry after a settled end receives startByte set to
    * replayFrom.byteOffset, with the original entry bytes, so a chunk that ended one turn and began the
-   * next is never applied twice (r3, arch r2).
+   * next is never applied twice.
    */
   apply(
     state: State,
@@ -459,7 +459,7 @@ export interface FoldContext {
   /**
    * The first entry after a settled end may begin partway in:
    * `startByte` is where this fold should start reading `entry.bytes`.
-   * Offsets passed to anchorAt stay absolute within the entry (r4, arch r3).
+   * Offsets passed to anchorAt stay absolute within the entry.
    */
   readonly startByte: number
   anchorAt(absoluteByteOffset: number): MessageAnchor
@@ -545,7 +545,7 @@ export type FoldOutput<Body extends JsonValue> =
     }
   /**
    * Show and store. The manager shows it only if the entry that PRODUCED
-   * it (not the message it came from) is after the saved marker (D11, r3).
+   * it (not the message it came from) is after the saved marker.
    * So a message that straddles the marker, or text released by a later
    * timer note, is shown exactly once. Within a turn, a key already shown
    * is skipped.
@@ -565,7 +565,7 @@ export type FoldOutput<Body extends JsonValue> =
       readonly label?: string
     }
   /**
-   * Output only ADDS to what's shown (O12, settled r4): deltas while an
+   * Output only ADDS to what's shown: deltas while an
    * item streams, then one `final` per vendor item id that SUPERSEDES the
    * item's earlier content. A display item never spans several vendor
    * items. So a newer fold can never repeat text already shown: at worst
@@ -588,7 +588,7 @@ export type FoldOutput<Body extends JsonValue> =
       readonly what: OpenRequest
     }
   /**
-   * CONTRACT (r4, Codex lane/Opus r3): when a turn ends, the fold closes
+   * CONTRACT: when a turn ends, the fold closes
    * every request that turn opened and nobody answered, with how:
    * 'turn-ended'. Codex 0.177.4 completes a turn with a tool call still
    * unanswered and never says so. A provider whose vendor drops requests
@@ -617,7 +617,7 @@ export type FoldOutput<Body extends JsonValue> =
    * it answers (Grok's allow/decline, r2). It is also the vendor request
    * id when the send is a request (JSON-RPC ids may be strings). The
    * manager writes it with opId(incarnation, actionId), so a repeat after
-   * a crash is a keeper no-op (D34).
+   * a crash is a keeper no-op.
    */
   | {
       readonly type: 'send'
@@ -629,7 +629,7 @@ export type FoldOutput<Body extends JsonValue> =
     }
   /**
    * Wake me later. `afterMs` counts from the monoMs of the entry being
-   * applied (D38). When it fires, the manager appends `note` (exactly
+   * applied. When it fires, the manager appends `note` (exactly
    * these bytes) to the record; the fold sees it like any other entry.
    * A fold ignores a timer-fired note for a timer it does not have armed
    * (cancelled, or armed by a different bundle).
@@ -684,7 +684,7 @@ export type FoldOutput<Body extends JsonValue> =
   /**
    * The protocol is in a state this fold cannot continue from (a reply it
    * cannot match, a broken connection mid-handshake). The session stops
-   * being driven and is reported with options; it never just stalls (r3, Opus r2).
+   * being driven and is reported with options; it never just stalls.
    */
   | {
       readonly type: 'problem'
@@ -693,13 +693,13 @@ export type FoldOutput<Body extends JsonValue> =
     }
   /**
    * `settled` only when the main turn AND every helper turn ended and
-   * nothing is half-received (D10). `replayFrom` is the first byte a fold
+   * nothing is half-received. `replayFrom` is the first byte a fold
    * starting from `body` must read.
    * A turn settles at the vendor's own end-of-turn signal when it has one
    * (Grok stdio: the session/prompt result, 19-24 ms after turn_completed;
    * no quiet-period timer). Messages that arrive after it (Grok's summary
    * notifications ~2.3 s later) are display-only events for the ended turn
-   * and never reopen it or move it back (r4, D54).
+   * and never reopen it or move it back.
    */
   | {
       readonly type: 'turn-ended'
@@ -796,7 +796,7 @@ export interface Driver<State, Action extends EncodedAction = Encoded> {
    * answers and tool results it IS the RequestId). The manager saves the
    * command AND the returned Encoded[] together before the first write, so
    * after a crash it finishes the same bytes rather than re-encoding from
-   * different state (r4, Opus R3, Codex reviewer r3). Write i goes out as
+   * different state. Write i goes out as
    * opId.command(incarnation, commandId, i); any vendor request id is
    * derived from commandId and i. Replies echo the vendor's request id with
    * its exact type.
@@ -985,7 +985,7 @@ export type Command =
       readonly request: RequestId
       readonly reply: QuestionReply
     }
-  /** Also used for "interrupted, outcome unknown" (wording from the app). One path for every tool reply (r3). */
+  /** Also used for "interrupted, outcome unknown" (wording from the app). One path for every tool reply. */
   | {
       readonly type: 'tool-result'
       readonly request: RequestId
@@ -994,7 +994,7 @@ export type Command =
   /**
    * Settings that change what the FOLD decides (not just what the vendor
    * is told) are also written as a `settings` note before the command's
-   * bytes, so replay sees the change at the same place (r4, Opus r3).
+   * bytes, so replay sees the change at the same place.
    */
   /** Refuse with `restart-required` for settings the harness applies only at launch. */
   | { readonly type: 'set-model'; readonly settings: SessionSettings }
@@ -1006,7 +1006,7 @@ export type Command =
  * Hyper owns the envelope (manager.ts TurnEndRecord). The provider owns
  * the body: threads, settings it tracks, helper threads and background
  * tasks that outlive the turn, EVERY request still open (so it can be
- * shown again after deletion), the resume handle, decoder remainder (D9).
+ * shown again after deletion), the resume handle, decoder remainder.
  */
 export interface TurnEndCodec<Body extends JsonValue> {
   /** Raise this when an older saved body would be misread by the new fold. */

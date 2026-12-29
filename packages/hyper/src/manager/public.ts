@@ -21,6 +21,11 @@ export type SessionManagerOptions<Tools extends readonly HostTool[]> = {
   dataDirectory: string
   providers: readonly Provider[]
   report?: (diagnostic: Diagnostic) => void
+  /**
+   * Read the environment of the person's login shell and merge it into this
+   * process's. For an app started from a desktop, which doesn't get what the
+   * shell's profile sets.
+   */
   loginShellEnvironment?: boolean
   /**
    * The app's own tools. Each follows the harness's permissions unless its
@@ -33,7 +38,8 @@ export type SessionManagerOptions<Tools extends readonly HostTool[]> = {
   nodeBinary?: string
   /**
    * Called while the session stores this build must bring up to date are
-   * migrated at open: first `{ done: 0, total }`, then after each store.
+   * migrated at open: first with nothing done, then after each store.
+   * `done` and `total` count stores, `doneBytes` and `totalBytes` their size.
    */
   onStoreMigration?: (progress: StoreMigrationProgress) => void
 }
