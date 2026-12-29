@@ -205,7 +205,7 @@ Waiting messages stay on hold, in order, until the consumer does one of four thi
 - repeats a send that was already accepted, with the same `commandId`
 - calls `continueTurn()` and the harness takes it (see *Continuing a cut-off turn*); the waiting messages then follow the continued turn
 
-The host loads saved session metadata when it opens the data folder and updates its in-memory list as session state changes. `listSessions` reads this list without opening stores or reading history. Its work scales with the sessions and metadata it returns.
+The host loads saved session metadata when it opens the data folder and updates its in-memory list as session state changes. `listSessions` reads this list without reading history. Its work scales with the sessions and metadata it returns. Right after a commit changes a session's waiting messages, and until a background refresh catches up, a list opens that one session's store and reads its waiting messages up to the first one that can be delivered.
 
 For a readable session, `getSession` and `listSessions` report `queueHold` as `stopped` when Stop or a missing conversation holds waiting messages, or `opened` when opening, another delivery failure or a usage limit holds them. A `stopped` hold takes precedence, and `queueHold` is `null` when no waiting messages are held.
 
