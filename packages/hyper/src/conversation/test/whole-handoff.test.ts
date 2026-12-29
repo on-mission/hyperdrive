@@ -84,12 +84,42 @@ const fromWholeLog = async (host: ReturnType<typeof hostFor>['host']) => {
   return parts.length === 0 ? undefined : formatHandoff(parts).text
 }
 
+/** Starts sharing ids, late completions, and the harness's summaries of turns. */
+const withRepeatedStarts = (log: readonly LogEntry[], seed: number) => {
+  const starts: Extract<LogEntry, { type: 'turn.started' }>[] = []
+  return log.flatMap((item, index): LogEntry[] => {
+    if (item.type !== 'turn.started') return [item]
+    const earlier = starts[(index * seed) % (starts.length + 1)]
+    const start = earlier === undefined ? item : { ...item, id: earlier.id }
+    starts.push(start)
+    if ((index + seed) % 3 === 0 || earlier?.turnId === undefined)
+      return [start]
+    return [
+      start,
+      entry(`late${index}`, {
+        type: 'turn.completed',
+        turnId: earlier.turnId,
+        outcome: 'completed'
+      }),
+      entry(`turn${index}`, {
+        type: 'notice',
+        kind: 'turn-summary',
+        message: `turn summary ${index}`
+      })
+    ]
+  })
+}
+
 test.each([
   'unique',
-  'repeated'
+  'repeated',
+  'repeated start'
 ])('with %s ids, the handoff read in two passes is the one written from the whole log', async ids => {
   for (let seed = 1; seed <= 150; seed++) {
-    const log = logOf(seed)
+    const log =
+      ids === 'repeated start'
+        ? withRepeatedStarts(logOf(seed), seed)
+        : logOf(seed)
     if (ids === 'repeated')
       for (let index = seed % 7; index < log.length; index += 7)
         log[index] = {
@@ -125,6 +155,25 @@ test('entries saved under one id each keep their own text', async () => {
   expect(text).toContain('user: first')
   expect(text).toContain('user: second')
   expect(text).toContain('agent: final')
+})
+
+test('a turn summary after a late completion is kept when two starts share an id', async () => {
+  const { host, reads, view } = hostFor(
+    [
+      entry('e1', { type: 'turn.started', turnId: 'v1' }),
+      entry('e1', { type: 'turn.started', turnId: 'v2' }),
+      entry('e2', {
+        type: 'turn.completed',
+        turnId: 'v1',
+        outcome: 'completed'
+      }),
+      entry('e3', { type: 'notice', kind: 'turn-summary', message: 'so far' })
+    ],
+    true
+  )
+  const text = await wholeHandoff(reads, view, name)
+  expect(text).toBe(await fromWholeLog(host))
+  expect(text).toContain('[Summary by the harness]\nso far')
 })
 
 test('history rewritten between the two passes is read again', async () => {

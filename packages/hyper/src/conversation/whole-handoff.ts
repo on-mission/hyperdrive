@@ -156,6 +156,8 @@ const handoffAt = async (
   signal?: AbortSignal
 ): Promise<string | undefined> => {
   const budget = sliceWork(signal)
+  // Turns saved under one start id are one turn to the facts, whichever comes
+  // first, so what they say holds without knowing the starts still to come.
   const starts = new Map<string, { id: TurnId }>()
   const facts = turnFacts({
     start: starts,
@@ -172,7 +174,6 @@ const handoffAt = async (
   // Where an entry's text has another key than its id.
   const repeated = new Map<number, string>()
   const keyOf = textKeys()
-  let turnCount = 0
   let position = 0
   // A turn can start before its vendor id is known: the next entry carrying
   // one names it, whatever that entry is.
@@ -200,7 +201,8 @@ const handoffAt = async (
       if (key !== full.id) repeated.set(at, key)
       if (entry.type === 'turn.started') {
         unnamed = entry.turnId === undefined
-        starts.set(entry.id, { id: TurnId.nth(++turnCount) })
+        if (!starts.has(entry.id))
+          starts.set(entry.id, { id: TurnId.nth(starts.size + 1) })
         startedAt.set(entry.id, at)
         marks.push(entry)
       } else if (
