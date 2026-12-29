@@ -994,7 +994,7 @@ test('freshness parks a session waiting for migration while another session publ
     otherDirectory
   )
   const loading = Promise.withResolvers<void>()
-  const ready = Promise.withResolvers<void>()
+  const ready = Promise.withResolvers<readonly string[]>()
   let migrating = true
   const prepare = vi.spyOn(host, 'prepareStoreUse').mockImplementation(id => {
     if (!migrating || id !== sessionId) return undefined
@@ -1016,10 +1016,10 @@ test('freshness parks a session waiting for migration while another session publ
     await expect.poll(() => published(other, neighbour.version)).toBe(1)
     expect(published(sessionId, current.version)).toBeUndefined()
     migrating = false
-    ready.resolve()
+    ready.resolve([])
     await expect.poll(() => published(sessionId, current.version)).toBe(1)
   } finally {
-    ready.resolve()
+    ready.resolve([])
     await tail.close()
     prepare.mockRestore()
   }
