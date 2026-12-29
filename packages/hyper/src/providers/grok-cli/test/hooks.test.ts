@@ -99,6 +99,7 @@ test("changed hooks pass on Grok's list of load errors", () => {
   expect(notice).toEqual({
     type: 'notice',
     message: changed.load_errors[0],
+    vendorKind: 'hooks_changed',
     errors: changed.load_errors
   })
   // The saved log keeps the new fields.
@@ -110,6 +111,9 @@ test("changed hooks pass on Grok's list of load errors", () => {
       at: 1,
       ...notice
     })
-  ).toMatchObject({ errors: changed.load_errors })
+  ).toMatchObject({
+    vendorKind: 'hooks_changed',
+    errors: changed.load_errors
+  })
   expect(fold({ ...changed, load_errors: [] })).toEqual([])
 })
