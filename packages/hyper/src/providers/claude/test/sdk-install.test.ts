@@ -183,6 +183,15 @@ describe('claude sdk-install', () => {
       expect(await statusOf(provider.account)).toEqual({
         status: 'not-installed'
       })
+      // The same without a data folder, where Hyper has no SDK to run.
+      const noFolder = createClaudeServices({
+        clientName: 'test',
+        executable: fakeClaude
+      })
+      expect(await statusOf(noFolder.account)).toEqual({
+        status: 'not-installed'
+      })
+      await noFolder.close()
       await expect(
         provider.models.catalogue({ signal: new AbortController().signal })
       ).rejects.toMatchObject({
