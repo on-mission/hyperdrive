@@ -429,6 +429,9 @@ The harness knows its own limits and rules, so Hyper doesn't keep a copy of them
 
 The catalogue lists models and settings to choose from. Hyper passes unlisted model IDs and setting values to the harness; if a provider has no field for a requested setting, Hyper refuses it by name.
 
+- **Models are in the order the harness lists them,** for every built-in provider. Where several of the harness's rows are one model (an alias and its full ID, or a model's fast version), the model takes the place of the first. If Claude lists one model twice, its first row gives the name, description and options.
+- **`defaultModelId` is the harness's own default.** It is absent when the harness names none, or names one it doesn't list. Hyper never fills it in: the consumer picks a model. `summarize({ summarizer: { provider } })` for another provider then needs a `model` too.
+
 - The harness's original error is always attached, complete and unchanged.
 - An error the provider doesn't recognize is passed on as `other`, with the original.
 - Hyper never refuses something because it predicts that the harness would.

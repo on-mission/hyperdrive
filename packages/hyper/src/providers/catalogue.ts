@@ -370,6 +370,7 @@ export const catalogueSchema = z
     provider: z.string().min(1),
     plan: z.string().min(1).nullable(),
     fetchedAt: instantSchema,
+    /** The model the vendor starts with. Absent when it names none that it lists. */
     defaultModelId: z.string().min(1).optional(),
     models: z.array(catalogueModelSchema)
   })

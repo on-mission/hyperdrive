@@ -22,7 +22,6 @@ const row = (fields: {
   supportedEffortLevels?: string[]
   supportsFastMode?: boolean
   supportsAutoMode?: boolean
-  overflow?: boolean
 }) => fields
 
 const opus = row({
@@ -157,6 +156,29 @@ describe('claude catalogue', () => {
     expect(model(merged, 'claude-fable-5-2')).not.toHaveProperty(
       'vendorDefault'
     )
+  })
+
+  test('keeps the order Claude lists, and names no default of its own', () => {
+    const { catalogue } = ready(
+      init([
+        row({
+          value: 'haiku',
+          resolvedModel: 'claude-haiku-5-5',
+          displayName: 'Haiku 5.5'
+        }),
+        row({
+          value: 'claude-opus-5-5',
+          resolvedModel: 'claude-opus-5-5',
+          displayName: 'First row'
+        }),
+        opus
+      ])
+    )
+    expect(catalogue.models.map(item => item.displayName)).toEqual([
+      'Haiku 5.5',
+      'First row'
+    ])
+    expect(catalogue).not.toHaveProperty('defaultModelId')
   })
 
   test('permission exposes auto alongside the other levels', () => {

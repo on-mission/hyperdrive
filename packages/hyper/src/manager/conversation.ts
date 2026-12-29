@@ -374,11 +374,12 @@ export const conversationMethods = (options: {
           override?.model ??
           (provider === source.providerId
             ? currentModel
-            : (catalogue?.defaultModelId ?? catalogue?.models[0]?.id))
+            : catalogue?.defaultModelId)
         if (model === undefined)
           throw new HyperFailure(
             'invalid-request',
-            'The summarizer has no model.'
+            `${provider} names no default model. Name the summarizer's model.`,
+            { provider }
           )
         const selection = useStoredSelection
           ? Selection.storedSelection({
