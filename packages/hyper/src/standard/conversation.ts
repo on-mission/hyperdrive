@@ -7,6 +7,7 @@ import {
   catalogueFor,
   lowestSelection,
   modelFor,
+  noTools,
   open,
   processes,
   promptTurn,
@@ -47,7 +48,7 @@ export const selection = async (root: string, id: string) => {
     await manager.send({
       queue: false,
       ...session,
-      text: 'Reply with only OK.'
+      text: noTools('Reply with only OK.')
     })
     await turns(manager, session.sessionId, 1)
     const initial = await manager.getSession(session)
@@ -113,7 +114,7 @@ export const selection = async (root: string, id: string) => {
           manager,
           session.sessionId,
           'after',
-          'Reply with only OK.'
+          noTools('Reply with only OK.')
         )
       ),
       /OK/i
@@ -234,17 +235,29 @@ export const turnDiff = async (root: string, id: string) => {
 const part = (name: string, outcome: string, reason?: string) =>
   process.send?.({ type: 'part', name, outcome, reason })
 
+export const beginConversationStage = (name: string) => {
+  const start = performance.now()
+  const report = (value: string) =>
+    process.send?.({ type: 'stage', name, value })
+  report('started')
+  return () => report(`finished in ${Math.round(performance.now() - start)} ms`)
+}
+
 export const conversations = async (
   root: string,
   id: string,
   other: string
 ) => {
+  const beginStage = beginConversationStage
+  const opened = beginStage('open manager')
   const manager = await open(root, [...new Set([id, other])], '')
+  opened()
   // D2: a subscriber from the start sees every entry once, in order,
   // across what follows (restore, summarize).
   const live: string[] = []
   let unsubscribe = () => {}
   try {
+    const startSession = beginStage('start session and subscribe')
     const session = await start(manager, root, id, lowestSelection)
     unsubscribe = await manager.subscribe(
       { sessionId: session.sessionId, after: null },
@@ -252,28 +265,44 @@ export const conversations = async (
         live.push(entry.id)
       }
     )
+    startSession()
     const provider = providers[id]?.create(root)
     assert.ok(provider)
-    const say = (
+    const say = async (
       commandId: string,
       text: string,
       sessionId = session.sessionId
-    ) => promptTurn(manager, sessionId, commandId, text)
+    ) => {
+      const replied = beginStage(`prompt ${commandId}`)
+      const entries = await promptTurn(
+        manager,
+        sessionId,
+        commandId,
+        noTools(text)
+      )
+      replied()
+      return entries
+    }
     await say('first', 'Remember MAPLE. Reply with only OK.')
     await say('second', 'Remember ORCHID as a second word. Reply with only OK.')
+    const readInitial = beginStage('read initial conversation')
     const first = (await manager.readConversation(session)).turns[0]
     assert.ok(first)
+    readInitial()
 
+    const asked = beginStage('ask')
     assert.match(
       await manager.ask({
         ...session,
-        text: 'What was the first word? Reply with only that word.'
+        text: noTools('What was the first word? Reply with only that word.')
       }),
       /MAPLE/i
     )
     assert.equal((await manager.readConversation(session)).turns.length, 3)
+    asked()
 
     // fork is its own result (D5): a provider may declare it has none.
+    const forkedSession = beginStage('fork')
     if (provider.support.fork.latest) {
       const child = await manager.forkSession({
         ...session,
@@ -305,7 +334,9 @@ export const conversations = async (
         manager.forkSession({ ...session, throughTurn: first.id }),
         /fork|through/i
       )
+    forkedSession()
 
+    const restoredSession = beginStage('restore')
     const restored = await manager.restoreTo({
       ...session,
       at: { messageId: 'second' }
@@ -314,6 +345,7 @@ export const conversations = async (
     assert.equal(restored.nativePrefix, provider.support.fork.throughTurn)
     if ((await manager.getSession(session)).process !== null)
       await processes(manager, session.sessionId)
+    restoredSession()
 
     const afterRestore = await say(
       'third',
@@ -324,24 +356,28 @@ export const conversations = async (
       /^MAPLE[.!]?$/i
     )
     await say('fourth', 'Remember ASPEN. Reply with only OK.')
+    const summarizedDown = beginStage('summarize down')
     const down = await manager.summarize({
       ...session,
       direction: 'down',
-      instructions: 'Keep every remembered word verbatim.',
+      instructions: noTools('Keep every remembered word verbatim.'),
       // By message: a restore without a native fork adds a handoff turn.
       at: { messageId: 'third' }
     })
     assert.ok(down.collapsedTurnIds.length > 0)
+    summarizedDown()
     await say('fifth', 'Remember ORCHID. Reply with only OK.')
+    const summarizedUp = beginStage('summarize up')
     const pivot = (await manager.readConversation(session)).turns.at(-1)
     assert.ok(pivot)
     const up = await manager.summarize({
       ...session,
       direction: 'up',
-      instructions: 'Keep every remembered word verbatim.',
+      instructions: noTools('Keep every remembered word verbatim.'),
       at: { turnId: pivot.id }
     })
     assert.ok(up.collapsedTurnIds.length > 0)
+    summarizedUp()
     const summarized = await say(
       'after-summary',
       'What was the first word I asked you to remember? Reply with only that word.'
@@ -353,6 +389,7 @@ export const conversations = async (
 
     // D1: a ranged read equals that part of the whole read (the resume
     // cursor aside, which a ranged read gives per turn).
+    const readTurns = beginStage('whole and ranged reads')
     const whole: ConversationPart[] = []
     for await (const item of manager.readTurns(session)) whole.push(item)
     const turnIds = whole.flatMap(item =>
@@ -379,7 +416,9 @@ export const conversations = async (
     assert.equal(to, turnIds.at(-1))
     assert.deepEqual(strip(ranged), strip(whole.slice(fromAt)))
     part('reads', 'pass')
+    readTurns()
 
+    const matchedLive = beginStage('live reader parity')
     const full: string[] = []
     await manager.read(session, entry => {
       full.push(entry.id)
@@ -388,6 +427,7 @@ export const conversations = async (
     assert.deepEqual(live.slice(0, full.length), full, 'live subscriber order')
     assert.equal(new Set(live).size, live.length, 'live subscriber duplicates')
     part('live-reader', 'pass')
+    matchedLive()
 
     // switchSession is its own result (D6): it needs a second provider.
     if (other === id) {
@@ -395,6 +435,7 @@ export const conversations = async (
       return
     }
     for (const target of [other, id]) {
+      const builtHandoff = beginStage(`prepare handoff for ${target}`)
       const args = {
         ...session,
         provider: target,
@@ -402,15 +443,18 @@ export const conversations = async (
       }
       const { mode, turns, included, omitted, text, throughEventId } =
         await manager.handoff(args)
+      builtHandoff()
       const switchInput = {
         ...args,
         handoff: text,
         throughEventId,
         built: { mode, turns, included, omitted }
       }
+      const switched = beginStage(`switch to ${target}`)
       if (providers[target]?.create(root).support.handoff.deliver === false) {
         await assert.rejects(manager.switchSession(switchInput), /handoff/i)
         part('switch', 'not-run', `${target} takes no handoff`)
+        switched()
         return
       }
       const moved = await manager.switchSession(switchInput)
@@ -419,6 +463,7 @@ export const conversations = async (
       if ((await manager.getSession(session)).process !== null)
         await processes(manager, session.sessionId)
       assert.equal(moved.delivery.state, 'pending')
+      switched()
       const recalled = await say(
         `recall-${target}`,
         'What was the first word I asked you to remember? Reply with only that word.'
@@ -431,6 +476,8 @@ export const conversations = async (
     part('switch', 'pass')
   } finally {
     unsubscribe()
+    const closed = beginStage('close manager')
     await manager.close()
+    closed()
   }
 }
