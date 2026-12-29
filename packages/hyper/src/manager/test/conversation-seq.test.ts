@@ -1733,6 +1733,57 @@ test('a capped position read stops at its first page and cannot publish a partia
   }
 })
 
+test('only the first cold entry page walks the prefix', async () => {
+  const { manager } = await fixture(root => {
+    const store = DurableSessionStore.open(join(root, 'sessions', sessionId))
+    try {
+      store.appendHistory(
+        'cold-tail',
+        Array.from({ length: pageRows * 3 }, (_, index) =>
+          makeEntry(
+            sessionId,
+            { type: 'notice', message: String(index) },
+            `cold-${index}`,
+            2
+          )
+        ) as JsonValue[]
+      )
+    } finally {
+      store.close()
+    }
+  })
+  const state = await manager.getSession({ sessionId })
+  const epoch = 'epoch' in state ? state.epoch : undefined
+  if (epoch === undefined) throw Error('No epoch')
+  const readRows = vi.spyOn(DurableSessionStore.prototype, 'historyRange')
+  try {
+    let through = rowEndSequence(pageRows * 2) ?? 0
+    const delivered: SharedEntry[] = []
+    for (let i = 0; i < 3; i++) {
+      readRows.mockClear()
+      const result = await manager.read(
+        { sessionId, entries: 1, after: { epoch, seq: through } },
+        entry => {
+          delivered.push(entry)
+        }
+      )
+      const seq = (pageRows * 2 + 1 + i) * sequenceStride
+      expect(result).toMatchObject({ newer: true, through: seq })
+      expect(delivered.at(-1)).toMatchObject({
+        id: `cold-${pageRows * 2 - 4 + i}`,
+        seq
+      })
+      expect(readRows.mock.calls.map(([from]) => from)).toEqual(
+        i === 0 ? [0, pageRows, pageRows * 2] : [pageRows * 2 + 1 + i]
+      )
+      through = seq
+    }
+    expect(delivered).toHaveLength(3)
+  } finally {
+    readRows.mockRestore()
+  }
+})
+
 test('a page cut inside a batch resumes after its last covered entry', async () => {
   const { manager, path } = await fixture()
   const store = DurableSessionStore.open(path)

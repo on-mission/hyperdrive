@@ -432,10 +432,13 @@ export const createSessionManagerForKeeper = async (
   ) => storeWork(options.report, step, sessionId, incarnation)
   const measureMessagePage = (
     view: ReturnType<KeeperHost['historySnapshot']>,
-    started: { wall: number; clock: number },
-    step: 'message-page' | 'after-read' = 'message-page'
+    started: { wall: number; clock: number }
   ) => {
-    const timing = timedStoreWork(step, view.sessionId, view.tail.incarnation)
+    const timing = timedStoreWork(
+      'message-page',
+      view.sessionId,
+      view.tail.incarnation
+    )
     const phases = {
       checkpoint: 0,
       suffixFold: 0,
@@ -488,10 +491,7 @@ export const createSessionManagerForKeeper = async (
           end()
         }
       },
-      finish(
-        path: 'prepared-index' | 'readRecent' | 'checkpoint' | 'whole-walk',
-        fromRow?: number
-      ) {
+      finish(path: 'prepared-index' | 'readRecent' | 'whole-walk') {
         const wallMs = performance.now() - started.clock
         if (wallMs < 500) return
         const reason = path === 'whole-walk' ? ' reason=no-checkpoint' : ''
@@ -504,10 +504,7 @@ export const createSessionManagerForKeeper = async (
           `wallMs=${wallMs.toFixed(1)} ${split} ` +
             (fetchedPages ? '' : 'historyPagesMs=0.0 ') +
             `otherMs=${Math.max(0, wallMs - accounted).toFixed(1)} ` +
-            `path=${path}${reason} rowsWalked=${rowsWalked}` +
-            (fromRow === undefined
-              ? ''
-              : ` fromRow=${fromRow} headRow=${view.historyRevision}`),
+            `path=${path}${reason} rowsWalked=${rowsWalked}`,
           { startedAt: started.wall, endedAt: Date.now(), elapsedMs: wallMs }
         )
       }
@@ -1461,6 +1458,20 @@ export const createSessionManagerForKeeper = async (
     anchor?: Entry
   }
   const sequenceHeads = new Map<string, SequenceHead>()
+  // The lookahead has already proved another match for this selection. Keep
+  // only its in-memory release row and fold. The SQLite walk is always closed.
+  type PositionContinuation = {
+    epoch: string
+    version: ReturnType<KeeperHost['historySnapshot']>['version']
+    through: number
+    raw: boolean
+    types: readonly Entry['type'][] | undefined
+    project: SequenceHead['project']
+    row: ReturnType<SequenceHead['project']['iterate']>
+    next: Entry & { seq: number }
+    turn: Entry | undefined
+  }
+  const positionContinuations = new Map<string, PositionContinuation>()
   const legacyLastTurns = new Map<
     SessionId,
     {
@@ -1565,6 +1576,7 @@ export const createSessionManagerForKeeper = async (
       timing?.finish()
     }
     if (committed && !opening && phase === 'open') {
+      positionContinuations.delete(sessionId)
       messageTail.committed(asId(sessionId))
       if (sequenceHeads.has(sessionId))
         advanceSequenceHeadLater(asId(sessionId))
@@ -2536,6 +2548,7 @@ export const createSessionManagerForKeeper = async (
       return routing.serializeSession(sessionId, action)
     },
     changed(sessionId) {
+      positionContinuations.delete(sessionId)
       known.add(sessionId)
       publishLater(sessionId)
     }
@@ -2566,6 +2579,7 @@ export const createSessionManagerForKeeper = async (
     if (phase === 'detached' || phase === 'closed') throw releasedFolder()
     if (releasing !== undefined) return releasing
     phase = 'releasing'
+    positionContinuations.clear()
     const tailClosed = messageTail.close()
     for (const listeners of [...subscriptions.values(), ...replaying.values()])
       for (const listener of [...listeners]) listener.close()
@@ -3239,6 +3253,7 @@ export const createSessionManagerForKeeper = async (
         routing.forget(sessionId)
         liveReads.delete(sessionId)
         sequenceHeads.delete(sessionId)
+        positionContinuations.delete(sessionId)
         legacyLastTurns.delete(asId(sessionId))
         host.forgetHistoryEpoch(asId(sessionId))
         savedReaderTails.delete(sessionId)
@@ -3747,6 +3762,12 @@ export const createSessionManagerForKeeper = async (
 
       if (cursor !== undefined) {
         const head = host.historySequenceHead(id)
+        const pending = positionContinuations.get(id)
+        if (
+          pending !== undefined &&
+          (pending.epoch !== head.epoch || pending.version !== head.version)
+        )
+          positionContinuations.delete(id)
         const through = rowEndSequence(head.tail.entry)
         if (through === undefined) throw sequenceCapacity(id)
         if (cursor.epoch !== head.epoch || cursor.seq > through)
@@ -3906,9 +3927,17 @@ export const createSessionManagerForKeeper = async (
         return { older: after !== null, newer: false, historyVersion }
       }
       const view = host.historySnapshot(id)
-      if (view.historyRevision > pageRows) messageTail.firstUse(id)
+      const entryBound = input.entries
+      if (view.historyRevision > pageRows || entryBound !== undefined)
+        messageTail.firstUse(id)
       const historyVersion = view.version
       const epoch = view.epoch
+      const pending = positionContinuations.get(id)
+      const compatible =
+        pending !== undefined &&
+        pending.epoch === epoch &&
+        pending.version === historyVersion
+      if (pending !== undefined && !compatible) positionContinuations.delete(id)
       const head = rowEndSequence(view.historyRevision)
       if (head === undefined) throw sequenceCapacity(id)
       if (cursor !== undefined && (cursor.epoch !== epoch || cursor.seq > head))
@@ -3921,18 +3950,30 @@ export const createSessionManagerForKeeper = async (
           reset: true as const
         }
 
+      const raw = input.raw === true
+      const types =
+        entryBound !== undefined && input.types !== undefined
+          ? [...input.types]
+          : input.types
+      const selection = { raw, ...(types === undefined ? {} : { types }) }
+      const continuation =
+        compatible &&
+        input.messages === undefined &&
+        cursor?.seq === pending.through &&
+        pending.raw === raw &&
+        isDeepStrictEqual(pending.types, types)
+          ? pending
+          : undefined
+      // Transfer exclusive ownership of the mutable fold before any await.
+      if (continuation !== undefined) positionContinuations.delete(id)
       const measureAfter = cursor !== undefined && input.messages === undefined
       const measured =
-        pageStarted === undefined
+        pageStarted === undefined || measureAfter
           ? undefined
-          : measureMessagePage(
-              view,
-              pageStarted,
-              measureAfter ? 'after-read' : 'message-page'
-            )
+          : measureMessagePage(view, pageStarted)
       const pageView = measured?.view ?? view
       let saved: Awaited<ReturnType<typeof sequenceCheckpoint>>
-      if (cursor !== undefined) {
+      if (cursor !== undefined && continuation === undefined) {
         const endCheckpoint = measured?.begin('checkpoint')
         try {
           saved = await sequenceCheckpoint(pageView, cursor.seq)
@@ -3940,27 +3981,29 @@ export const createSessionManagerForKeeper = async (
           endCheckpoint?.()
         }
       }
-      const project = createSequencedProjection(
-        checkpoint =>
-          createSharedProjection(
-            id,
-            nameModel,
-            reportRejectedEvent,
-            undefined,
-            checkpoint,
-            true
-          ),
-        saved === undefined
-          ? undefined
-          : {
-              projection: saved.projection,
-              through: rowEndSequence(saved.row) ?? 0,
-              lastSeq: saved.lastSeq ?? null,
-              lastEntryId: saved.lastEntryId,
-              overflow: false
-            }
-      )
-      let lastCompletedTurn: Entry | undefined
+      const project =
+        continuation?.project ??
+        createSequencedProjection(
+          checkpoint =>
+            createSharedProjection(
+              id,
+              nameModel,
+              reportRejectedEvent,
+              undefined,
+              checkpoint,
+              true
+            ),
+          saved === undefined
+            ? undefined
+            : {
+                projection: saved.projection,
+                through: rowEndSequence(saved.row) ?? 0,
+                lastSeq: saved.lastSeq ?? null,
+                lastEntryId: saved.lastEntryId,
+                overflow: false
+              }
+        )
+      let lastCompletedTurn = continuation?.turn
       let anchor = saved?.anchor
       const window =
         input.messages === undefined
@@ -3968,15 +4011,20 @@ export const createSessionManagerForKeeper = async (
           : recentWindow<Entry>(input.messages, { after: null })
       let windowLast: number | undefined
       let lastInWindowRow: number | undefined
-      const entryBound = input.entries
       let delivered = 0
       let lastDelivered: number | undefined
+      const fromRow =
+        continuation === undefined
+          ? (saved?.row ?? 0)
+          : Math.floor(continuation.next.seq / sequenceStride)
       const pages = host.historyPages(pageView, {
-        raw: input.raw === true ? true : 'slots',
-        ...(saved === undefined
+        raw: raw ? true : 'slots',
+        ...(fromRow === 0
           ? {}
-          : { after: { entry: saved.row, eventIndex: null } })
+          : { after: { entry: fromRow, eventIndex: null } })
       })
+      let resumed = continuation
+      let afterRowsWalked = 0
       const slice = timeSlice(pageView.beginYield)
       const guard = host.guardHistoryEpoch(id, epoch)
       const fullRead = cursor === undefined && window === undefined
@@ -3988,69 +4036,88 @@ export const createSessionManagerForKeeper = async (
             { sessionId: id }
           )
       }
-      const deliver = async (entry: Entry) => {
-        checkEpoch()
-        const end = measureAfter ? measured?.begin('delivery') : undefined
-        try {
-          await onEntry(entry)
-        } finally {
-          end?.()
-        }
-      }
       let endReplay = measured?.begin('windowReplay')
       try {
         for (;;) {
           // A full read can finish delivering a page already materialized
           // from its snapshot. Check the epoch before reading another page.
           if (fullRead) checkEpoch()
-          const page = pages.next()
-          if (page.done) break
-          for (const entry of project.iterate({
-            ...view,
-            entries: page.value
-          })) {
-            if (entry.seq === undefined) throw sequenceCapacity(id)
-            anchor = entry
-            if (entry.type === 'turn.completed') lastCompletedTurn = entry
-            if (window !== undefined) {
-              if (
+          const page = resumed === undefined ? pages.next() : undefined
+          if (page?.done) break
+          if (measureAfter && pageStarted !== undefined && page !== undefined)
+            afterRowsWalked += page.value.length
+          // A capped read retains only one release row across calls. Other
+          // reads project a whole materialized page at a time as before.
+          const groups =
+            page === undefined
+              ? [[]]
+              : entryBound === undefined
+                ? [page.value]
+                : page.value.map(row => [row])
+          for (const entries of groups) {
+            const row = resumed?.row ?? project.iterate({ ...view, entries })
+            let entry: Entry | undefined = resumed?.next ?? row.next().value
+            resumed = undefined
+            for (; entry !== undefined; entry = row.next().value) {
+              if (entry.seq === undefined) throw sequenceCapacity(id)
+              anchor = entry
+              if (entry.type === 'turn.completed') lastCompletedTurn = entry
+              if (window !== undefined) {
+                if (
+                  (cursor === undefined || entry.seq > cursor.seq) &&
+                  deliversEntry(entry, selection) &&
+                  window.push(entry)
+                )
+                  windowLast = entry.seq
+                if (
+                  windowLast !== undefined &&
+                  Math.floor(windowLast / sequenceStride) ===
+                    Math.floor(entry.seq / sequenceStride)
+                )
+                  lastInWindowRow = entry.seq
+              } else if (
                 (cursor === undefined || entry.seq > cursor.seq) &&
-                deliversEntry(entry, input) &&
-                window.push(entry)
-              )
-                windowLast = entry.seq
-              if (
-                windowLast !== undefined &&
-                Math.floor(windowLast / sequenceStride) ===
-                  Math.floor(entry.seq / sequenceStride)
-              )
-                lastInWindowRow = entry.seq
-            } else if (
-              (cursor === undefined || entry.seq > cursor.seq) &&
-              deliversEntry(entry, input)
-            ) {
-              if (lastDelivered !== undefined && delivered === entryBound) {
-                // The next matching entry proves there is another page.
-                // Leave the partially drained projection out of the head cache.
-                checkEpoch()
-                return {
-                  older: (cursor?.seq ?? 0) > 0,
-                  newer: true,
-                  historyVersion,
-                  epoch,
-                  through: lastDelivered
+                deliversEntry(entry, selection)
+              ) {
+                if (lastDelivered !== undefined && delivered === entryBound) {
+                  // The next matching entry proves there is another page.
+                  // The next request starts at this in-memory row, while
+                  // through remains the last entry the caller actually received.
+                  checkEpoch()
+                  admitRead()
+                  positionContinuations.set(id, {
+                    epoch,
+                    version: historyVersion,
+                    through: lastDelivered,
+                    raw,
+                    types,
+                    project,
+                    row,
+                    next: entry as Entry & { seq: number },
+                    turn: lastCompletedTurn
+                  })
+                  return {
+                    older: (cursor?.seq ?? 0) > 0,
+                    newer: true,
+                    historyVersion,
+                    epoch,
+                    through: lastDelivered
+                  }
                 }
-              }
-              if (fullRead) {
-                const result = onEntry(entry)
-                if (result && typeof result.then === 'function') {
-                  await result
-                  guard.assertOpen()
+                if (fullRead) {
+                  const result = onEntry(entry)
+                  if (result && typeof result.then === 'function') {
+                    await result
+                    guard.assertOpen()
+                  }
+                } else {
+                  checkEpoch()
+                  await onEntry(entry)
                 }
-              } else await deliver(entry)
-              if (entryBound !== undefined) {
-                delivered++
-                lastDelivered = entry.seq
+                if (entryBound !== undefined) {
+                  delivered++
+                  lastDelivered = entry.seq
+                }
               }
             }
           }
@@ -4062,7 +4129,8 @@ export const createSessionManagerForKeeper = async (
         if (overflow) throw sequenceCapacity(id)
         const cachedHead = sequenceHeads.get(id)
         if (
-          (saved === undefined || project.position().lastSeq !== null) &&
+          ((saved === undefined && continuation === undefined) ||
+            project.position().lastSeq !== null) &&
           guard.check() &&
           (cachedHead === undefined ||
             cachedHead.view.epoch !== epoch ||
@@ -4085,7 +4153,10 @@ export const createSessionManagerForKeeper = async (
               { sessionId: input.sessionId }
             )
           const endDelivery = measured?.begin('delivery')
-          for (const entry of part.entries) await deliver(entry)
+          for (const entry of part.entries) {
+            checkEpoch()
+            await onEntry(entry)
+          }
           endDelivery?.()
           measured?.finish(
             saved === undefined ? 'whole-walk' : 'prepared-index'
@@ -4116,11 +4187,25 @@ export const createSessionManagerForKeeper = async (
         endReplay?.()
         pages.return(undefined)
         guard.close()
-        if (measureAfter)
-          measured?.finish(
-            saved === undefined ? 'whole-walk' : 'checkpoint',
-            saved?.row ?? 0
-          )
+        if (measureAfter && pageStarted !== undefined) {
+          const wallMs = performance.now() - pageStarted.clock
+          if (wallMs >= 500) {
+            const path =
+              continuation !== undefined
+                ? 'continuation'
+                : saved === undefined
+                  ? 'whole-walk reason=no-checkpoint'
+                  : 'checkpoint'
+            timedStoreWork('after-read', id, view.tail.incarnation)?.finish(
+              `wallMs=${wallMs.toFixed(1)} path=${path} rowsWalked=${afterRowsWalked} fromRow=${fromRow} headRow=${view.historyRevision}`,
+              {
+                startedAt: pageStarted.wall,
+                endedAt: Date.now(),
+                elapsedMs: wallMs
+              }
+            )
+          }
+        }
       }
     }),
     async subscribe(input, listener) {
@@ -4947,6 +5032,7 @@ export const createSessionManagerForKeeper = async (
         }
         host.clearHistoryEpochs()
         sequenceHeads.clear()
+        positionContinuations.clear()
         phase = 'closed'
         for (const listeners of [
           ...subscriptions.values(),
