@@ -1207,6 +1207,7 @@ export const createRouting = (options: {
     assertIdentifier(id, 'The command id is not valid.')
     const { sessionId } = input
     const queueSend = input.queue ?? true
+    const admittedWhileReleasing = options.phase() === 'releasing'
     const text = { ...outgoingTextOf(input), queue: queueSend }
     const identity = (
       message: {
@@ -1224,6 +1225,12 @@ export const createRouting = (options: {
       queues
     ]
     const operation = async (): Promise<SendRoute> => {
+      if (!queueSend && !admittedWhileReleasing && options.phase() !== 'open')
+        throw new HyperFailure(
+          'hyper-unavailable',
+          'The session manager has released this folder.',
+          { sessionId }
+        )
       const log = options.commandLog(sessionId, id)
       checkCommandKind(log, id, 'send', sessionId)
       const previous = log.find(

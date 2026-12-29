@@ -343,6 +343,7 @@ export const createKeeperHost = (options: KeeperHostOptions) => {
     readLiveHistoryNear: history.readLiveNear,
     historySnapshot: history.snapshot,
     historyEpoch: history.epoch,
+    guardHistoryEpoch: history.guardEpoch,
     historySequenceHead: history.sequenceHead,
     forgetHistoryEpoch: history.forgetEpoch,
     clearHistoryEpochs: history.clearEpochs,
@@ -372,6 +373,20 @@ export const createKeeperHost = (options: KeeperHostOptions) => {
       read: (store: DurableSessionStore<JsonValue>) => T
     ): T {
       return files.withIndex(sessionId, read)
+    },
+    async withRecentReader<T>(
+      sessionId: SessionId,
+      read: (
+        store: ReturnType<DurableSessionStore<JsonValue>['messageTailIndex']>
+      ) => Promise<T>
+    ): Promise<T> {
+      const root = files.open(sessionId)
+      try {
+        const store = root.messageTailIndex()
+        return await read(store)
+      } finally {
+        root.close()
+      }
     },
     /** The derived turn index lives in the session's root store: it outlasts replacements. */
     readTurnIndexRow: (sessionId: SessionId, id: number): unknown =>

@@ -5,7 +5,8 @@ import { DatabaseSync } from 'node:sqlite'
 import { setImmediate } from 'node:timers/promises'
 import { serialize } from 'node:v8'
 import { expect, onTestFinished, test, vi } from 'vitest'
-import { makeEntry } from '../../events/projection.js'
+import { createSharedProjection, makeEntry } from '../../events/projection.js'
+import { readerCacheVersion } from '../../events/reader-cache.js'
 import type { SharedEntry } from '../../events/schema.js'
 import type { JsonValue } from '../../events/values.js'
 import * as keeperHost from '../../host/host.js'
@@ -41,7 +42,19 @@ test.each([
     .spyOn(keeperHost, 'createKeeperHost')
     .mockImplementation(options => {
       host = create(options)
-      notify = () => options.onSteer?.(sessionId)
+      notify = () =>
+        options.onCommit?.(
+          sessionId,
+          {
+            savedSeq: 0,
+            activeTurnId: null,
+            resume: undefined,
+            display: [],
+            raw: [],
+            ends: []
+          },
+          true
+        )
       return host
     })
   onTestFinished(() => watchHost.mockRestore())
@@ -56,6 +69,20 @@ test.each([
   const slice = vi.spyOn(slices, 'timeSlice')
   let stop: (() => void) | undefined
   try {
+    const view = host.historySnapshot(sessionId)
+    const project = createSharedProjection(sessionId)
+    let anchor: SharedEntry | undefined
+    for (const entries of host.historyPages(view))
+      anchor = project({ ...view, entries }, false).at(-1) ?? anchor
+    if (anchor === undefined) throw Error('Missing fixture checkpoint anchor')
+    host.writeReaderCache(sessionId, {
+      version: readerCacheVersion,
+      sessionId,
+      tail: view.tail,
+      anchor,
+      projection: project.checkpoint(),
+      epoch: view.epoch
+    })
     // Keep the subscriber drain from consuming the one-shot paging gate.
     stop = await manager.subscribe(
       { sessionId, after: null, types: ['text.completed'] },

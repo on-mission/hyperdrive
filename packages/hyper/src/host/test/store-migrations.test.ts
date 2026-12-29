@@ -31,6 +31,7 @@ import {
   testTempRoot
 } from '../../test/temp-root.js'
 import { createSessionFiles } from '../files/session-files.js'
+import * as keeperHost from '../host.js'
 import { chunkedRawHistory, RawHistoryCodec } from '../raw-history-codec.js'
 import { decodeSavedValue, encodeSavedValue } from '../saved-value.js'
 import { DurableSessionStore, sessionStoreVersion } from '../session-store.js'
@@ -1851,6 +1852,10 @@ test('a failed deferred attach appears in the session view and diagnostics', asy
       view => view.sessionId === sessionId
     )
     expect(before?.failure).toBeNull()
+    expect((await manager.getSession({ sessionId })).failure).toBeNull()
+    await expect(
+      manager.stop({ sessionId, commandId: 'deferred-stop' })
+    ).rejects.toThrow('No provider is registered with that id.')
     const view = await manager.getSession({ sessionId })
     expect(view).toMatchObject({
       state: 'failed',
@@ -2221,6 +2226,16 @@ test.each([
   }
   DurableSessionStore.open(directory, { migrate: true }).close()
   const report = vi.fn()
+  let repair: (() => Promise<void>) | undefined
+  const original = keeperHost.createKeeperHost
+  const spy = vi
+    .spyOn(keeperHost, 'createKeeperHost')
+    .mockImplementation(options => {
+      const host = original(options)
+      repair = () => host.prepareHistory(sessionId)
+      return host
+    })
+  onTestFinished(() => spy.mockRestore())
   const manager = await createTestSessionManager({
     dataDirectory,
     socketRoot: testSocketRoot(dirname(dataDirectory)),
@@ -2233,6 +2248,19 @@ test.each([
     await expect(
       manager.read({ sessionId, raw: false }, () => {})
     ).resolves.toBeDefined()
+    expect(
+      report.mock.calls.filter(([entry]) =>
+        entry.message.includes('skipped unreadable raw history')
+      )
+    ).toEqual([])
+    const untouched = DurableSessionStore.open(directory)
+    try {
+      expect(untouched.pendingHistoryRepairs()).toContain('grok-finished-tools')
+    } finally {
+      untouched.close()
+    }
+    if (repair === undefined) throw Error('Missing fixture host')
+    await repair()
     expect(
       report.mock.calls.filter(([entry]) =>
         entry.message.includes('skipped unreadable raw history')

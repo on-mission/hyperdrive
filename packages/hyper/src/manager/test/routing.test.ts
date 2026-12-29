@@ -224,6 +224,24 @@ const outcomes = (entries: readonly LogEntry[], id: string) =>
       : []
   )
 
+test('detach distinguishes an earlier waiting send from a send made during release', async () => {
+  const { routing, routes, quit } = setup()
+  const unblock = Promise.withResolvers<void>()
+  const held = routing.serializeSession('s', () => unblock.promise)
+  const pending = expect(
+    routing.send({ ...agentMessage('prior'), queue: false })
+  ).rejects.toMatchObject({ kind: 'hyper-unavailable' })
+  quit('releasing')
+  unblock.resolve()
+  await held
+  await pending
+  expect(routes).toEqual([])
+  await expect(
+    routing.send({ ...agentMessage('during-release'), queue: false })
+  ).resolves.toBe('queued')
+  expect(routes).toEqual(['prompt'])
+})
+
 test('3.2 A default send during a running turn is queued, does not steer, and starts after the turn ends', async () => {
   // The harness accepts steers, so a steer would show in `routes`.
   const { routing, entries, routes, endTurn } = setup()
