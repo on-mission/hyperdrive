@@ -631,37 +631,34 @@ export const createSessionManagerForKeeper = async (
     const id = asId(sessionId)
     if (!hasSession(id)) history(sessionId)
     const { after } = input
-    let snapshot: ReturnType<KeeperHost['sessionSnapshot']> | undefined
     let savedCache: ReturnType<KeeperHost['readReaderCache']>
     let view: ReturnType<KeeperHost['historySnapshot']>
     try {
       savedCache = host.readReaderCache(id)
-      if (input.live) view = host.historySnapshot(id)
-      else {
-        snapshot = host.sessionSnapshot({ sessionId: id })
-        const current = snapshot.historyTail
-        const expected = snapshot.expected.historyRevision
-        if (savedCache !== undefined)
-          rememberReaderTail(sessionId, savedCache.tail, current)
-        view = host.historySnapshot(id, expected)
-        if (view.tail.incarnation !== current.incarnation)
+      if (input.canonical === false && !input.live) {
+        const snapshot = host.sessionSnapshot({ sessionId: id })
+        view = host.historySnapshot(id, snapshot.expected.historyRevision)
+        if (view.tail.incarnation !== snapshot.historyTail.incarnation)
           return replay(sessionId, input, onEntries)
+      } else {
+        view = host.historySnapshot(id)
       }
+      if (savedCache !== undefined && !input.live)
+        rememberReaderTail(sessionId, savedCache.tail, view.tail)
     } catch (cause) {
       throw unreadable(sessionId, cause)
     }
     const saved = savedCache
-    const current = snapshot?.historyTail
+    const current = view.tail
     // A reader cache whose anchor or suffix holds `after`: only the suffix is
     // read, in pages, from the cache's projection.
     if (
       after !== null &&
       saved !== undefined &&
-      current !== undefined &&
+      !input.live &&
       (input.canonical === false || saved.epoch === view.epoch) &&
       saved.tail.incarnation === current.incarnation &&
-      snapshot !== undefined &&
-      saved.tail.entry <= snapshot.expected.historyRevision &&
+      saved.tail.entry <= (view.through ?? view.historyRevision) &&
       saved.tail.position <= current.position &&
       saved.tail.entry - saved.tail.position ===
         current.entry - current.position
@@ -732,7 +729,7 @@ export const createSessionManagerForKeeper = async (
       indexed,
       input.canonical
     )
-    const tail = current ?? view.tail
+    const tail = view.tail
     if (input.live && savedCache !== undefined)
       rememberReaderTail(sessionId, savedCache.tail, tail)
     if (input.canonical !== false && !indexed.value)
@@ -3001,14 +2998,14 @@ export const createSessionManagerForKeeper = async (
       if (unreadable !== undefined) return unreadable
       const view = await getSession(input)
       const snapshot = host.sessionSnapshot({ sessionId: id })
-      const revision = snapshot.expected.historyRevision
+      const { epoch, tail } = host.historySequenceHead(id)
+      const revision = tail.entry
       if (rowEndSequence(revision) === undefined) throw sequenceCapacity(id)
-      const epoch = host.historyEpoch(id)
       const head = sequenceHeads.get(id)
       const current =
         head?.view.epoch === epoch &&
         head.view.historyRevision === revision &&
-        head.view.tail.incarnation === snapshot.historyTail.incarnation
+        head.view.tail.incarnation === tail.incarnation
           ? head
           : undefined
       if (current === undefined) warmSequenceHead(id)
@@ -3035,45 +3032,43 @@ export const createSessionManagerForKeeper = async (
           : host.extendHistorySnapshot(current.view)?.version) ??
         host.historyVersion(id)
       let lastEntryId = current?.anchor?.id ?? null
-      try {
-        const cached = host.readReaderCache(id)
-        if (
-          lastEntryId === null &&
-          cached !== undefined &&
-          (cached.epoch === undefined || cached.epoch === epoch) &&
-          cached.tail.incarnation === snapshot.historyTail.incarnation &&
-          cached.tail.entry <= snapshot.expected.historyRevision &&
-          cached.tail.position <= snapshot.historyTail.position &&
-          cached.tail.entry - cached.tail.position ===
-            snapshot.historyTail.entry - snapshot.historyTail.position
-        ) {
-          savedReaderTails.set(input.sessionId, cached.tail)
-          lastEntryId = cached.anchor.id
-        } else if (
-          lastEntryId === null &&
-          snapshot.summary.projection?.order.pending.length === 0
-        ) {
-          const rows = Math.min(pageRows, snapshot.historyTail.position)
-          const history = host.readLiveHistoryNear(
-            id,
-            {
-              ...snapshot.historyTail,
-              entry: snapshot.historyTail.entry - rows,
-              position: snapshot.historyTail.position - rows
-            },
-            pageRows,
-            true
-          )
-          if (history !== undefined)
-            lastEntryId = recentEntryId(id, {
-              ...history,
-              entries: history.entries.filter(
-                row => row.cursor.entry <= revision
-              )
-            })
+      if (lastEntryId === null) {
+        try {
+          const cached = host.readReaderCache(id)
+          if (
+            cached !== undefined &&
+            (cached.epoch === undefined || cached.epoch === epoch) &&
+            cached.tail.incarnation === tail.incarnation &&
+            cached.tail.entry <= revision &&
+            cached.tail.position <= tail.position &&
+            cached.tail.entry - cached.tail.position ===
+              tail.entry - tail.position
+          ) {
+            savedReaderTails.set(input.sessionId, cached.tail)
+            lastEntryId = cached.anchor.id
+          } else if (snapshot.summary.projection?.order.pending.length === 0) {
+            const rows = Math.min(pageRows, tail.position)
+            const history = host.readLiveHistoryNear(
+              id,
+              {
+                ...tail,
+                entry: tail.entry - rows,
+                position: tail.position - rows
+              },
+              pageRows,
+              true
+            )
+            if (history !== undefined)
+              lastEntryId = recentEntryId(id, {
+                ...history,
+                entries: history.entries.filter(
+                  row => row.cursor.entry <= revision
+                )
+              })
+          }
+        } catch (error) {
+          report(`Could not read the last entry: ${String(error)}`)
         }
-      } catch (error) {
-        report(`Could not read the last entry: ${String(error)}`)
       }
       return {
         ...view,
@@ -3246,16 +3241,13 @@ export const createSessionManagerForKeeper = async (
           )
         return { older: after !== null, newer: false, historyVersion }
       }
-      const { expected } = host.sessionSnapshot({ sessionId: id })
-      const view = host.historySnapshot(id, expected.historyRevision)
+      const view = host.historySnapshot(id)
       const historyVersion = view.version
       const epoch = view.epoch
       const project = createSequencedProjection(() =>
         createSharedProjection(id, nameModel, reportRejectedEvent)
       )
-      const head = rowEndSequence(
-        Math.min(view.historyRevision, expected.historyRevision)
-      )
+      const head = rowEndSequence(view.historyRevision)
       if (head === undefined) throw sequenceCapacity(id)
       if (cursor !== undefined && (cursor.epoch !== epoch || cursor.seq > head))
         return {
@@ -3295,7 +3287,7 @@ export const createSessionManagerForKeeper = async (
       if (overflow) throw sequenceCapacity(id)
       const cachedHead = sequenceHeads.get(id)
       if (
-        view.historyRevision === expected.historyRevision &&
+        host.historyEpoch(id) === epoch &&
         (cachedHead === undefined ||
           cachedHead.view.epoch !== epoch ||
           cachedHead.view.historyRevision <= view.historyRevision)

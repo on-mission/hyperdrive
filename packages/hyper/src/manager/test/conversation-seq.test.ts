@@ -1,8 +1,9 @@
+import { rmSync } from 'node:fs'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
-import { expect, onTestFinished, test } from 'vitest'
+import { expect, onTestFinished, test, vi } from 'vitest'
 import { connectSessionManager } from '../../endpoint/client.js'
 import { serveSessionManager } from '../../endpoint/server.js'
 import { makeEntry } from '../../events/projection.js'
@@ -14,13 +15,17 @@ import {
 } from '../../events/sequence.js'
 import type { SubscriberDrop } from '../../events/session-types.js'
 import type { JsonValue } from '../../events/values.js'
+import { createSessionFiles } from '../../host/files/session-files.js'
+import { createSessionHistory } from '../../host/files/session-history.js'
+import * as keeperHost from '../../host/host.js'
 import { DurableSessionStore } from '../../host/session-store.js'
+import type { Incarnation } from '../../keeper/record.js'
 import { incarnation, sessionId } from '../../test/fake-keeper.js'
 import { fixtureDefinition } from '../../test/fake-provider.js'
 import { createTestSessionManager } from '../../test/session-manager.js'
 import type { SessionManager } from '../types.js'
 
-const fixture = async () => {
+const fixture = async (beforeOpen?: (root: string) => void) => {
   const root = await mkdtemp(join(tmpdir(), 'hyper-seq-'))
   onTestFinished(() => rm(root, { recursive: true, force: true }))
   const path = join(root, 'sessions', sessionId)
@@ -40,6 +45,7 @@ const fixture = async () => {
   } finally {
     store.close()
   }
+  beforeOpen?.(root)
   const manager = await createTestSessionManager({
     dataDirectory: root,
     socketRoot: root,
@@ -168,6 +174,99 @@ test('getSession warms its sequence head once and extends it after an append', a
     store.close()
   }
   await expect.poll(lastSeq).toBe(5 * sequenceStride)
+})
+
+test('archive loss warms the effective sequence head once and preserves the warm fast path', async () => {
+  const openHost = keeperHost.createKeeperHost
+  let pageReads = 0
+  let cacheReads = 0
+  const spy = vi
+    .spyOn(keeperHost, 'createKeeperHost')
+    .mockImplementation(options => {
+      const host = openHost(options)
+      return {
+        ...host,
+        historyPages(...args) {
+          pageReads++
+          return host.historyPages(...args)
+        },
+        readReaderCache(...args) {
+          cacheReads++
+          return host.readReaderCache(...args)
+        }
+      }
+    })
+  onTestFinished(() => spy.mockRestore())
+  let priorEpoch: string | undefined
+  const { manager } = await fixture(root => {
+    const files = createSessionFiles({ sessionsRoot: join(root, 'sessions') })
+    const history = createSessionHistory(files)
+    const archived = 'archived' as Incarnation
+    const active = 'active' as Incarnation
+    for (const [from, to] of [
+      [incarnation, archived],
+      [archived, active]
+    ] as const) {
+      const before = history.snapshot(sessionId)
+      const definition = { ...before.definition, incarnation: to }
+      const store = DurableSessionStore.create(
+        files.incarnation(sessionId, to),
+        definition
+      )
+      try {
+        store.appendHistory(to, [
+          makeEntry(
+            sessionId,
+            { type: 'notice', message: to },
+            to,
+            2
+          ) as JsonValue
+        ])
+      } finally {
+        store.close()
+      }
+      files.withIndex(sessionId, index =>
+        files.promoteReplacement(
+          index,
+          {
+            input: {
+              sessionId,
+              operationId: to,
+              expected: {
+                incarnation: from,
+                historyRevision: before.historyRevision
+              },
+              mode: { kind: 'fresh' },
+              historyChange: { kind: 'replacement' }
+            },
+            definition,
+            result: { from, to, status: 'confirmed' },
+            step: 'committed'
+          },
+          before.historyRevision + 1,
+          false
+        )
+      )
+    }
+    priorEpoch = history.epoch(sessionId)
+    rmSync(files.incarnation(sessionId, archived), { recursive: true })
+  })
+  const view = () => manager.getSession({ sessionId })
+  expect(await view()).toMatchObject({ lastSeq: null })
+  await expect
+    .poll(view)
+    .toMatchObject({ lastSeq: 6 * sequenceStride, lastEntryId: 'active' })
+  expect(await view()).not.toMatchObject({ epoch: priorEpoch })
+  const pages = pageReads
+  const caches = cacheReads
+  expect(await view()).toMatchObject({ lastSeq: 6 * sequenceStride })
+  expect(pageReads).toBe(pages)
+  expect(cacheReads).toBe(caches)
+  const full = await read(manager)
+  expect(await view()).toMatchObject({
+    epoch: full.epoch,
+    lastSeq: full.entries.at(-1)?.seq
+  })
 })
 
 test('a subscription stops before the next delivery when its generation changes', async () => {
