@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto'
-import { rm, stat } from 'node:fs/promises'
+import { stat } from 'node:fs/promises'
 import type { JsonValue, SessionId } from '../../events/values.js'
 import { type AgentResult, failure } from '../failed.js'
 import { DurableSessionStore } from '../session-store.js'
@@ -64,7 +64,7 @@ export const createDelete = ({
       await takeAway(directory, input.sessionId, 'active', diagnostic)
       const removed = diagnostic('folder-remove')
       try {
-        await rm(root, { recursive: true, force: true })
+        await files.removeSessionFiles(input.sessionId)
         files.invalidatePastViews(input.sessionId)
         removed()
       } catch (error) {

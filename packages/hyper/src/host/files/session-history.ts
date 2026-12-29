@@ -392,52 +392,64 @@ export const createSessionHistory = (
   /** Pin the mutable SQLite handles. WAL changes trigger a generation check. */
   const guardEpoch = (sessionId: SessionId, expected: string) => {
     let pinned = files.openActive(sessionId)
-    let token = files.historyCacheToken(sessionId)
-    const versions = () => {
-      const root = pinned.index.historyDataVersion()
-      return [
-        root,
-        pinned.store === pinned.index ? root : pinned.store.historyDataVersion()
-      ] as const
-    }
-    const generation = () => {
-      const root = pinned.index.historyGeneration()
-      const active =
-        pinned.store === pinned.index ? root : pinned.store.historyGeneration()
-      return JSON.stringify([root, active])
-    }
-    let [rootVersion, activeVersion] = versions()
-    let savedGeneration = generation()
-    let current = epoch(sessionId) === expected
-    return {
-      check() {
-        if (!current) return false
-        const nextToken = files.historyCacheToken(sessionId)
-        if (nextToken === undefined) return false
-        const [root, active] = versions()
-        if (
-          nextToken === token &&
-          root === rootVersion &&
-          active === activeVersion
-        )
-          return true
-        const nextGeneration = generation()
-        if (nextToken !== token || nextGeneration !== savedGeneration) {
-          current = epoch(sessionId) === expected
-          if (current && nextToken !== token) {
-            const prior = pinned
-            pinned = files.openActive(sessionId)
-            prior.close()
+    const reader = files.pinHistoryReader(sessionId, () => pinned.close())
+    try {
+      let token = files.historyCacheToken(sessionId)
+      const versions = () => {
+        const root = pinned.index.historyDataVersion()
+        return [
+          root,
+          pinned.store === pinned.index
+            ? root
+            : pinned.store.historyDataVersion()
+        ] as const
+      }
+      const generation = () => {
+        const root = pinned.index.historyGeneration()
+        const active =
+          pinned.store === pinned.index
+            ? root
+            : pinned.store.historyGeneration()
+        return JSON.stringify([root, active])
+      }
+      let [rootVersion, activeVersion] = versions()
+      let savedGeneration = generation()
+      let current = epoch(sessionId) === expected
+      return {
+        assertOpen: reader.assertOpen,
+        check() {
+          reader.assertOpen()
+          if (!current) return false
+          const nextToken = files.historyCacheToken(sessionId)
+          if (nextToken === undefined) return false
+          const [root, active] = versions()
+          if (
+            nextToken === token &&
+            root === rootVersion &&
+            active === activeVersion
+          )
+            return true
+          const nextGeneration = generation()
+          if (nextToken !== token || nextGeneration !== savedGeneration) {
+            current = epoch(sessionId) === expected
+            if (current && nextToken !== token) {
+              const prior = pinned
+              pinned = files.openActive(sessionId)
+              prior.close()
+            }
+            token = nextToken
+            savedGeneration = generation()
           }
-          token = nextToken
-          savedGeneration = generation()
-        }
-        const versionsNow = versions()
-        rootVersion = versionsNow[0]
-        activeVersion = versionsNow[1]
-        return current
-      },
-      close: () => pinned.close()
+          const versionsNow = versions()
+          rootVersion = versionsNow[0]
+          activeVersion = versionsNow[1]
+          return current
+        },
+        close: reader.close
+      }
+    } catch (error) {
+      reader.close()
+      throw error
     }
   }
 
@@ -549,6 +561,7 @@ export const createSessionHistory = (
               after.entry - segment.base - (after.eventIndex === null ? 0 : 1)
             )
       if (start >= end) continue
+      let reader: ReturnType<SessionFiles['pinHistoryReader']> | undefined
       let store: DurableSessionStore<JsonValue> | undefined
       try {
         for (let from = start; from < end; ) {
@@ -559,7 +572,13 @@ export const createSessionHistory = (
               'No session exists with that id.',
               { sessionId: view.sessionId }
             )
-          store ??= files.open(view.sessionId, segment.incarnation)
+          if (store === undefined) {
+            const opened = files.open(view.sessionId, segment.incarnation)
+            store = opened
+            reader = files.pinHistoryReader(view.sessionId, () =>
+              opened.close()
+            )
+          }
           // One page: chunks of rows until the page holds enough events.
           let rows = 0
           while (from < end && rows < pageRows && events < pageEvents) {
@@ -597,11 +616,12 @@ export const createSessionHistory = (
             if (decodedLegacy) break
           }
           yield pending
+          reader?.assertOpen()
           pending = []
           events = 0
         }
       } finally {
-        store?.close()
+        reader?.close()
       }
     }
     if (pending.length > 0) yield pending

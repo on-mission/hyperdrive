@@ -1,5 +1,5 @@
 import { statSync } from 'node:fs'
-import { readdir } from 'node:fs/promises'
+import { readdir, rm } from 'node:fs/promises'
 import { join, relative, sep } from 'node:path'
 import type { JsonValue, SessionId } from '../../events/values.js'
 import { HyperFailure } from '../../failure.js'
@@ -62,13 +62,61 @@ export const createSessionFiles = (options: {
   }
   const incarnation = (id: string, value: Incarnation) =>
     join(root(id), 'incarnations', value)
-  const open = (id: string, value?: Incarnation): Store =>
-    DurableSessionStore.open<JsonValue>(
+  const removing = new Set<string>()
+  const historyReaders = new Map<SessionId, Set<() => void>>()
+  const cancelled = (id: string): HyperFailure =>
+    new HyperFailure('cancelled', 'The session was deleted during the read.', {
+      sessionId: id
+    })
+  const assertAvailable = (id: string) => {
+    if (removing.has(id)) throw cancelled(id)
+  }
+  const open = (id: string, value?: Incarnation): Store => {
+    assertAvailable(id)
+    return DurableSessionStore.open<JsonValue>(
       value === undefined ? root(id) : incarnation(id, value)
     )
+  }
+  const pinHistoryReader = (id: SessionId, close: () => void) => {
+    const readers = historyReaders.get(id) ?? new Set<() => void>()
+    let invalidated = false
+    let released = false
+    const release = () => {
+      if (released) return
+      released = true
+      readers.delete(cancel)
+      if (readers.size === 0) historyReaders.delete(id)
+      close()
+    }
+    const cancel = () => {
+      invalidated = true
+      release()
+    }
+    readers.add(cancel)
+    historyReaders.set(id, readers)
+    return {
+      assertOpen() {
+        if (invalidated) throw cancelled(id)
+      },
+      close: release
+    }
+  }
   const pastViews = new Map<SessionId, Map<string, CachedPastView>>()
   const pastSessions = new Map<SessionId, CachedPastSessionView>()
   const preparing = new Map<SessionId, Promise<void>>()
+  const removeSessionFiles = async (id: SessionId) => {
+    removing.add(id)
+    try {
+      // Windows cannot unlink an open SQLite database. Release idle read
+      // handles before touching the folder and prevent another from opening.
+      for (const cancel of historyReaders.get(id) ?? []) cancel()
+      // A running repair is a writer and owns its store until it settles.
+      await preparing.get(id)?.catch(() => {})
+      await rm(root(id), { recursive: true, force: true })
+    } finally {
+      removing.delete(id)
+    }
+  }
   const historyInvalidations = new Map<SessionId, symbol>()
   const clearPastViews = (id: SessionId) => {
     historyInvalidations.set(id, Symbol())
@@ -240,6 +288,7 @@ export const createSessionFiles = (options: {
     id: SessionId,
     signal?: AbortSignal
   ): Promise<void> => {
+    assertAvailable(id)
     if (prepared.has(id) || startupRepairs?.has(id) === false)
       return Promise.resolve()
     const pending = preparing.get(id)
@@ -393,6 +442,8 @@ export const createSessionFiles = (options: {
     root,
     incarnation,
     open,
+    pinHistoryReader,
+    removeSessionFiles,
     prepareHistory,
     rememberHistoryRepairs,
     readPastView,

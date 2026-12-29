@@ -383,11 +383,16 @@ export const createKeeperHost = (options: KeeperHostOptions) => {
       ) => Promise<T>
     ): Promise<T> {
       const root = files.open(sessionId)
+      const reader = files.pinHistoryReader(sessionId, () => root.close())
       try {
-        const store = root.messageTailIndex()
-        return await read(store)
+        const result = await read(root.messageTailIndex())
+        reader.assertOpen()
+        return result
+      } catch (error) {
+        reader.assertOpen()
+        throw error
       } finally {
-        root.close()
+        reader.close()
       }
     },
     /** The derived turn index lives in the session's root store: it outlasts replacements. */

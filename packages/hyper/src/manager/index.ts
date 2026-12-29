@@ -568,7 +568,8 @@ export const createSessionManagerForKeeper = async (
       { sessionId }
     )
   const unreadable = (sessionId: string, cause: unknown) =>
-    cause instanceof HyperFailure && cause.kind === 'session-not-found'
+    cause instanceof HyperFailure &&
+    (cause.kind === 'session-not-found' || cause.kind === 'cancelled')
       ? cause
       : new HyperFailure('other', 'The session log could not be read.', {
           sessionId,
@@ -737,7 +738,9 @@ export const createSessionManagerForKeeper = async (
           lastEntryId: point.sequence.lastEntryId,
           anchor: undefined
         }
-    } catch {
+    } catch (error) {
+      if (error instanceof HyperFailure && error.kind === 'cancelled')
+        throw error
       // A derived index can be absent or unreadable. The history is authoritative.
     }
     return candidate
@@ -855,7 +858,10 @@ export const createSessionManagerForKeeper = async (
           raw
         )
       } catch (error) {
-        if (error instanceof HyperFailure && error.kind === 'session-not-found')
+        if (
+          error instanceof HyperFailure &&
+          (error.kind === 'session-not-found' || error.kind === 'cancelled')
+        )
           throw error
         return undefined
       }
@@ -922,7 +928,9 @@ export const createSessionManagerForKeeper = async (
       let seek: Awaited<ReturnType<typeof messageTail.seekCheckpoint>>
       try {
         seek = await messageTail.seekCheckpoint(view, after, exact?.tail.entry)
-      } catch {
+      } catch (error) {
+        if (error instanceof HyperFailure && error.kind === 'cancelled')
+          throw error
         // A derived checkpoint can be unavailable or unreadable.
       }
       if (seek !== undefined) {
@@ -3882,7 +3890,10 @@ export const createSessionManagerForKeeper = async (
             ) {
               if (fullRead) {
                 const result = onEntry(entry)
-                if (result && typeof result.then === 'function') await result
+                if (result && typeof result.then === 'function') {
+                  await result
+                  guard.assertOpen()
+                }
               } else await deliver(entry)
             }
           }
