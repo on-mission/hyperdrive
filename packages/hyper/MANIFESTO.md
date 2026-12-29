@@ -106,6 +106,19 @@ A good year for Keeper is one where nobody needed to touch it.
 
 Built-in providers get nothing that a stranger's provider can't have.
 
+## A conversation is a log
+
+> Everything should treat a conversation like a log file. That's to say that you might have a 10 GB log file. You would never attempt to read it. You always go look at the tail [...] and only look back at events for as long as they're interesting to you.
+
+> Hyper is going to go out into the wild and work on conversations that are larger, longer than ours. It absolutely can never say, "Oh I'm just going to read the entire conversation into memory and do some operation and serve it back."
+
+- **Nothing reads a whole conversation to answer a request.** Opens, pages, catch-ups, positions, sends, start-up, search, summaries and restores start at the newest end, or at an index or checkpoint, and walk back only as far as they need, in bounded steps that let other work run.
+- **Finding something deep in history needs an index that goes straight there.** No index means build one, not scan.
+- **Work that must touch everything** (a migration, a backfill) runs in the background, in bounded steps, resumes where it stopped, and no read or send ever waits for it.
+- **"It works on our conversations" proves nothing.** Ours are already over 10 GB; others will be bigger.
+
+**Review check:** for every change that reads, replays, decodes or indexes history, state how its cost grows with the conversation's size. If any request path grows with the whole history rather than with what it returns, the change is wrong.
+
 ## What else Hyper will never do
 
 - **Never start work nobody asked for.** "Starting hyper (or re-attaching) should absolutely not trigger the agents to do work."
@@ -147,6 +160,8 @@ If you catch yourself writing one of these, stop and read this page again.
 | "Check it's valid before…" | Try it, and throw if it can't be done. |
 | "The app will probably want…" | Report the facts and let the app decide. |
 | "In the rare case that…" | Make the normal case work first. |
+| "Replay the history to find…" | Start at the newest end, or use an index. |
+| "It's fast on our test data…" | Say how it grows with a conversation 100 times larger. |
 | "Add an option for…" | Find the one behavior that's right. |
 | "It's a small change to Keeper…" | Solve it outside Keeper. If you truly can't, stop and propose it on its own. |
 
