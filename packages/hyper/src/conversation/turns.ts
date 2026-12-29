@@ -218,12 +218,7 @@ export async function* readTurns(
   // A turn range reads only the part of the log it needs, from the turn
   // index, unless only the whole read can answer it exactly.
   const { readTurnIndexRow, saveTurnIndex } = host
-  if (
-    ranged &&
-    input.original !== true &&
-    readTurnIndexRow !== undefined &&
-    saveTurnIndex !== undefined
-  ) {
+  if (ranged && readTurnIndexRow !== undefined && saveTurnIndex !== undefined) {
     const part = await tryTurnWindow(
       { ...host, readTurnIndexRow, saveTurnIndex },
       input.sessionId,

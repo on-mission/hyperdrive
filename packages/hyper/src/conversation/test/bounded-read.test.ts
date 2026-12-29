@@ -1,6 +1,6 @@
-import { expect, test } from 'vitest'
+import { expect, test, vi } from 'vitest'
 import { type LogEntry, logEntrySchema } from '../../events/schema.js'
-import type { TurnId } from '../../events/turn-id.js'
+import { TurnId } from '../../events/turn-id.js'
 import type { SourceKey } from '../../keeper/record.js'
 import { projectHistoryInPages } from '../history.js'
 import { readConversation } from '../index.js'
@@ -26,7 +26,7 @@ const collect = async (parts: AsyncIterable<ConversationPart>) => {
 /** The whole read, with a host that has no turn index. */
 const wholeRead = (
   host: ReturnType<typeof fakeHost>['host'],
-  range: { fromTurn?: TurnId; toTurn?: TurnId }
+  range: { fromTurn?: TurnId; toTurn?: TurnId; original?: true }
 ) => {
   const {
     readTurnIndexRow: _read,
@@ -44,7 +44,7 @@ const wholeRead = (
 /** A bounded read as readTurns makes it, with a small checkpoint spacing. */
 const boundedRead = async (
   host: ReturnType<typeof fakeHost>['host'],
-  range: { fromTurn?: TurnId; toTurn?: TurnId }
+  range: { fromTurn?: TurnId; toTurn?: TurnId; original?: true }
 ) => {
   const part = await readTurnWindow(host, sessionId, range, { name, every: 40 })
   if (part === undefined) return undefined
@@ -116,6 +116,43 @@ test.each(
   }
   // Most ranges are read bounded, not handed to the whole read.
   expect(bounded).toBeGreaterThan(chosen.length / 2)
+})
+
+test.each(
+  seeds.slice(0, 4)
+)('original ranges match the whole read with a warm turn index (seed %i)', async seed => {
+  const { host } = fakeHost(generated(seed, 400))
+  const ids = visibleIds(await wholeRead(host, { original: true }))
+  await extendTurnIndex(host, sessionId, { name, every: 40 })
+  for (const [index, fromTurn] of ids.entries()) {
+    const range = {
+      original: true as const,
+      fromTurn,
+      toTurn: ids[Math.min(index + 2, ids.length - 1)]!
+    }
+    expect(await boundedRead(host, range)).toEqual(await wholeRead(host, range))
+    expect(
+      await collect(readTurns(host, { sessionId, ...range }, name))
+    ).toEqual(await wholeRead(host, range))
+  }
+})
+
+test('a warm original turn range starts from a checkpoint', async () => {
+  const { host } = fakeHost(
+    turns(Array.from({ length: 100 }, (_, i) => `turn ${i}`))
+  )
+  await extendTurnIndex(host, sessionId, { name, every: 20 })
+  const pages = vi.spyOn(host, 'historyPages')
+  const range = {
+    original: true as const,
+    fromTurn: TurnId.nth(90),
+    toTurn: TurnId.nth(90)
+  }
+  const actual = await collect(readTurns(host, { sessionId, ...range }, name))
+  expect(pages.mock.calls).toHaveLength(1)
+  expect(pages.mock.calls[0]?.[1]?.after?.entry).toBeGreaterThan(0)
+  pages.mockRestore()
+  expect(actual).toEqual(await wholeRead(host, range))
 })
 
 test('readTurns reads a turn range from the turn index', async () => {
