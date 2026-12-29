@@ -1,6 +1,7 @@
 import type { ImageRef } from '../events/schema.js'
 import type { TurnId } from '../events/turn-id.js'
 import { withImageReferences } from './image-text.js'
+import type { ConversationItem } from './items.js'
 export const earlierConversationEnd =
   '[End of the earlier conversation. The next message follows.]'
 
@@ -19,9 +20,29 @@ export type HandoffLimits = {
   lastTurns?: number
 }
 
+type HandoffText = { text: string; images?: readonly ImageRef[] | undefined }
+
+/** What a handoff reads of a conversation's parts. */
+export type HandoffPart =
+  | {
+      kind: 'turn'
+      id: TurnId
+      messages: readonly HandoffText[]
+      final: { text: string } | null
+    }
+  | { kind: 'summary'; replaces: readonly TurnId[]; text: string }
+  | { kind: 'harness-summary'; text: string }
+  | {
+      kind: 'between'
+      items: readonly (
+        | ({ kind: 'message' } & HandoffText)
+        | { kind: Exclude<ConversationItem['kind'], 'message'> }
+      )[]
+    }
+
 /** Format a caller-selected conversation into Hyper's default handoff. */
 export const formatHandoffInSteps = function* (
-  parts: readonly ConversationPart[],
+  parts: readonly HandoffPart[],
   options: {
     limits?: HandoffLimits
     summary?:
@@ -38,7 +59,7 @@ export const formatHandoffInSteps = function* (
     leftOut: { from: TurnId; to: TurnId; count: number }[]
   }
 > {
-  const turns: Extract<ConversationPart, { kind: 'turn' }>[] = []
+  const turns: Extract<HandoffPart, { kind: 'turn' }>[] = []
   let newestHarness = -1
   for (const [position, part] of parts.entries()) {
     if (part.kind === 'turn') turns.push(part)
@@ -105,10 +126,7 @@ export const formatHandoffInSteps = function* (
     if (limit < 2) return limit === 1 ? '…' : ''
     return `${chars.slice(0, limit - 2).join('')} …`
   }
-  const messageText = (message: {
-    text: string
-    images?: readonly ImageRef[] | undefined
-  }) => {
+  const messageText = (message: HandoffText) => {
     const text = clip(message.text, messageChars)
     return withImageReferences(text, message.images)
   }
@@ -175,6 +193,6 @@ export const formatHandoffInSteps = function* (
 }
 
 export const formatHandoff = (
-  parts: Parameters<typeof formatHandoffInSteps>[0],
+  parts: readonly ConversationPart[],
   options?: Parameters<typeof formatHandoffInSteps>[1]
 ) => finishWork(formatHandoffInSteps(parts, options, false))

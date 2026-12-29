@@ -151,7 +151,7 @@ export const openScratch = async (
     // What can't be deleted while the host closes is left for the next open.
     const cleaned = cleanup().catch(() => undefined)
     // An agent still answering the fork is waited for, but not by a caller
-    // that gave up: the source session is locked until this returns.
+    // that gave up: a fork's source session is locked until this returns.
     if (signal?.aborted !== true) await cleaned
     throw error
   }

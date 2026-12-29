@@ -1830,6 +1830,36 @@ contractTest('ask without a fork gives a new conversation the handoff', () =>
 )
 
 contractTest(
+  'a side question given the handoff opens beside the session',
+  () => {
+    let gate: Promise<void> | undefined
+    let launching = false
+    const opened = Promise.withResolvers<void>()
+    return fixture(
+      async ({ manager, turn, audit }) => {
+        await turn('first')
+        gate = opened.promise
+        const asked = manager.ask({ ...parent, prompt: 'ask' })
+        await vi.waitFor(() => expect(launching).toBe(true))
+        await turn('meanwhile')
+        opened.resolve()
+        await expect(asked).resolves.toMatchObject({ text: 'the reply' })
+        const sent = (await audit()).at(-1)?.command.text
+        expect(sent).toContain('T1 user: first')
+        expect(sent).not.toContain('meanwhile')
+      },
+      {
+        fork: false,
+        beforeLaunch: async () => {
+          launching = gate !== undefined
+          await gate
+        }
+      }
+    )
+  }
+)
+
+contractTest(
   'a temporary session left behind is deleted at the next open',
   () =>
     fixture(async ({ manager, turn, audit, root, reopen }) => {

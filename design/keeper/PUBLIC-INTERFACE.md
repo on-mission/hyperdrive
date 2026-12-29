@@ -639,7 +639,7 @@ The last row is the provider's, by its harness's rule. Cursor refuses by itself 
 
 - **It runs in a temporary fork,** with the same model, settings, tools and folder, and `prompt` is sent as given. Where the conversation can't be forked (Cursor, a handoff still waiting after a switch, or a stopped Claude or Grok agent), it runs in a new temporary conversation that gets the handoff text first. A fork that is offered and fails throws; Hyper doesn't try the other way.
 - **It never starts a stopped agent.** Codex and Antigravity fork a stopped agent's saved conversation; Claude and Grok fork only through the running agent.
-- **The session must be idle.** Otherwise the call is refused with `refusal: 'turn-running'`. Once the fork is open, messages to the session don't wait for the answer.
+- **The session must be idle.** Otherwise the call is refused with `refusal: 'turn-running'`. Once the fork is open, messages to the session don't wait for the answer. A question that gets the handoff text instead sees the conversation as it stood when it was asked, and messages don't wait while that text is built.
 - **It can act.** The fork has the session's tools, so a question that leads it to edit a file edits the file. A host tool it calls gets this session's ID and `turnId: null`.
 - **Nobody is there to answer it.** If it asks a question or for permission, the call throws.
 - **`usage` is the only place the question's cost is reported,** in the shape a summary's usage has. It is absent when the harness reported none.

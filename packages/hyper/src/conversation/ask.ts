@@ -23,7 +23,12 @@ export type AskResult = {
 
 type AskHost = ScratchHost &
   Parameters<typeof wholeHandoff>[0] &
-  Pick<ReturnType<typeof createKeeperHost>, 'forksAsItIs' | 'sessionSnapshot'>
+  Pick<
+    ReturnType<typeof createKeeperHost>,
+    'forksAsItIs' | 'historySnapshot' | 'sessionSnapshot'
+  >
+
+type SideQuestion = Awaited<ReturnType<typeof openScratch>>
 
 type AskOptions = {
   canFork(providerId: string): boolean
@@ -37,13 +42,15 @@ type AskOptions = {
  * Open the temporary session a side question is asked in: a fork, or a new
  * conversation given the handoff text where the conversation can't be
  * forked as it is: a stopped agent is not started for it. The caller holds
- * the session's lock.
+ * the session's lock. A fork needs it, so its session is open on return. A
+ * handoff needs only the log as it stands now, so what is returned opens that
+ * one, after the lock is let go.
  */
 export const openSideQuestion = async (
   host: AskHost,
   sessionId: SessionId,
   options: AskOptions
-) => {
+): Promise<SideQuestion | (() => Promise<SideQuestion>)> => {
   // First, because it connects again to an agent still running from before.
   const forks = await host.forksAsItIs(sessionId)
   if (!host.sessionSnapshot({ sessionId }).idle)
@@ -82,33 +89,40 @@ export const openSideQuestion = async (
     }).catch((error: unknown) => {
       throw forkFailure(error, providerId, sessionId)
     })
-  const handoff = await wholeHandoff(
-    host,
-    sessionId,
-    options.nameModel,
-    options.signal
-  )
-  if (handoff !== undefined && !options.canDeliverHandoff(providerId))
-    throw unsupportedByProvider(
-      providerId,
-      'handoff',
-      'The provider can neither fork the conversation nor take a handoff.',
-      sessionId
-    )
-  return openScratch(host, { ...scratch, handoff })
+  const view = host.historySnapshot(sessionId)
+  return () =>
+    host.cleanupWork(async () => {
+      const handoff = await wholeHandoff(
+        host,
+        view,
+        options.nameModel,
+        options.signal
+      )
+      if (handoff !== undefined && !options.canDeliverHandoff(providerId))
+        throw unsupportedByProvider(
+          providerId,
+          'handoff',
+          'The provider can neither fork the conversation nor take a handoff.',
+          sessionId
+        )
+      return openScratch(host, { ...scratch, handoff })
+    }, options.signal)
 }
 
 /** Ask in the temporary session, then delete it. */
 export const ask = async (
-  opening: ReturnType<typeof openSideQuestion>,
+  prepared: ReturnType<typeof openSideQuestion>,
   prompt: string,
   signal: AbortSignal
 ): Promise<AskResult> => {
+  const opening = prepared.then(side =>
+    typeof side === 'function' ? side() : side
+  )
   const aborted = Promise.withResolvers<never>()
   const abort = () => aborted.reject(signal.reason)
   signal.addEventListener('abort', abort, { once: true })
   if (signal.aborted) abort()
-  let side: Awaited<typeof opening>
+  let side: SideQuestion
   try {
     side = await Promise.race([opening, aborted.promise])
   } catch (error) {

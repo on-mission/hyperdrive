@@ -744,11 +744,37 @@ export const sameHistoryAfterFork = (
   return latest.expected
 }
 
-/**
- * projectHistory over the session's display history read a page at a time,
- * handing the event loop back between pages. The log as it stood when the
- * read began.
- */
+/** projectHistory over a snapshot's pages, handing the event loop back between them. */
+export async function* projectedPages(
+  view: ReturnType<KeeperHost['historySnapshot']>,
+  pages: ReturnType<KeeperHost['historyPages']>,
+  report?: (message: string, entryId: string) => void,
+  signal?: AbortSignal
+): AsyncGenerator<
+  Pick<ReturnType<typeof projectHistory>, 'entries' | 'initialBindingId'>
+> {
+  const projection = createHistoryProjection()
+  const slice = timeSlice()
+  for (const page of pages) {
+    if (signal?.aborted) throw new HyperFailure('cancelled', 'The reader left.')
+    if (page.length > 0)
+      yield projectHistory(
+        view.sessionId,
+        {
+          entries: page,
+          historyRevision: view.historyRevision,
+          definition: view.definition,
+          resume: view.resume
+        },
+        projection,
+        report
+      )
+    await slice()
+  }
+  if (signal?.aborted) throw new HyperFailure('cancelled', 'The reader left.')
+}
+
+/** The whole log as it stood when the read began, read in pages. */
 export const projectHistoryInPages = async (
   host: Pick<KeeperHost, 'historySnapshot' | 'historyPages'>,
   sessionId: string,
@@ -756,29 +782,17 @@ export const projectHistoryInPages = async (
   signal?: AbortSignal
 ) => {
   const view = host.historySnapshot(sessionId as SessionId)
-  const projection = createHistoryProjection()
   const entries: LogEntry[] = []
   let initialBindingId: string | undefined
-  const slice = timeSlice()
-  for (const page of host.historyPages(view, { raw: false })) {
-    if (signal?.aborted) throw new HyperFailure('cancelled', 'The reader left.')
-    const part = projectHistory(
-      sessionId,
-      {
-        entries: page,
-        historyRevision: view.historyRevision,
-        definition: view.definition,
-        resume: view.resume
-      },
-      projection,
-      report
-    )
-    if (initialBindingId === undefined && page.length > 0)
-      initialBindingId = part.initialBindingId
-    for (const entry of part.entries) entries.push(entry)
-    await slice()
+  for await (const page of projectedPages(
+    view,
+    host.historyPages(view, { raw: false }),
+    report,
+    signal
+  )) {
+    initialBindingId ??= page.initialBindingId
+    for (const entry of page.entries) entries.push(entry)
   }
-  if (signal?.aborted) throw new HyperFailure('cancelled', 'The reader left.')
   return {
     entries,
     initialBindingId: initialBindingId ?? view.definition.incarnation,

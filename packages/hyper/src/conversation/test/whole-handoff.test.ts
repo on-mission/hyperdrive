@@ -1,0 +1,154 @@
+import { setFlagsFromString } from 'node:v8'
+import { runInNewContext } from 'node:vm'
+import { expect, test } from 'vitest'
+import type { LogEntry } from '../../events/schema.js'
+import type { HistoryEntry } from '../../host/session-store.js'
+import { formatHandoff } from '../format-handoff.js'
+import { projectHistoryInPages } from '../history.js'
+import { turnsFromEntries } from '../turns.js'
+import { wholeHandoff } from '../whole-handoff.js'
+import { entry } from './history-fixture.js'
+import { fakeHost, name, sessionId } from './turn-index-fake-host.js'
+import { generated } from './turn-index-generator.js'
+
+type Host = Parameters<typeof wholeHandoff>[0]
+type View = Parameters<typeof wholeHandoff>[1]
+
+const hostFor = (log: readonly LogEntry[], typed: boolean) => {
+  const { host, rows } = fakeHost(log)
+  const reads: Host = {
+    historyPages: host.historyPages,
+    historyPagesTyped: async (_view, types) =>
+      typed
+        ? (function* () {
+            yield rows.filter(
+              row =>
+                row.type === 'batch' &&
+                row.batch.display.some(({ event }) =>
+                  types.includes(event.type)
+                )
+            )
+          })()
+        : undefined
+  }
+  return { host, reads, view: host.historySnapshot(sessionId) }
+}
+
+/** The generator's log, with the summaries and images it has none of. */
+const logOf = (seed: number): LogEntry[] =>
+  generated(seed).flatMap((item, index) => {
+    if (item.type === 'message.user' && index % 5 === 0)
+      return [{ ...item, images: [{ mediaType: 'image/png', path: '/a.png' }] }]
+    if ((index + seed) % 41 === 0)
+      return [
+        item,
+        entry(`c${index}`, {
+          type: 'compaction.finished',
+          turnId: null,
+          attemptId: `attempt-${index}`,
+          outcome: 'completed',
+          message: null,
+          summary: `compacted ${index}`
+        })
+      ]
+    if ((index + seed) % 53 === 0)
+      return [
+        item,
+        entry(`n${index}`, {
+          type: 'notice',
+          kind: 'conversation-summary',
+          message: `so far ${index}`
+        })
+      ]
+    return [item]
+  })
+
+test('the handoff read in two passes is the one written from the whole log', async () => {
+  for (let seed = 1; seed <= 150; seed++) {
+    const { host, reads, view } = hostFor(logOf(seed), seed % 2 === 0)
+    const log = await projectHistoryInPages(host, sessionId)
+    const parts = [
+      ...turnsFromEntries(
+        log.entries,
+        log.initialBindingId,
+        log.definition,
+        { sessionId },
+        name
+      )
+    ]
+    expect(await wholeHandoff(reads, view, name), `seed ${seed}`).toBe(
+      parts.length === 0 ? undefined : formatHandoff(parts).text
+    )
+  }
+})
+
+test('a long log is not held while its handoff is written', async () => {
+  setFlagsFromString('--expose-gc')
+  const gc = runInNewContext('gc') as () => void
+  const turns = 300
+  const megabyte = 1024 * 1024
+  // Not repeat(), which shares one short string.
+  const long = (letter: string) => Buffer.alloc(megabyte / 2, letter).toString()
+  const { rows, host } = fakeHost([entry('e1', { type: 'turn.started' })])
+  const row = rows[0]!
+  if (row.type !== 'batch') throw new Error('The fixture row is not a batch.')
+  let most = 0
+  const page = (turn: number): HistoryEntry<never>[] => {
+    const turnId = `vendor-${turn}`
+    const events = [
+      { type: 'message.user', text: `ask ${turn}`, steer: false },
+      { type: 'turn.started', turnId },
+      { type: 'text.completed', turnId, text: long('w') },
+      {
+        type: 'tool.started',
+        turnId,
+        toolCallId: 'a',
+        name: 'shell',
+        input: '{}',
+        kind: 'command'
+      },
+      {
+        type: 'tool.completed',
+        turnId,
+        toolCallId: 'a',
+        status: 'completed',
+        output: long('o')
+      },
+      { type: 'text.completed', turnId, text: `answer ${turn}` },
+      { type: 'turn.completed', turnId, outcome: 'completed' }
+    ]
+    return [
+      {
+        ...row,
+        cursor: { entry: turn, eventIndex: null },
+        batch: {
+          ...row.batch,
+          display: events.map((event, index) => ({
+            type: 'event',
+            key: `${turn}/${index}`,
+            event: { ...event, at: turn }
+          }))
+        }
+      } as unknown as HistoryEntry<never>
+    ]
+  }
+  gc()
+  const before = process.memoryUsage().heapUsed
+  const reads: Host = {
+    *historyPages() {
+      for (let turn = 1; turn <= turns; turn++) {
+        if (turn % 50 === 0) {
+          gc()
+          most = Math.max(most, process.memoryUsage().heapUsed - before)
+        }
+        yield page(turn)
+      }
+    },
+    historyPagesTyped: async () => undefined
+  }
+  const view: View = host.historySnapshot(sessionId)
+  const text = await wholeHandoff(reads, view, name)
+  expect(text).toContain(` agent: answer ${turns}\n`)
+  // The log is about 300 MB.
+  expect(most).toBeLessThan(20 * megabyte)
+})
