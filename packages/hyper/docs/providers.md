@@ -81,7 +81,7 @@ Where `planLimits()` returns null, a consumer can still show the tokens used: `r
 | Codex | Supported | Supported | Supported |
 | Cursor | Supported | Supported | Not supported[^cursor-pages] |
 | Grok CLI | Supported | Supported[^grok-tools] | Partial[^grok-pages] |
-| Antigravity | Partial[^agy-mcp] | Partial[^agy-tools] | Not supported[^agy-pages] |
+| Antigravity | Partial[^agy-mcp] | Partial[^agy-mcp] [^agy-tools] | Not supported[^agy-pages] |
 
 ## Platforms
 
@@ -189,9 +189,9 @@ An offline test proves how Hyper handles recorded or made-up harness output. A s
 [^derived]: Hyper reads the time from the harness's message, which gives a clock time (Codex) or a duration (Antigravity).
 [^cursor-reset]: Cursor's message gives a date without a time. `planLimits()` has the end of the billing cycle.
 [^grok-reset]: Grok's error gives no time. `planLimits()` has the end of the billing period.
-[^agy-mcp]: On Gemini Enterprise, only servers that the administrator allows will start. Antigravity does not say when it skips one.
+[^agy-mcp]: On Gemini Enterprise, MCP servers (and so Hyper's host tools) work only where the organization's allow-list permits them; otherwise agy starts the session without them and gives no error.
 [^grok-tools]: Grok 1.0.116 runs host tools without asking, unless the person has a rule for them.
-[^agy-tools]: Works, but `permission: 'allow'` takes effect only at Full access (1.6.4). On Gemini Enterprise, the administrator must allow Hyper's tool server.
+[^agy-tools]: `permission: 'allow'` takes effect only at Full access (1.6.4).
 [^cursor-pages]: Cursor's SDK passes MCP results on as text and images only.
 [^grok-pages]: Pages work, but `callTool()` answers with text only.
 [^agy-pages]: Antigravity has no call to read a server's resource or call its tool.
