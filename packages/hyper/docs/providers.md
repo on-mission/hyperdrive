@@ -6,7 +6,7 @@ Hyper gives every harness the same interface, but the harnesses can do different
 - **Partial**: part of it works. The footnote says what is missing.
 - **Not supported**: Hyper does not offer it for this harness. The footnote says why.
 
-In code, read a provider's `support` before you offer a feature. [Provider capabilities](capabilities.md) says what has been tested against the real harness, and the [public interface](../../../design/keeper/PUBLIC-INTERFACE.md) describes each call.
+In code, read a provider's `support` before you offer a feature. [Verification](#verification) says what has not been tested against the real harness, and the [public interface](../../../design/keeper/PUBLIC-INTERFACE.md) describes each call.
 
 ## Turns
 
@@ -106,6 +106,25 @@ The footnotes name a version where the behavior was seen in that version. A newe
 
 Every provider runs under the person's own sign-in. API keys are not supported yet.
 
+## Verification
+
+An offline test proves how Hyper handles recorded or made-up harness output. A signed-in run checks that the installed harness really sends that output and honors the request. The [standard suite guide](../src/standard/README.md) explains how to run the signed-in checks.
+
+| Provider | Tested offline only | Not verified against the real harness |
+| --- | --- | --- |
+| Claude Code | Reading plan limits and retry notices | Behavior when a plan is really used up |
+| Codex | A turn that ends at a usage limit | Some goal status changes, and steering a turn that Codex starts itself |
+| Cursor | Permission levels and approvals | Delivery of approvals from the SDK, and some steering paths |
+| Grok CLI | Sub-agent and goal events | Some cases of how long a goal lasts, and steering a turn that Grok starts itself |
+| Antigravity | Several held-work changes | Sub-agents and workflows as held work, and a usage limit reached after a steer |
+
+## Provider-specific details
+
+- **Codex goals:** when Codex starts a turn while its goal is active, Hyper records the goal as the cause. Hyper infers this, because Codex does not say why the turn began.
+- **Codex system messages:** Codex is the only provider that takes a message with `kind: 'system'`.
+- **Cursor system prompts:** Cursor accepts a custom system prompt only on accounts where Cursor has enabled it. Hyper puts `appendSystemPrompt` in front of the conversation's first message instead.
+- **Antigravity host tools:** below Full access, Antigravity can still ask for approval when a host tool declares `permission: 'allow'`, because it accepts no rule for a single tool from Hyper. Full access skips permission prompts.
+
 [^codex-steer]: Codex takes a steer only as a user message. A `system` message waits for the next turn.
 [^cursor-queue]: Cursor's SDK takes one text per turn, so each queued message gets its own turn. The other providers receive waiting messages together in one turn.
 [^stop]: Claude Code ends its background sub-agents and workflows on Stop and leaves background shells running.
@@ -116,7 +135,7 @@ Every provider runs under the person's own sign-in. API keys are not supported y
 [^codex-compact]: Codex takes no instructions for the summary. Hyper refuses the request while a turn runs, because Codex 0.177.4 would interrupt that turn.
 [^cursor-compact]: The SDK's `summarize()` takes no instructions, and refuses while a turn runs.
 [^agy-compact]: Antigravity 1.6.4 compacts when sent `/compact` as a message, but reports no compaction event, so `compact()` is not offered.
-[^cursor-approvals]: Cursor runs at Full access or Accept edits only, and does not ask before routine edits inside the workspace. Accept edits needs SDK 1.6.1.
+[^cursor-approvals]: Cursor runs at Full access or Accept edits only, and does not ask before routine edits inside the workspace. Accept edits needs SDK 1.6.1. Offline tests cover the approvals; their delivery from the live SDK is unverified.
 [^grok-approvals]: Grok 1.0.116 does not ask before running MCP tools unless the person has a rule for them. Its Accept edits level works only in its daemon, which Hyper does not use.
 [^codex-note]: Codex's approval answer has no field for a note.
 [^grok-note]: Works with Grok's one-time reject, through an undocumented field seen in Grok 1.0.116.
@@ -139,7 +158,7 @@ Every provider runs under the person's own sign-in. API keys are not supported y
 [^codex-diff]: Covers edits made with Codex's patch tool, not changes made by shell commands.
 [^cursor-commands]: Cursor's SDK cannot list commands or skills, and a `/name` reaches the model as plain text.
 [^agy-commands]: Antigravity announces its commands inside a session, so there is no list before a session exists.
-[^codex-commands]: Codex runs a skill from `$name` in a message. A `/name` reaches the model as plain text.
+[^codex-commands]: Codex runs a skill from `$name` in a message. A `/name` reaches the model as plain text, and `support.commandsFromText` is `false`.
 [^claude-goals]: Set and clear only. Claude Code 2.1.352 reports no goal state and has no pause or token budget.
 [^cursor-goals]: Cursor's SDK has no call to set, read or clear a goal.
 [^grok-goals]: Set, clear and state. Pause, resume and token budgets exist in Grok but have not been verified, so Hyper does not offer them.

@@ -21,8 +21,8 @@ export type HostTool = {
    * the harness runs it without asking, at every permission level, through
    * the harness's own allow configuration. Hyper never answers an approval
    * itself, and a person's own rules in the harness still apply as the
-   * harness ranks them. A provider whose harness can't honour a value says so
-   * in its GAPS.
+   * harness ranks them. `docs/providers.md` says where a harness can't
+   * honour a value.
    */
   permission?: 'allow' | 'harness'
 }
