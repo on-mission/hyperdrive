@@ -343,6 +343,7 @@ export const createKeeperHost = (options: KeeperHostOptions) => {
     readLiveHistoryNear: history.readLiveNear,
     historySnapshot: history.snapshot,
     historyEpoch: history.epoch,
+    guardHistoryEpoch: history.guardEpoch,
     historySequenceHead: history.sequenceHead,
     forgetHistoryEpoch: history.forgetEpoch,
     clearHistoryEpochs: history.clearEpochs,

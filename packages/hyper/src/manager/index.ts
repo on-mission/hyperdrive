@@ -3514,6 +3514,16 @@ export const createSessionManagerForKeeper = async (
       })
       const slice = timeSlice()
       let needsRawSlots = false
+      const guard = host.guardHistoryEpoch(id, epoch)
+      const deliver = async (entry: Entry) => {
+        if (!guard.check())
+          throw new HyperFailure(
+            'other',
+            'The conversation changed during the read.',
+            { sessionId: id }
+          )
+        await onEntry(entry)
+      }
       try {
         for (const entries of pages) {
           if (entries.some(row => row.missingRawSlots === true))
@@ -3539,61 +3549,62 @@ export const createSessionManagerForKeeper = async (
               (cursor === undefined || entry.seq > cursor.seq) &&
               deliversEntry(entry, input)
             )
-              await onEntry(entry)
+              await deliver(entry)
           }
           await slice()
         }
-      } finally {
-        pages.return(undefined)
-      }
-      if (needsRawSlots) prepareReadSlots(view)
-      const { through, overflow } = project.position()
-      if (overflow) throw sequenceCapacity(id)
-      const cachedHead = sequenceHeads.get(id)
-      if (
-        host.historyEpoch(id) === epoch &&
-        (cachedHead === undefined ||
-          cachedHead.view.epoch !== epoch ||
-          cachedHead.view.historyRevision <= view.historyRevision)
-      )
-        sequenceHeads.set(id, {
-          view,
-          project,
-          ...(anchor === undefined ? {} : { anchor }),
-          ...(lastCompletedTurn === undefined
-            ? {}
-            : { turn: lastCompletedTurn })
-        })
-      if (window !== undefined) {
-        const part = window.finish()
-        if (part === undefined)
-          throw new HyperFailure(
-            'invalid-request',
-            'That message id is not in this session.',
-            { sessionId: input.sessionId }
-          )
-        for (const entry of part.entries) await onEntry(entry)
-        const last = part.entries.at(-1)?.seq
-        const row =
-          last === undefined ? undefined : Math.floor(last / sequenceStride)
-        const pageThrough =
-          row !== undefined && lastInWindowRow === last
-            ? rowEndSequence(row)
-            : last
+        if (needsRawSlots) prepareReadSlots(view)
+        const { through, overflow } = project.position()
+        if (overflow) throw sequenceCapacity(id)
+        const cachedHead = sequenceHeads.get(id)
+        if (
+          host.historyEpoch(id) === epoch &&
+          (cachedHead === undefined ||
+            cachedHead.view.epoch !== epoch ||
+            cachedHead.view.historyRevision <= view.historyRevision)
+        )
+          sequenceHeads.set(id, {
+            view,
+            project,
+            ...(anchor === undefined ? {} : { anchor }),
+            ...(lastCompletedTurn === undefined
+              ? {}
+              : { turn: lastCompletedTurn })
+          })
+        if (window !== undefined) {
+          const part = window.finish()
+          if (part === undefined)
+            throw new HyperFailure(
+              'invalid-request',
+              'That message id is not in this session.',
+              { sessionId: input.sessionId }
+            )
+          for (const entry of part.entries) await deliver(entry)
+          const last = part.entries.at(-1)?.seq
+          const row =
+            last === undefined ? undefined : Math.floor(last / sequenceStride)
+          const pageThrough =
+            row !== undefined && lastInWindowRow === last
+              ? rowEndSequence(row)
+              : last
+          return {
+            older: part.older || (cursor?.seq ?? 0) > 0,
+            newer: part.newer,
+            historyVersion,
+            epoch,
+            through: part.newer ? (pageThrough ?? cursor?.seq ?? 0) : through
+          }
+        }
         return {
-          older: part.older || (cursor?.seq ?? 0) > 0,
-          newer: part.newer,
+          older: (cursor?.seq ?? 0) > 0,
+          newer: false,
           historyVersion,
           epoch,
-          through: part.newer ? (pageThrough ?? cursor?.seq ?? 0) : through
+          through
         }
-      }
-      return {
-        older: (cursor?.seq ?? 0) > 0,
-        newer: false,
-        historyVersion,
-        epoch,
-        through
+      } finally {
+        pages.return(undefined)
+        guard.close()
       }
     },
     async subscribe(input, listener) {
@@ -3645,6 +3656,10 @@ export const createSessionManagerForKeeper = async (
       let removed = false
       let subscription: Subscription | undefined
       let lastCursor: ConversationCursor | null = null
+      const epochGuard =
+        cursor === undefined
+          ? undefined
+          : host.guardHistoryEpoch(id, cursor.epoch)
       subscription = subscribeEntries({
         raw,
         ...(input.types === undefined ? {} : { types: input.types }),
@@ -3655,7 +3670,7 @@ export const createSessionManagerForKeeper = async (
         async listener(entry) {
           if (cursor === undefined)
             return listener(raw ? restoreRawSlot(id, entry) : entry)
-          if (host.historyEpoch(id) !== cursor.epoch) {
+          if (!epochGuard?.check()) {
             subscription?.drop?.('epoch-changed')
             return
           }
@@ -3681,6 +3696,7 @@ export const createSessionManagerForKeeper = async (
         },
         remove() {
           removed = true
+          epochGuard?.close()
           replaying.get(input.sessionId)?.delete(sub)
           if (joined === undefined || subscription === undefined) return
           joined.delete(subscription)

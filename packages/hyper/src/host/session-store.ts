@@ -2078,6 +2078,12 @@ export class DurableSessionStore<Body extends JsonValue> {
     )
   }
 
+  historyDataVersion(): number {
+    return Number(
+      this.db.prepare('PRAGMA data_version').get()?.['data_version']
+    )
+  }
+
   historyGeneration(): { id: string; rewrite: string | null } {
     const row = this.db
       .prepare('SELECT id, rewrite FROM history_generation')

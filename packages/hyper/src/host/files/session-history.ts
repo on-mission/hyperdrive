@@ -366,6 +366,49 @@ export const createSessionHistory = (
   }
   const epoch = (sessionId: SessionId): string => sequenceHead(sessionId).epoch
 
+  /** Pin the mutable SQLite handles. WAL changes trigger a generation check. */
+  const guardEpoch = (sessionId: SessionId, expected: string) => {
+    let pinned = files.openActive(sessionId)
+    let token = files.historyCacheToken(sessionId)
+    let rootVersion = pinned.index.historyDataVersion()
+    let activeVersion =
+      pinned.store === pinned.index
+        ? rootVersion
+        : pinned.store.historyDataVersion()
+    let current = epoch(sessionId) === expected
+    return {
+      check() {
+        if (!current) return false
+        const nextToken = files.historyCacheToken(sessionId)
+        const root = pinned.index.historyDataVersion()
+        const active =
+          pinned.store === pinned.index
+            ? root
+            : pinned.store.historyDataVersion()
+        if (
+          nextToken === token &&
+          root === rootVersion &&
+          active === activeVersion
+        )
+          return true
+        current = epoch(sessionId) === expected
+        if (current && nextToken !== token) {
+          const prior = pinned
+          pinned = files.openActive(sessionId)
+          prior.close()
+        }
+        token = nextToken
+        rootVersion = pinned.index.historyDataVersion()
+        activeVersion =
+          pinned.store === pinned.index
+            ? rootVersion
+            : pinned.store.historyDataVersion()
+        return current
+      },
+      close: () => pinned.close()
+    }
+  }
+
   /** Extend the indexer's view without reopening its immutable predecessors. */
   const extendSnapshot = (
     previous: HistorySnapshot
@@ -749,6 +792,7 @@ export const createSessionHistory = (
     readLiveNear,
     snapshot,
     epoch,
+    guardEpoch,
     sequenceHead,
     forgetEpoch,
     clearEpochs,
