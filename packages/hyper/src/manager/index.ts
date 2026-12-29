@@ -3139,7 +3139,11 @@ export const createSessionManagerForKeeper = async (
         ...view,
         historyVersion,
         epoch,
-        lastSeq: current?.project.position().lastSeq ?? null,
+        ...(current !== undefined
+          ? { lastSeq: current.project.position().lastSeq }
+          : revision === 0
+            ? { lastSeq: null }
+            : {}),
         lastEntryId,
         lastTurn: turn ?? null
       }
