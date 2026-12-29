@@ -3042,7 +3042,8 @@ export const createSessionManagerForKeeper = async (
         head.view.tail.incarnation === tail.incarnation
           ? head
           : undefined
-      if (current?.project.position().overflow) throw sequenceCapacity(id)
+      const position = current?.project.position()
+      if (position?.overflow) throw sequenceCapacity(id)
       let turn:
         | (NonNullable<ReturnType<KeeperHost['lastTurn']>> & { seq?: number })
         | undefined
@@ -3065,7 +3066,7 @@ export const createSessionManagerForKeeper = async (
           ? undefined
           : host.extendHistorySnapshot(current.view)?.version) ??
         host.historyVersion(id)
-      let lastEntryId = current?.anchor?.id ?? null
+      let lastEntryId = position?.lastEntryId ?? null
       if (lastEntryId === null) {
         try {
           const cached = host.readReaderCache(id)
@@ -3092,7 +3093,7 @@ export const createSessionManagerForKeeper = async (
         ...view,
         historyVersion,
         epoch,
-        lastSeq: current?.project.position().lastSeq ?? null,
+        lastSeq: position?.lastSeq ?? null,
         lastEntryId,
         lastTurn: turn ?? null
       }

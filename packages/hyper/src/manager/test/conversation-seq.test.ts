@@ -20,7 +20,7 @@ import { createSessionFiles } from '../../host/files/session-files.js'
 import { createSessionHistory } from '../../host/files/session-history.js'
 import * as keeperHost from '../../host/host.js'
 import { DurableSessionStore } from '../../host/session-store.js'
-import type { Incarnation } from '../../keeper/record.js'
+import type { Incarnation, SourceKey } from '../../keeper/record.js'
 import { incarnation, sessionId } from '../../test/fake-keeper.js'
 import { fixtureDefinition } from '../../test/fake-provider.js'
 import { createTestSessionManager } from '../../test/session-manager.js'
@@ -295,6 +295,93 @@ test('getSession retains the last turn sequence when the read snapshot falls beh
     expect(
       (await manager.getSession({ sessionId })).lastTurn?.seq
     ).toBeUndefined()
+  } finally {
+    store.close()
+  }
+})
+
+test('getSession reports the exact released entry at lastSeq, including raw-only appends', async () => {
+  const { manager, path } = await fixture()
+  const store = DurableSessionStore.open(path)
+  try {
+    store.appendHistory('open', [
+      makeEntry(
+        sessionId,
+        { type: 'turn.started', turnId: 'turn', startedBy: { kind: 'vendor' } },
+        'started',
+        2
+      ) as JsonValue,
+      makeEntry(
+        sessionId,
+        {
+          type: 'approval.requested',
+          turnId: 'turn',
+          approvalId: 'approval',
+          subject: { kind: 'command', command: 'pwd' },
+          choices: [
+            { id: 'allow', origin: 'request', effect: 'approve', scope: 'once' }
+          ]
+        },
+        'requested',
+        3
+      ) as JsonValue,
+      makeEntry(
+        sessionId,
+        { type: 'turn.completed', turnId: 'turn', outcome: 'completed' },
+        'held-completion',
+        4
+      ) as JsonValue
+    ])
+    const check = async () => {
+      const full = await read(manager, { raw: true })
+      const last = full.entries.at(-1)!
+      const decode = vi.spyOn(
+        DurableSessionStore.prototype as unknown as {
+          decodeRawHistory(): Uint8Array
+        },
+        'decodeRawHistory'
+      )
+      try {
+        expect(await manager.getSession({ sessionId })).toMatchObject({
+          lastEntryId: last.id,
+          lastSeq: last.seq
+        })
+        expect(decode).not.toHaveBeenCalled()
+      } finally {
+        decode.mockRestore()
+      }
+      return full.entries
+    }
+    expect((await check()).some(entry => entry.type === 'raw')).toBe(false)
+    await store.commit({
+      savedSeq: 1,
+      activeTurnId: 'turn',
+      display: [],
+      raw: [
+        {
+          type: 'raw',
+          key: 'raw-appended' as SourceKey,
+          at: 4,
+          frame: { output: 'raw' }
+        }
+      ],
+      ends: []
+    })
+    expect((await check()).some(entry => entry.type === 'raw')).toBe(false)
+    store.appendHistory('resolved', [
+      makeEntry(
+        sessionId,
+        {
+          type: 'approval.resolved',
+          turnId: 'turn',
+          approvalId: 'approval',
+          outcome: 'withdrawn'
+        },
+        'resolved',
+        5
+      ) as JsonValue
+    ])
+    expect((await check()).at(-1)).toMatchObject({ type: 'raw' })
   } finally {
     store.close()
   }
