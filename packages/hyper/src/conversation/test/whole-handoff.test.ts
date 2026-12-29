@@ -17,6 +17,8 @@ type View = Parameters<typeof wholeHandoff>[1]
 const hostFor = (log: readonly LogEntry[], typed: boolean) => {
   const { host, rows } = fakeHost(log)
   const reads: Host = {
+    historyEpoch: () => 'epoch',
+    historySnapshot: host.historySnapshot,
     historyPages: host.historyPages,
     historyPagesTyped: async (_view, types) =>
       typed
@@ -31,7 +33,11 @@ const hostFor = (log: readonly LogEntry[], typed: boolean) => {
           })()
         : undefined
   }
-  return { host, reads, view: host.historySnapshot(sessionId) }
+  return {
+    host,
+    reads,
+    view: { ...host.historySnapshot(sessionId), epoch: 'epoch' }
+  }
 }
 
 /** The generator's log, with the summaries and images it has none of. */
@@ -63,23 +69,96 @@ const logOf = (seed: number): LogEntry[] =>
     return [item]
   })
 
-test('the handoff read in two passes is the one written from the whole log', async () => {
+/** The text written from the whole log at once. */
+const fromWholeLog = async (host: ReturnType<typeof hostFor>['host']) => {
+  const log = await projectHistoryInPages(host, sessionId)
+  const parts = [
+    ...turnsFromEntries(
+      log.entries,
+      log.initialBindingId,
+      log.definition,
+      { sessionId },
+      name
+    )
+  ]
+  return parts.length === 0 ? undefined : formatHandoff(parts).text
+}
+
+test.each([
+  'unique',
+  'repeated'
+])('with %s ids, the handoff read in two passes is the one written from the whole log', async ids => {
   for (let seed = 1; seed <= 150; seed++) {
-    const { host, reads, view } = hostFor(logOf(seed), seed % 2 === 0)
-    const log = await projectHistoryInPages(host, sessionId)
-    const parts = [
-      ...turnsFromEntries(
-        log.entries,
-        log.initialBindingId,
-        log.definition,
-        { sessionId },
-        name
-      )
-    ]
+    const log = logOf(seed)
+    if (ids === 'repeated')
+      for (let index = seed % 7; index < log.length; index += 7)
+        log[index] = {
+          ...log[index]!,
+          id: log[(index * seed) % (index + 1)]!.id
+        }
+    const { host, reads, view } = hostFor(log, seed % 2 === 0)
     expect(await wholeHandoff(reads, view, name), `seed ${seed}`).toBe(
-      parts.length === 0 ? undefined : formatHandoff(parts).text
+      await fromWholeLog(host)
     )
   }
+})
+
+test('entries saved under one id each keep their own text', async () => {
+  const { host, reads, view } = hostFor(
+    [
+      entry('e1', { type: 'message.user', text: 'first', steer: false }),
+      entry('e2', { type: 'turn.started', turnId: 'v' }),
+      entry('e1', {
+        type: 'message.user',
+        turnId: 'v',
+        text: 'second',
+        steer: true
+      }),
+      entry('e3', { type: 'text.completed', turnId: 'v', text: 'draft' }),
+      entry('e3', { type: 'text.completed', turnId: 'v', text: 'final' }),
+      entry('e4', { type: 'turn.completed', turnId: 'v', outcome: 'completed' })
+    ],
+    true
+  )
+  const text = await wholeHandoff(reads, view, name)
+  expect(text).toBe(await fromWholeLog(host))
+  expect(text).toContain('user: first')
+  expect(text).toContain('user: second')
+  expect(text).toContain('agent: final')
+})
+
+test('history rewritten between the two passes is read again', async () => {
+  const said = (last: string) => [
+    entry('e1', { type: 'message.user', text: 'ask', steer: false }),
+    entry('e2', { type: 'turn.started', turnId: 'v' }),
+    entry('e3', { type: 'text.completed', turnId: 'v', text: 'before' }),
+    entry('e4', { type: last, turnId: 'v', text: 'after' })
+  ]
+  // The rewrite makes the last row an answer: the first pass's outline still
+  // names the one before it, which is there to be filled.
+  const old = hostFor(said('reasoning.completed'), true)
+  const next = hostFor(said('text.completed'), true)
+  let current = old
+  const snapshots: unknown[] = []
+  const text = await wholeHandoff(
+    {
+      historyEpoch: () => (current === old ? 'epoch' : 'rewritten'),
+      historySnapshot: (id, through) => {
+        snapshots.push([id, through])
+        return { ...current.view, epoch: 'rewritten' }
+      },
+      historyPages: (...input) => current.reads.historyPages(...input),
+      historyPagesTyped: (...input) => {
+        current = next
+        return current.reads.historyPagesTyped(...input)
+      }
+    },
+    old.view,
+    name
+  )
+  expect(text).toBe(await fromWholeLog(next.host))
+  expect(text).toContain('agent: after')
+  expect(snapshots).toEqual([[sessionId, old.view.historyRevision]])
 })
 
 test('a long log is not held while its handoff is written', async () => {
@@ -135,6 +214,8 @@ test('a long log is not held while its handoff is written', async () => {
   gc()
   const before = process.memoryUsage().heapUsed
   const reads: Host = {
+    historyEpoch: () => 'epoch',
+    historySnapshot: host.historySnapshot,
     *historyPages() {
       for (let turn = 1; turn <= turns; turn++) {
         if (turn % 50 === 0) {
@@ -146,7 +227,10 @@ test('a long log is not held while its handoff is written', async () => {
     },
     historyPagesTyped: async () => undefined
   }
-  const view: View = host.historySnapshot(sessionId)
+  const view: View = {
+    ...host.historySnapshot(sessionId),
+    epoch: 'epoch'
+  }
   const text = await wholeHandoff(reads, view, name)
   expect(text).toContain(` agent: answer ${turns}\n`)
   // The log is about 300 MB.
