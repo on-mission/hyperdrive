@@ -25,9 +25,9 @@ import {
 } from '../host/files/session-history.js'
 import type { createKeeperHost } from '../host/host.js'
 import {
+  type ReleasePublication,
   releasePayloadChunk,
   releaseReplayRows,
-  type ReleasePublication,
   type TailRelease
 } from '../host/message-tail-release.js'
 import { createMessageTailSaver } from '../host/message-tail-save.js'
@@ -67,6 +67,7 @@ type Direction = {
 const checkpointRows = 256
 const entryChunk = 128
 const inlineReleaseBytes = 4 * 1024
+const releaseWriteBytes = 128 * 1024
 const legacyIndexLogic = `${projectionVersion}:2`
 const indexLogic = `${legacyIndexLogic}:seq:${sequenceProjectionVersion}`
 const maxUnindexedRows = 2048
@@ -463,6 +464,7 @@ export const createMessageTail = (
           ? (write(store => store.releases().through(view.epoch)) ?? 0)
           : 0
       const releases: TailRelease[] = []
+      let releaseBytes = 0
       const publication = (cursor: number): ReleasePublication | undefined => {
         if (!indexReleases) return undefined
         const through = rowEndSequence(cursor)
@@ -564,6 +566,7 @@ export const createMessageTail = (
         if (staged.length > 0 || releases.length > 0)
           write(store => store.stage(staged, releases))
         releases.length = 0
+        releaseBytes = 0
       }
       slice?.phase('restoreProjection')
       for (const page of pages(view, head.cursor)) {
@@ -643,11 +646,16 @@ export const createMessageTail = (
               slice = timing?.start()
             }
             releases.push(release)
+            releaseBytes += 64 + (release.value?.byteLength ?? 0)
           }
           providers?.delete(entry.id)
-          if (++work === entryChunk) {
+          if (++work === entryChunk || releaseBytes >= releaseWriteBytes) {
             slice?.phase('fold')
-            if (messages.length >= stageLimit || releases.length >= stageLimit)
+            if (
+              messages.length >= stageLimit ||
+              releases.length >= stageLimit ||
+              releaseBytes >= releaseWriteBytes
+            )
               flush(stageLimit)
             work = 0
             slice?.end('stageMessages')
@@ -724,6 +732,7 @@ export const createMessageTail = (
           head = saved
           messages.length = 0
           releases.length = 0
+          releaseBytes = 0
         } else if (
           messages.length >= stageLimit ||
           releases.length >= stageLimit

@@ -4,13 +4,12 @@ import { deserialize, serialize } from 'node:v8'
 import type { SharedProjectionCheckpoint } from '../events/projection.js'
 import { rowEndSequence } from '../events/sequence.js'
 import type { SequencedProjectionCheckpoint } from '../events/sequenced-projection.js'
-import { messageTailSchema } from './store-migrations/12-message-tail.js'
-
 import {
   MessageTailReleases,
   type ReleasePublication,
   type TailRelease
 } from './message-tail-release.js'
+import { messageTailSchema } from './store-migrations/12-message-tail.js'
 
 export type TailPosition = { page: number; entry: number }
 
