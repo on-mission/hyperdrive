@@ -82,7 +82,14 @@ export const createKeeperHost = (options: KeeperHostOptions) => {
       : { report: (message: string) => options.report?.({ message }) })
   })
   const list = createSessionList(files, sessionsRoot)
-  const history = createSessionHistory(files, options.report)
+  // Bound after the roster exists. A watch reuses that store instead of
+  // opening the same session file again.
+  let attachedStore = (
+    _sessionId: SessionId
+  ): DurableSessionStore<JsonValue> | undefined => undefined
+  const history = createSessionHistory(files, options.report, sessionId =>
+    attachedStore(sessionId)
+  )
   const lookup = createSessionLookup(files)
   const processes = createKeeperProcesses({
     keeperBinary: options.keeperBinary,
@@ -90,6 +97,7 @@ export const createKeeperHost = (options: KeeperHostOptions) => {
     socketRoot: options.socketRoot
   })
   const roster = createRoster<LiveAgent>()
+  attachedStore = sessionId => roster.get(sessionId)?.store
   const gates = createGates()
   const lifecycle = createLifecycle(options.directory)
   const goalReplies: GoalReplies = new Map()

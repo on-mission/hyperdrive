@@ -548,6 +548,19 @@ const storeBusyTimeoutMs = 1_000
 // Keep the rollback journal between commits instead of creating and
 // deleting it each time: the same durability, without a file create and
 // unlink per commit, which file indexers on macOS watch and can stall.
+const openSessionStores = new Set<DatabaseSync>()
+
+/** Session stores this process still has open. Page caches live with these. */
+export const openSessionStoreCount = (): number => openSessionStores.size
+
+const retainSessionStore = (db: DatabaseSync): void => {
+  openSessionStores.add(db)
+}
+
+const releaseSessionStore = (db: DatabaseSync): void => {
+  openSessionStores.delete(db)
+}
+
 const openStoreFile = (file: string): DatabaseSync => {
   const db = new DatabaseSync(file, { timeout: storeBusyTimeoutMs })
   try {
@@ -629,6 +642,7 @@ export class DurableSessionStore<Body extends JsonValue> {
         saveCommand.run(key, this.encode(entry), Number(commandIsOpen(entry)))
       )
     }
+    retainSessionStore(db)
     this.ledger = new TableSessionLedger(
       table<ToolEntry>(db, 'tools', this.encode, this.write),
       {
@@ -735,6 +749,7 @@ export class DurableSessionStore<Body extends JsonValue> {
       store.updateView({ refresh: true })
       return store
     } catch (error) {
+      releaseSessionStore(db)
       db.close()
       throw error
     }
@@ -804,6 +819,7 @@ export class DurableSessionStore<Body extends JsonValue> {
       }
       return open()
     } catch (error) {
+      releaseSessionStore(db)
       db.close()
       throw error
     }
@@ -3854,6 +3870,7 @@ export class DurableSessionStore<Body extends JsonValue> {
   }
 
   close(): void {
+    releaseSessionStore(this.db)
     this.db.close()
   }
 }

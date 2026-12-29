@@ -1,4 +1,10 @@
 import type { Diagnostic } from '../manager/public.js'
+import { openSessionStoreCount } from './session-store.js'
+
+const memoryNote = (): string => {
+  const { external, arrayBuffers } = process.memoryUsage()
+  return ` openStores=${openSessionStoreCount()} external=${external} arrayBuffers=${arrayBuffers}`
+}
 
 const threadCpuMs = (): number => {
   const { user, system } = process.threadCpuUsage()
@@ -68,7 +74,8 @@ export const storeWork = (
             `Slow store work ${step} session=${sessionId} incarnation=${(typeof incarnation === 'function' ? incarnation() : incarnation) ?? 'unknown'} ` +
             `startedAt=${new Date(wall?.startedAt ?? startedAt!).toISOString()} endedAt=${new Date(wall?.endedAt ?? endedAt).toISOString()} ` +
             `syncMs=${total.toFixed(1)} cpuMs=${totalCpu.toFixed(1)} maxSliceMs=${maxSlice.toFixed(1)} maxSliceCpuMs=${maxSliceCpu.toFixed(1)} ${times}` +
-            (details === undefined ? '' : ` ${details}`)
+            (details === undefined ? '' : ` ${details}`) +
+            memoryNote()
         })
       } catch {
         // A report observer cannot change the result of store work.
@@ -102,7 +109,8 @@ export const slowWork = async <T>(
           message:
             `Slow store work ${phase} session=${sessionId}` +
             (commandId === undefined ? '' : ` commandId=${commandId}`) +
-            ` startedAt=${new Date(startedAt).toISOString()} endedAt=${new Date().toISOString()} elapsedMs=${elapsed.toFixed(1)}`
+            ` startedAt=${new Date(startedAt).toISOString()} endedAt=${new Date().toISOString()} elapsedMs=${elapsed.toFixed(1)}` +
+            memoryNote()
         })
       } catch {
         // A report observer cannot change the result of store work.

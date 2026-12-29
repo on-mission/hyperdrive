@@ -25,7 +25,10 @@ import {
   pageRows
 } from '../../host/files/session-history.js'
 import * as keeperHost from '../../host/host.js'
-import { DurableSessionStore } from '../../host/session-store.js'
+import {
+  DurableSessionStore,
+  openSessionStoreCount
+} from '../../host/session-store.js'
 import type { Incarnation, SourceKey } from '../../keeper/record.js'
 import { incarnation, sessionId } from '../../test/fake-keeper.js'
 import { fixtureDefinition } from '../../test/fake-provider.js'
@@ -950,6 +953,18 @@ test.each([
   } finally {
     store.close()
   }
+})
+
+test('an idle end watch holds no store connection', async () => {
+  const { manager } = await fixture()
+  expect(openSessionStoreCount()).toBe(0)
+  const stop = await manager.subscribe({ sessionId, after: 'end' }, () => {})
+  try {
+    expect(openSessionStoreCount()).toBe(0)
+  } finally {
+    stop()
+  }
+  expect(openSessionStoreCount()).toBe(0)
 })
 
 test('an end watch drops on epoch change even without a matching entry', async () => {

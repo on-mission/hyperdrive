@@ -123,7 +123,11 @@ const addSegmentGeneration = (
 
 export const createSessionHistory = (
   files: SessionFiles,
-  report?: (diagnostic: Diagnostic) => void
+  report?: (diagnostic: Diagnostic) => void,
+  /** The attached agent's store, when one is already open for this session. */
+  borrowActive?: (
+    sessionId: SessionId
+  ) => DurableSessionStore<JsonValue> | undefined
 ) => {
   /** What the active store saved after `from`, on the same incarnation. */
   const since = (
@@ -391,67 +395,133 @@ export const createSessionHistory = (
   }
   const epoch = (sessionId: SessionId): string => sequenceHead(sessionId).epoch
 
-  /** Pin the mutable SQLite handles. WAL changes trigger a generation check. */
+  /**
+   * Watch one epoch without holding SQLite between checks. A check opens the
+   * mutable stores, reads their generation rows, and closes them before it
+   * returns. An attached agent's store is reused, so a watch does not open
+   * that file a second time. Deletion and folder release still cancel the
+   * registration, which closes a check that is in progress.
+   */
   const guardEpoch = (sessionId: SessionId, expected: string) => {
-    let pinned = files.openActive(sessionId)
-    const reader = files.pinHistoryReader(sessionId, () => pinned.close())
-    try {
-      let token = files.historyCacheToken(sessionId)
-      const versions = () => {
-        const root = pinned.index.historyDataVersion()
-        return [
-          root,
-          pinned.store === pinned.index
-            ? root
-            : pinned.store.historyDataVersion()
-        ] as const
+    let inflightClose: (() => void) | undefined
+    const reader = files.pinHistoryReader(sessionId, () => {
+      inflightClose?.()
+    })
+    let token: ReturnType<SessionFiles['historyCacheToken']>
+    let savedGeneration: string | undefined
+    let current = true
+    let closed = false
+    const once = (close: () => void) => {
+      let done = false
+      return () => {
+        if (done) return
+        done = true
+        close()
       }
-      const generation = () => {
-        const root = pinned.index.historyGeneration()
-        const active =
-          pinned.store === pinned.index
-            ? root
-            : pinned.store.historyGeneration()
-        return JSON.stringify([root, active])
-      }
-      let [rootVersion, activeVersion] = versions()
-      let savedGeneration = generation()
-      let current = epoch(sessionId) === expected
-      return {
-        assertOpen: reader.assertOpen,
-        check() {
-          reader.assertOpen()
-          if (!current) return false
-          const nextToken = files.historyCacheToken(sessionId)
-          if (nextToken === undefined) return false
-          const [root, active] = versions()
-          if (
-            nextToken === token &&
-            root === rootVersion &&
-            active === activeVersion
-          )
-            return true
-          const nextGeneration = generation()
-          if (nextToken !== token || nextGeneration !== savedGeneration) {
-            current = epoch(sessionId) === expected
-            if (current && nextToken !== token) {
-              const prior = pinned
-              pinned = files.openActive(sessionId)
-              prior.close()
-            }
-            token = nextToken
-            savedGeneration = generation()
+    }
+    const openForCheck = () => {
+      const borrowed = borrowActive?.(sessionId)
+      const rootDir = files.root(sessionId)
+      if (borrowed !== undefined && borrowed.directory === rootDir) {
+        const promotion = borrowed.promotion()
+        if (promotion === undefined)
+          return {
+            index: borrowed,
+            store: borrowed,
+            promotion,
+            close: once(() => {})
           }
-          const versionsNow = versions()
-          rootVersion = versionsNow[0]
-          activeVersion = versionsNow[1]
-          return current
-        },
-        close: reader.close
+        const store = files.open(sessionId, promotion.incarnation)
+        return {
+          index: borrowed,
+          store,
+          promotion,
+          close: once(() => store.close())
+        }
       }
-    } catch (error) {
-      reader.close()
-      throw error
+      if (borrowed !== undefined) {
+        const index = files.open(sessionId)
+        try {
+          const promotion = index.promotion()
+          const activeDir =
+            promotion === undefined
+              ? rootDir
+              : files.incarnation(sessionId, promotion.incarnation)
+          if (borrowed.directory === activeDir)
+            return {
+              index,
+              store: borrowed,
+              promotion,
+              close: once(() => index.close())
+            }
+          const store =
+            promotion === undefined
+              ? index
+              : files.open(sessionId, promotion.incarnation)
+          return {
+            index,
+            store,
+            promotion,
+            close: once(() => {
+              if (store !== index) store.close()
+              index.close()
+            })
+          }
+        } catch (error) {
+          index.close()
+          throw error
+        }
+      }
+      const opened = files.openActive(sessionId)
+      return { ...opened, close: once(() => opened.close()) }
+    }
+    const generationOf = (opened: ReturnType<typeof openForCheck>): string => {
+      const root = opened.index.historyGeneration()
+      const active =
+        opened.store === opened.index ? root : opened.store.historyGeneration()
+      return JSON.stringify([root, active])
+    }
+    return {
+      assertOpen: reader.assertOpen,
+      check() {
+        reader.assertOpen()
+        if (closed || !current) return false
+        const nextToken = files.historyCacheToken(sessionId)
+        if (nextToken === undefined) return false
+        const opened = openForCheck()
+        inflightClose = opened.close
+        try {
+          reader.assertOpen()
+          const generation = generationOf(opened)
+          if (
+            savedGeneration !== undefined &&
+            nextToken === token &&
+            generation === savedGeneration
+          ) {
+            reader.assertOpen()
+            return true
+          }
+          current =
+            boundedChain(
+              sessionId,
+              opened.index,
+              opened.store,
+              opened.promotion
+            ).epoch === expected
+          token = nextToken
+          savedGeneration = generation
+          reader.assertOpen()
+          return current
+        } finally {
+          opened.close()
+          if (inflightClose === opened.close) inflightClose = undefined
+        }
+      },
+      close() {
+        if (closed) return
+        closed = true
+        reader.close()
+      }
     }
   }
 
