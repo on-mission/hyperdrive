@@ -237,6 +237,64 @@ test.each([
   }
 })
 
+test.each([
+  false,
+  true
+])('an end watch decodes incoming vendor frames only when raw is %s', async raw => {
+  const { publish } = observeEndWatch()
+  const { manager, path } = await fixture()
+  const decode = vi.spyOn(
+    DurableSessionStore.prototype as unknown as {
+      decodeRawHistory(): Uint8Array
+    },
+    'decodeRawHistory'
+  )
+  onTestFinished(() => decode.mockRestore())
+  const entries: SharedEntry[] = []
+  const stop = await manager.subscribe(
+    { sessionId, after: 'end', raw },
+    entry => {
+      entries.push(entry)
+    }
+  )
+  const store = DurableSessionStore.open(path)
+  try {
+    for (const seq of [1, 2]) {
+      await store.commit({
+        savedSeq: seq,
+        activeTurnId: null,
+        resume: undefined,
+        display: [
+          {
+            type: 'event',
+            key: `notice-${seq}` as SourceKey,
+            event: { type: 'notice', at: seq, message: `notice ${seq}` }
+          }
+        ],
+        raw: [
+          {
+            type: 'raw',
+            key: `vendor-${seq}` as SourceKey,
+            at: seq,
+            frame: { output: `vendor output ${seq}` }
+          }
+        ],
+        ends: []
+      })
+      publish()
+      await expect.poll(() => entries.length).toBe(raw ? 2 * seq : seq)
+    }
+    expect(decode).toHaveBeenCalledTimes(raw ? 2 : 0)
+    const full = await read(manager, { raw })
+    expect(entries).toEqual(
+      full.entries.filter(entry => (entry.seq ?? 0) > stop.through!)
+    )
+  } finally {
+    stop()
+    store.close()
+  }
+})
+
 test('an end watch delivers held entries released after its admission row', async () => {
   const { publish } = observeEndWatch()
   const { manager, path } = await fixture(root => {

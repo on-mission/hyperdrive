@@ -936,6 +936,12 @@ export const createSessionManagerForKeeper = async (
     }
   }
 
+  const liveHistoryRaw = (listeners: Iterable<Subscription>): HistoryRaw => {
+    for (const listener of listeners)
+      if (listener.raw || !endAdmissions.has(listener)) return true
+    return 'slots'
+  }
+
   /**
    * Brings the shared live state up to what is saved now a page at a time:
    * after a replacement with a fresh projection, handing listeners only what
@@ -1027,7 +1033,8 @@ export const createSessionManagerForKeeper = async (
         true,
         () => {
           projected = true
-        }
+        },
+        liveHistoryRaw(listenersOf())
       )
       if (!anchored.state.found) {
         liveReads.delete(sessionId)
@@ -1136,7 +1143,12 @@ export const createSessionManagerForKeeper = async (
     }
     // At most a page on the same incarnation is read here; a replacement or a
     // longer backlog is caught up a page at a time, never in one call.
-    const near = host.readLiveHistoryNear(id, state.tail, pageRows, true)
+    const near = host.readLiveHistoryNear(
+      id,
+      state.tail,
+      pageRows,
+      liveHistoryRaw(listeners)
+    )
     timing?.slice.phase('subscriberHistory')
     if (near === undefined) {
       catchUpLive(sessionId, state)
