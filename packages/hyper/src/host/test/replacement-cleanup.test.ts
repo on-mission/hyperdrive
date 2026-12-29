@@ -113,6 +113,7 @@ test('stop-all during candidate identify closes each handle once and preserves t
       signal: () => work.signal,
       epoch: () => 1,
       phase: () => 'live',
+      attachSignal: () => undefined,
       whileCancelled: (error: unknown, action: () => Promise<void>) => {
         work.abort(error)
         return action()
@@ -126,7 +127,8 @@ test('stop-all during candidate identify closes each handle once and preserves t
     }
     const processes = {
       launchesSettled: async () => {},
-      connect: vi.fn(async () => null)
+      connect: vi.fn(async () => null),
+      exited: async () => {}
     }
     const provider = { id: 'fake', support: { fork: {} }, agent: {} }
     const runner = createAgentRunner({
@@ -137,6 +139,7 @@ test('stop-all during candidate identify closes each handle once and preserves t
     const takeAway = createTakeAway({
       processes,
       roster,
+      lifecycle,
       providerFor: () => provider
     } as never)
     const { stopAll } = createAllSessions({
@@ -206,10 +209,14 @@ test('startup refuses while take-away owns a pump with a withheld final identify
   const port = new FakeKeeper().connect()
   const provider = fakeProvider()
   const roster = createRoster<LiveAgent>()
-  const processes = { connect: vi.fn(async () => null) }
+  const processes = {
+    connect: vi.fn(async () => null),
+    exited: async () => {}
+  }
   const takeAway = createTakeAway({
     processes,
     roster,
+    lifecycle: { attachSignal: () => undefined },
     providerFor: () => provider
   } as never)
   const client = {

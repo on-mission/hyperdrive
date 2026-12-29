@@ -5,7 +5,11 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import { expect, inject, test, vi } from 'vitest'
-import { type KeeperClient, spawnKeeper } from '../../keeper/client.js'
+import {
+  connectKeeper,
+  type KeeperClient,
+  spawnKeeper
+} from '../../keeper/client.js'
 import type { ConnectionId, Incarnation } from '../../keeper/record.js'
 import { localSocketRoot, prepareSocketRoot } from '../../platform/host.js'
 import type {
@@ -14,14 +18,17 @@ import type {
 } from '../../providers/contract.js'
 import { sessionId, stdioChannel } from '../../test/fake-keeper.js'
 import { fakeProvider, fixtureDefinition } from '../../test/fake-provider.js'
+import { stopTestKeeper } from '../../test/stop-keeper.js'
 import { testAgentEnvironment } from '../../test/temp-root.js'
 import { createAgentRunner, type LiveAgent } from '../agent/live.js'
 import {
   createKeeperProcesses,
   type KeeperProcesses
 } from '../agent/process.js'
+import { createAllSessions } from '../all-sessions.js'
 import { createTakeAway } from '../change/take-away.js'
 import { createGates } from '../gates.js'
+import { createLifecycle } from '../lifecycle.js'
 import { createRoster } from '../roster.js'
 import { DurableSessionStore } from '../session-store.js'
 import { createStopSignals } from '../stop-signals.js'
@@ -166,13 +173,13 @@ test('an abort while the request is being written stops the agent without watchi
   const controller = new AbortController()
   const calls: string[] = []
   const keeper = {
+    // No such process: the Keeper reads as gone once stopped.
+    descriptor: { keeper: { pid: 2 ** 30 } },
     identify: async () => ({
       maxEpochSeen: 1,
       protocolVersion: 1,
       incarnation: 'incarnation',
-      child: { pid: 2 },
-      // No such process: the Keeper reads as gone once stopped.
-      keeper: { pid: 2 ** 30 }
+      child: { pid: 2 }
     }),
     acquire: async (epoch: number) => ({ epoch }),
     write: async () => {
@@ -221,7 +228,8 @@ test.skipIf(keeperBinary === null)(
             }
           },
           providerFor: () => provider,
-          stopSignals: createStopSignals()
+          stopSignals: createStopSignals(),
+          lifecycle: { attachSignal: () => undefined }
         } as never)
         await Promise.all([
           takeAway(sessionDirectory, sessionId),
@@ -234,51 +242,116 @@ test.skipIf(keeperBinary === null)(
   120_000
 )
 
+// Starts a pump over the Keeper, then has its agent exit on its own.
+const untilAgentExits = async (
+  {
+    directory,
+    sessionDirectory,
+    keeper
+  }: Parameters<Parameters<typeof withAgent>[1]>[0],
+  processes: KeeperProcesses,
+  roster: ReturnType<typeof createRoster<LiveAgent>>
+): Promise<LiveAgent> => {
+  const store = DurableSessionStore.create(
+    sessionDirectory,
+    fixtureDefinition(
+      sessionId,
+      'incarnation' as Incarnation,
+      { folder: directory },
+      { tools: [], hash: 'none' }
+    )
+  )
+  const runner = createAgentRunner({
+    hooks: {},
+    roster,
+    processes,
+    gates: createGates(),
+    lifecycle: {
+      phase: () => 'live',
+      epoch: () => 1,
+      signal: () => new AbortController().signal
+    }
+  } as never)
+  await expect(
+    runner.run(store, keeper, fakeProvider(), false)
+  ).resolves.toBeNull()
+  const live = roster.get(sessionId, 'candidate')!
+  await writeFile(join(directory, 'leave'), '')
+  await live.result
+  return live
+}
+const leaves = `setInterval(() => {
+  if (require('node:fs').existsSync('leave')) process.exit(0)
+}, 5)`
+
 // Until its process ends, a stopped Keeper can take a connection unanswered.
 test.skipIf(keeperBinary === null)(
-  'an agent that exits on its own has ended only once its Keeper has',
+  'after an agent exits on its own, a connect waits for its Keeper to have left',
   () =>
-    withAgent(
-      `setInterval(() => {
-        if (require('node:fs').existsSync('leave')) process.exit(0)
-      }, 5)`,
-      async ({ directory, keeper, processes }) => {
-        const store = DurableSessionStore.create(
-          join(directory, 'store'),
-          fixtureDefinition(
-            sessionId,
-            'incarnation' as Incarnation,
-            { folder: directory },
-            { tools: [], hash: 'none' }
-          )
-        )
-        const roster = createRoster<LiveAgent>()
-        const runner = createAgentRunner({
-          hooks: {},
-          roster,
-          processes,
-          gates: createGates(),
-          lifecycle: {
-            phase: () => 'live',
-            epoch: () => 1,
-            signal: () => new AbortController().signal
-          }
-        } as never)
-        await expect(
-          runner.run(store, keeper, fakeProvider(), false)
-        ).resolves.toBeNull()
-        const live = roster.get(sessionId, 'candidate')!
-        try {
-          await writeFile(join(directory, 'leave'), '')
-          await live.result
-          expect(() => process.kill(keeper.descriptor.keeper.pid, 0)).toThrow(
-            'ESRCH'
-          )
-        } finally {
-          live.dispose()
-        }
+    withAgent(leaves, async agent => {
+      const { keeper, processes, sessionDirectory } = agent
+      const live = await untilAgentExits(
+        agent,
+        processes,
+        createRoster<LiveAgent>()
+      )
+      try {
+        await expect(processes.connect(sessionDirectory)).resolves.toBeNull()
+        expect(existsSync(keeper.descriptor.socketPath)).toBe(false)
+      } finally {
+        live.dispose()
       }
-    ),
+    }),
+  30_000
+)
+
+test.skipIf(keeperBinary === null)(
+  'a Keeper that acknowledges a stop and never exits cannot hold up a release',
+  () =>
+    withAgent(leaves, async agent => {
+      const { directory, keeper, processes, sessionDirectory } = agent
+      const stop = vi.spyOn(keeper, 'stop').mockResolvedValue(undefined)
+      const lifecycle = createLifecycle(directory)
+      await lifecycle.open(1_000, async () => {})
+      const roster = createRoster<LiveAgent>()
+      const { release } = createAllSessions({
+        roster,
+        lifecycle,
+        files: { releaseHistoryReaders() {} },
+        attach: { settled: async () => {} }
+      } as never)
+      const takeAway = createTakeAway({
+        processes,
+        roster,
+        lifecycle,
+        providerFor: () => undefined,
+        stopSignals: createStopSignals()
+      } as never)
+      try {
+        // The pump ends although its Keeper does not.
+        await untilAgentExits(agent, processes, roster)
+        expect(stop).toHaveBeenCalledOnce()
+        // As a restart's cleanup and a close would, tracked by the host.
+        const stops = [
+          takeAway(sessionDirectory, sessionId, null),
+          takeAway(sessionDirectory, sessionId, null)
+        ].map(stopping => lifecycle.track(stopping))
+        const settled = Promise.allSettled(stops)
+        await expect(
+          Promise.race([settled, delay(200, 'waiting')])
+        ).resolves.toBe('waiting')
+        await release()
+        expect(lifecycle.ownsFolder()).toBe(false)
+        expect(await settled).toMatchObject([
+          { status: 'rejected', reason: { kind: 'hyper-unavailable' } },
+          { status: 'rejected', reason: { kind: 'hyper-unavailable' } }
+        ])
+      } finally {
+        stop.mockRestore()
+        const client = await connectKeeper(sessionDirectory)
+        if (client !== null) await stopTestKeeper(client, 0)
+      }
+    }),
   30_000
 )
 

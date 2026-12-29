@@ -1,4 +1,5 @@
 import type { JsonValue, SessionId } from '../../events/values.js'
+import { HyperFailure } from '../../failure.js'
 import type { AnyProvider as Provider } from '../../providers/contract.js'
 import type { Slot } from '../roster.js'
 import { DurableSessionStore } from '../session-store.js'
@@ -10,10 +11,11 @@ export const createTakeAway = ({
   processes,
   roster,
   providerFor,
-  stopSignals
+  stopSignals,
+  lifecycle
 }: Pick<
   ChangeContext,
-  'processes' | 'roster' | 'providerFor' | 'stopSignals'
+  'processes' | 'roster' | 'providerFor' | 'stopSignals' | 'lifecycle'
 >) => {
   // An agent this host is not driving is known only by its saved session.
   const savedProvider = (directory: string): Provider | undefined => {
@@ -36,7 +38,10 @@ export const createTakeAway = ({
   ) => {
     const connecting = diagnostic?.('keeper-connect')
     let keeper: Awaited<ReturnType<typeof processes.connect>>
+    // A release never waits for a Keeper that is not exiting.
+    const released = lifecycle.attachSignal()
     try {
+      await processes.exited(directory, released)
       keeper = await processes.connect(directory)
       connecting?.()
     } catch (error) {
@@ -48,7 +53,7 @@ export const createTakeAway = ({
       // The provider ends what its agent is running before the agent stops.
       const provider = driven ?? savedProvider(directory)
       await stopSignals.wait(sessionId, signal =>
-        processes.stop(keeper, diagnostic, provider, signal)
+        processes.stop(keeper, diagnostic, provider, signal, released)
       )
     } finally {
       keeper.close()
@@ -99,7 +104,28 @@ export const createTakeAway = ({
     if (failure !== undefined) throw failure.error
   }
 
-  const ending = new Map<string, Promise<void>>()
+  const ending = new Map<string, Promise<unknown>>()
+  // Waits for the earlier stops to end, however they end, or for a release.
+  const turnAfter = async (earlier: Promise<unknown>, sessionId: SessionId) => {
+    const signal = lifecycle.attachSignal()
+    const released = Promise.withResolvers<never>()
+    const abort = () =>
+      released.reject(
+        new HyperFailure(
+          'hyper-unavailable',
+          'The session manager was released before an earlier stop of this agent finished.',
+          { sessionId }
+        )
+      )
+    if (signal?.aborted) abort()
+    else signal?.addEventListener('abort', abort, { once: true })
+    try {
+      await Promise.race([earlier, released.promise])
+    } finally {
+      signal?.removeEventListener('abort', abort)
+    }
+  }
+
   /**
    * Closing the manager can end an agent while an unfinished restart cleans
    * it up. Two stops of one Keeper would take its lease from each other, so
@@ -111,14 +137,17 @@ export const createTakeAway = ({
     slot: Slot | null = 'active',
     diagnostic?: ChangeDiagnostic
   ): Promise<void> => {
-    const run = () => end(directory, sessionId, slot, diagnostic)
     const earlier = ending.get(directory)
-    const turn = earlier === undefined ? run() : earlier.then(run, run)
-    ending.set(directory, turn)
-    const leave = () => {
-      if (ending.get(directory) === turn) ending.delete(directory)
-    }
-    void turn.then(leave, leave)
+    const turn = (async () => {
+      if (earlier !== undefined) await turnAfter(earlier, sessionId)
+      await end(directory, sessionId, slot, diagnostic)
+    })()
+    // A turn given up at a release leaves the earlier stop in the way.
+    const over = Promise.allSettled([earlier, turn])
+    ending.set(directory, over)
+    void over.then(() => {
+      if (ending.get(directory) === over) ending.delete(directory)
+    })
     return turn
   }
 }

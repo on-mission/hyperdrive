@@ -9,6 +9,7 @@ import {
   type KeeperClient,
   KeeperIdentityMismatch,
   KeeperSpawnError,
+  openClient,
   spawnKeeper
 } from '../../keeper/client.js'
 import type { Lease } from '../../keeper/port.js'
@@ -16,6 +17,7 @@ import type { LaunchSpec } from '../../keeper/protocol.gen.js'
 import { type Incarnation, opId, type Seq } from '../../keeper/record.js'
 import { KeeperRefusal } from '../../keeper/refusal.js'
 import { prepareSocketRoot } from '../../platform/host.js'
+import type { KeeperDescriptor } from '../../platform/keeper-process.js'
 import type {
   EndRunningWork,
   AnyProvider as Provider
@@ -29,17 +31,23 @@ export const createKeeperProcesses = (options: {
   socketRoot: string
 }) => {
   const spawning = new Set<Promise<unknown>>()
+  // Keepers that acknowledged a stop and may still be exiting, by folder.
+  const stopped = new Map<string, KeeperDescriptor>()
+
+  // Whether a failed connection shows the Keeper gone from its address:
+  // nothing is there, or another Keeper answered.
+  const addressLeft = (error: unknown): boolean =>
+    error instanceof KeeperIdentityMismatch
+      ? error.otherKeeper
+      : error instanceof Error &&
+        'code' in error &&
+        (error.code === 'ENOENT' || error.code === 'ECONNREFUSED')
   const keeperGone = async (
     directory: string,
     error: unknown
   ): Promise<boolean> => {
-    if (
-      error instanceof Error &&
-      'code' in error &&
-      (error.code === 'ENOENT' || error.code === 'ECONNREFUSED')
-    )
-      return true
-    if (error instanceof KeeperIdentityMismatch) return error.otherKeeper
+    if (addressLeft(error)) return true
+    if (error instanceof KeeperIdentityMismatch) return false
     const descriptor = await readFile(
       join(directory, 'keeper.json'),
       'utf8'
@@ -56,10 +64,54 @@ export const createKeeperProcesses = (options: {
     }
   }
 
+  // A stopped Keeper replies before it exits, and until then a connection to
+  // it can open and close unanswered. Its pid can pass to another process, so
+  // a pid still in use proves nothing: its own address has to say it is there.
+  const exit = async (
+    descriptor: KeeperDescriptor,
+    signal?: AbortSignal
+  ): Promise<void> => {
+    for (;;) {
+      if (signal?.aborted)
+        throw new HyperFailure(
+          'hyper-unavailable',
+          'The session manager was released before a stopped Keeper exited.'
+        )
+      try {
+        process.kill(descriptor.keeper.pid, 0)
+      } catch (error) {
+        const code =
+          error instanceof Error && 'code' in error ? error.code : undefined
+        if (code === 'ESRCH') return
+        // EPERM: the pid is in use, by another user's process.
+        if (code !== 'EPERM') throw error
+      }
+      try {
+        const client = await openClient(descriptor, signal)
+        client.close()
+      } catch (error) {
+        if (!signal?.aborted && addressLeft(error)) return
+      }
+      await delay(10)
+    }
+  }
+
+  /** Waits until a Keeper that acknowledged a stop in this folder has exited. */
+  const exited = async (
+    directory: string,
+    signal?: AbortSignal
+  ): Promise<void> => {
+    const descriptor = stopped.get(directory)
+    if (descriptor === undefined) return
+    await exit(descriptor, signal)
+    if (stopped.get(directory) === descriptor) stopped.delete(directory)
+  }
+
   const connect = async (
     directory: string,
     signal?: AbortSignal
   ): Promise<KeeperClient | null> => {
+    await exited(directory, signal)
     return connectKeeper(directory, signal).catch(async error => {
       signal?.throwIfAborted()
       if (await keeperGone(directory, error)) return null
@@ -125,72 +177,74 @@ export const createKeeperProcesses = (options: {
     }
   }
 
-  // A stopped Keeper replies before it exits, and until then a connection to
-  // it can open and close unanswered. It removes its socket just before exiting.
-  const exit = async (pid: number): Promise<void> => {
-    for (;;) {
-      try {
-        process.kill(pid, 0)
-      } catch (error) {
-        if (error instanceof Error && 'code' in error && error.code === 'ESRCH')
-          return
-        throw error
-      }
-      await delay(10)
+  /** Stops a Keeper and its agent, as far as the Keeper's acknowledgement. */
+  const requestStop = async (
+    keeper: KeeperClient,
+    provider?: Provider,
+    signal?: AbortSignal
+  ): Promise<void> => {
+    const identity = await keeper.identify()
+    const lease = await keeper.acquire(
+      identity.maxEpochSeen + 1,
+      identity.protocolVersion
+    )
+    const request =
+      identity.child === null ? undefined : provider?.agent.endRunningWork?.()
+    // The Keeper stop follows the wait however the wait ends.
+    try {
+      if (request !== undefined)
+        await endRunningWork(
+          keeper,
+          lease,
+          identity.incarnation as Incarnation,
+          request,
+          signal
+        )
+    } finally {
+      await keeper.stop(lease, 250)
     }
   }
 
+  /**
+   * Stops a Keeper and waits until it has exited. `signal` ends the wait for
+   * the agent's running work, `released` the wait for the exit.
+   */
   const stop = async (
     keeper: KeeperClient,
     diagnostic?: ChangeDiagnostic,
     provider?: Provider,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    released?: AbortSignal
   ): Promise<void> => {
     const sent = diagnostic?.('keeper-stop')
-    let identity: Awaited<ReturnType<KeeperClient['identify']>>
     try {
-      identity = await keeper.identify()
-      const lease = await keeper.acquire(
-        identity.maxEpochSeen + 1,
-        identity.protocolVersion
-      )
-      const request =
-        identity.child === null ? undefined : provider?.agent.endRunningWork?.()
-      // The Keeper stop follows the wait however the wait ends.
-      try {
-        if (request !== undefined)
-          await endRunningWork(
-            keeper,
-            lease,
-            identity.incarnation as Incarnation,
-            request,
-            signal
-          )
-      } finally {
-        await keeper.stop(lease, 250)
-      }
+      await requestStop(keeper, provider, signal)
       sent?.()
     } catch (error) {
       sent?.('error', error)
       throw error
     }
-    const exited = diagnostic?.('keeper-exit')
+    const left = diagnostic?.('keeper-exit')
     try {
-      await exit(identity.keeper.pid)
-      exited?.()
+      await exit(keeper.descriptor, released)
+      left?.()
     } catch (error) {
-      exited?.('error', error)
+      left?.('error', error)
       throw error
     }
   }
 
-  // Ends a Keeper whose agent has exited, under the lease that saw it exit.
+  /**
+   * Stops a Keeper whose agent has exited. It does not wait for the Keeper to
+   * exit, so a pump can always finish: the next connect to the folder does.
+   */
   const stopEnded = async (
+    directory: string,
     keeper: KeeperClient,
     lease: Lease
   ): Promise<void> => {
     await keeper.stop(lease, 0)
-    await exit(keeper.descriptor.keeper.pid)
+    stopped.set(directory, keeper.descriptor)
   }
 
   const launch = async (input: {
@@ -215,10 +269,13 @@ export const createKeeperProcesses = (options: {
       diagnosticLog: join(directory, 'keeper.log'),
       recordCapBytes: null
     }).then(async keeper => {
-      // Part of the launch: until this stop is over the launch has not
-      // settled, and nothing else may stop the same Keeper.
+      // Part of the launch: nothing else may stop this Keeper until the
+      // launch has settled.
       if (signal.aborted) {
-        await stop(keeper).catch(() => undefined)
+        await requestStop(keeper).then(
+          () => stopped.set(directory, keeper.descriptor),
+          () => undefined
+        )
         keeper.close()
         signal.throwIfAborted()
       }
@@ -271,6 +328,7 @@ export const createKeeperProcesses = (options: {
 
   return {
     connect,
+    exited,
     launch,
     stop,
     stopEnded,

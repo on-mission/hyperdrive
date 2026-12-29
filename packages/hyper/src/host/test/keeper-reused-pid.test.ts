@@ -83,6 +83,24 @@ test.skipIf(keeperBinary === null)(
       if (again === null) throw new Error('The newer Keeper reads as gone.')
       expect((await again.identify()).incarnation).toBe('newer-incarnation')
       again.close()
+
+      // A stopped Keeper whose pid passed on before its exit was seen: to a
+      // process that is no Keeper, then to the newer Keeper.
+      for (const descriptor of [
+        { ...stale, keeper: { ...stale.keeper, pid: process.pid } },
+        {
+          ...stale,
+          socketPath: current.socketPath,
+          keeper: { ...stale.keeper, pid: current.keeper.pid }
+        }
+      ]) {
+        await processes.stopEnded(
+          'reused',
+          { descriptor, stop: async () => {} } as never,
+          { epoch: 1 } as never
+        )
+        await expect(processes.exited('reused')).resolves.toBeUndefined()
+      }
     } finally {
       try {
         if (newer !== undefined) await stopTestKeeper(newer, 0)

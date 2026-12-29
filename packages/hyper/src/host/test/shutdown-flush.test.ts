@@ -40,7 +40,8 @@ test.each([
   const provider = fakeProvider()
   const roster = createRoster<LiveAgent>()
   const takeAway = createTakeAway({
-    processes: { connect: async () => null },
+    processes: { connect: async () => null, exited: async () => {} },
+    lifecycle: { attachSignal: () => undefined },
     roster,
     providerFor: () => provider
   } as never)
