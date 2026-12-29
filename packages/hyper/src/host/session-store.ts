@@ -261,6 +261,7 @@ export class HistoryDecodeError extends Error {
 
 // Only the public raw path receives payloads for ordinary vendor frames.
 export type HistoryRaw = boolean | 'slots' | 'display'
+type HistoryReadMode = HistoryRaw | 'type-index'
 
 export type HistoryEntry<Body extends JsonValue> = {
   cursor: HistoryCursor
@@ -283,7 +284,10 @@ type LocalHistory<Body extends JsonValue> =
   | (Omit<
       Extract<StoredHistory<Body>, { type: 'batch' }>,
       'definition' | 'incarnation' | 'decodeIssues'
-    > & { rawKeys?: readonly SourceKey[] })
+    > & {
+      rawKeys?: readonly SourceKey[]
+      rawApprovalOffsets?: readonly number[]
+    })
   | Omit<
       Extract<StoredHistory<Body>, { type: 'change' }>,
       'definition' | 'incarnation' | 'decodeIssues'
@@ -492,8 +496,57 @@ const readableRawKeys = (value: unknown): value is readonly SourceKey[] => {
   return true
 }
 
-const readRawKeys = (value: Uint8Array): readonly SourceKey[] | undefined =>
-  decodeHistoryBlob<readonly SourceKey[]>(value, 'raw', readableRawKeys).value
+const readableApprovalOffsets = (
+  value: unknown,
+  count: number
+): value is readonly number[] => {
+  if (!Array.isArray(value)) return false
+  let previous = -1
+  for (const offset of value) {
+    if (!Number.isSafeInteger(offset) || offset <= previous || offset >= count)
+      return false
+    previous = offset
+  }
+  return true
+}
+
+type RawLayout = {
+  keys: readonly SourceKey[]
+  approvalOffsets?: readonly number[]
+}
+
+const rawLayout = (
+  keys: unknown,
+  approvalOffsets: unknown
+): RawLayout | undefined =>
+  readableRawKeys(keys)
+    ? {
+        keys,
+        ...(readableApprovalOffsets(approvalOffsets, keys.length)
+          ? { approvalOffsets }
+          : {})
+      }
+    : undefined
+
+const readRawLayout = (value: Uint8Array): RawLayout | undefined => {
+  const saved = decodeHistoryBlob(
+    value,
+    'raw',
+    value => readableRawKeys(value) || fieldsOf(value) !== undefined
+  ).value
+  if (Array.isArray(saved)) return rawLayout(saved, undefined)
+  const fields = fieldsOf(saved)
+  return rawLayout(fields?.['keys'], fields?.['approvalOffsets'])
+}
+
+const approvalOffsets = (
+  frames: readonly { readonly frame?: unknown }[]
+): number[] => {
+  const offsets: number[] = []
+  for (const [offset, frame] of frames.entries())
+    if (savedApprovalFact(frame.frame) !== undefined) offsets.push(offset)
+  return offsets
+}
 
 const unpackIndexed = <T>(row: Record<string, unknown>): T => {
   const decoded = decodeHistoryBlob<T>(
@@ -2444,12 +2497,17 @@ export class DurableSessionStore<Body extends JsonValue> {
           const byteBudget = 1024 * 1024
           let bytes = 0
           const rows = this.historyRows(
-            true,
+            'type-index',
             'WHERE history.position > ? AND history.position <= ? ORDER BY history.position'
           ).iterate(from, to)
-          const entries = this.iterateHistory(rows, undefined, true, length => {
-            bytes += length
-          })
+          const entries = this.iterateHistory(
+            rows,
+            undefined,
+            'type-index',
+            length => {
+              bytes += length
+            }
+          )
           for (const entry of entries) {
             slice?.phase('historyDecode')
             const decoded = {
@@ -2591,6 +2649,7 @@ export class DurableSessionStore<Body extends JsonValue> {
     parts: {
       display?: readonly { readonly event?: object }[]
       raw?: readonly { readonly frame?: unknown }[]
+      rawApprovalOffsets?: readonly number[]
       starts?: readonly unknown[]
       change?: unknown
       providerId?: string
@@ -2614,9 +2673,9 @@ export class DurableSessionStore<Body extends JsonValue> {
           event
         )
     }
-    for (const [offset, frame] of (parts.raw ?? []).entries())
-      if (savedApprovalFact(frame.frame) !== undefined)
-        this.indexType('raw-approval', position, offset)
+    for (const offset of parts.rawApprovalOffsets ??
+      approvalOffsets(parts.raw ?? []))
+      this.indexType('raw-approval', position, offset)
     if (parts.change !== undefined)
       this.indexProjected(
         position,
@@ -2658,16 +2717,20 @@ export class DurableSessionStore<Body extends JsonValue> {
     const binding = row.incarnation
     let value: LocalHistory<Body>
     let raw: JsonValue | HistoryBatch<Body>['raw'] | undefined
+    let rawApprovalOffsets: number[] | undefined
     if (row.type === 'batch') {
       const { raw: frames, ...batch } = row.batch
-      if (frames.length > 0) raw = frames
+      if (frames.length > 0) {
+        raw = frames
+        rawApprovalOffsets = approvalOffsets(frames)
+      }
       value = {
         type: 'batch',
         resume: row.resume,
         batch: { ...batch, raw: [] },
-        ...(frames.length === 0
+        ...(rawApprovalOffsets === undefined
           ? {}
-          : { rawKeys: frames.map(frame => frame.key) })
+          : { rawKeys: frames.map(frame => frame.key), rawApprovalOffsets })
       }
     } else if (rawChange(row.change)) {
       raw = row.change
@@ -2847,7 +2910,7 @@ export class DurableSessionStore<Body extends JsonValue> {
     if (row.type === 'batch')
       this.rememberTypes(position, {
         display: row.batch.display,
-        raw: row.batch.raw,
+        ...(rawApprovalOffsets === undefined ? {} : { rawApprovalOffsets }),
         ...(row.batch.starts === undefined ? {} : { starts: row.batch.starts })
       })
     else this.rememberTypes(position, { change: row.change })
@@ -3195,7 +3258,7 @@ export class DurableSessionStore<Body extends JsonValue> {
       }))
   }
 
-  private historyRows(raw: HistoryRaw, where: string) {
+  private historyRows(raw: HistoryReadMode, where: string) {
     const columns =
       raw === true
         ? ', history_raw.value AS raw, history_raw.codec AS raw_codec'
@@ -3301,10 +3364,10 @@ export class DurableSessionStore<Body extends JsonValue> {
       for (const row of rows) {
         position = Number(row['position'])
         const savedKeys = known.get(position)?.['keys']
+        if (savedKeys === null) continue
         if (
-          savedKeys === null ||
-          (savedKeys instanceof Uint8Array &&
-            readRawKeys(savedKeys) !== undefined)
+          savedKeys instanceof Uint8Array &&
+          readRawLayout(savedKeys)?.approvalOffsets !== undefined
         )
           continue
         const saved = read.get(position)
@@ -3316,7 +3379,9 @@ export class DurableSessionStore<Body extends JsonValue> {
         ).value
         if (
           value?.type !== 'batch' ||
-          (savedKeys === undefined && readableRawKeys(value.rawKeys))
+          (savedKeys === undefined &&
+            rawLayout(value.rawKeys, value.rawApprovalOffsets)
+              ?.approvalOffsets !== undefined)
         )
           continue
         const frameRow = readRaw.get(position)
@@ -3324,16 +3389,16 @@ export class DurableSessionStore<Body extends JsonValue> {
         const raw = this.unpackRawFrames(frameRow, false, length => {
           decoded += length
         })
+        const frames = raw?.value as HistoryBatch<Body>['raw'] | undefined
         layouts.push({
           position,
           keys:
-            raw?.value === undefined
+            frames === undefined
               ? null
-              : encodeSavedValue(
-                  (raw.value as unknown as HistoryBatch<Body>['raw']).map(
-                    frame => frame.key
-                  )
-                )
+              : encodeSavedValue({
+                  keys: frames.map(frame => frame.key),
+                  approvalOffsets: approvalOffsets(frames)
+                })
         })
         if (raw?.issue !== undefined || decoded >= 1024 * 1024) break
       }
@@ -3362,7 +3427,7 @@ export class DurableSessionStore<Body extends JsonValue> {
     bindings: ReturnType<
       DurableSessionStore<Body>['savedBindings']
     > = this.savedBindings(),
-    mode: HistoryRaw,
+    mode: HistoryReadMode,
     onBytes?: (length: number) => void
   ): Generator<HistoryEntry<Body>> {
     let readRaw: StatementSync | undefined
@@ -3390,26 +3455,28 @@ export class DurableSessionStore<Body extends JsonValue> {
       if (row['raw_position'] != null) {
         const isChange = saved.value?.type === 'change'
         const side = row['raw_keys']
-        if (side instanceof Uint8Array) {
-          keys = readRawKeys(side)
-        } else if (
-          row['slot_position'] == null &&
-          saved.value?.type === 'batch' &&
-          readableRawKeys(saved.value.rawKeys)
-        ) {
-          keys = saved.value.rawKeys
-        }
-        if (keys === undefined) {
+        const layout =
+          side instanceof Uint8Array
+            ? readRawLayout(side)
+            : row['slot_position'] == null && saved.value?.type === 'batch'
+              ? rawLayout(saved.value.rawKeys, saved.value.rawApprovalOffsets)
+              : undefined
+        const typeIndex = mode === 'type-index'
+        if (!typeIndex) keys = layout?.keys
+        if (typeIndex || keys === undefined) {
           if (
+            !typeIndex &&
             saved.value?.type === 'batch' &&
             (row['slot_position'] == null || side !== null)
           )
             missingRawSlots = true
-          const mustDecode =
-            mode === 'slots' ||
-            isChange ||
-            (row['slot_position'] != null && side === null) ||
-            saved.issue !== undefined
+          const mustDecode = typeIndex
+            ? saved.value?.type !== 'batch' ||
+              layout?.approvalOffsets?.length !== 0
+            : mode === 'slots' ||
+              isChange ||
+              (row['slot_position'] != null && side === null) ||
+              saved.issue !== undefined
           if (mustDecode) {
             readRaw ??= this.db.prepare(
               'SELECT value AS raw, codec AS raw_codec FROM history_raw WHERE position = ?'
@@ -3417,12 +3484,12 @@ export class DurableSessionStore<Body extends JsonValue> {
             const selected = readRaw.get(Number(row['position']))
             if (selected !== undefined) {
               raw = this.unpackRawFrames(selected, isChange, onBytes)
-              if (!isChange && Array.isArray(raw?.value))
+              if (!typeIndex && !isChange && Array.isArray(raw?.value))
                 keys = (raw.value as unknown as HistoryBatch<Body>['raw']).map(
                   frame => frame.key
                 )
             }
-          } else missingRawSlots = true
+          } else if (!typeIndex) missingRawSlots = true
         }
       }
       const decodeIssues = [
