@@ -19,17 +19,14 @@ import { Handoff } from './handoff.js'
 import {
   conversationChange,
   createHistoryProjection,
-  projectHistory
+  projectHistory,
+  recheckHistory
 } from './history.js'
+import { handoffParts } from './prepared-turns.js'
 import { prefixReplacement } from './replacement.js'
 import { inTurnRange, resolvePivotIndexInSteps, turnEventIds } from './slice.js'
 import { TurnIndex } from './turn-index.js'
-import {
-  type ConversationPart,
-  type PreparedTurns,
-  turnsFromEntries,
-  turnsFromEntriesInSteps
-} from './turns.js'
+import { type PreparedTurns, turnsFromEntries } from './turns.js'
 import { finishWork, finishWorkInSlices, sliceWork } from './work.js'
 
 /**
@@ -238,49 +235,6 @@ export type RestoreHost = Pick<
   | 'continueConversationReplacement'
 >
 
-type Snapshot = ReturnType<RestoreHost['historySnapshot']>
-
-const recheckRestore = async (
-  host: RestoreHost,
-  source: Snapshot,
-  throughEventId: string,
-  signal?: AbortSignal
-) => {
-  signal?.throwIfAborted()
-  const sessionId = source.sessionId
-  const current = host.historySnapshot(sessionId)
-  if (current.version !== source.version) {
-    if (current.definition.incarnation !== source.definition.incarnation)
-      throw new HyperFailure('invalid-request', Handoff.staleMessage, {
-        refusal: 'stale-handoff',
-        sessionId
-      })
-    const projection = createHistoryProjection()
-    const slice = timeSlice()
-    let through: string | undefined
-    for (const entries of host.historyPages(current, { raw: false })) {
-      signal?.throwIfAborted()
-      const part = projectHistory(
-        sessionId,
-        { ...current, entries },
-        projection
-      )
-      through = Handoff.through(part.entries) ?? through
-      await slice()
-    }
-    signal?.throwIfAborted()
-    if (through !== throughEventId)
-      throw new HyperFailure('invalid-request', Handoff.staleMessage, {
-        refusal: 'stale-handoff',
-        sessionId
-      })
-  }
-  return {
-    incarnation: current.definition.incarnation,
-    historyRevision: current.historyRevision
-  }
-}
-
 export const restoreTo = async (
   host: RestoreHost,
   input: RestoreInput,
@@ -396,8 +350,8 @@ export const restoreTo = async (
         options.diagnostic,
         'generate-handoff',
         async () => {
-          const parts: ConversationPart[] = []
-          for (const part of turnsFromEntriesInSteps(
+          const parts = await handoffParts(
+            budget,
             log,
             initialBindingId,
             handoffDefinition,
@@ -407,11 +361,7 @@ export const restoreTo = async (
             { above: plan.pivotTurn },
             undefined,
             prepared
-          )) {
-            if (part !== undefined) parts.push(part)
-            const pause = budget()
-            if (pause !== undefined) await pause
-          }
+          )
           return (await finishWorkInSlices(formatHandoffInSteps(parts), budget))
             .text
         }
@@ -453,7 +403,13 @@ export const restoreTo = async (
           options.diagnostic,
           'recheck-source',
           () =>
-            recheckRestore(host, source, plan.throughEventId, options.signal)
+            recheckHistory(
+              host,
+              sessionId,
+              source,
+              plan.throughEventId,
+              options.signal
+            )
         ),
         mode,
         historyChange: conversationChange(id, fingerprint, marker),

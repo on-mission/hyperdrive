@@ -723,25 +723,54 @@ export const projectHistory = (
   }
 }
 
-export const sameHistoryAfterFork = (
-  host: Pick<KeeperHost, 'readHistory'>,
+type Snapshot = ReturnType<KeeperHost['historySnapshot']>
+
+/**
+ * Where the history stands now, for work planned from `source`: a later
+ * revision can still end at the same conversation entry. Read a page at a
+ * time, and not at all when nothing was saved since or its agent was replaced.
+ */
+export const historyNow = async (
+  host: Pick<KeeperHost, 'historySnapshot' | 'historyPages'>,
   sessionId: SessionId,
-  source: NonNullable<ReturnType<typeof projectHistory>['expected']>,
-  throughEventId: string
-): ConversationExpectation => {
-  const latest = projectHistory(
-    sessionId,
-    host.readHistory({ sessionId, raw: false })
-  )
-  if (
-    latest.expected?.incarnation !== source.incarnation ||
-    Handoff.through(latest.entries) !== throughEventId
-  )
+  source: Snapshot,
+  throughEventId: string,
+  signal?: AbortSignal
+): Promise<{ expected: ConversationExpectation; unchanged: boolean }> => {
+  signal?.throwIfAborted()
+  const current = host.historySnapshot(sessionId)
+  const expected = {
+    incarnation: current.definition.incarnation,
+    historyRevision: current.historyRevision
+  }
+  if (current.version === source.version) return { expected, unchanged: true }
+  if (expected.incarnation !== source.definition.incarnation)
+    return { expected, unchanged: false }
+  const projection = createHistoryProjection()
+  const slice = timeSlice()
+  let through: string | undefined
+  for (const entries of host.historyPages(current, { raw: false })) {
+    signal?.throwIfAborted()
+    const part = projectHistory(sessionId, { ...current, entries }, projection)
+    through = Handoff.through(part.entries) ?? through
+    await slice()
+  }
+  signal?.throwIfAborted()
+  return { expected, unchanged: through === throughEventId }
+}
+
+/** Refuse when the conversation moved on since `source`. */
+export const recheckHistory = async (
+  ...args: Parameters<typeof historyNow>
+): Promise<ConversationExpectation> => {
+  const [, sessionId] = args
+  const { expected, unchanged } = await historyNow(...args)
+  if (!unchanged)
     throw new HyperFailure('invalid-request', Handoff.staleMessage, {
       refusal: 'stale-handoff',
       sessionId
     })
-  return latest.expected
+  return expected
 }
 
 /** projectHistory over a snapshot's pages, handing the event loop back between them. */
@@ -751,51 +780,85 @@ export async function* projectedPages(
   report?: (message: string, entryId: string) => void,
   signal?: AbortSignal
 ): AsyncGenerator<
-  Pick<ReturnType<typeof projectHistory>, 'entries' | 'initialBindingId'>
+  ReturnType<typeof projectHistory> & {
+    rows: readonly HistoryEntry<JsonValue>[]
+  }
 > {
   const projection = createHistoryProjection()
   const slice = timeSlice()
   for (const page of pages) {
     if (signal?.aborted) throw new HyperFailure('cancelled', 'The reader left.')
     if (page.length > 0)
-      yield projectHistory(
-        view.sessionId,
-        {
-          entries: page,
-          historyRevision: view.historyRevision,
-          definition: view.definition,
-          resume: view.resume
-        },
-        projection,
-        report
-      )
+      yield {
+        rows: page,
+        ...projectHistory(
+          view.sessionId,
+          {
+            entries: page,
+            historyRevision: view.historyRevision,
+            definition: view.definition,
+            resume: view.resume
+          },
+          projection,
+          report
+        )
+      }
     await slice()
   }
   if (signal?.aborted) throw new HyperFailure('cancelled', 'The reader left.')
 }
+
+/** Whether a row says what the session's settings are. */
+export const changesSettings = (row: HistoryEntry<JsonValue>): boolean =>
+  row.type === 'batch'
+    ? row.batch.settings !== undefined && row.batch.settings.length > 0
+    : row.change !== null &&
+      typeof row.change === 'object' &&
+      !Array.isArray(row.change) &&
+      row.change['type'] === 'session.selection'
 
 /** The whole log as it stood when the read began, read in pages. */
 export const projectHistoryInPages = async (
   host: Pick<KeeperHost, 'historySnapshot' | 'historyPages'>,
   sessionId: string,
   report?: (message: string, entryId: string) => void,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  onPage?: (
+    rows: readonly HistoryEntry<JsonValue>[],
+    part: ReturnType<typeof projectHistory>
+  ) => void
 ) => {
   const view = host.historySnapshot(sessionId as SessionId)
   const entries: LogEntry[] = []
   let initialBindingId: string | undefined
-  for await (const page of projectedPages(
+  let bindingId: string | undefined
+  let settingsRows: HistoryEntry<JsonValue>[] = []
+  for await (const part of projectedPages(
     view,
     host.historyPages(view, { raw: false }),
     report,
     signal
   )) {
-    initialBindingId ??= page.initialBindingId
-    for (const entry of page.entries) entries.push(entry)
+    initialBindingId ??= part.initialBindingId
+    bindingId = part.bindingId
+    for (const entry of part.entries) entries.push(entry)
+    for (const row of part.rows)
+      if (row.incarnation !== view.definition.incarnation) settingsRows = []
+      else if (changesSettings(row)) settingsRows.push(row)
+    onPage?.(part.rows, part)
   }
+  const { definition } = view
   return {
+    source: view,
     entries,
-    initialBindingId: initialBindingId ?? view.definition.incarnation,
-    definition: view.definition
+    initialBindingId: initialBindingId ?? definition.incarnation,
+    bindingId: bindingId ?? definition.incarnation,
+    /** As the agent was started. */
+    definition,
+    /** With the selection made since. */
+    configured: {
+      ...definition,
+      settings: configuredSessionSettings({ definition, entries: settingsRows })
+    }
   }
 }

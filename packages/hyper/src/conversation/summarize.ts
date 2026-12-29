@@ -1,4 +1,3 @@
-import { unique } from 'radash'
 import { z } from 'zod'
 import { createId } from '../events/id.js'
 import type { JsonValue } from '../events/json.js'
@@ -23,24 +22,30 @@ import {
 } from '../failure.js'
 import type { createKeeperHost } from '../host/host.js'
 import type {
+  ConversationExpectation,
   ConversationTarget,
   CreateSessionInput,
   HistoryEntry
 } from '../host/session-store.js'
+import { timeSlice } from '../host/time-slice.js'
 import type { Diagnostic } from '../manager/public.js'
-import { formatHandoff } from './format-handoff.js'
+import { formatHandoffInSteps } from './format-handoff.js'
 import {
   earlierConversationEnd,
   Handoff,
   isConversationEvent
 } from './handoff.js'
 import {
+  changesSettings,
   configuredSessionSettings,
   conversationChange,
+  historyNow,
   projectHistory,
-  sameHistoryAfterFork
+  projectHistoryInPages,
+  recheckHistory
 } from './history.js'
 import { withImageReferences } from './image-text.js'
+import { handoffParts, prepareTurns } from './prepared-turns.js'
 import {
   operationFingerprint,
   prefixReplacement,
@@ -50,19 +55,20 @@ import { openScratch, reportScratch } from './scratch.js'
 import {
   type CompactionSlice,
   conversationRow,
-  extractTurnData,
   inTurnRange,
-  resolvePivotIndex
+  resolvePivotIndexInSteps,
+  type SummaryRow,
+  turnDataInSteps
 } from './slice.js'
 import { writeSummaryTranscript } from './transcript.js'
-import { TurnIndex, type TurnIndexResult } from './turn-index.js'
 import {
   extendTurnIndex,
   readTurnWindow,
   type TurnReadWindow,
   turnOfMessage
 } from './turn-index-cache.js'
-import { turnsFromEntries } from './turns.js'
+import type { ConversationPart, PreparedTurns } from './turns.js'
+import { finishWorkInSlices, sliceWork } from './work.js'
 
 export type { CompactionSlice, CompactionTurnItem } from './slice.js'
 
@@ -146,13 +152,17 @@ export const summarizeRequestOf = (input: SummarizeInput): SummarizeRequest => {
     : { ...rest, direction: 'down', at: point.below }
 }
 
-export const formatSliceForPrompt = (slice: CompactionSlice): string => {
+/** The turns as text for a summarizer that has not seen them. */
+export function* formatSliceInSteps(
+  slice: CompactionSlice
+): Generator<void, string> {
   const chunks: string[] = []
   for (const turn of slice.turns) {
     const lines: string[] = [
       turn.turnId === null ? '### Unassigned' : `### Turn ${turn.turnId}`
     ]
     for (const item of turn.items) {
+      yield
       if (item.type === 'user_message') {
         lines.push(`User: ${withImageReferences(item.text, item.images)}`)
       } else if (item.type === 'assistant_message') {
@@ -224,28 +234,29 @@ export const summarizeResultOf = (entry: CompactedEntry): SummarizeResult => ({
 })
 
 /** Select the visible span and freeze the transcript inputs at one history revision. */
-export const planSummary = (
+export function* planSummaryInSteps(
   input: SummarizeRequest,
   log: readonly LogEntry[],
-  initialBindingId: string | null,
-  includePrefix = false,
-  /** A turn-index window standing in for the whole log. Positions in it are absolute. */
-  windowed?: { offset: number; index: TurnIndexResult }
-) => {
+  { byId, positions, index, visibleTurns: items }: PreparedTurns,
+  options: {
+    includePrefix?: boolean
+    /** Where `log` begins when it is a window of the whole. Positions are absolute. */
+    offset?: number
+  } = {}
+) {
+  const { includePrefix = false, offset = 0 } = options
   const throughEventId = Handoff.through(log)
   if (throughEventId === undefined)
     throw new HyperFailure('other', 'The session log is empty.', {
       sessionId: input.sessionId
     })
 
-  const offset = windowed?.offset ?? 0
-  const byId = new Map(log.map(entry => [entry.id, entry]))
-  const positions = new Map(
-    log.map((entry, index) => [entry.id, offset + index])
+  const pivotIndex = yield* resolvePivotIndexInSteps(
+    items,
+    byId,
+    input.at,
+    input.sessionId
   )
-  const index = windowed?.index ?? TurnIndex.build(log, initialBindingId)
-  const items = TurnIndex.activeItems(log, { index })
-  const pivotIndex = resolvePivotIndex(items, byId, input.at, input.sessionId)
   const pivotItem = items[pivotIndex]
   if (pivotItem?.kind !== 'turn')
     throw new HyperFailure(
@@ -274,13 +285,21 @@ export const planSummary = (
       : items.slice(0, pivotIndex)
 
   const collapsedTurnIds: TurnId[] = []
+  const collapsedSet = new Set<TurnId>()
   const priorCompactionIds: string[] = []
   for (const item of collapsedItems) {
-    if (item.kind === 'turn') collapsedTurnIds.push(item.turn.id)
-    else {
-      collapsedTurnIds.push(...item.compaction.collapsedTurnIds)
-      priorCompactionIds.push(item.compaction.id)
+    yield
+    if (item.kind === 'turn') {
+      collapsedTurnIds.push(item.turn.id)
+      collapsedSet.add(item.turn.id)
+      continue
     }
+    for (const id of item.compaction.collapsedTurnIds) {
+      collapsedTurnIds.push(id)
+      collapsedSet.add(id)
+      yield
+    }
+    priorCompactionIds.push(item.compaction.id)
   }
   const firstCollapsed = collapsedTurnIds[0]
   const lastCollapsed = collapsedTurnIds.at(-1)
@@ -292,59 +311,57 @@ export const planSummary = (
     )
   const collapsedTurns = { from: firstCollapsed, to: lastCollapsed }
 
-  const indexedTurns = index.turns
-  const turnById = new Map(indexedTurns.map(turn => [turn.id, turn]))
-  const sliceTurnsData: ReturnType<typeof extractTurnData>[] = []
-  for (const selected of collapsedItems) {
-    const turn =
-      selected.kind === 'turn' ? turnById.get(selected.turn.id) : undefined
-    if (turn !== undefined) {
-      sliceTurnsData.push(extractTurnData(turn, log, positions, offset))
-    }
+  const pivotPosition = positions.get(pivotItem.turn.started) ?? 0
+  const collapsed: (typeof index.items)[number][] = []
+  const keptIds = new Set<string>()
+  for (const item of index.items) {
+    yield
+    if (
+      includePrefix ||
+      inTurnRange(item, collapsedSet, position =>
+        input.direction === 'up'
+          ? position < pivotPosition
+          : position >= pivotPosition
+      )
+    )
+      collapsed.push(item)
+    else keptIds.add(item.item.id)
   }
 
-  const collapsedSet = new Set(collapsedTurnIds)
-  const pivotPosition = positions.get(pivotItem.turn.started) ?? 0
-  const isCollapsed = (item: (typeof index.items)[number]): boolean =>
-    includePrefix ||
-    inTurnRange(item, collapsedSet, position =>
-      input.direction === 'up'
-        ? position < pivotPosition
-        : position >= pivotPosition
-    )
-  const collapsed: (typeof index.items)[number][] = []
-  const kept: (typeof index.items)[number][] = []
-  for (const item of index.items)
-    (isCollapsed(item) ? collapsed : kept).push(item)
-  const keptIds = new Set(kept.map(({ item }) => item.id))
-  const conversation = collapsed
-  const collapsedEventIds = unique([
-    ...sliceTurnsData
-      .flatMap(data => data.eventIds)
-      .filter(id => !keptIds.has(id)),
-    ...collapsed.map(({ item }) => item.id),
-    ...priorCompactionIds
-  ])
-  const filesChanged = unique(
-    sliceTurnsData.flatMap(data => data.filesChanged)
-  ).sort()
+  const rows: SummaryRow[] = []
+  const eventIds = new Set<string>()
+  const changedPaths = new Set<string>()
+  for (const item of collapsedItems) {
+    if (item.kind !== 'turn') continue
+    const data = yield* turnDataInSteps(item.turn, log, positions, offset)
+    for (const row of data.rows) rows.push(row)
+    for (const path of data.filesChanged) changedPaths.add(path)
+    for (const id of data.eventIds) {
+      if (!keptIds.has(id)) eventIds.add(id)
+      yield
+    }
+  }
   const presentation = (item: (typeof index.items)[number]): number =>
     item.replaced?.[0] === undefined
       ? (item.presentationPosition ?? item.position)
       : presentation(item.replaced[0])
-  const rows = [
-    ...sliceTurnsData.flatMap(data => data.rows),
-    ...conversation.map(item => ({
-      ...conversationRow(item, byId),
-      position: presentation(item)
-    }))
-  ]
+  for (const item of collapsed) {
+    eventIds.add(item.item.id)
+    rows.push({ ...conversationRow(item, byId), position: presentation(item) })
+    yield
+  }
+  for (const id of priorCompactionIds) eventIds.add(id)
+  const collapsedEventIds = [...eventIds]
+  const filesChanged = [...changedPaths].sort()
   rows.sort((a, b) => a.position - b.position)
-  const userMessages: SummarizeResult['userMessages'] = rows.flatMap(row =>
-    row.userMessage === undefined ? [] : [row.userMessage]
-  )
+
+  const userMessages: SummarizeResult['userMessages'] = []
+  const transcriptLines: SummaryRow['transcript'][] = []
   const runs: CompactionSlice['turns'] = []
   for (const row of rows) {
+    yield
+    transcriptLines.push(row.transcript)
+    if (row.userMessage !== undefined) userMessages.push(row.userMessage)
     let run = runs.at(-1)
     if (run === undefined || run.turnId !== row.item.turnId) {
       run = { turnId: row.item.turnId, items: [] }
@@ -374,39 +391,18 @@ export const planSummary = (
     collapsedEventIds,
     userMessages,
     filesChanged,
-    transcriptLines: rows.map(row => row.transcript),
+    transcriptLines,
     keptLastItem: keptItems.at(-1),
     collapsedLastItem: collapsedItems.at(-1),
-    collapsedParts: [
-      ...turnsFromEntries(
-        log,
-        initialBindingId,
-        { providerId: '', settings: {} },
-        { sessionId: input.sessionId },
-        (_provider, model) => unreadModelName(model),
-        false,
-        includePrefix
-          ? undefined
-          : input.direction === 'up'
-            ? { above: pivotTurn }
-            : { below: pivotTurn }
-      )
-    ],
-    keptParts: [
-      ...turnsFromEntries(
-        log,
-        initialBindingId,
-        { providerId: '', settings: {} },
-        { sessionId: input.sessionId },
-        (_provider, model) => unreadModelName(model),
-        false,
-        input.direction === 'up' ? { below: pivotTurn } : { above: pivotTurn }
-      )
-    ],
     pivotUserPreview:
       pivotYouEntry?.type === 'message.user' ? pivotYouEntry.text : ''
   }
 }
+
+type SummaryPlan =
+  ReturnType<typeof planSummaryInSteps> extends Generator<void, infer Plan>
+    ? Plan
+    : never
 
 export const summaryOverride = (
   input: SummarizeRequest
@@ -421,13 +417,17 @@ export const summaryOverride = (
   return input.summary
 }
 
-export const summaryHandoff = (
+export function* summaryHandoffInSteps(
   input: SummarizeRequest,
-  plan: ReturnType<typeof planSummary>,
+  plan: {
+    slice: Pick<CompactionSlice, 'collapsedTurns'>
+    collapsedParts: readonly ConversationPart[]
+    keptParts: readonly ConversationPart[]
+  },
   summary: string,
   transcriptPath: string | null,
   nativePrefix: boolean
-) => {
+): Generator<void, { composedText: string; handoff: string }> {
   const { from, to } = plan.slice.collapsedTurns
   const callerSupplied =
     input.summary !== undefined || typeof input.summarizer === 'function'
@@ -444,8 +444,12 @@ export const summaryHandoff = (
   const kept = nativePrefix ? [] : plan.keptParts
   const parts =
     input.direction === 'up' ? [...collapsed, ...kept] : [...kept, ...collapsed]
-  const render = (items: typeof parts) => {
-    const formatted = formatHandoff(items, { summary: summaryOption }).text
+  const render = function* (
+    items: readonly ConversationPart[]
+  ): Generator<void, string> {
+    const { text: formatted } = yield* formatHandoffInSteps(items, {
+      summary: summaryOption
+    })
     if (items.length !== 0 || callerSupplied) return formatted
     const suffix = `\n\n[Turns]\n${earlierConversationEnd}`
     return `${formatted.slice(0, -suffix.length)}\n${earlierConversationEnd}`
@@ -453,8 +457,8 @@ export const summaryHandoff = (
   const composedText =
     callerSupplied && collapsed.length === 0
       ? summary
-      : render(collapsed).slice(0, -earlierConversationEnd.length - 1)
-  let handoff = render(parts)
+      : (yield* render(collapsed)).slice(0, -earlierConversationEnd.length - 1)
+  let handoff = yield* render(parts)
   if (transcriptPath !== null)
     handoff = `${handoff.slice(0, -earlierConversationEnd.length)}Transcript JSONL: ${transcriptPath}\n${earlierConversationEnd}`
   return { composedText, handoff }
@@ -463,6 +467,8 @@ export const summaryHandoff = (
 type SummaryHost = Pick<
   ReturnType<typeof createKeeperHost>,
   | 'readHistory'
+  | 'historySnapshot'
+  | 'historyPages'
   | 'sessionSnapshot'
   | 'send'
   | 'interactiveRequest'
@@ -481,7 +487,7 @@ type SummaryHost = Pick<
   Partial<
     Pick<
       ReturnType<typeof createKeeperHost>,
-      'historySnapshot' | 'historyPages' | 'readTurnIndexRow' | 'saveTurnIndex'
+      'readTurnIndexRow' | 'saveTurnIndex'
     >
   >
 
@@ -497,13 +503,38 @@ type SummaryOptions = {
   report?: (diagnostic: Diagnostic) => void
 }
 
+/** The conversation a summary is planned from, as one snapshot read it. */
+type SummaryView = {
+  source: ReturnType<SummaryHost['historySnapshot']>
+  bindingId: string
+  definition: ReturnType<typeof projectHistory>['definition']
+}
+
+type ReadForSummary = {
+  view: SummaryView
+  entries: readonly LogEntry[]
+  initialBindingId: string | null
+}
+
+const viewOf = (
+  read: Awaited<ReturnType<typeof projectHistoryInPages>>
+): ReadForSummary => ({
+  entries: read.entries,
+  initialBindingId: read.initialBindingId,
+  view: {
+    source: read.source,
+    bindingId: read.bindingId,
+    definition: read.configured
+  }
+})
+
 const generateSummary = async (
   host: SummaryHost,
   input: SummarizeRequest,
   options: SummaryOptions,
-  view: ReturnType<typeof projectHistory>,
+  view: SummaryView,
   plan: Pick<
-    ReturnType<typeof planSummary>,
+    SummaryPlan,
     'slice' | 'throughEventId' | 'pivotUserPreview' | 'collapsedLastItem'
   >,
   operationId: string,
@@ -511,12 +542,15 @@ const generateSummary = async (
   range?: { words?: number; whole: boolean; fallback?: false; pinned?: true }
 ): Promise<{
   summary: string
-  expected: typeof view.expected
+  expected: ConversationExpectation
   summaryUsage: CompactedEntry['summaryUsage']
 }> => {
   const sessionId = input.sessionId as SessionId
-  const { definition, bindingId } = view
-  let { expected } = view
+  const { source, definition, bindingId } = view
+  let expected: ConversationExpectation = {
+    incarnation: source.definition.incarnation,
+    historyRevision: source.historyRevision
+  }
   const prompt = (sliceText?: string) =>
     buildSummarizerPrompt({
       startsAt:
@@ -563,7 +597,7 @@ const generateSummary = async (
       return input.summarizer(plan.slice)
     const custom = input.summarizer
     if (
-      view.resume !== undefined &&
+      source.resume !== undefined &&
       host.sessionSnapshot({ sessionId, view: true }).pendingHandoff == null &&
       custom?.provider === undefined &&
       custom?.model === undefined &&
@@ -586,12 +620,14 @@ const generateSummary = async (
           // window already pinned its expected revision to one snapshot, and
           // reading the whole log again would replace that with a later one.
           if (range?.pinned !== true) {
-            const latest = projectHistory(
+            const now = await historyNow(
+              host,
               sessionId,
-              host.readHistory({ sessionId, raw: false })
+              source,
+              plan.throughEventId,
+              options.signal
             )
-            if (Handoff.through(latest.entries) === plan.throughEventId)
-              expected = latest.expected
+            if (now.unchanged) expected = now.expected
           }
           options.signal?.throwIfAborted()
           const reply = await scratch(definition, prompt(), {
@@ -626,7 +662,11 @@ const generateSummary = async (
         { sessionId }
       )
     const target = await options.scratchTarget(definition, custom)
-    return scratch(target, prompt(formatSliceForPrompt(plan.slice)))
+    const sliceText = await finishWorkInSlices(
+      formatSliceInSteps(plan.slice),
+      sliceWork(options.signal)
+    )
+    return scratch(target, prompt(sliceText))
   }
   const summary = await generate()
   options.signal?.throwIfAborted()
@@ -689,12 +729,7 @@ type IndexHost = Pick<
 const messageWindowHost = (host: SummaryHost): IndexHost | undefined => {
   const { historySnapshot, historyPages, readTurnIndexRow, saveTurnIndex } =
     host
-  if (
-    historySnapshot === undefined ||
-    historyPages === undefined ||
-    readTurnIndexRow === undefined ||
-    saveTurnIndex === undefined
-  )
+  if (readTurnIndexRow === undefined || saveTurnIndex === undefined)
     return undefined
   return { historySnapshot, historyPages, readTurnIndexRow, saveTurnIndex }
 }
@@ -738,102 +773,75 @@ const messageWindow = async (
 }
 
 /**
- * A projectHistory-shaped view of a message window. When a fork is possible
- * and the window stops short of the log, the tail is folded only far enough
- * to learn the binding and the handoff's through-id.
+ * What a summary needs beyond a message window. When a fork is possible and
+ * the window stops short of the log, the tail is folded only far enough to
+ * learn the binding and the handoff's through-id.
  */
-const viewFromWindow = (
+const viewFromWindow = async (
   host: IndexHost,
   sessionId: SessionId,
   part: TurnReadWindow,
-  snapshot: ReturnType<IndexHost['historySnapshot']>
-): {
-  view: ReturnType<typeof projectHistory>
-  throughEventId: string | undefined
-} => {
-  let bindingId = part.bindingId
-  let throughEventId: string | undefined
+  source: ReturnType<IndexHost['historySnapshot']>,
+  signal?: AbortSignal
+): Promise<ReadForSummary & { throughEventId: string | undefined }> => {
+  const { entries, initialBindingId } = part
   // A warm index already folded this snapshot: its tail binding and its
   // settings. Decoding every page again would re-read the log the window
   // did not need.
-  if (part.settings !== undefined && part.tailBindingId !== undefined) {
+  if (part.settings !== undefined && part.tailBindingId !== undefined)
     return {
-      throughEventId,
+      entries,
+      initialBindingId,
+      throughEventId: undefined,
       view: {
-        entries: part.entries,
-        cursors: new Map(),
-        initialBindingId: (part.initialBindingId ??
-          snapshot.definition
-            .incarnation) as typeof snapshot.definition.incarnation,
+        source,
         bindingId: part.coversEnd ? part.bindingId : part.tailBindingId,
-        resume: snapshot.resume,
-        expected: {
-          incarnation: snapshot.definition.incarnation,
-          historyRevision: snapshot.historyRevision
-        },
-        definition: {
-          ...part.definition,
-          settings: part.settings
-        }
+        definition: { ...part.definition, settings: part.settings }
       }
     }
-  }
   // One pass over this snapshot. Settings keep only the current
   // incarnation's rows. The tail is projected, not stored: the fork needs
   // its binding and the last conversation event, not the entries themselves.
-  const settingsRows: HistoryEntry<JsonValue>[] = []
-  const incarnation = snapshot.definition.incarnation
-  const foldTail =
-    !part.coversEnd && snapshot.resume !== undefined && part.cursor !== null
-  const projection = foldTail ? structuredClone(part.projection) : undefined
-  const pages = host.historyPages(snapshot, { raw: false })
-  try {
-    for (const page of pages) {
-      for (const row of page) {
-        if (row.incarnation !== incarnation) settingsRows.length = 0
-        else settingsRows.push(row)
-      }
-      const cursor = part.cursor
-      if (projection === undefined || cursor === null) continue
-      const fresh = page.filter(row => row.cursor.entry > cursor)
-      if (fresh.length === 0) continue
+  let throughEventId: string | undefined
+  let settingsRows: HistoryEntry<JsonValue>[] = []
+  const { definition } = source
+  const { cursor } = part
+  const projection =
+    !part.coversEnd && source.resume !== undefined && cursor !== null
+      ? structuredClone(part.projection)
+      : undefined
+  const slice = timeSlice()
+  for (const page of host.historyPages(source, { raw: false })) {
+    signal?.throwIfAborted()
+    for (const row of page)
+      if (row.incarnation !== definition.incarnation) settingsRows = []
+      else if (changesSettings(row)) settingsRows.push(row)
+    const fresh =
+      projection === undefined || cursor === null
+        ? []
+        : page.filter(row => row.cursor.entry > cursor)
+    if (fresh.length > 0) {
       const folded = projectHistory(
         sessionId,
-        {
-          entries: fresh,
-          historyRevision: snapshot.historyRevision,
-          definition: snapshot.definition,
-          resume: snapshot.resume
-        },
+        { ...source, entries: fresh },
         projection
       )
       for (const entry of folded.entries)
         if (isConversationEvent(entry.type)) throughEventId = entry.id
     }
-  } finally {
-    pages.return(undefined)
+    await slice()
   }
-  if (projection !== undefined) bindingId = projection.bindingId ?? bindingId
   return {
+    entries,
+    initialBindingId,
     throughEventId,
     view: {
-      entries: part.entries,
-      cursors: new Map(),
-      // A checkpoint stores the id as text. It is the incarnation the window
-      // started in, or the session's own when the window has none.
-      initialBindingId: (part.initialBindingId ??
-        snapshot.definition
-          .incarnation) as typeof snapshot.definition.incarnation,
-      bindingId,
-      resume: snapshot.resume,
-      expected: {
-        incarnation: snapshot.definition.incarnation,
-        historyRevision: snapshot.historyRevision
-      },
+      source,
+      bindingId: projection?.bindingId ?? part.bindingId,
       definition: {
         ...part.definition,
         settings: configuredSessionSettings({
-          definition: snapshot.definition,
+          definition,
           entries: settingsRows
         })
       }
@@ -888,24 +896,35 @@ export const summarizeRange = async (
   const viewed =
     window === undefined || indexed === undefined || snapshot === undefined
       ? undefined
-      : viewFromWindow(indexed, sessionId, window, snapshot)
-  const view =
-    viewed?.view ??
-    projectHistory(sessionId, host.readHistory({ sessionId, raw: false }))
-  const index =
-    window?.index ?? TurnIndex.build(view.entries, view.initialBindingId)
-  const active = TurnIndex.activeItems(view.entries, { index })
+      : await viewFromWindow(
+          indexed,
+          sessionId,
+          window,
+          snapshot,
+          options.signal
+        )
+  const budget = sliceWork(options.signal)
+  const { view, entries, initialBindingId } =
+    viewed ??
+    viewOf(
+      await projectHistoryInPages(host, sessionId, undefined, options.signal)
+    )
+  const prepared = await prepareTurns(entries, initialBindingId, budget, window)
+  const { byId, index, visibleTurns: active } = prepared
   const first = active.find(item => item.kind === 'turn')
   const visibleFrom =
     fromTurn !== undefined &&
     active.some(item => item.kind === 'turn' && item.turn.id === fromTurn)
       ? fromTurn
       : undefined
-  const summaryIds = unique(
-    index.items.flatMap(({ item }) =>
-      item.kind === 'compaction' ? item.collapsedTurnIds : []
-    )
-  )
+  const summarized = new Set<TurnId>()
+  for (const { item } of index.items) {
+    if (item.kind === 'compaction')
+      for (const id of item.collapsedTurnIds) summarized.add(id)
+    const pause = budget()
+    if (pause !== undefined) await pause
+  }
+  const summaryIds = [...summarized]
   const whole =
     input.above === undefined &&
     input.below === undefined &&
@@ -914,7 +933,7 @@ export const summarizeRange = async (
   const message =
     boundary === undefined
       ? undefined
-      : view.entries.find(
+      : entries.find(
           entry =>
             entry.type === 'message.user' &&
             (entry.id === boundary.messageId ||
@@ -953,13 +972,12 @@ export const summarizeRange = async (
       ? {}
       : { prompt: { template: input.prompt } })
   }
-  const byId = new Map(view.entries.map(entry => [entry.id, entry]))
   const plan: Pick<
-    ReturnType<typeof planSummary>,
+    SummaryPlan,
     'slice' | 'throughEventId' | 'pivotUserPreview' | 'collapsedLastItem'
   > = summaryOnly
     ? {
-        throughEventId: Handoff.through(view.entries)!,
+        throughEventId: Handoff.through(entries)!,
         pivotUserPreview: '',
         collapsedLastItem: active.at(-1),
         slice: {
@@ -975,14 +993,12 @@ export const summarizeRange = async (
           }))
         }
       }
-    : planSummary(
-        summaryInput,
-        view.entries,
-        view.initialBindingId,
-        whole,
-        window === undefined
-          ? undefined
-          : { offset: window.offset, index: window.index }
+    : await finishWorkInSlices(
+        planSummaryInSteps(summaryInput, entries, prepared, {
+          includePrefix: whole,
+          offset: window?.offset ?? 0
+        }),
+        budget
       )
   if (viewed?.throughEventId !== undefined)
     plan.throughEventId = viewed.throughEventId
@@ -1031,9 +1047,8 @@ export const summarize = async (
   const existing = await replacement.replay()
   if (existing !== undefined) return summarizeResultOf(existing)
 
-  const view = projectHistory(
-    sessionId,
-    host.readHistory({ sessionId, raw: false })
+  const { view, entries, initialBindingId } = viewOf(
+    await projectHistoryInPages(host, sessionId, undefined, options.signal)
   )
   if (!host.sessionSnapshot({ sessionId }).idle)
     throw new HyperFailure(
@@ -1043,9 +1058,13 @@ export const summarize = async (
     )
   const unfinished = unfinishedWork(host, sessionId, 'summarizing')
   if (unfinished !== undefined) throw unfinished
-  const plan = planSummary(input, view.entries, view.initialBindingId)
-  const { definition, bindingId } = view
-  let { expected } = view
+  const budget = sliceWork(options.signal)
+  const prepared = await prepareTurns(entries, initialBindingId, budget)
+  const plan = await finishWorkInSlices(
+    planSummaryInSteps(input, entries, prepared),
+    budget
+  )
+  const { source, definition, bindingId } = view
   if (options.canDeliverHandoff?.(definition.providerId) === false)
     throw unsupportedByProvider(
       definition.providerId,
@@ -1062,13 +1081,12 @@ export const summarize = async (
     plan,
     operationId
   )
-  expected = generated.expected
   const { summary, summaryUsage } = generated
 
   const last = plan.keptLastItem
   const point =
     input.direction === 'down' &&
-    view.resume !== undefined &&
+    source.resume !== undefined &&
     last?.kind === 'turn' &&
     last.turn.bindingId === bindingId &&
     last.turn.vendorTurnId !== null
@@ -1084,14 +1102,35 @@ export const summarize = async (
           lines: plan.transcriptLines
         })
       : null
-  const compacted = await replacement.apply(point, (id, mode) => {
+  const partsOf = (range: { above: TurnId } | { below: TurnId }) =>
+    handoffParts(
+      budget,
+      entries,
+      initialBindingId,
+      { providerId: '', settings: {} },
+      { sessionId },
+      (_provider, model) => unreadModelName(model),
+      false,
+      range,
+      undefined,
+      prepared
+    )
+  const { pivotTurn } = plan.slice
+  const above = await partsOf({ above: pivotTurn })
+  const below = await partsOf({ below: pivotTurn })
+  const [collapsedParts, keptParts] =
+    input.direction === 'up' ? [above, below] : [below, above]
+  const compacted = await replacement.apply(point, async (id, mode) => {
     const nativePrefix = mode.kind === 'fork'
-    const { composedText, handoff } = summaryHandoff(
-      input,
-      plan,
-      summary,
-      transcriptPath,
-      nativePrefix
+    const { composedText, handoff } = await finishWorkInSlices(
+      summaryHandoffInSteps(
+        input,
+        { slice: plan.slice, collapsedParts, keptParts },
+        summary,
+        transcriptPath,
+        nativePrefix
+      ),
+      budget
     )
     const marker: CompactedEntry = {
       formatVersion: 1,
@@ -1121,11 +1160,12 @@ export const summarize = async (
       input: {
         sessionId,
         operationId: id,
-        expected: sameHistoryAfterFork(
+        expected: await recheckHistory(
           host,
           sessionId,
-          expected,
-          plan.throughEventId
+          source,
+          plan.throughEventId,
+          options.signal
         ),
         mode,
         historyChange: conversationChange(id, fingerprint, marker),

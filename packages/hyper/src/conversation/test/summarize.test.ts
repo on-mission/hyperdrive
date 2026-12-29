@@ -4,12 +4,7 @@ import { join } from 'node:path'
 import { expect, test } from 'vitest'
 import { TurnId } from '../../events/turn-id.js'
 import { formatHandoff } from '../format-handoff.js'
-import {
-  formatSliceForPrompt,
-  planSummary,
-  type SummarizeRequest,
-  summaryHandoff
-} from '../summarize.js'
+import type { SummarizeRequest } from '../summarize.js'
 import { writeSummaryTranscript } from '../transcript.js'
 import {
   entry,
@@ -17,6 +12,11 @@ import {
   reassignedLateSteer,
   turns
 } from './history-fixture.js'
+import {
+  formatSliceForPrompt,
+  planSummary,
+  summaryHandoff
+} from './plan-summary.js'
 
 test('both summary directions keep a reassigned late steer on its own turn', () => {
   const history = reassignedLateSteer()

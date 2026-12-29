@@ -5,6 +5,7 @@ import { assertIdentifier } from '../events/id.js'
 import type { TurnId } from '../events/turn-id.js'
 import { syncDirectory } from '../platform/file-io.js'
 import { isErrno } from '../platform/index.js'
+import { sliceWork } from './work.js'
 
 /** Place the immutable transcript before committing a marker that names it. */
 export const writeSummaryTranscript = async (input: {
@@ -18,7 +19,14 @@ export const writeSummaryTranscript = async (input: {
   const name = `${input.compactionId}-${input.collapsedTurns.from}-to-${input.collapsedTurns.to}.jsonl`
   const path = join(directory, name)
   const temporary = join(directory, `.${name}.${randomUUID()}.tmp`)
-  const content = input.lines.map(line => `${JSON.stringify(line)}\n`).join('')
+  const budget = sliceWork()
+  const rows: string[] = []
+  for (const line of input.lines) {
+    rows.push(`${JSON.stringify(line)}\n`)
+    const pause = budget()
+    if (pause !== undefined) await pause
+  }
+  const content = rows.join('')
 
   await mkdir(directory, { recursive: true, mode: 0o700 })
   await syncDirectory(input.sessionDirectory)

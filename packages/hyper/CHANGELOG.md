@@ -45,6 +45,7 @@ Breaking changes to behavior.
 
 Other changes.
 
+- `handoff()`, `planSwitch()`, `switchSession()`, `summarize()` and `summarizeRange()` no longer block your process while they read, index and write out a long conversation: the work is done in short slices, as `restoreTo()` and `ask()` do it. The text is the same.
 - `status()` for Claude reports `not-installed` when the provider has no `dataDirectory`, instead of ready. Starting a session already failed then, because Hyper runs the Claude Agent SDK from that folder.
 
 ## 0.1.1

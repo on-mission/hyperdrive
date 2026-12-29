@@ -4,7 +4,7 @@ import type { TurnId } from '../../events/turn-id.js'
 import type { SourceKey } from '../../keeper/record.js'
 import { projectHistoryInPages } from '../history.js'
 import { readConversation } from '../index.js'
-import { planSummary, summarizeRange } from '../summarize.js'
+import { summarizeRange } from '../summarize.js'
 import {
   extendTurnIndex,
   readTurnWindow,
@@ -14,6 +14,7 @@ import {
 } from '../turn-index-cache.js'
 import { type ConversationPart, readTurns, turnsFromEntries } from '../turns.js'
 import { entry, turns } from './history-fixture.js'
+import { planSummary } from './plan-summary.js'
 import { fakeHost, name, sessionId } from './turn-index-fake-host.js'
 import { generated } from './turn-index-generator.js'
 
@@ -1142,15 +1143,18 @@ test('a summary range without a window refreshes the fork revision', async () =>
   let reads = 0
   let revision: number | undefined
   const host = {
-    readHistory: () => {
+    historySnapshot: () => {
       reads++
       return {
         sessionId,
         historyRevision: reads,
+        version: String(reads),
         definition,
-        resume: { vendorSessionId: 'vendor' },
-        entries
+        resume: { vendorSessionId: 'vendor' }
       }
+    },
+    *historyPages() {
+      yield entries
     },
     forksAsItIs: async () => true,
     sessionSnapshot: () => ({
