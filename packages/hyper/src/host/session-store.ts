@@ -97,6 +97,7 @@ import { repairGrokFinishedTools } from './store-migrations/11-grok-finished-too
 import { messageTailSchema } from './store-migrations/12-message-tail.js'
 import { rawHistoryChunkSchema } from './store-migrations/13-raw-history-chunks.js'
 import { historyGenerationSchema } from './store-migrations/14-history-generation.js'
+import { rawHistorySlotSchema } from './store-migrations/15-raw-history-slots.js'
 import {
   changedHistoryRepair,
   finishHistoryRepair,
@@ -258,9 +259,13 @@ export class HistoryDecodeError extends Error {
   }
 }
 
+// Only the public raw path receives payloads for ordinary vendor frames.
+export type HistoryRaw = boolean | 'slots' | 'display'
+
 export type HistoryEntry<Body extends JsonValue> = {
   cursor: HistoryCursor
   decodeIssues?: readonly HistoryDecodeIssue[]
+  missingRawSlots?: true
   incarnation: Incarnation
   definition: SessionDefinition
   resume: ResumeHandle | undefined
@@ -274,10 +279,10 @@ type StoredHistory<Body extends JsonValue> =
   | Omit<Extract<HistoryEntry<Body>, { type: 'change' }>, 'cursor'>
 
 type LocalHistory<Body extends JsonValue> =
-  | Omit<
+  | (Omit<
       Extract<StoredHistory<Body>, { type: 'batch' }>,
       'definition' | 'incarnation' | 'decodeIssues'
-    >
+    > & { rawKeys?: readonly SourceKey[] })
   | Omit<
       Extract<StoredHistory<Body>, { type: 'change' }>,
       'definition' | 'incarnation' | 'decodeIssues'
@@ -529,7 +534,7 @@ const writePortableValues = false
  * store's `PRAGMA user_version`. Raise it with a new step in
  * `store-migrations` whenever a saved shape changes.
  */
-export const sessionStoreVersion = 14
+export const sessionStoreVersion = 15
 
 export class DurableSessionStore<Body extends JsonValue> {
   private currentDefinition: SessionDefinition
@@ -662,6 +667,7 @@ export class DurableSessionStore<Body extends JsonValue> {
         ${historyTypeSchema}
         ${messageTailSchema}
         ${historyGenerationSchema}
+        ${rawHistorySlotSchema}
         PRAGMA user_version = ${sessionStoreVersion};
       `)
       db.prepare('INSERT INTO bindings VALUES (?, ?, NULL)').run(
@@ -2480,7 +2486,7 @@ export class DurableSessionStore<Body extends JsonValue> {
    */
   historyAt(
     positions: readonly number[],
-    raw: boolean,
+    raw: HistoryRaw,
     bindings?: ReturnType<DurableSessionStore<Body>['savedBindings']>
   ): readonly HistoryEntry<Body>[] {
     const entries: HistoryEntry<Body>[] = []
@@ -2493,7 +2499,8 @@ export class DurableSessionStore<Body extends JsonValue> {
             raw,
             `WHERE position IN (${marks}) ORDER BY position`
           ).iterate(...chunk),
-          bindings
+          bindings,
+          raw
         )
       )
     }
@@ -2622,7 +2629,10 @@ export class DurableSessionStore<Body extends JsonValue> {
       value = {
         type: 'batch',
         resume: row.resume,
-        batch: { ...batch, raw: [] }
+        batch: { ...batch, raw: [] },
+        ...(frames.length === 0
+          ? {}
+          : { rawKeys: frames.map(frame => frame.key) })
       }
     } else if (rawChange(row.change)) {
       raw = row.change
@@ -3150,10 +3160,22 @@ export class DurableSessionStore<Body extends JsonValue> {
       }))
   }
 
-  private historyRows(raw: boolean, where: string) {
+  private historyRows(raw: HistoryRaw, where: string) {
+    const columns =
+      raw === true
+        ? ', history_raw.value AS raw, history_raw.codec AS raw_codec'
+        : raw === false
+          ? ''
+          : ', history_raw.position AS raw_position, history_raw_slots.position AS slot_position, history_raw_slots.keys AS raw_keys'
+    const joins =
+      raw === false
+        ? ''
+        : raw === true
+          ? 'LEFT JOIN history_raw USING (position)'
+          : 'LEFT JOIN history_raw USING (position) LEFT JOIN history_raw_slots USING (position)'
     return this.db.prepare(
-      `SELECT history.position, history.binding, history.source, history.seq, history.value${raw ? ', history_raw.value AS raw, history_raw.codec AS raw_codec' : ''}
-       FROM history ${raw ? 'LEFT JOIN history_raw USING (position)' : ''} ${where}`
+      `SELECT history.position, history.binding, history.source, history.seq, history.value${columns}
+       FROM history ${joins} ${where}`
     )
   }
 
@@ -3168,12 +3190,112 @@ export class DurableSessionStore<Body extends JsonValue> {
       : this.rawCodec.decode(bytes, codec)
   }
 
+  private unpackRawFrames(row: Record<string, unknown>, change: boolean) {
+    if (row['raw'] == null) return undefined
+    return decodeHistoryBlob<JsonValue | HistoryBatch<Body>['raw']>(
+      row['raw'] as Uint8Array,
+      'raw',
+      value =>
+        change
+          ? fieldsOf(value)?.['type'] === 'raw'
+          : Array.isArray(value) &&
+            value.every(frame => {
+              const entry = fieldsOf(frame)
+              return (
+                typeof entry?.['key'] === 'string' &&
+                Object.hasOwn(entry, 'frame') &&
+                typeof entry['at'] === 'number'
+              )
+            }),
+      bytes => this.decodeRawHistory(bytes, row['raw_codec'])
+    )
+  }
+
+  /**
+   * Lazily remember the ordering keys of legacy vendor batches, one large
+   * value at a time. Resume from the last durable position after a yield or
+   * restart. A null layout makes subsequent reads diagnose that raw row.
+   */
+  async prepareRawSlots(
+    through: number,
+    assertOpen: () => void
+  ): Promise<boolean> {
+    const rewrite = this.historyGeneration().rewrite
+    const progress = this.db
+      .prepare(
+        'SELECT position, rewrite FROM history_raw_slots_progress WHERE id = 1'
+      )
+      .get()
+    let position =
+      progress?.['rewrite'] === rewrite ? Number(progress?.['position']) : 0
+    const next = this.db.prepare(
+      'SELECT position, length(value) AS bytes FROM history_raw WHERE position > ? AND position <= ? ORDER BY position LIMIT 32'
+    )
+    const known = this.db.prepare(
+      'SELECT 1 FROM history_raw_slots WHERE position = ?'
+    )
+    const read = this.db.prepare('SELECT value FROM history WHERE position = ?')
+    const readRaw = this.db.prepare(
+      'SELECT value AS raw, codec AS raw_codec FROM history_raw WHERE position = ?'
+    )
+    const write = this.db.prepare(
+      'INSERT OR IGNORE INTO history_raw_slots VALUES (?, ?)'
+    )
+    const mark = this.db.prepare(
+      'INSERT OR REPLACE INTO history_raw_slots_progress VALUES (1, ?, ?)'
+    )
+    while (position < through) {
+      assertOpen()
+      if (this.historyGeneration().rewrite !== rewrite) return false
+      const rows = next.all(position, through)
+      const layouts: { position: number; keys: Uint8Array | null }[] = []
+      let decoded = 0
+      for (const row of rows) {
+        position = Number(row['position'])
+        if (known.get(position) !== undefined) continue
+        const saved = read.get(position)
+        if (saved === undefined) continue
+        const value = decodeHistoryBlob<LocalHistory<Body>>(
+          saved['value'] as Uint8Array,
+          'row',
+          readableHistoryRow
+        ).value
+        if (value?.type !== 'batch' || value.rawKeys !== undefined) continue
+        const frameRow = readRaw.get(position)
+        if (frameRow === undefined) continue
+        const raw = this.unpackRawFrames(frameRow, false)
+        layouts.push({
+          position,
+          keys:
+            raw?.value === undefined
+              ? null
+              : encodeSavedValue(
+                  (raw.value as unknown as HistoryBatch<Body>['raw']).map(
+                    frame => frame.key
+                  )
+                )
+        })
+        decoded += Number(row['bytes'])
+        if (decoded >= 1024 * 1024) break
+      }
+      if (rows.length === 0) position = through
+      this.transaction(() => {
+        for (const layout of layouts) write.run(layout.position, layout.keys)
+        mark.run(position, rewrite)
+      })
+      if (position < through) await setImmediate()
+    }
+    return true
+  }
+
   private unpackHistory(
     rows: Iterable<Record<string, unknown>>,
     bindings: ReturnType<
       DurableSessionStore<Body>['savedBindings']
-    > = this.savedBindings()
+    > = this.savedBindings(),
+    mode: HistoryRaw = false
   ): HistoryEntry<Body>[] {
+    let readRaw: StatementSync | undefined
     const byBinding = new Map(
       bindings.map(
         binding => [binding.definition.incarnation, binding] as const
@@ -3186,26 +3308,48 @@ export class DurableSessionStore<Body extends JsonValue> {
       const saved = decodeHistoryBlob<
         LocalHistory<Body> & Pick<HistoryEntry<Body>, 'decodeIssues'>
       >(row['value'] as Uint8Array, 'row', readableHistoryRow)
-      const raw =
-        row['raw'] == null
-          ? undefined
-          : decodeHistoryBlob<JsonValue | HistoryBatch<Body>['raw']>(
-              row['raw'] as Uint8Array,
-              'raw',
-              value =>
-                saved.value?.type === 'change'
-                  ? fieldsOf(value)?.['type'] === 'raw'
-                  : Array.isArray(value) &&
-                    value.every(frame => {
-                      const entry = fieldsOf(frame)
-                      return (
-                        typeof entry?.['key'] === 'string' &&
-                        Object.hasOwn(entry, 'frame') &&
-                        typeof entry['at'] === 'number'
-                      )
-                    }),
-              bytes => this.decodeRawHistory(bytes, row['raw_codec'])
+      let raw = this.unpackRawFrames(row, saved.value?.type === 'change')
+      let keys: readonly SourceKey[] | undefined
+      let missingRawSlots: true | undefined
+      if (row['raw_position'] != null) {
+        const isChange = saved.value?.type === 'change'
+        if (row['slot_position'] != null && row['raw_keys'] != null) {
+          const value = decodeHistoryBlob<readonly SourceKey[]>(
+            row['raw_keys'] as Uint8Array,
+            'raw',
+            item =>
+              Array.isArray(item) && item.every(key => typeof key === 'string')
+          ).value
+          keys = value
+        } else if (
+          row['slot_position'] == null &&
+          saved.value?.type === 'batch'
+        ) {
+          keys = saved.value.rawKeys
+        }
+        if (keys === undefined) {
+          if (row['slot_position'] == null && saved.value?.type === 'batch')
+            missingRawSlots = true
+          const mustDecode =
+            mode === 'slots' ||
+            isChange ||
+            row['slot_position'] != null ||
+            saved.issue !== undefined
+          if (mustDecode) {
+            readRaw ??= this.db.prepare(
+              'SELECT value AS raw, codec AS raw_codec FROM history_raw WHERE position = ?'
             )
+            const selected = readRaw.get(Number(row['position']))
+            if (selected !== undefined) {
+              raw = this.unpackRawFrames(selected, isChange)
+              if (!isChange && Array.isArray(raw?.value))
+                keys = (raw.value as unknown as HistoryBatch<Body>['raw']).map(
+                  frame => frame.key
+                )
+            }
+          } else missingRawSlots = true
+        }
+      }
       const decodeIssues = [
         ...(saved.value?.decodeIssues ?? []),
         saved.issue,
@@ -3217,7 +3361,8 @@ export class DurableSessionStore<Body extends JsonValue> {
         cursor: { entry: Number(row['position']), eventIndex: null },
         resume:
           row['source'] === 'keeper' ? binding.resume : saved.value?.resume,
-        ...(decodeIssues.length === 0 ? {} : { decodeIssues })
+        ...(decodeIssues.length === 0 ? {} : { decodeIssues }),
+        ...(missingRawSlots === undefined ? {} : { missingRawSlots })
       }
       if (saved.issue !== undefined)
         return {
@@ -3246,7 +3391,10 @@ export class DurableSessionStore<Body extends JsonValue> {
         type: 'batch',
         batch: {
           ...saved.value.batch,
-          raw: (raw?.value ?? []) as HistoryBatch<Body>['raw']
+          raw:
+            keys === undefined
+              ? ((raw?.value ?? []) as HistoryBatch<Body>['raw'])
+              : keys.map(key => ({ type: 'raw', key, at: 0, frame: null }))
         }
       }
     })
@@ -3262,7 +3410,7 @@ export class DurableSessionStore<Body extends JsonValue> {
   historyRange(
     after: number,
     through: number,
-    raw: boolean,
+    raw: HistoryRaw,
     bindings?: ReturnType<DurableSessionStore<Body>['savedBindings']>
   ): readonly HistoryEntry<Body>[] {
     return this.unpackHistory(
@@ -3270,7 +3418,8 @@ export class DurableSessionStore<Body extends JsonValue> {
         raw,
         'WHERE position > ? AND position <= ? ORDER BY position'
       ).iterate(after, through),
-      bindings
+      bindings,
+      raw
     )
   }
 
@@ -3303,11 +3452,16 @@ export class DurableSessionStore<Body extends JsonValue> {
     }
   }
 
-  historySince(from: HistoryTail, raw = true): readonly HistoryEntry<Body>[] {
+  historySince(
+    from: HistoryTail,
+    raw: HistoryRaw = true
+  ): readonly HistoryEntry<Body>[] {
     return this.unpackHistory(
       this.historyRows(raw, 'WHERE position > ? ORDER BY position').iterate(
         from.position
-      )
+      ),
+      undefined,
+      raw
     )
   }
 

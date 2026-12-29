@@ -82,6 +82,7 @@ import {
 } from '../host/message-queue.js'
 import { UnreadableMessageTail } from '../host/message-tail-store.js'
 import type { SendResult } from '../host/send/types.js'
+import type { HistoryRaw } from '../host/session-store.js'
 import type { StoreMigrationProgress } from '../host/store-migrations/stores.js'
 import { storeOpenFailure } from '../host/store-migrations/stores.js'
 import { type StoreSlice, storeWork } from '../host/store-work.js'
@@ -540,32 +541,39 @@ export const createSessionManagerForKeeper = async (
     types?: readonly Entry['type'][] | undefined,
     indexed?: { value: boolean } | undefined,
     canonical = true,
-    beforeProject?: () => void
+    beforeProject?: () => void,
+    raw: HistoryRaw = true
   ): Promise<Entry | undefined> => {
     // A typed walk is only a whole read. A suffix continues a projection that
     // already saw every row, and an `after` anchor may be a type nobody asked
     // for, so both still read the whole log and filter afterwards.
     const typed =
       types !== undefined && from === undefined
-        ? await host.historyPagesTyped(view, walkTypes(types))
+        ? await host.historyPagesTyped(view, walkTypes(types), raw)
         : undefined
     if (typed !== undefined && indexed !== undefined) indexed.value = true
     const pages =
       typed ??
       host.historyPages(view, {
-        raw: true,
+        raw,
         ...(from === undefined
           ? {}
           : { after: { entry: from, eventIndex: null } })
       })
     const slice = timeSlice()
     let last: Entry | undefined
+    let needsRawSlots = false
     try {
       for (;;) {
         let entries: Entry[]
         try {
           const page = pages.next()
           if (page.done) break
+          if (
+            raw === 'slots' &&
+            page.value.some(row => row.missingRawSlots === true)
+          )
+            needsRawSlots = true
           const history = {
             entries: page.value,
             historyRevision: view.historyRevision,
@@ -592,6 +600,7 @@ export const createSessionManagerForKeeper = async (
       // Ends the walk early too, which closes the store it holds open.
       pages.return(undefined)
     }
+    if (needsRawSlots) prepareReadSlots(view)
     return last
   }
   /** Hands on only the entries after `after`; `found` turns true once it has passed. */
@@ -624,6 +633,7 @@ export const createSessionManagerForKeeper = async (
       after: string | null
       live?: boolean
       canonical?: boolean
+      raw?: boolean
       types?: readonly Entry['type'][]
     },
     onEntries: (entries: Entry[]) => void | Promise<void>
@@ -637,6 +647,7 @@ export const createSessionManagerForKeeper = async (
     const id = asId(sessionId)
     if (!hasSession(id)) history(sessionId)
     const { after } = input
+    const raw = input.raw === false ? 'slots' : true
     let savedCache: ReturnType<KeeperHost['readReaderCache']>
     let view: ReturnType<KeeperHost['historySnapshot']>
     try {
@@ -695,7 +706,9 @@ export const createSessionManagerForKeeper = async (
           undefined,
           undefined,
           undefined,
-          input.canonical
+          input.canonical,
+          undefined,
+          raw
         )
       } catch (error) {
         // An unusable cache is never authoritative; once entries went out, the error stands.
@@ -733,7 +746,9 @@ export const createSessionManagerForKeeper = async (
       undefined,
       input.live === true || input.after !== null ? undefined : input.types,
       indexed,
-      input.canonical
+      input.canonical,
+      undefined,
+      raw
     )
     const tail = view.tail
     if (input.live && savedCache?.epoch === view.epoch)
@@ -1082,7 +1097,7 @@ export const createSessionManagerForKeeper = async (
         let anchor = reuse ? previous.anchor : undefined
         const slice = timeSlice()
         for (const entries of host.historyPages(view, {
-          raw: true,
+          raw: 'slots',
           after: { entry: from, eventIndex: null }
         })) {
           if (phase !== 'open' || !known.has(id)) return
@@ -1499,6 +1514,31 @@ export const createSessionManagerForKeeper = async (
       publishLater(sessionId)
     }
   })
+  const preparingRawSlots = new Set<SessionId>()
+  const prepareReadSlots = (
+    view: ReturnType<KeeperHost['historySnapshot']>
+  ): void => {
+    const id = view.sessionId
+    if (preparingRawSlots.has(id)) return
+    preparingRawSlots.add(id)
+    setImmediate(() => {
+      if (phase !== 'open') {
+        preparingRawSlots.delete(id)
+        return
+      }
+      void host
+        .prepareMessageTailSlots(view, () => {
+          if (phase !== 'open') throw releasedFolder()
+        })
+        .catch(error => {
+          if (phase === 'open')
+            report(`Could not prepare raw slots: ${String(error)}`, {
+              sessionId: id
+            })
+        })
+        .finally(() => preparingRawSlots.delete(id))
+    })
+  }
   const messageTail = createMessageTail(
     host,
     nameModel,
@@ -3236,7 +3276,9 @@ export const createSessionManagerForKeeper = async (
                 undefined,
                 indexed.types,
                 undefined,
-                false
+                false,
+                undefined,
+                indexed.raw === true ? true : 'display'
               )
               part = recentPart(entries, indexed.messages, indexed)
             }
@@ -3262,6 +3304,7 @@ export const createSessionManagerForKeeper = async (
           {
             after,
             canonical: indexed.types === undefined,
+            raw: indexed.raw === true,
             ...(indexed.types === undefined ? {} : { types: indexed.types })
           },
           async page => {
@@ -3299,10 +3342,15 @@ export const createSessionManagerForKeeper = async (
       let anchor: Entry | undefined
       const window: Entry[] = []
       const lastInRow = new Map<number, number>()
-      const pages = host.historyPages(view, { raw: true })
+      const pages = host.historyPages(view, {
+        raw: input.raw === true ? true : 'slots'
+      })
       const slice = timeSlice()
+      let needsRawSlots = false
       try {
         for (const entries of pages) {
+          if (entries.some(row => row.missingRawSlots === true))
+            needsRawSlots = true
           for (const entry of project.iterate({ ...view, entries })) {
             if (entry.seq === undefined) throw sequenceCapacity(id)
             anchor = entry
@@ -3319,6 +3367,7 @@ export const createSessionManagerForKeeper = async (
       } finally {
         pages.return(undefined)
       }
+      if (needsRawSlots) prepareReadSlots(view)
       const { through, overflow } = project.position()
       if (overflow) throw sequenceCapacity(id)
       const cachedHead = sequenceHeads.get(id)
