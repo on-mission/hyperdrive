@@ -509,6 +509,18 @@ export const createMessageTail = (
     const through = stableThrough(view)
     try {
       await pause()
+      if (indexReleases) {
+        const staged = index(id, store =>
+          store.at(releaseCoverageSlot).stagedPayload()
+        )
+        if (staged !== undefined)
+          while (
+            index(id, store =>
+              store.at(releaseCoverageSlot).discardPayload(staged)
+            )
+          )
+            await yieldPage()
+      }
       if (!onIdle && !invalid.has(id)) {
         const metadata = index(id, store => store.seekMetadata(0))
         if (
@@ -897,9 +909,7 @@ export const createMessageTail = (
           const chunk = 128 * 1024
           let value: Uint8Array | { messageTailPayload: string } = bytes
           if (bytes.byteLength > chunk) {
-            // A parked release build retries from the same durable point.
-            // Reuse its chunk keys rather than leaving abandoned payloads.
-            const payload = indexReleases ? String(saved.cursor) : randomUUID()
+            const payload = randomUUID()
             for (let offset = 0; offset < bytes.byteLength; offset += chunk) {
               assertOpen()
               const writeSlice = timing?.start()

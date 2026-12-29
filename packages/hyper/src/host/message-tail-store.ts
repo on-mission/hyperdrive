@@ -610,9 +610,30 @@ export class MessageTailStore {
         ON message_tail_payload_ref (payload)
     `)
     )
-    this.prepare(
-      'INSERT OR REPLACE INTO message_tail_payload VALUES (?, ?, ?)'
-    ).run(payload, part, bytes)
+    const write = () =>
+      this.prepare('INSERT INTO message_tail_payload VALUES (?, ?, ?)').run(
+        payload,
+        part,
+        bytes
+      )
+    if (this.slot !== releaseCoverageSlot || part !== 0) {
+      write()
+      return
+    }
+    // Track the unfinished release checkpoint across parking and exit.
+    this.transaction(() => {
+      this.prepare(
+        'INSERT OR REPLACE INTO message_tail_payload_ref VALUES (-2, ?)'
+      ).run(payload)
+      write()
+    })
+  }
+
+  stagedPayload(): string | undefined {
+    if (!this.exists(prefix(this.slot) + 'payload_ref')) return undefined
+    return this.prepare(
+      'SELECT payload FROM message_tail_payload_ref WHERE cursor = -2'
+    ).get()?.['payload'] as string | undefined
   }
 
   discardPayload(payload: string): boolean {
@@ -620,10 +641,16 @@ export class MessageTailStore {
     const removed = this.prepare(`
       DELETE FROM message_tail_payload WHERE rowid IN (
         SELECT rowid FROM message_tail_payload WHERE payload = ? AND
-          NOT EXISTS (SELECT 1 FROM message_tail_payload_ref WHERE payload = ?)
-          LIMIT 4
+          NOT EXISTS (
+            SELECT 1 FROM message_tail_payload_ref WHERE payload = ? AND cursor != -2
+          )
+        LIMIT 4
       )
     `).run(payload, payload).changes
+    if (removed !== 4 && this.slot === releaseCoverageSlot)
+      this.prepare(
+        'DELETE FROM message_tail_payload_ref WHERE cursor = -2 AND payload = ?'
+      ).run(payload)
     return removed === 4
   }
 
@@ -693,6 +720,16 @@ export class MessageTailStore {
         }
         update(-1)
         if (checkpoint) update(head.cursor)
+        if (this.slot === releaseCoverageSlot) {
+          this.prepare(
+            'DELETE FROM message_tail_payload_ref WHERE cursor = -2'
+          ).run()
+          // Retirement may itself park partway through deleting its chunks.
+          if (retired !== undefined)
+            this.prepare(
+              'INSERT INTO message_tail_payload_ref VALUES (-2, ?)'
+            ).run(retired)
+        }
       }
       this.prepare(
         'INSERT OR REPLACE INTO message_tail_head VALUES (1, ?)'

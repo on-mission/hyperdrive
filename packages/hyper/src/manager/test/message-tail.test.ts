@@ -1379,6 +1379,7 @@ test('a parked typed build resumes without leaving abandoned checkpoint chunks',
   const parked = Promise.withResolvers<void>()
   let unblock: (() => void) | undefined
   let paused = false
+  let abandoned: string | undefined
   const save = MessageTailStore.prototype.stagePayload
   const stage = vi
     .spyOn(MessageTailStore.prototype, 'stagePayload')
@@ -1386,6 +1387,7 @@ test('a parked typed build resumes without leaving abandoned checkpoint chunks',
       save.apply(this, args)
       if (this.slot !== releaseCoverageSlot || paused) return
       paused = true
+      abandoned = args[0]
       unblock = tail.foreground(sessionId)
       parked.resolve()
     })
@@ -1408,6 +1410,11 @@ test('a parked typed build resumes without leaving abandoned checkpoint chunks',
       readOnly: true
     })
     try {
+      expect(
+        db
+          .prepare('SELECT 1 FROM message_tail_typed_payload WHERE payload = ?')
+          .get(abandoned ?? '')
+      ).toBeUndefined()
       expect(
         db
           .prepare(`
