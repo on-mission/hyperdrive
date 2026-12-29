@@ -1414,7 +1414,7 @@ test('history preparation discovers repair markers and skips stores it already c
 test.each([
   'valid',
   'broken'
-] as const)('concurrent first views migrate a %s retired store once after attach', async archiveKind => {
+] as const)('concurrent reads and views migrate a %s retired store once after attach', async archiveKind => {
   const dataDirectory = await copyOfFixture()
   await prepareHistory(dataDirectory)
   const files = migrationFiles(dataDirectory)
@@ -1480,9 +1480,17 @@ test.each([
   try {
     expect(version(archive)).toBe(14)
     expect(progress).toEqual([])
-    const [list, session] = await Promise.all([
+    const page = manager.read({ sessionId: id, messages: 1 }, () => {})
+    expect(version(archive)).toBe(14)
+    expect(progress).toEqual([])
+    const reads = Promise.allSettled([
+      page,
+      manager.read({ sessionId: id, types: ['notice'] }, () => {})
+    ])
+    const [list, session, results] = await Promise.all([
       manager.listSessions(),
-      manager.getSession({ sessionId: id })
+      manager.getSession({ sessionId: id }),
+      reads
     ])
     expect(list).toContainEqual(
       expect.objectContaining({ sessionId: id, failure: session.failure })
@@ -1491,9 +1499,23 @@ test.each([
       expect.objectContaining({ sessionId: 'healthy', failure: null })
     )
     if (archiveKind === 'valid') {
+      expect(results.map(result => result.status)).toEqual([
+        'fulfilled',
+        'fulfilled'
+      ])
       expect(session.failure).toBeNull()
       expect(version(archive)).toBe(sessionStoreVersion)
     } else {
+      for (const result of results)
+        expect(result).toMatchObject({
+          status: 'rejected',
+          reason: {
+            kind: 'store-migration-failed',
+            message: expect.stringContaining(
+              'Missing Keeper session definition'
+            )
+          }
+        })
       expect(session.failure?.code).toBe('store-migration-failed')
       expect(version(archive)).toBe(14)
     }

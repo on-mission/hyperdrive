@@ -63,6 +63,10 @@ export const createForkSource = ({
       | undefined
 
     const sourceId = start.sourceSessionId ?? input.seedHistory?.sourceSessionId
+    if (sourceId !== undefined) {
+      const migration = files.prepareStoreUse(sourceId, lifecycle.hostSignal())
+      if (migration !== undefined) await migration
+    }
     const point = start.point
     let expected = start.expected
     if (sourceId !== undefined && roster.get(sourceId)?.ready !== true) {

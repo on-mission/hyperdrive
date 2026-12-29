@@ -7,12 +7,17 @@ import type { CommandResult } from '../ledger.js'
 import type { DurableSessionStore } from '../session-store.js'
 import type { SessionFiles } from './session-files.js'
 
-export const createSessionLookup = (files: SessionFiles) => {
+export const createSessionLookup = (
+  files: SessionFiles,
+  prepare?: (id: SessionId) => Promise<unknown> | undefined
+) => {
   const command = async (
     sessionId: SessionId,
     id: string,
     deferredPrompt?: Extract<HostCommand, { type: 'prompt' }>
   ) => {
+    const migration = prepare?.(sessionId)
+    if (migration !== undefined) await migration
     const index = files.open(sessionId)
     const plans = index.replacements()
     const promotion = index.promotion()

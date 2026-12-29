@@ -115,7 +115,9 @@ export const createAttach = (
       let active: string
       let state: ReturnType<DurableSessionStore<JsonValue>['state']>
       try {
-        if (lifecycle.phase() !== 'attaching')
+        if (lifecycle.phase() === 'attaching')
+          await files.prepareStores(sessionId, signal, true)
+        else
           await slowWork(hooks.report, 'prepareHistory', sessionId, () =>
             files.prepareHistory(sessionId, lifecycle.hostSignal(), true)
           )

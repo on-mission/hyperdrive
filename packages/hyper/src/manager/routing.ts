@@ -1012,8 +1012,13 @@ export const createRouting = (options: {
 
   const drain = async (sessionId: string): Promise<void> => {
     if (options.phase() !== 'open' || inFlight.has(sessionId)) return
-    await settleSteers(sessionId)
     const session = sessionId as SessionId
+    if (queue(sessionId).queued.length > 0) {
+      const migration = options.host.prepareStoreUse?.(session)
+      if (migration !== undefined) await migration
+      if (options.phase() !== 'open') return
+    }
+    await settleSteers(sessionId)
     settleBatchMembers(session)
     const handed = nextQueuedMessage(queue(sessionId))
     if (handed !== undefined) await reconcileRecoveredSend(session, handed)
@@ -2304,7 +2309,11 @@ export const createRouting = (options: {
     async reopen(sessionId: string) {
       const current = queue(sessionId)
       const session = sessionId as SessionId
-      if (current.queued.length > 0) options.host.holdQueue(session)
+      if (current.queued.length > 0) {
+        options.host.holdQueue(session)
+        const migration = options.host.prepareStoreUse?.(session)
+        if (migration !== undefined) await migration
+      }
       await settleSteers(sessionId)
       const recoveredBatches = new Set<string>()
       for (const pending of current.queued) {

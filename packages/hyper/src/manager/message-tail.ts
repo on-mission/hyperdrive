@@ -60,7 +60,8 @@ type Host = Pick<
   | 'readHistory'
   | 'withRecent'
   | 'withRecentReader'
->
+> &
+  Partial<Pick<ReturnType<typeof createKeeperHost>, 'prepareStoreUse'>>
 type Project = ReturnType<typeof createSequencedProjection>
 type SequencedEntry = SharedEntry & { seq: number }
 type Page = ReturnType<Host['readHistory']>['entries']
@@ -932,6 +933,11 @@ export const createMessageTail = (
   }
 
   async function prepareSession(id: SessionId, priority: boolean) {
+    const migration = host.prepareStoreUse?.(id)
+    if (migration !== undefined) {
+      await migration
+      jobs.check(id)
+    }
     const previous = views.get(id)
     const timing = timedStoreWork?.(
       'message-tail-snapshot',

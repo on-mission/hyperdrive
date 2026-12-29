@@ -12,7 +12,11 @@ import {
   type ReplacementPlan
 } from '../session-store.js'
 import type { HistoryRepair } from '../store-migrations/deferred-repair.js'
-import type { StoreMigrationProgress } from '../store-migrations/stores.js'
+import {
+  migrateStoreFile,
+  type StoreMigrationProgress,
+  storeOpenFailure
+} from '../store-migrations/stores.js'
 
 type Store = DurableSessionStore<JsonValue>
 type HistoryReaderStop = 'deleted' | 'released'
@@ -120,8 +124,6 @@ export const createSessionFiles = (options: {
     }
   }
   const discovered = new Map<string, readonly HistoryRepair[]>()
-  const migrationFailures = new WeakSet<Error>()
-  const runningMigrations = new Set<string>()
   let onMigration: ((progress: StoreMigrationProgress) => void) | undefined
   const reportMigration = (bytes: number, done: 0 | 1): void => {
     try {
@@ -138,38 +140,7 @@ export const createSessionFiles = (options: {
   const openDirectory = (directory: string): Store => {
     const owner = relative(options.sessionsRoot, directory).split(sep)[0]!
     assertAvailable(owner)
-    if (runningMigrations.has(owner))
-      throw new Error('The session store migration is already running.')
-    let migrated = false
-    try {
-      const store = DurableSessionStore.open<JsonValue>(
-        directory,
-        options.ownsFolder?.()
-          ? {
-              migrate: true,
-              onMigration: (bytes, done) => {
-                migrated = true
-                if (done === 0) runningMigrations.add(owner)
-                reportMigration(bytes, done)
-              }
-            }
-          : {}
-      )
-      if (!discovered.has(directory) || migrated) {
-        try {
-          discovered.set(directory, store.pendingHistoryRepairs())
-        } catch (error) {
-          store.close()
-          throw error
-        }
-      }
-      return store
-    } catch (error) {
-      if (migrated && error instanceof Error) migrationFailures.add(error)
-      throw error
-    } finally {
-      if (migrated) runningMigrations.delete(owner)
-    }
+    return DurableSessionStore.open<JsonValue>(directory)
   }
   const open = (id: string, value?: Incarnation): Store =>
     openDirectory(value === undefined ? root(id) : incarnation(id, value))
@@ -343,35 +314,64 @@ export const createSessionFiles = (options: {
     }
   }
   const archivePaths = new Map<SessionId, readonly string[]>()
+  const attachedPaths = new Map<SessionId, readonly string[]>()
   const migrating = new Map<SessionId, Promise<readonly string[]>>()
   const hasIncarnations = (id: SessionId): boolean =>
     statSync(join(root(id), 'incarnations'), { throwIfNoEntry: false }) !==
     undefined
-  const prepareArchives = (
+  const prepareStores = (
     id: SessionId,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    activeOnly = false
   ): Promise<readonly string[]> => {
     assertAvailable(id)
-    const ready = archivePaths.get(id)
+    const cache = activeOnly ? attachedPaths : archivePaths
+    const ready = cache.get(id)
     if (ready !== undefined) return Promise.resolve(ready)
     const pending = migrating.get(id)
-    if (pending !== undefined) return pending
+    if (pending !== undefined)
+      return pending.then(() => prepareStores(id, signal, activeOnly))
     const scan = async (): Promise<readonly string[]> => {
-      signal?.throwIfAborted()
-      assertAvailable(id)
+      const check = () => {
+        signal?.throwIfAborted()
+        assertAvailable(id)
+      }
+      const authorize = () => {
+        if (options.ownsFolder?.() !== true) throw cancelled(id, 'released')
+      }
+      const prepare = async (directory: string) => {
+        if (discovered.has(directory)) return
+        await setImmediate()
+        check()
+        try {
+          await migrateStoreFile(directory, authorize, reportMigration)
+          const store = openDirectory(directory)
+          try {
+            discovered.set(directory, store.pendingHistoryRepairs())
+          } finally {
+            store.close()
+          }
+        } catch (cause) {
+          check()
+          if (cause instanceof HyperFailure && cause.kind === 'cancelled')
+            throw cause
+          throw new HyperFailure(
+            'store-migration-failed',
+            storeOpenFailure(cause).failure.message,
+            { sessionId: id, cause }
+          )
+        }
+        check()
+      }
+      check()
       const token = historyInvalidations.get(id)
       const directory = root(id)
       const paths = [directory]
-      if (!hasIncarnations(id)) {
-        // A single-store view can open the root itself. There are no siblings
-        // to prepare, and a history read can discover the root's repair marker.
-        archivePaths.set(id, paths)
-        return paths
-      }
+      await prepare(directory)
       const layout = withIndex(id, index => {
         const active = index.promotion()?.incarnation
         const committed =
-          active === undefined
+          activeOnly || active === undefined
             ? []
             : index
                 .replacements()
@@ -382,50 +382,40 @@ export const createSessionFiles = (options: {
       })
       if (layout.active !== undefined) {
         const directory = incarnation(id, layout.active)
-        if (!discovered.has(directory)) openDirectory(directory).close()
+        await prepare(directory)
         paths.push(directory)
       }
+      if (token === historyInvalidations.get(id))
+        attachedPaths.set(id, [...paths])
       for (const value of layout.committed) {
-        if (value === layout.active) continue
-        await setImmediate()
-        signal?.throwIfAborted()
-        assertAvailable(id)
-        if (!has(id, value)) continue
+        if (value === layout.active || !has(id, value)) continue
         const directory = incarnation(id, value)
-        try {
-          if (!discovered.has(directory)) openDirectory(directory).close()
-          paths.push(directory)
-        } catch (error) {
-          if (error instanceof Error && migrationFailures.has(error))
-            throw error
-          // An unavailable archive still follows the normal history/view rules.
-        }
+        await prepare(directory)
+        paths.push(directory)
       }
-      // A replacement can publish a different layout between file opens.
       if (token !== historyInvalidations.get(id)) {
         await setImmediate()
         return scan()
       }
-      archivePaths.set(id, paths)
+      if (!activeOnly || layout.active === undefined)
+        archivePaths.set(id, paths)
       return paths
     }
-    // Publish the gate before an open can synchronously report progress.
     const work = Promise.resolve()
       .then(scan)
       .finally(() => migrating.delete(id))
     migrating.set(id, work)
     return work
   }
-  const activePaths = (id: SessionId) => {
-    const files = openActive(id)
-    try {
-      return files.index === files.store
-        ? [files.store.directory]
-        : [files.index.directory, files.store.directory]
-    } finally {
-      files.close()
-    }
-  }
+  const prepareArchives = (id: SessionId, signal?: AbortSignal) =>
+    prepareStores(id, signal)
+  const prepareStoreUse = (id: SessionId, signal?: AbortSignal) =>
+    archivePaths.has(id) ||
+    statSync(join(root(id), 'session.sqlite'), { throwIfNoEntry: false }) ===
+      undefined
+      ? undefined
+      : prepareArchives(id, signal)
+
   const prepareHistory = (
     id: SessionId,
     signal?: AbortSignal,
@@ -442,16 +432,13 @@ export const createSessionFiles = (options: {
       // Register the repair before any synchronous batch can mutate an archive.
       await Promise.resolve()
       signal?.throwIfAborted()
-      const paths = activeOnly
-        ? activePaths(id)
-        : await prepareArchives(id, signal)
+      const paths = await prepareStores(id, signal, activeOnly)
       const seen: { directory: string; repairs: readonly HistoryRepair[] }[] =
         []
       let changed = false
       let grok = false
       for (const directory of paths) {
         signal?.throwIfAborted()
-        if (!discovered.has(directory)) openDirectory(directory).close()
         const repairs = discovered.get(directory) ?? []
         if (repairs.length === 0) continue
         const store = openDirectory(directory)
@@ -594,11 +581,20 @@ export const createSessionFiles = (options: {
     openDirectory,
     hasIncarnations,
     prepareArchives,
+    prepareStores,
+    prepareStoreUse,
     prepareHistory,
+    rememberNewStore(id: SessionId, directory: string) {
+      discovered.set(directory, [])
+      const paths = [directory]
+      attachedPaths.set(id, paths)
+      archivePaths.set(id, paths)
+    },
     setMigrationProgress(report: typeof onMigration) {
       onMigration = report
       discovered.clear()
       archivePaths.clear()
+      attachedPaths.clear()
     },
     readPastView,
     readPastSession,
@@ -616,6 +612,7 @@ export const createSessionFiles = (options: {
     invalidatePastViews(id: SessionId) {
       clearPastViews(id)
       archivePaths.delete(id)
+      attachedPaths.delete(id)
       const directory = root(id)
       for (const path of discovered.keys())
         if (path === directory || path.startsWith(directory + sep))
@@ -650,6 +647,7 @@ export const createSessionFiles = (options: {
       }
       clearPastViews(plan.input.sessionId)
       archivePaths.delete(plan.input.sessionId)
+      attachedPaths.delete(plan.input.sessionId)
     },
     reportPreviousError(id: string, value: Incarnation, error: unknown) {
       options.report?.(

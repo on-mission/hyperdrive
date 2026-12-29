@@ -11,6 +11,7 @@ export const failureKindSchema = z.enum([
   'version-too-old',
   'provider-unavailable',
   'hyper-unavailable',
+  'store-migration-failed',
   'model-unavailable',
   'context-too-long',
   'sequence-capacity',

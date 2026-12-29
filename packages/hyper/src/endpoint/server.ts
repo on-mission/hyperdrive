@@ -80,6 +80,7 @@ const statusFor = (kind: FailureKind): number => {
     case 'sequence-capacity':
       return 422
     case 'other':
+    case 'store-migration-failed':
       return 500
     default:
       return unreachable(kind)

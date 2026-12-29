@@ -87,6 +87,7 @@ export const createSessionFactory = ({
           await stat(join(directory, 'session.sqlite')).catch(() => null)
         )?.isFile()
       ) {
+        await files.prepareStores(sessionId, hostSignal, true)
         const stored = files.openDirectory(directory)
         if (
           input.operationId === undefined ||
@@ -109,6 +110,11 @@ export const createSessionFactory = ({
             { code: result.failure.code }
           )
         return sessionId
+      }
+      const seedSource = input.seedHistory?.sourceSessionId
+      if (seedSource !== undefined) {
+        const migration = files.prepareStoreUse(seedSource, hostSignal)
+        if (migration !== undefined) await migration
       }
       const prepared =
         input.start === undefined
@@ -162,6 +168,7 @@ export const createSessionFactory = ({
                   .resume?.vendorSessionId ?? null
             }
       const store = DurableSessionStore.create<JsonValue>(directory, definition)
+      files.rememberNewStore(sessionId, directory)
       let pumping = false
       try {
         store.stageCreation(input, seed, scratchOwnership, forkHandoff)
@@ -259,6 +266,7 @@ export const createSessionFactory = ({
             initialFork === undefined ? 'active' : 'candidate'
           )
           await files.removeSessionFiles(sessionId)
+          files.invalidatePastViews(sessionId)
           removeSessionView(directory)
         }
         throw error

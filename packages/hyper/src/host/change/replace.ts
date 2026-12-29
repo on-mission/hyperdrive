@@ -283,6 +283,11 @@ export const createReplace = ({
         refused: failure('session-busy', 'The replacement is busy.').failure
       }
     const root = files.root(input.sessionId)
+    const preparation = files.prepareStoreUse(
+      input.sessionId,
+      lifecycle.hostSignal()
+    )
+    if (preparation !== undefined) await preparation
     const index = files.openDirectory(root)
     gates.startChange(input.sessionId)
     try {

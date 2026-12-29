@@ -742,19 +742,15 @@ export class DurableSessionStore<Body extends JsonValue> {
 
   /**
    * Opens a store at this build's version. An older store is brought up to
-   * date only with `migrate`, which only the host's migration pass passes,
-   * after taking the host lock and before any agent attaches; any other open
-   * of an older store is refused, so nothing reads it in its old shape.
+   * date only with `migrate`, used by the host's preparation gate under
+   * the folder lease. Ordinary opens refuse older stores.
    */
   static open<Body extends JsonValue>(
     directory: string,
-    options: {
-      migrate?: boolean
-      onMigration?: (bytes: number, done: 0 | 1) => void
-    } = {}
+    options: { migrate?: boolean } = {}
   ): DurableSessionStore<Body> {
     const file = join(directory, 'session.sqlite')
-    const { size } = statSync(file)
+    statSync(file)
     const db = openStoreFile(file)
     try {
       const found = Number(
@@ -790,25 +786,20 @@ export class DurableSessionStore<Body extends JsonValue> {
             'hyper-unavailable',
             `This session store (version ${found}) has not been brought up to version ${sessionStoreVersion} yet.`
           )
-        try {
-          options.onMigration?.(size, 0)
-          return migrateStore(
-            db,
-            found,
-            sessionStoreVersion,
-            () => {
-              const store = open()
-              store.state()
-              store.historySummary()
-              store.promotion()
-              store.replacements()
-              return store
-            },
-            storeSession(directory)
-          )
-        } finally {
-          options.onMigration?.(size, 1)
-        }
+        return migrateStore(
+          db,
+          found,
+          sessionStoreVersion,
+          () => {
+            const store = open()
+            store.state()
+            store.historySummary()
+            store.promotion()
+            store.replacements()
+            return store
+          },
+          storeSession(directory)
+        )
       }
       return open()
     } catch (error) {

@@ -1600,6 +1600,22 @@ export const createSessionManagerForKeeper = async (
       publish(sessionId)
     }
   }
+  const afterStorePreparation = (sessionId: string, work: () => void) => {
+    const migration = host.prepareStoreUse(asId(sessionId))
+    if (migration === undefined) {
+      work()
+      return
+    }
+    // Request replay may reach an archive. Keep migration off the Keeper's
+    // commit path, and replay opening and closing effects in insertion order.
+    void migration
+      .then(() => {
+        if (phase === 'open') work()
+      })
+      .catch(error =>
+        report(`${sessionId}: ${String(error)}`, { sessionId, error })
+      )
+  }
   const closeApproval = (
     sessionId: string,
     id: RequestId,
@@ -1738,6 +1754,10 @@ export const createSessionManagerForKeeper = async (
     summary = host.sessionSnapshot({ sessionId: id }).summary
   ) => {
     const approvals = summary.openApprovals
+    if (approvals?.size) {
+      const migration = host.prepareStoreUse(id)
+      if (migration !== undefined) await migration
+    }
     for (const [approvalId, { turnEnded }] of approvals ?? []) {
       if (!gone && pending.get(id)?.has(approvalId as RequestId)) continue
       const entries = indexedEntries(
@@ -1823,36 +1843,41 @@ export const createSessionManagerForKeeper = async (
       if (what.kind !== 'approval' && what.kind !== 'question') return
       const stableId = eventId(`request/${id}`)
       const questionId = publicQuestionId({ id, what })
-      try {
-        if (
-          host.hasHistoryEvent(asId(sessionId), stableId) ||
-          (what.kind === 'question' &&
-            host.hasQuestion(asId(sessionId), questionId))
-        )
+      const at = approval?.at ?? Date.now()
+      afterStorePreparation(sessionId, () => {
+        try {
+          if (
+            host.hasHistoryEvent(asId(sessionId), stableId) ||
+            (what.kind === 'question' &&
+              host.hasQuestion(asId(sessionId), questionId))
+          )
+            return
+        } catch (error) {
+          report(`${sessionId}: ${String(error)}`, { sessionId, error })
           return
-      } catch (error) {
-        report(`${sessionId}: ${String(error)}`, { sessionId, error })
-        return
-      }
-      const value = what.kind === 'approval' ? what.subject : what.question
-      const fields =
-        value !== null && typeof value === 'object' && !Array.isArray(value)
-          ? value
-          : {}
-      const entry = logEntrySchema.safeParse({
-        ...fields,
-        type: what.kind === 'approval' ? 'approval.requested' : 'question',
-        ...(what.kind === 'approval' ? { approvalId: id } : { questionId }),
-        ...(what.origin.turnId === null ? {} : { turnId: what.origin.turnId }),
-        ...(!('helperId' in fields) && what.origin.helperId !== null
-          ? { helperId: what.origin.helperId }
-          : {}),
-        sessionId,
-        id: stableId,
-        formatVersion: 1,
-        at: approval?.at ?? Date.now()
+        }
+        const value = what.kind === 'approval' ? what.subject : what.question
+        const fields =
+          value !== null && typeof value === 'object' && !Array.isArray(value)
+            ? value
+            : {}
+        const entry = logEntrySchema.safeParse({
+          ...fields,
+          type: what.kind === 'approval' ? 'approval.requested' : 'question',
+          ...(what.kind === 'approval' ? { approvalId: id } : { questionId }),
+          ...(what.origin.turnId === null
+            ? {}
+            : { turnId: what.origin.turnId }),
+          ...(!('helperId' in fields) && what.origin.helperId !== null
+            ? { helperId: what.origin.helperId }
+            : {}),
+          sessionId,
+          id: stableId,
+          formatVersion: 1,
+          at
+        })
+        if (entry.success) append(sessionId, entry.data)
       })
-      if (entry.success) append(sessionId, entry.data)
     },
     onAnswerFailure(sessionId, commandId, failure) {
       const attempt = [...approvals.values()].find(
@@ -1870,8 +1895,10 @@ export const createSessionManagerForKeeper = async (
       const request = pending.get(sessionId)?.get(id)
       pending.get(sessionId)?.delete(id)
       if (request?.what.kind === 'approval') {
-        closeApproval(sessionId, id, how)
-        routing.requestClosed(sessionId)
+        afterStorePreparation(sessionId, () => {
+          closeApproval(sessionId, id, how)
+          routing.requestClosed(sessionId)
+        })
       } else if (request?.what.kind === 'question') {
         publishLater(sessionId)
         routing.requestClosed(sessionId)
@@ -1888,6 +1915,8 @@ export const createSessionManagerForKeeper = async (
         (summary.openTools?.size ?? 0) > 0 ||
         (summary.openCompactions?.size ?? 0) > 0
       ) {
+        const migration = host.prepareStoreUse(sessionId)
+        if (migration !== undefined) await migration
         const projection = createHistoryProjection()
         projectHistory(sessionId, history(sessionId), projection)
         for (const tool of projection.tools.values())
@@ -2399,8 +2428,18 @@ export const createSessionManagerForKeeper = async (
   })
   for (const id of opened.attached) {
     known.add(id)
-    await recoverApprovals(id)
-    publishLater(id)
+    try {
+      await recoverApprovals(id)
+      publishLater(id)
+    } catch (error) {
+      if (
+        !(error instanceof HyperFailure) ||
+        error.kind !== 'store-migration-failed'
+      )
+        throw error
+      const detail = storeOpenFailure(error)
+      recordFailure(id, detail.failure, detail)
+    }
   }
   for (const detail of opened.failed)
     recordFailure(detail.sessionId, detail.failure, detail)
@@ -2459,6 +2498,8 @@ export const createSessionManagerForKeeper = async (
     generation?: number,
     waitForRecovery = false
   ) => {
+    const migration = host.prepareStoreUse(asId(input.sessionId))
+    if (migration !== undefined) await migration
     const providerId = host.sessionSnapshot({
       sessionId: asId(input.sessionId)
     }).definition.providerId
@@ -2507,10 +2548,15 @@ export const createSessionManagerForKeeper = async (
       known.add(sessionId)
       routing.wake(sessionId)
     } catch (error) {
-      if (!(error instanceof HyperFailure) || !unreadableHistory.has(error))
-        throw error
+      if (!(error instanceof HyperFailure)) throw error
+      if (error.kind === 'store-migration-failed') {
+        const detail = storeOpenFailure(error)
+        recordFailure(sessionId, detail.failure, detail)
+      } else {
+        if (!unreadableHistory.has(error)) throw error
+        options.report?.({ message: error.message })
+      }
       atOpen.discard(sessionId)
-      options.report?.({ message: error.message })
     }
   }
   openedSummaries.clear()
@@ -2705,6 +2751,11 @@ export const createSessionManagerForKeeper = async (
           )
       }
       try {
+        const migration = host.prepareStoreUse(asId(input.sessionId))
+        if (migration !== undefined) {
+          await migration
+          checkDelivery()
+        }
         const result = await read(input, entry => {
           checkDelivery()
           return onEntry(entry)
@@ -2957,12 +3008,18 @@ export const createSessionManagerForKeeper = async (
       })
     },
     send,
-    releaseQueue: input => host.duringWork(() => routing.releaseQueue(input)),
+    async releaseQueue(input) {
+      const migration = host.prepareStoreUse(asId(input.sessionId))
+      if (migration !== undefined) await migration
+      return host.duringWork(() => routing.releaseQueue(input))
+    },
     async continueTurn(input) {
       // A continue is never saved for the next host: it is refused while
       // this one is letting go.
       if (phase !== 'open') throw releasedFolder()
       const sessionId = asId(input.sessionId)
+      const migration = host.prepareStoreUse(sessionId)
+      if (migration !== undefined) await migration
       const attaching = host.reattachDeferred(sessionId)
       if (attaching !== undefined) await attaching
       const snapshot = host.sessionSnapshot({ sessionId })
@@ -3269,6 +3326,8 @@ export const createSessionManagerForKeeper = async (
       if (phase !== 'open') throw releasedFolder()
       const { sessionId } = input
       const change = async (signal: AbortSignal) => {
+        const migration = host.prepareStoreUse(asId(sessionId))
+        if (migration !== undefined) await migration
         const attaching = host.reattachDeferred(asId(sessionId))
         if (attaching !== undefined) await attaching
         const view = await getSession(input)
@@ -4112,6 +4171,11 @@ export const createSessionManagerForKeeper = async (
       admitRead()
       const id = asId(input.sessionId)
       if (!hasSession(id)) history(input.sessionId)
+      const migration = host.prepareStoreUse(id)
+      if (migration !== undefined) {
+        await migration
+        admitRead()
+      }
       const fromEnd = input.after === 'end'
       const requested =
         input.after !== null && typeof input.after === 'object'
@@ -4368,6 +4432,8 @@ export const createSessionManagerForKeeper = async (
     async answerQuestion(input) {
       if (phase !== 'open') throw releasedFolder()
       const sessionId = asId(input.sessionId)
+      const migration = host.prepareStoreUse(sessionId)
+      if (migration !== undefined) await migration
       const providerId = host.sessionSnapshot({ sessionId }).definition
         .providerId
       if (services.metadata(providerId)?.support.questions === false)
@@ -4384,6 +4450,8 @@ export const createSessionManagerForKeeper = async (
     async declineQuestion(input) {
       if (phase !== 'open') throw releasedFolder()
       const sessionId = asId(input.sessionId)
+      const migration = host.prepareStoreUse(sessionId)
+      if (migration !== undefined) await migration
       const providerId = host.sessionSnapshot({ sessionId }).definition
         .providerId
       if (services.metadata(providerId)?.support.questions === false)
@@ -4402,6 +4470,8 @@ export const createSessionManagerForKeeper = async (
       if (input.commandId !== undefined)
         assertIdentifier(input.commandId, 'The command id is not valid.')
       const sessionId = asId(input.sessionId)
+      const migration = host.prepareStoreUse(sessionId)
+      if (migration !== undefined) await migration
       const providerId = host.sessionSnapshot({ sessionId }).definition
         .providerId
       const support = services.metadata(providerId)?.support.compaction
@@ -4441,6 +4511,8 @@ export const createSessionManagerForKeeper = async (
       if (phase !== 'open') throw releasedFolder()
       assertIdentifier(input.commandId, 'The command id is not valid.')
       const sessionId = asId(input.sessionId)
+      const migration = host.prepareStoreUse(sessionId)
+      if (migration !== undefined) await migration
       const response = input.response !== undefined
       if (response === (input.choiceId !== undefined))
         throw new HyperFailure(
@@ -4678,6 +4750,8 @@ export const createSessionManagerForKeeper = async (
     async stop(input) {
       if (phase === 'detached' || phase === 'closed') throw releasedFolder()
       const { sessionId, commandId } = input
+      const migration = host.prepareStoreUse(asId(sessionId))
+      if (migration !== undefined) await migration
       assertIdentifier(commandId, 'The command id is not valid.')
       const entries = commandLog(sessionId, commandId)
       checkCommandKind(entries, commandId, 'stop', sessionId)

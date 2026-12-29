@@ -34,6 +34,11 @@ export const createFork = (
         ).failure
       }
     const id = `fork/${input.operationId}`
+    const preparation = files.prepareStoreUse(
+      input.sessionId,
+      lifecycle.hostSignal()
+    )
+    if (preparation !== undefined) await preparation
     const previous = files
       .withEach(input.sessionId, store => {
         const saved = store.fork(id)

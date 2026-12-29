@@ -84,7 +84,7 @@ export const createKeeperHost = (options: KeeperHostOptions) => {
   })
   const list = createSessionList(files, sessionsRoot)
   const history = createSessionHistory(files, options.report)
-  const lookup = createSessionLookup(files)
+  const lookup = createSessionLookup(files, id => prepareStoreUse(id))
   const processes = createKeeperProcesses({
     keeperBinary: options.keeperBinary,
     nodeBinary: options.nodeBinary,
@@ -278,6 +278,10 @@ export const createKeeperHost = (options: KeeperHostOptions) => {
   }
   const prepareStoreViews = (sessionId: SessionId) =>
     lifecycle.track(files.prepareArchives(sessionId, migrationSignal()))
+  const prepareStoreUse = (sessionId: SessionId) => {
+    const preparation = files.prepareStoreUse(sessionId, migrationSignal())
+    return preparation === undefined ? undefined : lifecycle.track(preparation)
+  }
   const prepareHistory = (sessionId: SessionId) =>
     lifecycle.track(
       (async () => {
@@ -295,6 +299,7 @@ export const createKeeperHost = (options: KeeperHostOptions) => {
 
   const host = {
     prepareStoreViews,
+    prepareStoreUse,
     prepareHistory,
     reattachDeferred,
     ensureAgent,
@@ -797,6 +802,8 @@ export const createKeeperHost = (options: KeeperHostOptions) => {
     promptReceipt: receipts.promptReceipt,
 
     async send(input: Parameters<typeof sender.send>[0]) {
+      const preparation = prepareStoreUse(input.sessionId)
+      if (preparation !== undefined) await preparation
       const attaching = reattachDeferred(input.sessionId)
       if (attaching !== undefined) await attaching
       return sender.send(input)
