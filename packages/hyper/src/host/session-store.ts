@@ -266,6 +266,7 @@ export type HistoryEntry<Body extends JsonValue> = {
   cursor: HistoryCursor
   decodeIssues?: readonly HistoryDecodeIssue[]
   missingRawSlots?: true
+  rawSlots?: true
   incarnation: Incarnation
   definition: SessionDefinition
   resume: ResumeHandle | undefined
@@ -3428,7 +3429,8 @@ export class DurableSessionStore<Body extends JsonValue> {
         resume:
           row['source'] === 'keeper' ? binding.resume : saved.value?.resume,
         ...(decodeIssues.length === 0 ? {} : { decodeIssues }),
-        ...(missingRawSlots === undefined ? {} : { missingRawSlots })
+        ...(missingRawSlots === undefined ? {} : { missingRawSlots }),
+        ...(keys === undefined ? {} : { rawSlots: true as const })
       }
       if (saved.issue !== undefined) {
         yield {

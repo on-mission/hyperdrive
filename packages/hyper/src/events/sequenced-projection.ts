@@ -9,6 +9,7 @@ export type SequencedProjectionCheckpoint = {
   projection: ReturnType<Projection['checkpoint']>
   through: number
   lastSeq: number | null
+  lastEntryId: string | null
   overflow: boolean
 }
 
@@ -26,6 +27,7 @@ export const createSequencedProjection = (
   const projection = create(checkpoint?.projection)
   let through = checkpoint?.through ?? 0
   let lastSeq = checkpoint?.lastSeq ?? null
+  let lastEntryId = checkpoint?.lastEntryId ?? null
   let overflow = checkpoint?.overflow ?? false
   let drainingRow = false
   const iterate = function* (
@@ -50,6 +52,7 @@ export const createSequencedProjection = (
         if (overflow || seq === undefined) yield entry
         else {
           lastSeq = seq
+          lastEntryId = entry.id
           yield { ...entry, seq }
         }
       }
@@ -59,12 +62,19 @@ export const createSequencedProjection = (
   }
   return {
     iterate,
-    position: () => ({ through, lastSeq, overflow }),
+    position: () => ({ through, lastSeq, lastEntryId, overflow }),
     hasPending: () => projection.hasPending(),
+    readerCheckpoint: projection.readerCheckpoint,
     checkpoint: (): SequencedProjectionCheckpoint => {
       if (drainingRow)
         throw Error('Cannot checkpoint a partially drained projection row')
-      return { projection: projection.checkpoint(), through, lastSeq, overflow }
+      return {
+        projection: projection.checkpoint(),
+        through,
+        lastSeq,
+        lastEntryId,
+        overflow
+      }
     }
   }
 }

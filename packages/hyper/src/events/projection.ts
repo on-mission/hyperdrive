@@ -20,7 +20,24 @@ import { deliversEntry } from './typed-read.js'
 // whenever read output changes for the same log, items logic included.
 export const projectionVersion = 2
 
-type History = ReturnType<ReturnType<typeof createKeeperHost>['readHistory']>
+type History = ReturnType<
+  ReturnType<typeof createKeeperHost>['readHistory']
+> & {
+  epoch?: string
+}
+type Batch = Extract<History['entries'][number], { type: 'batch' }>
+/** An internal slot may be held past admission. Raw listeners resolve it on delivery. */
+export const rawSlot = Symbol('raw slot')
+type SlotRow = {
+  position: number
+  epoch: string | undefined
+  frames?: Batch['batch']['raw']
+}
+type ProjectedRawSlot = Extract<SharedEntry, { type: 'raw' }> & {
+  [rawSlot]: { row: SlotRow; offset: number }
+}
+export const isRawSlot = (entry: SharedEntry): entry is ProjectedRawSlot =>
+  rawSlot in entry
 export type ApprovalRequested = Extract<
   LogEntry,
   { type: 'approval.requested' }
@@ -451,7 +468,10 @@ export const createSharedProjection = (
             maximum = position
           return maximum
         })
-        for (const frame of row.batch.raw) {
+        const slotRow = row.rawSlots
+          ? { position: row.cursor.entry, epoch: history.epoch }
+          : undefined
+        for (const [offset, frame] of row.batch.raw.entries()) {
           // Built as the schema would build it, without parsing: the frame
           // was just read back from the store, and walking every frame
           // through the schema took a third of a whole read. The entry holds
@@ -466,6 +486,8 @@ export const createSharedProjection = (
             ...(frame.label === undefined ? {} : { label: frame.label }),
             frame: frame.frame
           }
+          if (slotRow !== undefined)
+            Object.assign(entry, { [rawSlot]: { row: slotRow, offset } })
           const position = sourceKeyPosition(frame.key)
           let before = prefixes.length
           if (position !== null) {
@@ -601,6 +623,7 @@ const stalledMs = 1_000
 export const subscribeEntries = ({
   raw,
   types,
+  afterSequence,
   initial: source,
   after,
   listener,
@@ -612,6 +635,7 @@ export const subscribeEntries = ({
   raw: boolean
   /** Only these entry types are delivered, replay and live. */
   types?: readonly SharedEntry['type'][]
+  afterSequence?: number
   initial: readonly SharedEntry[]
   after: string | null
   /** The replay arrives in parts through appendInitial, then finishInitial. */
@@ -640,10 +664,10 @@ export const subscribeEntries = ({
   let stalledAt: number | undefined
   let seen = new Set(initial.map(entry => entry.id))
   const accept = (entry: SharedEntry): boolean =>
-    deliversEntry(entry, {
-      raw,
-      ...(types === undefined ? {} : { types })
-    })
+    (afterSequence === undefined ||
+      entry.seq === undefined ||
+      entry.seq > afterSequence) &&
+    deliversEntry(entry, { raw, ...(types === undefined ? {} : { types }) })
   const close = (): void => {
     if (closed) return
     closed = true

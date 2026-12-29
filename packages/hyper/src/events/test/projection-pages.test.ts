@@ -149,6 +149,7 @@ test('canonical sequence survives a checkpoint with held approvals and includes 
   expect(whole.position()).toEqual({
     through: (entries.length + 1) * sequenceStride - 1,
     lastSeq: positions.at(-1),
+    lastEntryId: full.at(-1)?.id,
     overflow: false
   })
 })

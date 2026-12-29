@@ -78,6 +78,7 @@ import type { ListWorkResult, WorkOutputResult, WorkReply } from './work.js'
 
 export type SubscribeInput = {
   sessionId: string
+  /** Use `'end'` to subscribe from the current head without replay. */
   after: string | ConversationCursor | null
   raw?: boolean
   /**
@@ -85,7 +86,7 @@ export type SubscribeInput = {
    * are filtered the same way.
    */
   types?: readonly SharedEntry['type'][]
-  /** Called with sequence admission metadata before any replay entries. */
+  /** Called with sequence admission metadata before any entries. */
   onPosition?: (position: SequencePosition) => void | Promise<void>
   onDrop?: (drop: SubscriberDrop) => void
 }
