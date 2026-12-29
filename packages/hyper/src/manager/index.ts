@@ -3336,7 +3336,7 @@ export const createSessionManagerForKeeper = async (
         let savedBoundary: unknown
         try {
           savedBoundary = store.turnIndexRange(
-            message.messageId,
+            `message/${message.messageId}`,
             epoch,
             tail.entry
           )

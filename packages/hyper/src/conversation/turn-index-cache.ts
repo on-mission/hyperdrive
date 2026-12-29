@@ -64,8 +64,65 @@ const RANGE_BATCH_ROWS = 128
 
 type SavedRangeFacts = {
   epoch: string
+  revision: number
   cursor: number | null
-  facts: RangeFacts
+  context: RangeFacts['context']
+  parts: number
+}
+
+type RangeFactsPart =
+  | { turns: RangeFacts['turns'] }
+  | { texts: RangeFacts['texts'] }
+  | { hidden: RangeFacts['hidden'] }
+
+const readRangeFacts = async (
+  host: Host,
+  id: SessionId,
+  checkpoint: SavedRangeFacts,
+  signal: AbortSignal | undefined
+): Promise<RangeFacts | undefined> => {
+  if (
+    !Number.isSafeInteger(checkpoint.parts) ||
+    checkpoint.parts < 0 ||
+    !isObject(checkpoint.context)
+  )
+    return undefined
+  const slice = timeSlice()
+  const facts: RangeFacts = {
+    turns: [],
+    texts: [],
+    hidden: [],
+    context: checkpoint.context
+  }
+  for (let index = 0; index < checkpoint.parts; index++) {
+    signal?.throwIfAborted()
+    let value: RangeFactsPart | undefined
+    try {
+      value = host.readRangeRow?.(
+        id,
+        `facts/${index}`,
+        checkpoint.epoch,
+        checkpoint.revision
+      ) as RangeFactsPart | undefined
+    } catch {
+      return undefined
+    }
+    if (value === undefined) return undefined
+    if ('turns' in value) facts.turns.push(...value.turns)
+    else if ('texts' in value) facts.texts.push(...value.texts)
+    else facts.hidden.push(...value.hidden)
+    await slice()
+  }
+  return facts
+}
+
+function* splitRangeFacts(facts: RangeFacts): Generator<RangeFactsPart> {
+  for (let offset = 0; offset < facts.turns.length; offset += RANGE_BATCH_ROWS)
+    yield { turns: facts.turns.slice(offset, offset + RANGE_BATCH_ROWS) }
+  for (let offset = 0; offset < facts.texts.length; offset += RANGE_BATCH_ROWS)
+    yield { texts: facts.texts.slice(offset, offset + RANGE_BATCH_ROWS) }
+  for (let offset = 0; offset < facts.hidden.length; offset += RANGE_BATCH_ROWS)
+    yield { hidden: facts.hidden.slice(offset, offset + RANGE_BATCH_ROWS) }
 }
 
 export const indexedTurnCount = (
@@ -114,7 +171,7 @@ type Host = Pick<
   Partial<
     Pick<
       ReturnType<typeof createKeeperHost>,
-      'saveRangeBoundaries' | 'historySequenceHead'
+      'readRangeRow' | 'saveRangeRows' | 'historySequenceHead'
     >
   >
 type Names = (provider: string, model: string) => NamedModel
@@ -321,16 +378,17 @@ export const extendTurnIndex = async (
       : undefined
   const from = tailFrom ?? checkpointFrom
   const savedFacts =
-    host.saveRangeBoundaries === undefined
+    host.saveRangeRows === undefined
       ? undefined
       : (host.readTurnIndexRow(id, RANGE_FACTS_ROW) as
           | SavedRangeFacts
           | undefined)
   const rangeFrom =
     from !== undefined &&
-    savedFacts?.epoch === view.epoch &&
-    savedFacts?.cursor === from.cursor
-      ? savedFacts?.facts
+    savedFacts !== undefined &&
+    savedFacts.epoch === view.epoch &&
+    savedFacts.cursor === from.cursor
+      ? await readRangeFacts(host, id, savedFacts, options.signal)
       : undefined
   const resumed =
     from === undefined || usable === undefined
@@ -353,7 +411,7 @@ export const extendTurnIndex = async (
         current.tail.entry === view.historyRevision)
     )
   }
-  if (result.range !== undefined && host.saveRangeBoundaries !== undefined) {
+  if (result.range !== undefined && host.saveRangeRows !== undefined) {
     const { facts, messages } = result.range
     const { end, boundaries } = await rangeBoundaries(facts, messages)
     const head = { epoch: view.epoch, revision: view.historyRevision, end }
@@ -365,11 +423,21 @@ export const extendTurnIndex = async (
     ) {
       options.signal?.throwIfAborted()
       if (!stillCurrent()) return result.head
-      host.saveRangeBoundaries(
+      host.saveRangeRows(
         id,
         head,
-        boundaries.slice(offset, offset + RANGE_BATCH_ROWS)
+        boundaries.slice(offset, offset + RANGE_BATCH_ROWS).map(value => ({
+          key: `message/${value.messageId}`,
+          value
+        }))
       )
+      await slice()
+    }
+    let parts = 0
+    for (const value of splitRangeFacts(facts)) {
+      options.signal?.throwIfAborted()
+      if (!stillCurrent()) return result.head
+      host.saveRangeRows(id, head, [{ key: `facts/${parts++}`, value }])
       await slice()
     }
     if (!stillCurrent()) return result.head
@@ -379,8 +447,10 @@ export const extendTurnIndex = async (
         position: result.head.position,
         value: {
           epoch: view.epoch,
+          revision: view.historyRevision,
           cursor: result.head.cursor,
-          facts
+          context: facts.context,
+          parts
         } satisfies SavedRangeFacts
       },
       { id: RANGE_HEAD_ROW, position: result.head.position, value: head }
@@ -444,7 +514,7 @@ const feed = async (
 > => {
   const { from } = resumed ?? {}
   const range =
-    host.saveRangeBoundaries === undefined ||
+    host.saveRangeRows === undefined ||
     (resumed !== undefined && resumed.rangeFrom === undefined)
       ? undefined
       : (resumed?.rangeFrom ??
