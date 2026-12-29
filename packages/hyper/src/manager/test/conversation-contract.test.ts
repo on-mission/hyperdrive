@@ -241,7 +241,8 @@ const fixture = async (
     gateCandidate?: boolean
     memoryProviders?: string[]
     memoryOff?: boolean
-    captureLaunch?: (provider: string, settings: unknown) => void
+    captureLaunch?: (provider: string, settings: unknown, mode: string) => void
+    deleteScratch?: (vendorSessionId: string) => Promise<'deleted'>
   } = {}
 ) => {
   if (binary === null) throw new Error('Keeper test binary is unavailable.')
@@ -262,6 +263,12 @@ const fixture = async (
     const configured: typeof bundle = {
       ...bundle,
       id,
+      ...(options.deleteScratch === undefined
+        ? {}
+        : {
+            deleteScratch: ({ vendorSessionId }) =>
+              options.deleteScratch!(vendorSessionId)
+          }),
       support: {
         ...bundle.support,
         fork: {
@@ -278,7 +285,7 @@ const fixture = async (
             ? { forkRunsIn: 'candidate' as const }
             : {}),
         launchSpec: async input => {
-          options.captureLaunch?.(id, input.settings)
+          options.captureLaunch?.(id, input.settings, input.mode)
           await options.beforeLaunch?.()
           const refuse =
             refusing && (options.rejection !== 'switch' || id === 'fake')
@@ -1773,6 +1780,105 @@ contractTest(
         expect(await readdir(sessions)).toEqual(['parent'])
       )
     })
+)
+
+contractTest.each([
+  { forkRunsIn: 'source', first: 'new' },
+  { forkRunsIn: 'candidate', first: 'fork' }
+] as const)(
+  'a stopped agent is not started to be asked or summarized ($forkRunsIn)',
+  ({ forkRunsIn, first }) => {
+    const launches: string[] = []
+    return fixture(
+      async ({ turn, reopen }) => {
+        for (const text of ['first', 'second']) await turn(text)
+        const manager = await reopen('stopped')
+        launches.length = 0
+        await expect(
+          manager.ask({ ...parent, prompt: 'ask' })
+        ).resolves.toMatchObject({ text: 'the reply' })
+        expect(launches).toEqual([first])
+        if (forkRunsIn === 'candidate') {
+          await manager.forkSession(parent)
+          expect(launches).toEqual([first, 'fork'])
+        }
+        await manager.summarize({ ...parent, above: { turnId: T2 } })
+        expect(launches).not.toContain('resume')
+      },
+      {
+        forkRunsIn,
+        captureLaunch: (_id, _settings, mode) => launches.push(mode)
+      }
+    )
+  }
+)
+
+contractTest.each([
+  { forkRunsIn: 'source', release: 'release-fork' },
+  { forkRunsIn: 'candidate', release: 'release-vendor-id' }
+] as const)(
+  'a copy the harness made while Hyper was away is deleted ($forkRunsIn)',
+  ({ forkRunsIn, release }) => {
+    const deleted: string[] = []
+    return fixture(
+      async ({ manager, turn, audit, root, reopen }) => {
+        await turn('first')
+        await writeFile(join(root, 'hold-fork'), '')
+        const asked = manager.ask({ ...parent, prompt: 'ask' })
+        asked.catch(() => undefined)
+        await vi.waitFor(async () =>
+          forkRunsIn === 'source'
+            ? expect((await audit()).at(-1)?.command.type).toBe('fork')
+            : expect(await readdir(root)).toContain('fresh-agent-awaiting-id')
+        )
+        await reopen(undefined, () => writeFile(join(root, release), ''))
+        await vi.waitFor(async () =>
+          expect(await readdir(join(root, 'data', 'sessions'))).toEqual([
+            'parent'
+          ])
+        )
+        expect(deleted).toEqual([
+          expect.stringMatching(forkRunsIn === 'source' ? /^fork-/ : /^vendor-/)
+        ])
+      },
+      {
+        forkRunsIn,
+        gateCandidate: forkRunsIn === 'candidate',
+        deleteScratch: async id => {
+          deleted.push(id)
+          return 'deleted'
+        }
+      }
+    )
+  }
+)
+
+contractTest(
+  'a deletion the harness fails is tried again at the next open',
+  () => {
+    const asked: string[] = []
+    return fixture(
+      async ({ manager, turn, root, reopen }) => {
+        const sessions = () => readdir(join(root, 'data', 'sessions'))
+        await turn('first')
+        await manager.ask({ ...parent, prompt: 'ask' })
+        expect(asked).toHaveLength(1)
+        expect(await sessions()).toHaveLength(2)
+        expect(await manager.listSessions()).toHaveLength(1)
+        await reopen()
+        await vi.waitFor(async () =>
+          expect(await sessions()).toEqual(['parent'])
+        )
+        expect(asked).toEqual([asked[0], asked[0]])
+      },
+      {
+        deleteScratch: async id => {
+          if (asked.push(id) === 1) throw new Error('The harness is offline.')
+          return 'deleted'
+        }
+      }
+    )
+  }
 )
 
 contractTest('4.11 summarize', async () => {

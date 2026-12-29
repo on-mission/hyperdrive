@@ -614,6 +614,7 @@ test('after a relaunch, summarizing above an old message still forks', async () 
       if (fresh) table.clear()
       for (const row of written) table.set(row.id, structuredClone(row.value))
     },
+    forksAsItIs: async () => true,
     sessionSnapshot: () => ({
       idle: true,
       agentGone: false,
@@ -729,6 +730,7 @@ test('a windowed summary keeps the saved model and settings', async () => {
       if (fresh) table.clear()
       for (const row of written) table.set(row.id, structuredClone(row.value))
     },
+    forksAsItIs: async () => false,
     sessionSnapshot: () => ({
       idle: true,
       agentGone: true,
@@ -846,6 +848,7 @@ test('a window and its fork share one snapshot when a row is appended', async ()
       for (const item of written)
         table.set(item.id, structuredClone(item.value))
     },
+    forksAsItIs: async () => true,
     sessionSnapshot: () => ({
       idle: true,
       agentGone: false,
@@ -1082,6 +1085,7 @@ test('a forkable window folds a rebound in its tail without reading the log agai
       if (fresh) table.clear()
       for (const row of written) table.set(row.id, structuredClone(row.value))
     },
+    forksAsItIs: async () => true,
     sessionSnapshot: () => ({
       idle: true,
       agentGone: false,
@@ -1148,6 +1152,7 @@ test('a summary range without a window refreshes the fork revision', async () =>
         entries
       }
     },
+    forksAsItIs: async () => true,
     sessionSnapshot: () => ({
       idle: true,
       agentGone: false,
@@ -1262,6 +1267,7 @@ test('a warm summary above a message decodes only the window', async () => {
       if (fresh) table.clear()
       for (const row of written) table.set(row.id, structuredClone(row.value))
     },
+    forksAsItIs: async () => false,
     sessionSnapshot: () => ({
       idle: true,
       agentGone: true,
@@ -1428,6 +1434,7 @@ test('a warm summary after a relaunch uses the new incarnation settings', async 
       if (fresh) table.clear()
       for (const row of written) table.set(row.id, structuredClone(row.value))
     },
+    forksAsItIs: async () => false,
     sessionSnapshot: () => ({
       idle: true,
       agentGone: true,

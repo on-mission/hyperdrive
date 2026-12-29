@@ -163,7 +163,7 @@ export const createKeeperHost = (options: KeeperHostOptions) => {
     carryOut,
     abandonment
   })
-  const deleteScratch = createScratch(context, takeAway)
+  const deleteScratch = createScratch(context, attach, takeAway)
   const deletion = createDelete({ context, change, takeAway })
   const allSessions = createAllSessions({
     sessionsRoot,
@@ -439,6 +439,15 @@ export const createKeeperHost = (options: KeeperHostOptions) => {
     continueConversationReplacement:
       replacement.continueConversationReplacement,
     createSession,
+    /** Whether the conversation can be forked without starting its agent. */
+    async forksAsItIs(sessionId: SessionId): Promise<boolean> {
+      await reattachDeferred(sessionId)
+      return (
+        roster.get(sessionId)?.ready === true ||
+        providerFor(savedSnapshot(files, sessionId).definition.providerId)
+          ?.agent.forkRunsIn === 'candidate'
+      )
+    },
     deleteScratch,
     deleteSession: deletion.deleteSession,
     stopAgent: deletion.stopAgent,

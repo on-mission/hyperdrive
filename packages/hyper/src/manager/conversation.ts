@@ -240,7 +240,8 @@ export const conversationMethods = (options: {
       }),
     forkSession: input =>
       mutating(input.sessionId, async () => {
-        await ensureAgent(input.sessionId)
+        if (!(await host.forksAsItIs(input.sessionId as SessionId)))
+          await ensureAgent(input.sessionId)
         const child = await forkSession(host, input)
         options.changed(child.sessionId)
         return child

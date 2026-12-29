@@ -730,6 +730,7 @@ test('a delta whose first turn was summarized falls back to all visible history'
   )
   let prompt = ''
   const host = Object.assign(hostFor(history) as object, {
+    forksAsItIs: async () => false,
     sessionSnapshot: () => ({
       idle: true,
       agentGone: true,
@@ -774,6 +775,7 @@ test('a custom range prompt replaces the request and fork-only mode never starts
       ...base.readHistory(),
       resume: { vendorSessionId: 'vendor' }
     }),
+    forksAsItIs: async () => running,
     sessionSnapshot: () => ({
       idle: true,
       agentGone: !running,

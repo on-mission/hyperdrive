@@ -105,7 +105,7 @@ const exercise = async (scenario: Case) => {
       expect(conversations.has(scratchVendorId)).toBe(false)
       expect(existsSync(join(directory, 'deleted-sessions.jsonl'))).toBe(false)
     } else {
-      expect(result).toMatchObject({ refused: { code: 'invalid-request' } })
+      expect(result).toEqual({ status: 'unidentified' })
       expect(deleteScratch).not.toHaveBeenCalled()
       expect(conversations.has(scratchVendorId)).toBe(true)
     }

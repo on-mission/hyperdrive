@@ -210,8 +210,8 @@ export type CreateSessionInput = ConversationTarget & {
 }
 
 export type ScratchDeleteResult =
-  | { status: 'deleted' | 'skipped' | 'unknown' }
-  | { refused: Failure }
+  /** `unknown` is saved while the provider is asked, and tried again. */
+  { status: 'deleted' | 'skipped' | 'unknown' } | { refused: Failure }
 
 type DeferredRow = {
   input: DeferredCommand

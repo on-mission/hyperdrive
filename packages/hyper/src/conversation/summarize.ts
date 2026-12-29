@@ -467,7 +467,7 @@ type SummaryHost = Pick<
   | 'send'
   | 'interactiveRequest'
   | 'createSession'
-  | 'ensureAgent'
+  | 'forksAsItIs'
   | 'deleteSession'
   | 'deleteScratch'
   | 'cleanupWork'
@@ -507,7 +507,7 @@ const generateSummary = async (
     'slice' | 'throughEventId' | 'pivotUserPreview' | 'collapsedLastItem'
   >,
   operationId: string,
-  /** Set for summarizeRange, which never starts the source agent. */
+  /** Set for summarizeRange. */
   range?: { words?: number; whole: boolean; fallback?: false; pinned?: true }
 ): Promise<{
   summary: string
@@ -544,7 +544,6 @@ const generateSummary = async (
       operationId,
       target,
       start,
-      requireRunningSource: range !== undefined,
       report: options.report
     })
     let reply = ''
@@ -564,11 +563,11 @@ const generateSummary = async (
     const custom = input.summarizer
     if (
       view.resume !== undefined &&
-      (range === undefined || !host.sessionSnapshot({ sessionId }).agentGone) &&
       host.sessionSnapshot({ sessionId, view: true }).pendingHandoff == null &&
       custom?.provider === undefined &&
       custom?.model === undefined &&
-      custom?.settings === undefined
+      custom?.settings === undefined &&
+      (await host.forksAsItIs(sessionId))
     ) {
       const last = plan.collapsedLastItem
       const point =
@@ -581,20 +580,10 @@ const generateSummary = async (
             : undefined
       if (point !== undefined) {
         try {
-          // The fork needs a running agent, and starting one gives the session
-          // a new incarnation. The history must still be the one planned from.
-          if (
-            range !== undefined &&
-            host.sessionSnapshot({ sessionId }).agentGone
-          )
-            throw new Error('The source agent is no longer running.')
-          const available =
-            range === undefined
-              ? await host.cleanupWork(() => host.ensureAgent(sessionId))
-              : { ok: true as const }
-          // Starting the source agent can give it a new incarnation. A window
-          // already pinned its expected revision to one snapshot, and reading
-          // the whole log again would replace that with a later one.
+          // Connecting again to a running agent reads what it did meanwhile,
+          // which moves the revision without changing what was planned from. A
+          // window already pinned its expected revision to one snapshot, and
+          // reading the whole log again would replace that with a later one.
           if (range?.pinned !== true) {
             const latest = projectHistory(
               sessionId,
@@ -603,11 +592,6 @@ const generateSummary = async (
             if (Handoff.through(latest.entries) === plan.throughEventId)
               expected = latest.expected
           }
-          if ('refused' in available)
-            throw operationFailure(available.refused, {
-              sessionId,
-              cause: available.refused
-            })
           options.signal?.throwIfAborted()
           const reply = await scratch(definition, prompt(), {
             kind: 'fork',

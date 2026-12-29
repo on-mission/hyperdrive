@@ -30,7 +30,10 @@ export const reportScratch = (report: Report, diagnostic: Diagnostic): void => {
   }
 }
 
-/** Delete a temporary session: the harness's copy, then Hyper's own. Never throws. */
+/**
+ * Delete a temporary session: the harness's copy, then Hyper's own, which is
+ * kept while the harness's copy is still there to delete. Never throws.
+ */
 export const cleanupScratch = async (
   host: CleanupHost,
   scratchId: SessionId,
@@ -53,13 +56,21 @@ export const cleanupScratch = async (
       return undefined
     }
   }
-  await step("The harness's copy could not be deleted", async () => {
-    const deletion = await host.deleteScratch({ scratchId, operationId })
-    if ('refused' in deletion) throw new Error(deletion.refused.message)
-    if (deletion.status === 'unknown')
-      throw new Error('The vendor deletion outcome is unknown.')
-  })
+  const deletion = await step(
+    "The harness's copy could not be deleted, and is tried again at the next open",
+    async () => {
+      const result = await host.deleteScratch({ scratchId, operationId })
+      if ('refused' in result) throw new Error(result.refused.message)
+      return result
+    }
+  )
+  if (deletion?.status === 'unidentified')
+    reportScratch(report, {
+      message: `The harness may have kept a copy of a temporary conversation, and did not say which (temporary session ${scratchId}).`,
+      sessionId: scratchId
+    })
   const usage = await step('Its usage could not be read', () => readUsage?.())
+  if (deletion === undefined) return usage
   await step('It could not be deleted', async () => {
     const result = await host.deleteSession({ sessionId: scratchId })
     if ('refused' in result) throw new Error(result.refused.message)
@@ -110,37 +121,40 @@ export const openScratch = async (
     target: ConversationTarget
     start?: CreateSessionInput['start']
     handoff?: string | undefined
-    requireRunningSource?: boolean
     report: Report
   }
 ) => {
   const { sourceSessionId, operationId, target, start, handoff } = input
   const sessionId = createId() as SessionId
-  await host.createSession(
-    {
+  const provider = target.providerId
+  const cleanup = (readUsage?: () => SummaryUsage | undefined) =>
+    host.cleanupWork(() =>
+      cleanupScratch(
+        host,
+        sessionId,
+        operationId,
+        diagnostic => reportScratch(input.report, { ...diagnostic, provider }),
+        readUsage
+      )
+    )
+  try {
+    await host.createSession({
       ...target,
       sessionId,
       scratch: { sourceSessionId, operationId },
       ...(start === undefined ? {} : { start }),
       ...(handoff === undefined ? {} : { handoff })
-    },
-    input.requireRunningSource
-  )
-  const provider = target.providerId
+    })
+  } catch (error) {
+    // What can't be deleted while the host closes is left for the next open.
+    await cleanup().catch(() => undefined)
+    throw error
+  }
   return {
     answer: (text: string, signal?: AbortSignal) =>
       askTurn(host, { sessionId, text }, signal, true),
     /** Delete it. Its usage is returned when asked for and reported. */
     close: (withUsage: boolean) =>
-      host.cleanupWork(() =>
-        cleanupScratch(
-          host,
-          sessionId,
-          operationId,
-          diagnostic =>
-            reportScratch(input.report, { ...diagnostic, provider }),
-          withUsage ? () => usageOf(host, sessionId, provider) : undefined
-        )
-      )
+      cleanup(withUsage ? () => usageOf(host, sessionId, provider) : undefined)
   }
 }

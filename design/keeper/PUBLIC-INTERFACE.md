@@ -637,19 +637,21 @@ The last row is the provider's, by its harness's rule. Cursor refuses by itself 
 
 `ask({ sessionId, prompt, signal? })` asks with the conversation's context and returns `{ text, usage? }`. The conversation doesn't change: no entry, no turn, and its agent never sees the question.
 
-- **It runs in a temporary fork,** with the same model, settings, tools and folder, and `prompt` is sent as given. Where the conversation can't be forked (Cursor, or a handoff still waiting after a switch), it runs in a new temporary conversation that gets the handoff text first. A fork that is offered and fails throws; Hyper doesn't try the other way.
+- **It runs in a temporary fork,** with the same model, settings, tools and folder, and `prompt` is sent as given. Where the conversation can't be forked (Cursor, a handoff still waiting after a switch, or a stopped Claude or Grok agent), it runs in a new temporary conversation that gets the handoff text first. A fork that is offered and fails throws; Hyper doesn't try the other way.
+- **It never starts a stopped agent.** Codex and Antigravity fork a stopped agent's saved conversation; Claude and Grok fork only through the running agent.
 - **The session must be idle.** Otherwise the call is refused with `refusal: 'turn-running'`. Once the fork is open, messages to the session don't wait for the answer.
 - **It can act.** The fork has the session's tools, so a question that leads it to edit a file edits the file. A host tool it calls gets this session's ID and `turnId: null`.
 - **Nobody is there to answer it.** If it asks a question or for permission, the call throws.
 - **`usage` is the only place the question's cost is reported,** in the shape a summary's usage has. It is absent when the harness reported none.
 
-**Temporary sessions**, for side questions and for summaries, are never in `listSessions()`. They are deleted afterwards, with the harness's own copy where the provider can delete it. One left by a crash is deleted in the background at the next open.
+**Temporary sessions**, for side questions and for summaries, are never in `listSessions()`. They are deleted afterwards, with the harness's own copy where the provider can delete it. One left by a crash is deleted in the background at the next open. When the harness's copy can't be deleted, the failure goes to `report` and is tried again at each open until it succeeds. When the harness may have made a copy and nothing says which one, that goes to `report` too, and Hyper deletes only its own part.
 
 ### Calls and options not described elsewhere
 
 - **`planSwitch({ sessionId, provider, model? })`** says what a switch would hand over, without building any text: `mode` (`full`, or `delta` when the target provider has already seen part of the conversation), the first and last turn, the last entry the plan was read through (`throughEventId`), and the target model's context window, null when it isn't known.
 - **`switchSession({ throughEventId })`** is required: pass the one `handoff()` or `planSwitch()` returned. If the conversation has moved on since, the switch is refused with `refusal: 'stale-handoff'`.
-- **`forkSession({ sessionId, throughTurn?, ephemeral? })`** copies the conversation into a new session on the same provider and returns its ID, leaving the source as it is. `throughTurn` ends the copy with that turn; without it the copy has everything. `ephemeral: true` asks the harness not to keep the copy in its own saved conversations; the result's `ephemeral` says what the harness did. A running turn can't be forked.
+- **`forkSession({ sessionId, throughTurn?, ephemeral? })`** copies the conversation into a new session on the same provider and returns its ID, leaving the source as it is. `throughTurn` ends the copy with that turn; without it the copy has everything. `ephemeral: true` asks the harness not to keep the copy in its own saved conversations; the result's `ephemeral` says what the harness did. A running turn can't be forked. On Claude and Grok a stopped agent is started to make the copy; on Codex and Antigravity it stays stopped.
+- **`summarize()` doesn't start a stopped agent to write the summary.** It forks the conversation where that needs no start, as `ask()` does, and otherwise gives a new temporary conversation the turns to summarize.
 - **`summarize({ summarizer })`** chooses who writes the summary: `{ provider?, model?, settings? }` for a temporary agent of your choice, or a function that gets the turns and returns the text. A function can't be sent over an endpoint. `summary` skips the summarizer and uses your text.
 - **`usageHistory({ timeZone, since? })`** reads the harnesses' own history files when called. `timeZone` is an IANA name; days are counted in it.
 - **`hostTools.helpers`** says what a harness's own helper gets when it calls one of your tools: `'allow'` runs the call, `{ refuse: text }` answers it with your text.

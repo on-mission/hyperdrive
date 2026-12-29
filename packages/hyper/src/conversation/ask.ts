@@ -2,11 +2,7 @@ import { createId } from '../events/id.js'
 import type { NamedModel } from '../events/model-name.js'
 import type { SummaryUsage } from '../events/schema.js'
 import type { SessionId } from '../events/values.js'
-import {
-  HyperFailure,
-  operationFailure,
-  unsupportedByProvider
-} from '../failure.js'
+import { HyperFailure, unsupportedByProvider } from '../failure.js'
 import type { createKeeperHost } from '../host/host.js'
 import type { Diagnostic } from '../manager/public.js'
 import { forkFailure } from './fork.js'
@@ -28,7 +24,7 @@ export type AskResult = {
 
 type AskHost = ScratchHost &
   Parameters<typeof readTurns>[0] &
-  Pick<ReturnType<typeof createKeeperHost>, 'ensureAgent' | 'sessionSnapshot'>
+  Pick<ReturnType<typeof createKeeperHost>, 'forksAsItIs' | 'sessionSnapshot'>
 
 type AskOptions = {
   canFork(providerId: string): boolean
@@ -40,13 +36,16 @@ type AskOptions = {
 /**
  * Open the temporary session a side question is asked in: a fork, or a new
  * conversation given the handoff text where the conversation can't be
- * forked. The caller holds the session's lock.
+ * forked as it is: a stopped agent is not started for it. The caller holds
+ * the session's lock.
  */
 export const openSideQuestion = async (
   host: AskHost,
   sessionId: SessionId,
   options: AskOptions
 ) => {
+  // First, because it connects again to an agent still running from before.
+  const forks = await host.forksAsItIs(sessionId)
   if (!host.sessionSnapshot({ sessionId }).idle)
     throw new HyperFailure(
       'invalid-request',
@@ -68,14 +67,9 @@ export const openSideQuestion = async (
   if (
     options.canFork(providerId) &&
     saved.resume !== undefined &&
-    saved.pendingHandoff == null
-  ) {
-    const available = await host.ensureAgent(sessionId)
-    if ('refused' in available)
-      throw operationFailure(available.refused, {
-        sessionId,
-        cause: available.refused
-      })
+    saved.pendingHandoff == null &&
+    forks
+  )
     return openScratch(host, {
       ...scratch,
       start: {
@@ -87,7 +81,6 @@ export const openSideQuestion = async (
     }).catch((error: unknown) => {
       throw forkFailure(error, providerId, sessionId)
     })
-  }
   const parts = []
   for await (const part of readTurns(host, { sessionId }, options.nameModel))
     parts.push(part)

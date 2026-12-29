@@ -554,6 +554,7 @@ test('summarize publishes the transcript and marker together, and reuses its sav
     hasPendingPrompt: () => false,
     hasPendingSteer: () => false,
     hasPendingDeferredCommands: () => false,
+    forksAsItIs: async () => true,
     sessionSnapshot: () => ({
       definition,
       resume: undefined,
@@ -627,6 +628,7 @@ const switchSetup = (
     hasPendingPrompt: () => pending === 'prompt',
     hasPendingSteer: () => pending === 'steer',
     hasPendingDeferredCommands: () => pending === 'deferred',
+    forksAsItIs: async () => true,
     sessionSnapshot: () => ({
       definition,
       resume: undefined,

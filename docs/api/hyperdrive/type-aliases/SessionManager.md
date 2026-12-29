@@ -66,7 +66,8 @@ the same input returns the first result and never sends twice.
 Asks a side question: with the conversation's context, and without
 changing it. It is asked in a temporary fork that is deleted afterwards,
 or in a temporary new conversation given the handoff text where the
-conversation can't be forked. Refused with `turn-running` while the
+conversation can't be forked. A stopped agent is not started for it.
+Refused with `turn-running` while the
 session is busy. The fork has the session's tools and folder; a host tool
 it calls gets this session's id and `turnId: null`. Throws when it asks a
 question or for permission.
