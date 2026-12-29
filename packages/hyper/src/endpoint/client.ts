@@ -1371,14 +1371,25 @@ export const connectSessionManager = async (options: {
               ...(input.raw === undefined ? {} : { raw: input.raw }),
               ...(input.types === undefined ? {} : { types: [...input.types] })
             }
-          : {
-              operation: 'readEntries',
-              sessionId: input.sessionId,
-              entries: input.entries,
-              types: [...input.types],
-              ...(input.before === undefined ? {} : { before: input.before }),
-              ...(input.raw === undefined ? {} : { raw: input.raw })
-            },
+          : input.after !== undefined
+            ? {
+                operation: 'readAfterEntries',
+                sessionId: input.sessionId,
+                after: input.after,
+                entries: input.entries,
+                ...(input.raw === undefined ? {} : { raw: input.raw }),
+                ...(input.types === undefined
+                  ? {}
+                  : { types: [...input.types] })
+              }
+            : {
+                operation: 'readEntries',
+                sessionId: input.sessionId,
+                entries: input.entries,
+                types: [...input.types],
+                ...(input.before === undefined ? {} : { before: input.before }),
+                ...(input.raw === undefined ? {} : { raw: input.raw })
+              },
         async (value, stop) => {
           if (outcome.settled) return
           const end = streamEndSchema.safeParse(value)

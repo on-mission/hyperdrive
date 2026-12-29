@@ -432,13 +432,10 @@ export const createSessionManagerForKeeper = async (
   ) => storeWork(options.report, step, sessionId, incarnation)
   const measureMessagePage = (
     view: ReturnType<KeeperHost['historySnapshot']>,
-    started: { wall: number; clock: number }
+    started: { wall: number; clock: number },
+    step: 'message-page' | 'after-read' = 'message-page'
   ) => {
-    const timing = timedStoreWork(
-      'message-page',
-      view.sessionId,
-      view.tail.incarnation
-    )
+    const timing = timedStoreWork(step, view.sessionId, view.tail.incarnation)
     const phases = {
       checkpoint: 0,
       suffixFold: 0,
@@ -491,7 +488,10 @@ export const createSessionManagerForKeeper = async (
           end()
         }
       },
-      finish(path: 'prepared-index' | 'readRecent' | 'whole-walk') {
+      finish(
+        path: 'prepared-index' | 'readRecent' | 'checkpoint' | 'whole-walk',
+        fromRow?: number
+      ) {
         const wallMs = performance.now() - started.clock
         if (wallMs < 500) return
         const reason = path === 'whole-walk' ? ' reason=no-checkpoint' : ''
@@ -504,7 +504,10 @@ export const createSessionManagerForKeeper = async (
           `wallMs=${wallMs.toFixed(1)} ${split} ` +
             (fetchedPages ? '' : 'historyPagesMs=0.0 ') +
             `otherMs=${Math.max(0, wallMs - accounted).toFixed(1)} ` +
-            `path=${path}${reason} rowsWalked=${rowsWalked}`,
+            `path=${path}${reason} rowsWalked=${rowsWalked}` +
+            (fromRow === undefined
+              ? ''
+              : ` fromRow=${fromRow} headRow=${view.historyRevision}`),
           { startedAt: started.wall, endedAt: Date.now(), elapsedMs: wallMs }
         )
       }
@@ -3638,19 +3641,27 @@ export const createSessionManagerForKeeper = async (
       return sessions
     },
     read: trackRead(async (input, onEntry) => {
+      const afterPosition =
+        input.after !== null && typeof input.after === 'object'
       const pageStarted =
-        input.messages !== undefined && options.report !== undefined
+        (input.messages !== undefined || afterPosition) &&
+        options.report !== undefined
           ? { wall: Date.now(), clock: performance.now() }
           : undefined
-      if (input.entries !== undefined) {
-        if (
-          !Number.isSafeInteger(input.entries) ||
+      if (
+        input.entries !== undefined &&
+        (!Number.isSafeInteger(input.entries) ||
           input.entries <= 0 ||
-          !Array.isArray(input.types) ||
-          input.types.length === 0 ||
           input.messages !== undefined ||
-          input.after !== undefined
+          (input.after !== undefined && !afterPosition))
+      )
+        throw new HyperFailure(
+          'invalid-request',
+          'Use a positive entry count with a position cursor or a typed entry window.',
+          { sessionId: input.sessionId }
         )
+      if (input.entries !== undefined && input.after === undefined) {
+        if (!Array.isArray(input.types) || input.types.length === 0)
           throw new HyperFailure(
             'invalid-request',
             'Use a positive entry count and a nonempty type list, with an optional before position.',
@@ -3730,10 +3741,9 @@ export const createSessionManagerForKeeper = async (
         )
       const id = asId(input.sessionId)
       if (!hasSession(id)) history(input.sessionId)
-      const cursor =
-        input.after !== null && typeof input.after === 'object'
-          ? conversationCursorSchema.parse(input.after)
-          : undefined
+      const cursor = afterPosition
+        ? conversationCursorSchema.parse(input.after)
+        : undefined
 
       if (cursor !== undefined) {
         const head = host.historySequenceHead(id)
@@ -3911,10 +3921,15 @@ export const createSessionManagerForKeeper = async (
           reset: true as const
         }
 
+      const measureAfter = cursor !== undefined && input.messages === undefined
       const measured =
         pageStarted === undefined
           ? undefined
-          : measureMessagePage(view, pageStarted)
+          : measureMessagePage(
+              view,
+              pageStarted,
+              measureAfter ? 'after-read' : 'message-page'
+            )
       const pageView = measured?.view ?? view
       let saved: Awaited<ReturnType<typeof sequenceCheckpoint>>
       if (cursor !== undefined) {
@@ -3953,6 +3968,9 @@ export const createSessionManagerForKeeper = async (
           : recentWindow<Entry>(input.messages, { after: null })
       let windowLast: number | undefined
       let lastInWindowRow: number | undefined
+      const entryBound = input.entries
+      let delivered = 0
+      let lastDelivered: number | undefined
       const pages = host.historyPages(pageView, {
         raw: input.raw === true ? true : 'slots',
         ...(saved === undefined
@@ -3972,10 +3990,15 @@ export const createSessionManagerForKeeper = async (
       }
       const deliver = async (entry: Entry) => {
         checkEpoch()
-        await onEntry(entry)
+        const end = measureAfter ? measured?.begin('delivery') : undefined
+        try {
+          await onEntry(entry)
+        } finally {
+          end?.()
+        }
       }
+      let endReplay = measured?.begin('windowReplay')
       try {
-        const endReplay = measured?.begin('windowReplay')
         for (;;) {
           // A full read can finish delivering a page already materialized
           // from its snapshot. Check the epoch before reading another page.
@@ -4006,6 +4029,18 @@ export const createSessionManagerForKeeper = async (
               (cursor === undefined || entry.seq > cursor.seq) &&
               deliversEntry(entry, input)
             ) {
+              if (lastDelivered !== undefined && delivered === entryBound) {
+                // The next matching entry proves there is another page.
+                // Leave the partially drained projection out of the head cache.
+                checkEpoch()
+                return {
+                  older: (cursor?.seq ?? 0) > 0,
+                  newer: true,
+                  historyVersion,
+                  epoch,
+                  through: lastDelivered
+                }
+              }
               if (fullRead) {
                 const result = onEntry(entry)
                 if (result && typeof result.then === 'function') {
@@ -4013,11 +4048,16 @@ export const createSessionManagerForKeeper = async (
                   guard.assertOpen()
                 }
               } else await deliver(entry)
+              if (entryBound !== undefined) {
+                delivered++
+                lastDelivered = entry.seq
+              }
             }
           }
           await slice()
         }
         endReplay?.()
+        endReplay = undefined
         const { through, overflow } = project.position()
         if (overflow) throw sequenceCapacity(id)
         const cachedHead = sequenceHeads.get(id)
@@ -4070,11 +4110,17 @@ export const createSessionManagerForKeeper = async (
           newer: false,
           historyVersion,
           epoch,
-          through
+          through: lastDelivered ?? through
         }
       } finally {
+        endReplay?.()
         pages.return(undefined)
         guard.close()
+        if (measureAfter)
+          measured?.finish(
+            saved === undefined ? 'whole-walk' : 'checkpoint',
+            saved?.row ?? 0
+          )
       }
     }),
     async subscribe(input, listener) {

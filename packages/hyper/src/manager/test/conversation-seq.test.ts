@@ -31,7 +31,10 @@ import { fixtureDefinition } from '../../test/fake-provider.js'
 import { createTestSessionManager } from '../../test/session-manager.js'
 import type { SessionManager } from '../types.js'
 
-const fixture = async (beforeOpen?: (root: string) => void) => {
+const fixture = async (
+  beforeOpen?: (root: string) => void,
+  report?: Parameters<typeof createTestSessionManager>[0]['report']
+) => {
   const root = await mkdtemp(join(tmpdir(), 'hyper-seq-'))
   onTestFinished(() => rm(root, { recursive: true, force: true }))
   const path = join(root, 'sessions', sessionId)
@@ -56,7 +59,8 @@ const fixture = async (beforeOpen?: (root: string) => void) => {
     dataDirectory: root,
     socketRoot: root,
     keeperBinary: '/nonexistent',
-    providers: []
+    providers: [],
+    ...(report === undefined ? {} : { report })
   })
   onTestFinished(() => manager.close())
   return { root, manager, path }
@@ -365,7 +369,10 @@ test('served reads and subscriptions preserve sequence positions and reset', asy
 const readEntryPage = async (
   manager: Pick<SessionManager, 'read'>,
   input: Omit<
-    Extract<Parameters<SessionManager['read']>[0], { entries: number }>,
+    Extract<
+      Parameters<SessionManager['read']>[0],
+      { entries: number; after?: never }
+    >,
     'sessionId'
   >
 ) => {
@@ -1562,6 +1569,168 @@ test('sequence slots and rows end at safe-integer capacity', () => {
   expect(rowEndSequence(lastRow)).toBe(Number.MAX_SAFE_INTEGER)
   expect(rowEndSequence(lastRow + 1)).toBeUndefined()
   expect(entrySequence(1, sequenceStride)).toBeUndefined()
+})
+
+test('bounded position reads resume within a row and count only matching entries over the wire', async () => {
+  const { root, manager, path } = await fixture()
+  const store = DurableSessionStore.open(path)
+  try {
+    await store.commit({
+      savedSeq: 1,
+      activeTurnId: null,
+      resume: undefined,
+      ends: [],
+      raw: [],
+      display: ['a', 'b', 'c'].map(id => ({
+        type: 'event',
+        key: id as SourceKey,
+        event:
+          id === 'b'
+            ? { type: 'notice', message: id, at: 2 }
+            : { type: 'message.user', text: id, steer: false, at: 2 }
+      }))
+    })
+  } finally {
+    store.close()
+  }
+  const server = await serveSessionManager(manager)
+  try {
+    const remote = await connectSessionManager({ dataDirectory: root })
+    const canonical = await read(manager)
+    if (canonical.epoch === undefined) throw Error('No epoch')
+    const epoch = canonical.epoch
+    const query = async (seq: number, entries: number, inputEpoch = epoch) => {
+      const delivered: SharedEntry[] = []
+      const result = await remote.read(
+        {
+          sessionId,
+          after: { epoch: inputEpoch, seq },
+          entries,
+          types: ['message.user']
+        },
+        entry => {
+          delivered.push(entry)
+        }
+      )
+      return { ...result, delivered }
+    }
+    const expected = canonical.entries
+      .slice(-3)
+      .filter(entry => entry.type === 'message.user')
+    const first = await query(rowEndSequence(4) ?? 0, 1)
+    expect(first).toMatchObject({
+      newer: true,
+      through: expected[0]?.seq,
+      delivered: expected.slice(0, 1)
+    })
+    const second = await query(first.through ?? 0, 1)
+    expect(second).toMatchObject({
+      newer: false,
+      through: expected[1]?.seq,
+      delivered: expected.slice(1)
+    })
+    expect(await query(second.through ?? 0, 1)).toMatchObject({
+      newer: false,
+      through: canonical.through,
+      delivered: []
+    })
+    expect(await query(0, 1, 'old-epoch')).toMatchObject({
+      reset: true,
+      delivered: []
+    })
+  } finally {
+    await server.close()
+  }
+})
+
+test.each([
+  false,
+  true
+])('slow position suffixes report their path and materialized rows (checkpoint: %s)', async seeded => {
+  const notes: string[] = []
+  const { manager, path } = await fixture(
+    root => {
+      if (seeded) seedMessageTail(join(root, 'sessions', sessionId))
+    },
+    note => notes.push(note.message)
+  )
+  const snapshot = await manager.getSession({ sessionId })
+  const epoch = 'epoch' in snapshot ? snapshot.epoch : undefined
+  if (epoch === undefined) throw Error('No epoch')
+  const store = DurableSessionStore.open(path)
+  try {
+    store.appendHistory('later', [
+      makeEntry(sessionId, { type: 'notice', message: 'later' }, 'later', 2)
+    ] as JsonValue[])
+  } finally {
+    store.close()
+  }
+  let clock = 0
+  const time = vi.spyOn(performance, 'now').mockImplementation(() => clock)
+  try {
+    const after = { epoch, seq: rowEndSequence(4) ?? 0 }
+    await manager.read({ sessionId, after }, () => {
+      clock += 499
+    })
+    const reports = () =>
+      notes.filter(note => note.startsWith('Slow store work after-read '))
+    expect(reports()).toEqual([])
+    await manager.read({ sessionId, after }, () => {
+      clock += 500
+    })
+    expect(reports()).toEqual([
+      expect.stringContaining(
+        seeded
+          ? 'path=checkpoint rowsWalked=1 fromRow=4 headRow=5'
+          : 'path=whole-walk reason=no-checkpoint rowsWalked=5 fromRow=0 headRow=5'
+      )
+    ])
+    expect(reports()[0]).toContain('wallMs=500.0')
+  } finally {
+    time.mockRestore()
+  }
+})
+
+test('a capped position read stops at its first page and cannot publish a partial head', async () => {
+  const { manager } = await fixture(root => {
+    const store = DurableSessionStore.open(join(root, 'sessions', sessionId))
+    try {
+      store.appendHistory(
+        'many',
+        Array.from({ length: pageRows * 3 }, (_, i) =>
+          makeEntry(
+            sessionId,
+            { type: 'notice', message: String(i) },
+            `many-${i}`,
+            2
+          )
+        ) as JsonValue[]
+      )
+    } finally {
+      store.close()
+    }
+  })
+  const state = await manager.getSession({ sessionId })
+  const epoch = 'epoch' in state ? state.epoch : undefined
+  if (epoch === undefined) throw Error('No epoch')
+  const readRows = vi.spyOn(DurableSessionStore.prototype, 'historyRange')
+  try {
+    const delivered: SharedEntry[] = []
+    const page = await manager.read(
+      { sessionId, after: { epoch, seq: 0 }, entries: 1 },
+      entry => {
+        delivered.push(entry)
+      }
+    )
+    expect(page).toMatchObject({ newer: true, through: delivered[0]?.seq })
+    expect(delivered).toHaveLength(1)
+    expect(readRows).toHaveBeenCalledTimes(1)
+    expect(await manager.getSession({ sessionId })).not.toHaveProperty(
+      'lastSeq'
+    )
+  } finally {
+    readRows.mockRestore()
+  }
 })
 
 test('a page cut inside a batch resumes after its last covered entry', async () => {
