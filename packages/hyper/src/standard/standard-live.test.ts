@@ -7,11 +7,13 @@ import { beforeAll, expect, inject, test } from 'vitest'
 import { createSessionManager } from '../index.js'
 import { leaseKeeper } from '../test/keeper-lease.mjs'
 import { testTempRoot } from '../test/temp-root.js'
+import { retainFailure } from './failure-evidence.js'
 import {
   appendResult,
   knownGaps,
   type Outcome,
   outcomeSchema,
+  resultsFile,
   writeHeader
 } from './guarantees.js'
 import { standardKeeper } from './keeper.js'
@@ -107,6 +109,7 @@ const run = async (ids: readonly string[], name: string) => {
   const startedAt = Date.now()
   // What a case observed about the provider, shown on its result line.
   const observed: string[] = []
+  const declinedRequests: string[] = []
   // Parts of a case with their own result (a row each, as <case>:<part>).
   const parts: { name: string; outcome: Outcome; reason?: string }[] = []
   const record = (
@@ -127,6 +130,7 @@ const run = async (ids: readonly string[], name: string) => {
         leftovers: extra.leftovers ?? null,
         ...(extra.reason === undefined ? {} : { reason: extra.reason }),
         ...(extra.evidence === undefined ? {} : { evidence: extra.evidence }),
+        ...(declinedRequests.length === 0 ? {} : { declinedRequests }),
         ...(observed.length === 0
           ? {}
           : {
@@ -164,7 +168,9 @@ const run = async (ids: readonly string[], name: string) => {
   const treeKey = (record: ProcessRecord) =>
     `${record.pid} ${JSON.stringify(record.start)}`
   const reading: Promise<void>[] = []
-  let failed = false
+  let failure: { error: unknown } | undefined
+  const caseConsole: string[] = []
+  let lastStage: string | undefined
   let unsupported: string | undefined
   const left: number[] = []
   // How long each leftover was watched before it was called one.
@@ -213,6 +219,25 @@ const run = async (ids: readonly string[], name: string) => {
         }) => {
           if (message.type === 'observed')
             observed.push(`${message.name}: ${message.value}`)
+          if (
+            message.type === 'declined-request' &&
+            message.value !== undefined
+          ) {
+            declinedRequests.push(message.value)
+            const line = `${display}: ${message.value}`
+            diagnostic += `${line}\n`
+            console.log(line)
+          }
+          if (
+            message.type === 'stage' &&
+            message.name !== undefined &&
+            message.value !== undefined
+          ) {
+            lastStage = `${message.name} ${message.value}`
+            const line = `${display}: ${lastStage}`
+            diagnostic += `${line}\n`
+            console.log(line)
+          }
           const outcome = outcomeSchema.safeParse(message.outcome)
           if (message.type === 'part' && message.name !== undefined)
             parts.push({
@@ -248,6 +273,9 @@ const run = async (ids: readonly string[], name: string) => {
       child.once('error', reject)
       child.once('close', (code, exitSignal) => {
         signal.removeEventListener('abort', timeout)
+        caseConsole.push(
+          `[${side ?? 'case'}] exit ${code ?? exitSignal}\n${diagnostic}`
+        )
         const expectsKill =
           side === 'a' &&
           (name === 'kill' ||
@@ -338,37 +366,7 @@ const run = async (ids: readonly string[], name: string) => {
         : `${display}: ${declared.outcome} (${declared.reason})`
     )
   } catch (error) {
-    failed = true
-    record('fail', {
-      // The case's own assertion or failure, else the first line.
-      reason: (() => {
-        const lines = String(
-          error instanceof Error ? error.message : error
-        ).split('\n')
-        return (
-          lines.find(line =>
-            /AssertionError|HyperFailure|Timed out/.test(line)
-          ) ??
-          lines[0] ??
-          'failed'
-        ).slice(0, 200)
-      })(),
-      leftovers: checked ? left : null,
-      evidence: root
-    })
-    // A failed case's parts: what they reported, and fail for the rest.
-    for (const partName of caseParts[name] ?? [])
-      for (const provider of ids) {
-        const reported = parts.find(item => item.name === partName)
-        appendResult({
-          case: `${name}:${partName}`,
-          provider,
-          outcome: reported?.outcome ?? 'fail',
-          ms: 0,
-          leftovers: null,
-          reason: reported?.reason ?? 'the case failed before this part'
-        })
-      }
+    failure = { error }
     console.error(`${display}: failed`)
     if (!signal.aborted) await invoke('cleanup').catch(() => undefined)
     throw error
@@ -377,9 +375,52 @@ const run = async (ids: readonly string[], name: string) => {
     for (const record of [...tree.values(), ...processes.values()].reverse())
       await kill(record)
     await keeper.stop()
-    // A failed run's record is the evidence; it is kept.
+    let evidence: string | undefined
+    if (failure !== undefined) {
+      const { error } = failure
+      const lines = String(
+        error instanceof Error ? error.message : error
+      ).split('\n')
+      const reason =
+        signal.aborted && lastStage !== undefined
+          ? `Timed out after ${lastStage}`
+          : (lines.find(line =>
+              /AssertionError|HyperFailure|Timed out|declined an unexpected|Could not decline unexpected/.test(
+                line
+              )
+            ) ??
+            lines[0] ??
+            'failed')
+      evidence = await retainFailure(
+        resultsFile(),
+        root,
+        [display, ...caseConsole, reason, ''].join('\n')
+      ).catch(error => {
+        console.error(`${display}: could not retain failure evidence`, error)
+        return root
+      })
+      record('fail', {
+        reason: reason.slice(0, 200),
+        leftovers: checked ? left : null,
+        evidence
+      })
+      // Report the parts the case reached even when a later stage failed.
+      for (const partName of caseParts[name] ?? [])
+        for (const provider of ids) {
+          const reported = parts.find(item => item.name === partName)
+          appendResult({
+            case: `${name}:${partName}`,
+            provider,
+            outcome: reported?.outcome ?? 'fail',
+            ms: 0,
+            leftovers: null,
+            reason: reported?.reason ?? 'the case failed before this part'
+          })
+        }
+      console.log(`Retained failure evidence (${display}): ${evidence}`)
+    }
     if (
-      failed ||
+      evidence === root ||
       declared !== undefined ||
       process.env['HYPER_KEEP_STANDARD_RECORDS'] === '1'
     )
