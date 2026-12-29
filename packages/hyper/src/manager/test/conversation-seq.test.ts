@@ -237,6 +237,32 @@ test('idle position reads and session views leave derived stores untouched', asy
   expect(slots).not.toHaveBeenCalled()
 })
 
+test('a cancelled question lets go of a session still being repaired', async () => {
+  const original = keeperHost.createKeeperHost
+  const repair = vi.fn(() => new Promise<void>(() => {}))
+  const spy = vi
+    .spyOn(keeperHost, 'createKeeperHost')
+    .mockImplementation(options => ({
+      ...original(options),
+      prepareHistory: repair
+    }))
+  onTestFinished(() => spy.mockRestore())
+  const { manager } = await fixture()
+  for (const calls of [1, 2]) {
+    const controller = new AbortController()
+    const asked = manager.ask({
+      sessionId,
+      prompt: 'ask',
+      signal: controller.signal
+    })
+    const cancelled = expect(asked).rejects.toMatchObject({ kind: 'cancelled' })
+    // The second gets this far only once the first has let go.
+    await vi.waitFor(() => expect(repair).toHaveBeenCalledTimes(calls))
+    controller.abort()
+    await cancelled
+  }
+})
+
 test('detach closes a joined position guard', async () => {
   const original = keeperHost.createKeeperHost
   const closed = vi.fn()

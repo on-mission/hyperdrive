@@ -256,7 +256,10 @@ export const createKeeperHost = (options: KeeperHostOptions) => {
 
   const attachDeferred = (sessionId: SessionId) =>
     lifecycle.phase() === 'live' && attach.deferred(sessionId)
-      ? attach.attachOne(sessionId, lifecycle.hostSignal())
+      ? // Shared by every call that needs it, so no one call's signal ends it.
+        lifecycle.runWith(lifecycle.hostSignal(), () =>
+          attach.attachOne(sessionId, lifecycle.hostSignal())
+        )
       : undefined
 
   // Unlike ensureAgent, this only connects to a Keeper that was left
@@ -441,7 +444,7 @@ export const createKeeperHost = (options: KeeperHostOptions) => {
     createSession,
     /** Whether the conversation can be forked without starting its agent. */
     async forksAsItIs(sessionId: SessionId): Promise<boolean> {
-      await reattachDeferred(sessionId)
+      await lifecycle.duringWork(async () => reattachDeferred(sessionId))
       return (
         roster.get(sessionId)?.ready === true ||
         providerFor(savedSnapshot(files, sessionId).definition.providerId)

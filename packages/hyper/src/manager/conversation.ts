@@ -184,7 +184,11 @@ export const conversationMethods = (options: {
               combined.removeEventListener('abort', abort)
               combined.throwIfAborted()
               try {
-                await host.prepareHistory(sessionId as SessionId)
+                // It goes on for the next call when this one is cancelled.
+                await host.duringWork(
+                  () => host.prepareHistory(sessionId as SessionId),
+                  combined
+                )
                 return await host.cleanupWork(() => action(combined), combined)
               } finally {
                 options.changed(sessionId)
