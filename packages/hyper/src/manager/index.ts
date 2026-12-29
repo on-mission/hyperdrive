@@ -430,6 +430,39 @@ export const createSessionManagerForKeeper = async (
     sessionId: string,
     incarnation: string | (() => string | undefined)
   ) => storeWork(options.report, step, sessionId, incarnation)
+  const measureMessagePage = (
+    view: ReturnType<KeeperHost['historySnapshot']>
+  ) => {
+    const timing = timedStoreWork(
+      'message-page',
+      view.sessionId,
+      view.tail.incarnation
+    )
+    let rowsWalked = 0
+    return {
+      view:
+        timing === undefined
+          ? view
+          : {
+              ...view,
+              measurePage: (
+                next: Parameters<NonNullable<typeof view.measurePage>>[0]
+              ) => {
+                const slice = timing.start()
+                try {
+                  const page = next()
+                  if (!page.done) rowsWalked += page.value.length
+                  return page
+                } finally {
+                  slice.end('historyPages')
+                }
+              }
+            },
+      finish(path: 'prepared-index' | 'readRecent' | 'whole-walk') {
+        timing?.finish(`path=${path} rowsWalked=${rowsWalked}`)
+      }
+    }
+  }
   const saveReader = (
     sessionId: string,
     tail: ReturnType<KeeperHost['readLiveHistory']>['tail'],
@@ -3466,6 +3499,9 @@ export const createSessionManagerForKeeper = async (
         const view = host.historySnapshot(id)
         const historyVersion = view.version
         if (indexed.messages !== undefined) {
+          const measured = measureMessagePage(view)
+          let path: 'prepared-index' | 'readRecent' | 'whole-walk' =
+            'prepared-index'
           let part:
             | (NonNullable<ReturnType<typeof recentPart>> & {
                 through?: number
@@ -3475,7 +3511,7 @@ export const createSessionManagerForKeeper = async (
           let warmingRawSlots = false
           try {
             const prepared = await messageTail.readPrepared(
-              view,
+              measured.view,
               indexed.messages,
               indexed
             )
@@ -3494,12 +3530,13 @@ export const createSessionManagerForKeeper = async (
             messageTail.rebuildOnCommit(id)
           if (part === null) {
             // Keep using the untyped recent cache while the tail index catches up.
+            path = 'readRecent'
             part =
               indexed.raw || indexed.types !== undefined || warmingRawSlots
                 ? undefined
                 : await readRecent(
                     host,
-                    view,
+                    measured.view,
                     indexed.messages,
                     indexed,
                     nameModel,
@@ -3510,13 +3547,14 @@ export const createSessionManagerForKeeper = async (
                     false
                   )
             if (part === undefined) {
+              path = 'whole-walk'
               part = await readRecentWindow<Entry>(
                 indexed.messages,
                 indexed,
                 async consume => {
                   await projectPages(
                     id,
-                    view,
+                    measured.view,
                     createSharedProjection(id, nameModel, reportRejectedEvent),
                     undefined,
                     page => {
@@ -3543,6 +3581,7 @@ export const createSessionManagerForKeeper = async (
               'That message id is not in this session.',
               { sessionId: input.sessionId }
             )
+          measured.finish(path)
           for (const entry of part.entries) await onEntry(entry)
           return {
             older: part.older,
@@ -3621,7 +3660,9 @@ export const createSessionManagerForKeeper = async (
           : recentWindow<Entry>(input.messages, { after: null })
       let windowLast: number | undefined
       let lastInWindowRow: number | undefined
-      const pages = host.historyPages(view, {
+      const measured =
+        window === undefined ? undefined : measureMessagePage(view)
+      const pages = host.historyPages(measured?.view ?? view, {
         raw: input.raw === true ? true : 'slots',
         ...(saved === undefined
           ? {}
@@ -3691,6 +3732,9 @@ export const createSessionManagerForKeeper = async (
               'That message id is not in this session.',
               { sessionId: input.sessionId }
             )
+          measured?.finish(
+            saved === undefined ? 'whole-walk' : 'prepared-index'
+          )
           for (const entry of part.entries) await deliver(entry)
           const last = part.entries.at(-1)?.seq
           const row =
