@@ -297,6 +297,67 @@ test('entry-ID reads use the stable tail checkpoint when the reader cache is col
   expect(from).toEqual([1024, undefined])
 })
 
+test('an indexed ID seeks past the probe cap without decoding the head', async () => {
+  const { append, directory, reader, view } = fixture()
+  const rows = Array.from({ length: 1200 }, (_, i) => message(i))
+  append('messages', data(rows))
+  await reader().read(view(), 1, {})
+
+  const manager = await createTestSessionManager({
+    dataDirectory: join(directory, '..', '..'),
+    socketRoot: join(directory, '..', '..'),
+    keeperBinary: '/nonexistent',
+    providers: []
+  })
+  onTestFinished(() => manager.close())
+  const head = vi.spyOn(MessageTailStore.prototype, 'readHead')
+  const syncHead = vi.spyOn(MessageTailStore.prototype, 'head')
+  const point = vi.spyOn(MessageTailStore.prototype, 'readSeekCheckpoint')
+  const range = vi.spyOn(DurableSessionStore.prototype, 'historyRange')
+  onTestFinished(() => {
+    head.mockRestore()
+    syncHead.mockRestore()
+    point.mockRestore()
+    range.mockRestore()
+  })
+  const received: string[] = []
+  await manager.read({ sessionId, after: 'm698' }, entry => {
+    received.push(entry.id)
+  })
+  expect(received).toEqual(rows.slice(699).map(row => row.id))
+  expect(range.mock.calls[0]?.[0]).toBe(512)
+  expect(range.mock.calls.every(([from]) => from >= 512)).toBe(true)
+  expect(point.mock.calls.map(([cursor]) => cursor)).toEqual([512])
+  expect(head).not.toHaveBeenCalled()
+  expect(syncHead).not.toHaveBeenCalled()
+
+  const snapshot = view()
+  const db = new DatabaseSync(join(directory, 'session.sqlite'))
+  try {
+    db.exec(
+      "UPDATE message_tail_seek_metadata SET epoch = 'other' WHERE key = 512"
+    )
+    point.mockClear()
+    await expect(
+      reader().seekCheckpoint(snapshot, 'm698')
+    ).resolves.toBeUndefined()
+    expect(point).not.toHaveBeenCalled()
+
+    db.exec('DROP TABLE message_tail_seek_metadata')
+    await expect(
+      reader().seekCheckpoint(snapshot, 'm698')
+    ).resolves.toMatchObject({
+      indexed: true,
+      point: { cursor: 512 }
+    })
+    expect(point.mock.calls.map(([cursor]) => cursor)).toEqual([512])
+    expect(head).not.toHaveBeenCalled()
+    expect(syncHead).not.toHaveBeenCalled()
+  } finally {
+    db.close()
+  }
+})
+
 test.each([
   false,
   true

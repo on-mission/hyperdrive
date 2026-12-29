@@ -740,34 +740,66 @@ export const createMessageTail = (
     })
 
   const seekCheckpoint = (view: HistorySnapshot, after: string) =>
-    index(view.sessionId, store => {
-      // An ID read can use the stable prefix even when the latest append
-      // has not been published as a message window yet.
-      const head = store.head()
-      if (!validHead(view, head)) return undefined
+    host.withRecentReader(view.sessionId, async store => {
+      if (!store.hasHead()) return undefined
       const through = view.through ?? view.historyRevision
-      const anchor = store.anchor(after)
-      const indexed =
-        anchor !== undefined &&
-        anchor.page <= head.cursor &&
-        anchor.page <= through
-      const limit = Math.min(
-        head.cursor,
-        indexed ? anchor.page - 1 : through - pageRows
+      const stable = Math.min(through, stableThrough(view))
+      const compatible = (point: {
+        cursor: number
+        epoch?: string | undefined
+        logic: string
+        prefix: string
+      }) =>
+        point.cursor > 0 &&
+        point.cursor <= stable &&
+        point.epoch === view.epoch &&
+        point.logic === indexLogic &&
+        point.prefix === prefixAt(view, point.cursor)
+      const head = store.seekMetadata(0)
+      const anchor = store.seekAnchor(
+        after,
+        store.hasPublished(view.version)
+          ? through
+          : Math.min(stable, head?.cursor ?? stable)
       )
-      const point = head.cursor <= limit ? head : store.checkpointThrough(limit)
+      // Use the index as a starting hint, then check the full suffix for the
+      // last occurrence. Without a hint, only probe a fixed distance from the end.
+      const limit = Math.min(
+        stable,
+        anchor === undefined ? through - pageRows : anchor.page - 1
+      )
+      const useHead =
+        head !== undefined &&
+        head.complete &&
+        head.cursor <= limit &&
+        compatible(head)
+      const cursor = useHead ? head.cursor : store.seekCheckpointCursor(limit)
       if (
-        point === undefined ||
-        point.cursor === 0 ||
-        point.cursor > limit ||
-        point.epoch !== view.epoch ||
-        point.sequence === undefined ||
-        point.sequence.overflow ||
-        point.checkpoint.order.pending.length > 0 ||
-        through - point.cursor > maxEntrySeekRows
+        cursor === undefined ||
+        cursor <= 0 ||
+        (anchor === undefined && through - cursor > maxEntrySeekRows)
       )
         return undefined
-      return point
+      const metadata = useHead ? head : store.seekMetadata(cursor)
+      if (
+        metadata !== undefined &&
+        (!metadata.complete || !compatible(metadata))
+      )
+        return undefined
+      // Legacy points have a relational cursor but no metadata. Validate just
+      // that one payload, without opening the head on the way.
+      const point = useHead
+        ? await store.readHead(assertOpen)
+        : await store.readSeekCheckpoint(cursor, assertOpen)
+      if (
+        point === undefined ||
+        point.cursor !== cursor ||
+        !compatible(point) ||
+        point.sequence?.overflow !== false ||
+        point.checkpoint.order.pending.length !== 0
+      )
+        return undefined
+      return { point, indexed: anchor !== undefined }
     })
 
   return {

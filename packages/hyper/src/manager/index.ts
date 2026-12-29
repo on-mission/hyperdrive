@@ -768,7 +768,8 @@ export const createSessionManagerForKeeper = async (
     let savedCache: ReturnType<KeeperHost['readReaderCache']>
     let view: ReturnType<KeeperHost['historySnapshot']>
     try {
-      if (input.afterSequence === undefined) savedCache = host.readReaderCache(id)
+      if (input.afterSequence === undefined)
+        savedCache = host.readReaderCache(id)
       if (pinned !== undefined) view = pinned
       else if (input.canonical === false && !input.live) {
         const snapshot = host.sessionSnapshot({ sessionId: id })
@@ -813,15 +814,19 @@ export const createSessionManagerForKeeper = async (
     const trySuffix = async (
       from: number,
       checkpoint: Parameters<typeof createSharedProjection>[4],
-      anchor?: Entry
+      anchor?: Entry,
+      takeCheckpoint = false,
+      indexedAnchor = false
     ) => {
       if (
         after === null ||
-        (view.through ?? view.historyRevision) - from > maxEntrySeekRows
+        (!indexedAnchor &&
+          (view.through ?? view.historyRevision) - from > maxEntrySeekRows)
       )
         return undefined
       let found = anchor?.id === after
       const pages: Entry[][] = []
+      const delivery = { ...input, raw: input.raw !== false }
       let project: ReturnType<typeof createSharedProjection>
       let last: Entry | undefined
       try {
@@ -830,7 +835,8 @@ export const createSessionManagerForKeeper = async (
           nameModel,
           reportRejectedEvent,
           undefined,
-          checkpoint
+          checkpoint,
+          takeCheckpoint
         )
         last = await projectPages(
           sessionId,
@@ -844,7 +850,10 @@ export const createSessionManagerForKeeper = async (
               pages.length = 0
               entries = entries.slice(match + 1)
             }
-            if (found && entries.length > 0) pages.push(entries)
+            if (!found) return
+            if (input.types !== undefined || input.raw === false)
+              entries = entries.filter(entry => deliversEntry(entry, delivery))
+            if (entries.length > 0) pages.push(entries)
           },
           undefined,
           undefined,
@@ -890,14 +899,21 @@ export const createSessionManagerForKeeper = async (
         )
         if (match !== undefined) return match
       }
-      let point: ReturnType<typeof messageTail.seekCheckpoint> = undefined
+      let seek: Awaited<ReturnType<typeof messageTail.seekCheckpoint>>
       try {
-        point = messageTail.seekCheckpoint(view, after)
+        seek = await messageTail.seekCheckpoint(view, after)
       } catch {
         // A derived checkpoint can be unavailable or unreadable.
       }
-      if (point !== undefined) {
-        const match = await trySuffix(point.cursor, point.checkpoint)
+      if (seek !== undefined) {
+        const { point } = seek
+        const match = await trySuffix(
+          point.cursor,
+          point.checkpoint,
+          undefined,
+          true,
+          seek.indexed
+        )
         if (match !== undefined) return match
         searchedFrom = point.cursor
       }
