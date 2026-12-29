@@ -176,6 +176,56 @@ test('getSession warms its sequence head once and extends it after an append', a
   await expect.poll(lastSeq).toBe(5 * sequenceStride)
 })
 
+test('getSession retains the last turn sequence when the read snapshot falls behind an append', async () => {
+  const { manager, path } = await fixture()
+  const store = DurableSessionStore.open(path)
+  try {
+    store.appendHistory('turn', [
+      makeEntry(
+        sessionId,
+        { type: 'turn.started', turnId: 'turn', startedBy: { kind: 'vendor' } },
+        'started',
+        2
+      ) as JsonValue,
+      makeEntry(
+        sessionId,
+        { type: 'turn.completed', turnId: 'turn', outcome: 'completed' },
+        'completed',
+        3
+      ) as JsonValue
+    ])
+    let last: SharedEntry | undefined
+    await manager.read({ sessionId }, entry => {
+      if (entry.type !== 'turn.completed') return
+      last = entry
+      store.appendHistory('late', [
+        makeEntry(
+          sessionId,
+          { type: 'notice', message: 'after the read snapshot' },
+          'late',
+          4
+        ) as JsonValue
+      ])
+    })
+    expect(last).toMatchObject({ id: 'completed', seq: 6 * sequenceStride })
+    const session = await manager.getSession({ sessionId })
+    expect(session).toMatchObject({ lastTurn: last, lastSeq: null })
+
+    // Changes to saved history invalidate even a matching completion ID.
+    const db = new DatabaseSync(join(path, 'session.sqlite'))
+    try {
+      db.exec('UPDATE history SET value = value WHERE position = 1')
+    } finally {
+      db.close()
+    }
+    expect(
+      (await manager.getSession({ sessionId })).lastTurn?.seq
+    ).toBeUndefined()
+  } finally {
+    store.close()
+  }
+})
+
 const promotedFixture = (root: string) => {
   const files = createSessionFiles({ sessionsRoot: join(root, 'sessions') })
   const history = createSessionHistory(files)
