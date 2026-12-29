@@ -301,7 +301,7 @@ export const createAgentRunner = ({
         if (live.visible) await gone(store, exitFailure)
         else store.markExited()
         try {
-          await keeper.stop(lease, 0)
+          await processes.stopEnded(keeper, lease)
         } catch {
           // An explicit stop can close the control connection concurrently.
         }

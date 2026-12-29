@@ -125,6 +125,21 @@ export const createKeeperProcesses = (options: {
     }
   }
 
+  // A stopped Keeper replies before it exits, and until then a connection to
+  // it can open and close unanswered. It removes its socket just before exiting.
+  const exit = async (pid: number): Promise<void> => {
+    for (;;) {
+      try {
+        process.kill(pid, 0)
+      } catch (error) {
+        if (error instanceof Error && 'code' in error && error.code === 'ESRCH')
+          return
+        throw error
+      }
+      await delay(10)
+    }
+  }
+
   const stop = async (
     keeper: KeeperClient,
     diagnostic?: ChangeDiagnostic,
@@ -160,24 +175,22 @@ export const createKeeperProcesses = (options: {
       throw error
     }
     const exited = diagnostic?.('keeper-exit')
-    // Keeper removes its socket just before exiting.
-    for (;;) {
-      try {
-        process.kill(identity.keeper.pid, 0)
-      } catch (error) {
-        if (
-          error instanceof Error &&
-          'code' in error &&
-          error.code === 'ESRCH'
-        ) {
-          exited?.()
-          return
-        }
-        exited?.('error', error)
-        throw error
-      }
-      await delay(10)
+    try {
+      await exit(identity.keeper.pid)
+      exited?.()
+    } catch (error) {
+      exited?.('error', error)
+      throw error
     }
+  }
+
+  // Ends a Keeper whose agent has exited, under the lease that saw it exit.
+  const stopEnded = async (
+    keeper: KeeperClient,
+    lease: Lease
+  ): Promise<void> => {
+    await keeper.stop(lease, 0)
+    await exit(keeper.descriptor.keeper.pid)
   }
 
   const launch = async (input: {
@@ -257,6 +270,7 @@ export const createKeeperProcesses = (options: {
     connect,
     launch,
     stop,
+    stopEnded,
     launchesSettled: async (): Promise<void> => {
       await Promise.allSettled(spawning)
     }

@@ -55,10 +55,10 @@ export const createTakeAway = ({
     }
   }
 
-  return async (
+  const end = async (
     directory: string,
     sessionId: SessionId,
-    slot: Slot | null = 'active',
+    slot: Slot | null,
     diagnostic?: ChangeDiagnostic
   ): Promise<void> => {
     const live = slot === null ? undefined : roster.get(sessionId, slot)
@@ -97,6 +97,29 @@ export const createTakeAway = ({
       )
     }
     if (failure !== undefined) throw failure.error
+  }
+
+  const ending = new Map<string, Promise<void>>()
+  /**
+   * Closing the manager can end an agent while an unfinished restart cleans
+   * it up. Two stops of one Keeper would take its lease from each other, so
+   * they take turns: the later one finds what the earlier one left.
+   */
+  return (
+    directory: string,
+    sessionId: SessionId,
+    slot: Slot | null = 'active',
+    diagnostic?: ChangeDiagnostic
+  ): Promise<void> => {
+    const run = () => end(directory, sessionId, slot, diagnostic)
+    const earlier = ending.get(directory)
+    const turn = earlier === undefined ? run() : earlier.then(run, run)
+    ending.set(directory, turn)
+    const leave = () => {
+      if (ending.get(directory) === turn) ending.delete(directory)
+    }
+    void turn.then(leave, leave)
+    return turn
   }
 }
 export type TakeAway = ReturnType<typeof createTakeAway>
