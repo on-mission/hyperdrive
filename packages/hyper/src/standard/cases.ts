@@ -1016,6 +1016,20 @@ export const cases: Record<string, Case> = {
   },
 
   async 'live-tools'({ root, id }) {
+    // The host tools are an MCP server. An account whose admin blocks ours
+    // (HYPER_STANDARD_ACCOUNT_LIMITS <id>:mcp) cannot run this case.
+    const mcpBlocked = (process.env['HYPER_STANDARD_ACCOUNT_LIMITS'] ?? '')
+      .split(',')
+      .map(item => item.trim())
+      .includes(`${id}:mcp`)
+    if (mcpBlocked) {
+      process.send?.({
+        type: 'outcome',
+        outcome: 'not-on-account',
+        reason: 'MCP servers are not allowed on this account'
+      })
+      return
+    }
     const started = Promise.withResolvers<void>()
     const released = Promise.withResolvers<void>()
     const calls: string[] = []
@@ -1074,7 +1088,14 @@ export const cases: Record<string, Case> = {
         commandId: 'held',
         text: `Call ${replacementTool} once, then reply with its exact result.`
       })
-      await started.promise
+      // Wait for the call, or for that turn to end. A turn that finishes
+      // without the call fails here. The case does not sit until its deadline.
+      const heldTurn = turns(manager, session.sessionId, 2)
+      const called = await Promise.race([
+        started.promise.then(() => true),
+        heldTurn.then(() => false)
+      ])
+      assert.ok(called, `The prompted turn ended without ${replacementTool}`)
       const live = mode !== 'restart'
       if (live) {
         assert.deepEqual(
@@ -1100,7 +1121,7 @@ export const cases: Record<string, Case> = {
         )
       }
       released.resolve()
-      const held = await turns(manager, session.sessionId, 2)
+      const held = await heldTurn
       assert.ok(
         replies(held).includes(heldWord),
         'The held call did not return its original result'
