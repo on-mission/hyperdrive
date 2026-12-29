@@ -10,6 +10,8 @@ import { incarnation, sessionId, stdio } from '../../test/fake-keeper.js'
 import { fixtureDefinition } from '../../test/fake-provider.js'
 import { createSharedProjection } from '../projection.js'
 import type { LogEntry } from '../schema.js'
+import { sequenceStride } from '../sequence.js'
+import { createSequencedProjection } from '../sequenced-projection.js'
 import type { JsonValue } from '../values.js'
 
 const definition = fixtureDefinition(
@@ -111,4 +113,42 @@ test('an oversized reader checkpoint is skipped before cloning', () => {
   }
   expect(project.readerCheckpoint(oversized)).toBeUndefined()
   expect(project.readerCheckpoint(anchor)).toEqual(project.checkpoint())
+})
+
+test('canonical sequence survives a checkpoint with held approvals and includes raw entries', () => {
+  const entries = rows(lateDecision())
+  const meta = {
+    definition,
+    resume: undefined,
+    historyRevision: entries.length
+  }
+  const create = (checkpoint?: Parameters<typeof createSharedProjection>[4]) =>
+    createSharedProjection(
+      'session-1',
+      undefined,
+      undefined,
+      undefined,
+      checkpoint
+    )
+  const whole = createSequencedProjection(create)
+  const full = [...whole.iterate({ ...meta, entries })]
+  const split = createSequencedProjection(create)
+  const replay = entries.flatMap(row => {
+    const next = createSequencedProjection(create, split.checkpoint())
+    // Keep the same whole-row checkpoint in the iterator and across resumes.
+    const expected = [...split.iterate({ ...meta, entries: [row] })]
+    expect([...next.iterate({ ...meta, entries: [row] })]).toEqual(expected)
+    return expected
+  })
+  expect(replay).toEqual(full)
+  const positions = full.map(entry => ('seq' in entry ? entry.seq : -1))
+  expect(
+    positions.every((position, index) => position > (positions[index - 1] ?? 0))
+  ).toBe(true)
+  expect(full.some(entry => entry.type === 'raw')).toBe(true)
+  expect(whole.position()).toEqual({
+    through: (entries.length + 1) * sequenceStride - 1,
+    lastSeq: positions.at(-1),
+    overflow: false
+  })
 })

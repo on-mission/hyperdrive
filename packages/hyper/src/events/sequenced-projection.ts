@@ -1,0 +1,62 @@
+import type { createSharedProjection } from './projection.js'
+import type { SharedEntry } from './schema.js'
+import { entrySequence, sequenceStride } from './sequence.js'
+
+type Projection = ReturnType<typeof createSharedProjection>
+type History = Parameters<Projection>[0]
+export type SequencedEntry = SharedEntry & { seq: number }
+type Checkpoint = {
+  projection: ReturnType<Projection['checkpoint']>
+  through: number
+  lastSeq: number | null
+  overflow: boolean
+}
+
+/**
+ * The canonical release unit is a whole saved row. Held approvals and the
+ * session state travel with the projection checkpoint. When a later row
+ * releases those entries, they take positions in that later row.
+ */
+export const createSequencedProjection = (
+  create: (checkpoint?: Checkpoint['projection']) => Projection,
+  checkpoint?: Checkpoint
+) => {
+  const projection = create(checkpoint?.projection)
+  let through = checkpoint?.through ?? 0
+  let lastSeq = checkpoint?.lastSeq ?? null
+  let overflow = checkpoint?.overflow ?? false
+  const iterate = function* (
+    history: History
+  ): Generator<SharedEntry | SequencedEntry> {
+    for (const row of history.entries) {
+      const position = row.cursor.entry
+      let index = 0
+      for (const entry of projection.iterate(
+        { ...history, entries: [row] },
+        true
+      )) {
+        if (entry === undefined) continue
+        const seq = entrySequence(position, index++)
+        if (seq === undefined) overflow = true
+        if (overflow || seq === undefined) yield entry
+        else {
+          lastSeq = seq
+          yield { ...entry, seq }
+        }
+      }
+      const end = entrySequence(position, sequenceStride - 1)
+      if (end === undefined) overflow = true
+      else through = end
+    }
+  }
+  return {
+    iterate,
+    position: () => ({ through, lastSeq, overflow }),
+    checkpoint: (): Checkpoint => ({
+      projection: projection.checkpoint(),
+      through,
+      lastSeq,
+      overflow
+    })
+  }
+}
