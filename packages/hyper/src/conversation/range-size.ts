@@ -246,18 +246,36 @@ export const rangeBoundaries = async (facts: RangeFacts) => {
   // A subsequent append can still change the last turn. Keep its numeric
   // items and any waiting messages; earlier prefixes already have keyed rows.
   const last = visible.at(-1)
-  const suffix: RangeFacts =
+  const textsToKeep =
     last === undefined
-      ? facts
-      : {
-          prefix: byTurn.get(last.id) ?? zero,
-          turns: facts.turns.filter(turn => turn.start >= last.start),
-          texts: facts.texts.filter(
-            text => (placement(text) ?? text.at) >= last.start
-          ),
-          hidden: [],
-          context: facts.context
-        }
+      ? facts.texts
+      : facts.texts.filter(text => (placement(text) ?? text.at) >= last.start)
+  const namedByText = new Set<TurnId>()
+  for (const text of textsToKeep) {
+    const turn = text.kind === 'compaction' ? text.turns[0] : text.turn
+    if (turn != null) namedByText.add(turn)
+    await slice()
+  }
+  const keptTurns: RangeTurn[] = []
+  const keptHidden: TurnId[] = []
+  for (const turn of facts.turns) {
+    const hidden = cutTurns.has(turn.id)
+    if (
+      (last === undefined || turn.start >= last.start) &&
+      (!hidden || namedByText.has(turn.id))
+    ) {
+      keptTurns.push(turn)
+      if (hidden) keptHidden.push(turn.id)
+    }
+    await slice()
+  }
+  const suffix: RangeFacts = {
+    ...(last === undefined ? {} : { prefix: byTurn.get(last.id) ?? zero }),
+    turns: keptTurns,
+    texts: textsToKeep,
+    hidden: keptHidden,
+    context: facts.context
+  }
   return { end: { ...total, ...facts.context }, boundaries, suffix }
 }
 
