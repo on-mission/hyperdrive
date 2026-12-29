@@ -179,8 +179,8 @@ An offline test proves how Hyper handles recorded or made-up harness output. A s
 [^text-restore]: The harness cannot fork from an earlier turn, so the kept history is carried to a new conversation as text.
 [^grok-restore]: Grok can fork from a turn only when it reported that turn's number (1.0.116). Otherwise the kept history is carried over as text.
 [^no-email]: `status()` says whether someone is signed in, but not the account's email.
-[^cursor-history]: Covers local Cursor SDK runs only. Usage from the Cursor editor, its CLI and cloud agents is not in the files the SDK keeps, and past costs are estimates.
-[^grok-history]: A sub-agent that outlives its parent's turn is missing from Grok's usage files.
+[^cursor-history]: Covers local Cursor SDK runs only. Usage from the Cursor editor, its CLI and cloud agents is not in the files the SDK keeps. Those files hold no costs, so `costUsd` is null.
+[^grok-history]: Usage from a sub-agent that outlives its parent's turn is usually added to the parent's next turn. It is missing only when no later turn follows.
 [^claude-limits]: Returns nothing when Claude reports no plan limits for the account.
 [^codex-limits]: Needs a ChatGPT sign-in.
 [^agy-personal-limits]: Read through `agy usage --json`.
