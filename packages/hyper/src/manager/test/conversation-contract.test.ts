@@ -1944,15 +1944,28 @@ contractTest.each(
           expect(boundary).toBeGreaterThan(0)
           if (i === 0 || i === 3) {
             const full: SharedEntry[] = []
-            await next.read({ ...child, raw: true }, e => {
+            const { epoch } = await next.read({ ...child, raw: true }, e => {
               full.push(e)
             })
+            if (epoch === undefined) throw Error('Missing conversation epoch')
             for (const [index, anchor] of full.entries()) {
               const suffix: SharedEntry[] = []
               await next.read({ ...child, after: anchor.id, raw: true }, e => {
                 suffix.push(e)
               })
-              expect(suffix).toEqual(full.slice(index + 1))
+              const expected = full.slice(index + 1)
+              expect(suffix).toEqual(
+                expected.map(({ seq: _, ...entry }) => entry)
+              )
+              if (anchor.seq === undefined) throw Error('Missing sequence')
+              const resumed: SharedEntry[] = []
+              await next.read(
+                { ...child, after: { epoch, seq: anchor.seq }, raw: true },
+                e => {
+                  resumed.push(e)
+                }
+              )
+              expect(resumed).toEqual(expected)
             }
           }
           if (scenario === 'helper') {
