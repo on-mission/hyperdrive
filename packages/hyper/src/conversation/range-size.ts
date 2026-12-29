@@ -14,7 +14,11 @@ export type RangeSizeInput = z.input<z.ZodObject<typeof rangeSizeFields>>
 
 const countsSchema = z.object({
   turns: z.number().int().nonnegative(),
-  messages: z.number().int().nonnegative(),
+  userMessages: z.number().int().nonnegative(),
+  vendorUserMessages: z.number().int().nonnegative(),
+  answers: z.number().int().nonnegative(),
+  summaries: z.number().int().nonnegative(),
+  assistantTurnsWithText: z.number().int().nonnegative(),
   characters: z.number().int().nonnegative()
 })
 type Counts = z.infer<typeof countsSchema>
@@ -37,7 +41,9 @@ const pointSchema = countsSchema.extend({
   used: z.number().nonnegative().nullable(),
   compactions: z.number().int().nonnegative()
 })
+export const rangeIndexVersion = 2
 export const rangeHeadSchema = z.object({
+  version: z.literal(rangeIndexVersion),
   epoch: z.string(),
   revision: z.number().int().nonnegative(),
   end: pointSchema
@@ -54,6 +60,7 @@ export type RangeTurn = {
   startId: string
   context: RangeContext
   measured: number | null
+  helper: boolean
 }
 type TextItem = {
   id: string
@@ -61,10 +68,11 @@ type TextItem = {
   characters: number
 } & (
   | {
-      kind: 'message' | 'answer'
+      kind: 'message' | 'assistantText' | 'questionAnswer'
       turn: TurnId | null
       late: boolean
       messageId?: string
+      vendor?: true
     }
   | { kind: 'compaction'; turns: readonly TurnId[] }
 )
@@ -87,46 +95,83 @@ export const measureRangeItem = (
       characters: item.summary.length,
       turns: item.collapsedTurnIds
     }
+  const common = { id: item.id, at: position, turn: item.turnId, late }
+  if (item.kind === 'answer')
+    return { ...common, kind: 'assistantText', characters: item.text.length }
   if (
-    item.kind !== 'answer' &&
-    (item.kind !== 'message' || item.messageKind === 'system')
+    item.kind === 'decision' &&
+    item.submitted !== undefined &&
+    'answers' in item.submitted
   )
-    return undefined
+    return {
+      ...common,
+      kind: 'questionAnswer',
+      characters: item.submitted.text.length
+    }
+  if (item.kind !== 'message' || item.messageKind === 'system') return undefined
   return {
-    id: item.id,
-    kind: item.kind,
-    at: position,
+    ...common,
+    kind: 'message',
     characters: item.text.length,
-    turn: item.turnId,
-    late,
+    ...(item.sentBy?.kind === 'vendor' ? { vendor: true } : {}),
     ...(messageId === undefined ? {} : { messageId })
   }
 }
 
-const zero: RangePoint = {
+const zeroCounts: Counts = {
   turns: 0,
-  messages: 0,
-  characters: 0,
-  used: null,
-  compactions: 0
+  userMessages: 0,
+  vendorUserMessages: 0,
+  answers: 0,
+  summaries: 0,
+  assistantTurnsWithText: 0,
+  characters: 0
 }
+const zero: RangePoint = { ...zeroCounts, used: null, compactions: 0 }
+
+const addText = (count: Counts, text: TextItem): void => {
+  count.characters += text.characters
+  if (text.kind === 'compaction') count.summaries++
+  else if (text.kind === 'questionAnswer') count.answers++
+  else if (text.kind === 'message') {
+    if (text.vendor) count.vendorUserMessages++
+    else count.userMessages++
+  }
+}
+
+const countDifference = (to: Counts, from: Counts): Counts => ({
+  turns: to.turns - from.turns,
+  userMessages: to.userMessages - from.userMessages,
+  vendorUserMessages: to.vendorUserMessages - from.vendorUserMessages,
+  answers: to.answers - from.answers,
+  summaries: to.summaries - from.summaries,
+  assistantTurnsWithText:
+    to.assistantTurnsWithText - from.assistantTurnsWithText,
+  characters: to.characters - from.characters
+})
 
 /**
  * A summary sits at its collapsed turns, even when its entry was saved
  * later. Late and turnless messages are split by saved position, as in
  * the turn-range stat used for summarizeRange.
  */
-export const rangeBoundaries = async (
-  facts: RangeFacts,
-  messages: ReadonlyMap<string, TurnId>
-) => {
+export const rangeBoundaries = async (facts: RangeFacts) => {
   const slice = timeSlice()
   const cutTurns = new Set(facts.hidden)
-  const visible = facts.turns.filter(turn => !cutTurns.has(turn.id))
+  const visible = facts.turns.filter(
+    turn => !turn.helper && !cutTurns.has(turn.id)
+  )
   const atById = new Map(facts.turns.map(turn => [turn.id, turn.start]))
-  const texts = new Map<number, { messages: number; characters: number }>()
+  const texts = new Map<number, Counts>()
+  const turnsWithText = new Set<TurnId>()
   const floating: TextItem[] = []
   for (const text of facts.texts) {
+    if (
+      text.kind === 'assistantText' &&
+      text.characters > 0 &&
+      text.turn !== null
+    )
+      turnsWithText.add(text.turn)
     const turn =
       text.kind === 'compaction'
         ? text.turns[0]
@@ -136,9 +181,8 @@ export const rangeBoundaries = async (
     const at = turn === undefined ? undefined : atById.get(turn)
     if (at === undefined) floating.push(text)
     else {
-      const count = texts.get(at) ?? { messages: 0, characters: 0 }
-      count.messages += text.kind === 'compaction' ? 0 : 1
-      count.characters += text.characters
+      const count = texts.get(at) ?? { ...zeroCounts }
+      addText(count, text)
       texts.set(at, count)
     }
     await slice()
@@ -156,7 +200,10 @@ export const rangeBoundaries = async (
       group = positions[++grouped]
     ) {
       const [, count] = group
-      total.messages += count.messages
+      total.userMessages += count.userMessages
+      total.vendorUserMessages += count.vendorUserMessages
+      total.answers += count.answers
+      total.summaries += count.summaries
       total.characters += count.characters
       await slice()
     }
@@ -165,8 +212,7 @@ export const rangeBoundaries = async (
       item !== undefined && item.at < position;
       item = floating[++free]
     ) {
-      total.messages += item.kind === 'compaction' ? 0 : 1
-      total.characters += item.characters
+      addText(total, item)
       await slice()
     }
   }
@@ -174,11 +220,12 @@ export const rangeBoundaries = async (
     await through(turn.start)
     byTurn.set(turn.id, { ...total, ...turn.context })
     total.turns++
+    if (turnsWithText.has(turn.id)) total.assistantTurnsWithText++
     await slice()
   }
   await through(Infinity)
   const boundaries: RangeBoundary[] = []
-  const aliases = new Map(messages)
+  const aliases = new Map<string, TurnId>()
   for (const text of facts.texts) {
     if (text.kind === 'message' && text.turn !== null) {
       aliases.set(text.id, text.turn)
@@ -203,9 +250,7 @@ export const sizeBetween = (
   const to = above ? boundary.point : head.end
   return {
     ready: true,
-    turns: to.turns - from.turns,
-    messages: to.messages - from.messages,
-    characters: to.characters - from.characters,
+    ...countDifference(to, from),
     contextUsed: { from: from.used, to: to.used },
     compacted: to.compactions !== from.compactions
   }

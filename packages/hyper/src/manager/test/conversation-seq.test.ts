@@ -711,6 +711,66 @@ test('range size is read-only until indexed, and reports the same positions loca
       message: null
     })
   )
+  const secondAnswer = log.findIndex(item => item.id === 'e12')
+  log.splice(
+    secondAnswer,
+    0,
+    entry('external-message', {
+      type: 'message.user',
+      turnId: 'vendor-2',
+      messageId: 'external-message',
+      text: 'external',
+      steer: true,
+      sentBy: { kind: 'vendor' }
+    }),
+    entry('question-answer', {
+      type: 'question.answered',
+      turnId: 'vendor-2',
+      questionId: 'choice',
+      answers: { option: { text: 'chosen' } },
+      text: 'chosen'
+    }),
+    entry('extra-assistant-text', {
+      type: 'text.completed',
+      turnId: 'vendor-2',
+      text: 'plus'
+    }),
+    entry('helper-message', {
+      type: 'message.user',
+      turnId: 'vendor-2',
+      messageId: 'helper-message',
+      text: 'excluded message',
+      steer: true,
+      helperId: 'helper'
+    }),
+    entry('helper-answer', {
+      type: 'question.answered',
+      turnId: 'vendor-2',
+      questionId: 'helper-question',
+      answers: { option: { text: 'excluded answer' } },
+      text: 'excluded answer',
+      helperId: 'helper'
+    }),
+    entry('helper-assistant-text', {
+      type: 'text.completed',
+      turnId: 'vendor-2',
+      text: 'excluded text',
+      helperId: 'helper'
+    })
+  )
+  const lastAnswer = log.findIndex(item => item.id === 'e22')
+  log[lastAnswer] = entry('e22', {
+    type: 'text.completed',
+    turnId: 'vendor-3',
+    text: ''
+  })
+  for (const event of turns(['helper turn']))
+    log.push({
+      ...event,
+      id: `helper-${event.id}`,
+      turnId: 'vendor-helper',
+      helperId: 'helper'
+    })
   const append = (id: string, events: readonly (typeof log)[number][]) => {
     const store = DurableSessionStore.open(path)
     try {
@@ -740,7 +800,11 @@ test('range size is read-only until indexed, and reports the same positions loca
     expect(prefix).toEqual({
       ready: true,
       turns: 1,
-      messages: 5,
+      userMessages: 4,
+      vendorUserMessages: 0,
+      answers: 0,
+      summaries: 0,
+      assistantTurnsWithText: 1,
       characters: 27,
       contextUsed: { from: null, to: 16 },
       compacted: false
@@ -749,12 +813,16 @@ test('range size is read-only until indexed, and reports the same positions loca
     expect(await remote.rangeSize(below)).toEqual({
       ready: true,
       turns: 2,
-      messages: 4,
-      characters: 24,
+      userMessages: 2,
+      vendorUserMessages: 1,
+      answers: 1,
+      summaries: 0,
+      assistantTurnsWithText: 1,
+      characters: 34,
       contextUsed: { from: 16, to: null },
       compacted: true
     })
-    expect(await remote.getSession({ sessionId })).toMatchObject({ turns: 3 })
+    expect(await remote.getSession({ sessionId })).toMatchObject({ turns: 4 })
     expect(pages).not.toHaveBeenCalled()
     append('range-appended', [
       entry('late-message', {
@@ -769,8 +837,12 @@ test('range size is read-only until indexed, and reports the same positions loca
     expect(await remote.rangeSize(below)).toMatchObject({
       ready: true,
       turns: 2,
-      messages: 5,
-      characters: 28
+      userMessages: 3,
+      vendorUserMessages: 1,
+      answers: 1,
+      summaries: 0,
+      assistantTurnsWithText: 1,
+      characters: 38
     })
   } finally {
     await server.close()
@@ -823,7 +895,11 @@ test('range sizes count folded summary characters without a turn or message', as
   expect(result).toMatchObject({
     ready: true,
     turns: 0,
-    messages: 3,
+    userMessages: 3,
+    vendorUserMessages: 0,
+    answers: 0,
+    summaries: 1,
+    assistantTurnsWithText: 0,
     characters: 'firstsecondthirdrecap'.length
   })
   await expect(

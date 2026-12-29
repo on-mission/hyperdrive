@@ -15,7 +15,8 @@ import {
   type RangeFacts,
   type RangeHead,
   type RangeTurn,
-  rangeBoundaries
+  rangeBoundaries,
+  rangeIndexVersion
 } from './range-size.js'
 import {
   type IndexedConversationItem,
@@ -63,6 +64,7 @@ export const RANGE_HEAD_ROW = -4
 const RANGE_BATCH_ROWS = 128
 
 type SavedRangeFacts = {
+  version: typeof rangeIndexVersion
   epoch: string
   revision: number
   cursor: number | null
@@ -386,6 +388,7 @@ export const extendTurnIndex = async (
   const rangeFrom =
     from !== undefined &&
     savedFacts !== undefined &&
+    savedFacts.version === rangeIndexVersion &&
     savedFacts.epoch === view.epoch &&
     savedFacts.cursor === from.cursor
       ? await readRangeFacts(host, id, savedFacts, options.signal)
@@ -412,9 +415,14 @@ export const extendTurnIndex = async (
     )
   }
   if (result.range !== undefined && host.saveRangeRows !== undefined) {
-    const { facts, messages } = result.range
-    const { end, boundaries } = await rangeBoundaries(facts, messages)
-    const head = { epoch: view.epoch, revision: view.historyRevision, end }
+    const { facts } = result.range
+    const { end, boundaries } = await rangeBoundaries(facts)
+    const head = {
+      version: rangeIndexVersion,
+      epoch: view.epoch,
+      revision: view.historyRevision,
+      end
+    } as const
     const slice = timeSlice()
     for (
       let offset = 0;
@@ -446,6 +454,7 @@ export const extendTurnIndex = async (
         id: RANGE_FACTS_ROW,
         position: result.head.position,
         value: {
+          version: rangeIndexVersion,
           epoch: view.epoch,
           revision: view.historyRevision,
           cursor: result.head.cursor,
@@ -506,10 +515,7 @@ const feed = async (
       head: TurnIndexHead
       rows: { id: number; position: number; value: TurnIndexCheckpointRow }[]
       tail: { position: number; value: TurnIndexCheckpointRow }
-      range?: {
-        facts: RangeFacts
-        messages: ReadonlyMap<string, TurnId>
-      }
+      range?: { facts: RangeFacts }
     }
 > => {
   const { from } = resumed ?? {}
@@ -525,6 +531,7 @@ const feed = async (
           context: { used: null, compactions: 0 }
         } satisfies RangeFacts))
   const aliases = new Map<string, string>()
+  const helperItems = new Set<string>()
   const rangeTurns = new Map<TurnId, RangeTurn>(
     range?.turns.map(turn => [turn.id, turn])
   )
@@ -666,12 +673,15 @@ const feed = async (
           }
           const attributed = facts.push(entry, position)
           if (range !== undefined) {
+            const helper = entry.helperId !== undefined
+            if (helper) helperItems.add(entry.id)
             if (entry.type === 'message.user' && entry.messageId !== undefined)
               aliases.set(entry.id, entry.messageId)
             if (
-              entry.type === 'session.compacted' ||
-              (entry.type === 'compaction.finished' &&
-                entry.outcome === 'completed')
+              !helper &&
+              (entry.type === 'session.compacted' ||
+                (entry.type === 'compaction.finished' &&
+                  entry.outcome === 'completed'))
             )
               range.context = {
                 used: null,
@@ -684,10 +694,15 @@ const feed = async (
                 start: position,
                 startId: entry.id,
                 context: range.context,
-                measured: null
+                measured: null,
+                helper
               })
             }
-            if (entry.type === 'usage' && entry.context.used !== null) {
+            if (
+              !helper &&
+              entry.type === 'usage' &&
+              entry.context.used !== null
+            ) {
               range.context = { ...range.context, used: entry.context.used }
               const turn =
                 attributed == null ? undefined : rangeTurns.get(attributed)
@@ -772,6 +787,7 @@ const feed = async (
       await slice()
     }
     for (const item of built.items) {
+      if (helperItems.has(item.item.id)) continue
       const measured = measureRangeItem(item, aliases.get(item.item.id))
       if (measured !== undefined) range.texts.push(measured)
       await slice()
@@ -917,14 +933,7 @@ const feed = async (
     head,
     rows,
     tail: { position, value: tailValue },
-    ...(range === undefined
-      ? {}
-      : {
-          range: {
-            facts: range,
-            messages: bound
-          }
-        })
+    ...(range === undefined ? {} : { range: { facts: range } })
   }
 }
 
