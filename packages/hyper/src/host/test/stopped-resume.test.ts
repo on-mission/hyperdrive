@@ -34,7 +34,10 @@ test.skipIf(keeperBinary === null).each([false, true])(
     )
     const report = vi.fn()
     const original = cursor({ clientName: 'Hyper' })
-    original.configure?.({ nodeBinary: process.execPath })
+    original.configure?.({
+      nodeBinary: process.execPath,
+      report: () => undefined
+    })
     const open = (later: boolean) =>
       createSessionManager({
         dataDirectory: directory,

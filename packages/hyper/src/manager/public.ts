@@ -20,6 +20,11 @@ export type Diagnostic = {
 export type SessionManagerOptions<Tools extends readonly HostTool[]> = {
   dataDirectory: string
   providers: readonly Provider[]
+  /**
+   * Told of a problem no call returns, such as a cache that could not be
+   * written. Without it, Hyper says nothing: it never prints to this
+   * process's stdout or stderr.
+   */
   report?: (diagnostic: Diagnostic) => void
   /**
    * Read the environment of the person's login shell and merge it into this
@@ -55,11 +60,6 @@ export const createSessionManager = async <
     .update(directory)
     .digest('hex')
     .slice(0, 16)
-  const report = (diagnostic: Diagnostic): void => {
-    if (options.report === undefined)
-      process.stderr.write(`${diagnostic.message}\n`)
-    else options.report(diagnostic)
-  }
   return createSessionManagerForKeeper({
     dataDirectory: directory,
     keeperBinary: keeperBinaryFor(options.keeperBinary),
@@ -69,7 +69,7 @@ export const createSessionManager = async <
     ...(options.loginShellEnvironment === true
       ? {
           holdShell: () =>
-            loginShellEnvironment.hold(message => report({ message }))
+            loginShellEnvironment.hold(message => options.report?.({ message }))
         }
       : {}),
     ...(options.hostTools === undefined
@@ -78,6 +78,6 @@ export const createSessionManager = async <
     ...(options.onStoreMigration === undefined
       ? {}
       : { onStoreMigration: options.onStoreMigration }),
-    report
+    ...(options.report === undefined ? {} : { report: options.report })
   })
 }

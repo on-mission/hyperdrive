@@ -48,7 +48,8 @@ export const createProviderServices = (options: {
 }) => {
   const reportedInstalls = new WeakSet<Promise<InstallResult>>()
   const usage = createUsageHistory({
-    cacheFile: dataFolder.usageHistoryCache(options.directory)
+    cacheFile: dataFolder.usageHistoryCache(options.directory),
+    report: line => report(line)
   })
   const lookup = (providerId: string) =>
     findProvider(options.providers, providerId)

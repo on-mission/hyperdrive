@@ -1,10 +1,12 @@
 import { Catalogue } from '../catalogue.js'
 import type { BuiltInProvider, ProviderAgent } from '../contract.js'
 import type { ProviderOptions } from '../index.js'
+import { providerReport } from '../report.js'
 import { ClaudeCatalogue } from './catalogue.js'
 import { createDriver } from './driver.js'
 import { createFold } from './fold.js'
 import { claudeLaunch } from './launch.js'
+import { claudeProviderId } from './provider-id.js'
 import { claudeMetadata, createClaudeServices } from './services.js'
 import type { Body, State } from './state.js'
 
@@ -46,10 +48,11 @@ const createAgent = (
 export const claude = (
   options: ProviderOptions
 ): BuiltInProvider<State, Body> => {
-  const metadata = createClaudeServices(options)
+  const reports = providerReport(claudeProviderId)
+  const metadata = createClaudeServices(options, reports.line)
   let services: typeof metadata | undefined = metadata
   const current = () => {
-    services ??= createClaudeServices(options)
+    services ??= createClaudeServices(options, reports.line)
     return services
   }
   return {
@@ -60,6 +63,7 @@ export const claude = (
     queuedPromptFormat: 'content-blocks',
     // Claude Code runs a command or skill from text that begins with "/".
     startsCommand: text => text.startsWith('/'),
+    configure: ({ report }) => reports.use(report),
     agent: createAgent(async input => {
       const launch = await current().launch(input.nodeBinary)
       return claudeLaunch({

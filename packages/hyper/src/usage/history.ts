@@ -10,6 +10,7 @@ import { HyperFailure, unreachable } from '../failure.js'
 import { writeAtomic } from '../platform/file-io.js'
 import { resolveModelName, type Settings } from '../providers/catalogue.js'
 import type { ProviderEntry } from '../providers/registry.js'
+import type { ReportLine } from '../providers/report.js'
 import {
   type CachedFiles,
   cacheLoadSchema,
@@ -746,7 +747,8 @@ const addRow = <Value extends string | number, Period>(
   periodOf: (value: Value) => Period,
   held: Held,
   price: RequestPrice,
-  parseModelId: ProviderEntry['parseModelId']
+  parseModelId: ProviderEntry['parseModelId'],
+  report: ReportLine | undefined
 ) => {
   const { record, provider } = held
   const inHyper = held.owner !== null
@@ -756,7 +758,7 @@ const addRow = <Value extends string | number, Period>(
     ...periodOf(value),
     provider,
     model: record.model,
-    name: resolveModelName(record.model, parseModelId),
+    name: resolveModelName(record.model, parseModelId, report),
     inHyper,
     requests: 0,
     tokens: {
@@ -841,7 +843,11 @@ const vendorKey = (provider: string, vendorId: string): VendorKey =>
 const readWith = async (
   input: UsageHistoryReadInput,
   cache: CachedFiles,
-  control: { signal: AbortSignal; onChange: () => void }
+  control: {
+    signal: AbortSignal
+    onChange: () => void
+    report?: ReportLine | undefined
+  }
 ): Promise<Omit<UsageHistory, 'cache' | 'cacheWriteFailures'>> => {
   const { signal, onChange } = control
   const yieldBatch = HistoryCache.batchYield(() =>
@@ -873,10 +879,26 @@ const readWith = async (
   ) => {
     const price = priceOf(held, speed, prices)
     const ms = held.record.timestampMs
-    addRow(rows, dayOf(ms), dayPeriod, held, price, parseModelId)
+    addRow(
+      rows,
+      dayOf(ms),
+      dayPeriod,
+      held,
+      price,
+      parseModelId,
+      control.report
+    )
     const hour = clock.hourOf(ms)
     if (hour !== null)
-      addRow(hourRows, hour, hourPeriod, held, price, parseModelId)
+      addRow(
+        hourRows,
+        hour,
+        hourPeriod,
+        held,
+        price,
+        parseModelId,
+        control.report
+      )
   }
   const sources: UsageHistorySourceReport[] = []
   for (const { providerId, source, parseModelId } of input.sources) {
@@ -1160,6 +1182,7 @@ export const createUsageHistory = (options: {
   /** The file the derived cache is kept in. */
   cacheFile: string
   writeEveryMs?: number
+  report?: ReportLine
 }): UsageHistoryReader => {
   const writeEveryMs = options.writeEveryMs ?? 3 * 60_000
   const closing = new AbortController()
@@ -1210,8 +1233,8 @@ export const createUsageHistory = (options: {
     held.writeFailures += 1
     if (held.writeFailures === 1) {
       const code = codeOf(error)
-      process.stderr.write(
-        `hyper usage: the history cache write failed (reason=write-failed, code=${typeof code === 'string' ? code : 'none'})\n`
+      options.report?.(
+        `hyper usage: the history cache write failed (reason=write-failed, code=${typeof code === 'string' ? code : 'none'})`
       )
     }
   }
@@ -1256,7 +1279,8 @@ export const createUsageHistory = (options: {
           signal: closing.signal,
           onChange: () => {
             held.dirty = true
-          }
+          },
+          report: options.report
         })
         scheduleWrite()
         resetIdle()

@@ -22,6 +22,7 @@ import {
   unreachable
 } from '../failure.js'
 import type { SessionManager } from '../manager/index.js'
+import type { Diagnostic } from '../manager/public.js'
 import { dataFolder } from '../platform/data-folder.js'
 import { writeAtomic } from '../platform/file-io.js'
 import {
@@ -88,6 +89,8 @@ const statusFor = (kind: FailureKind): number => {
 
 const unfinished = 'The session manager could not finish that request.'
 
+type Report = (diagnostic: Diagnostic) => void
+
 /** What a failed request was, as far as it was read. */
 type RequestSeen = {
   operation: string | null
@@ -95,26 +98,38 @@ type RequestSeen = {
 }
 
 // An internal failure, or one that is not a HyperFailure, is a defect the
-// caller cannot act on: `hyper serve` writes it to its stderr, its local
-// log, in one line. Expected failures go to the caller only.
-const reportInternal = (error: Error, seen: RequestSeen): void => {
+// caller cannot act on, so the process that serves is told in one line.
+// Expected failures go to the caller only.
+const reportInternal = (
+  error: Error,
+  seen: RequestSeen,
+  report: Report | undefined
+): void => {
+  if (report === undefined) return
   if (error instanceof HyperFailure && error.kind !== 'other') return
   const detail = describeFailure(error)
   const sessionId =
     (error instanceof HyperFailure ? error.sessionId : undefined) ??
     seen.sessionId ??
-    '-'
-  const provider =
-    (error instanceof HyperFailure ? error.provider : undefined) ?? '-'
-  const line = `hyper serve: op=${seen.operation ?? '-'} session=${sessionId} provider=${provider} kind=${detail.kind}: ${detail.message}; cause=${detail.cause ?? '-'}`
-  tryit(() => process.stderr.write(`${line}\n`))()
+    undefined
+  const provider = error instanceof HyperFailure ? error.provider : undefined
+  const message = `hyper serve: op=${seen.operation ?? '-'} session=${sessionId ?? '-'} provider=${provider ?? '-'} kind=${detail.kind}: ${detail.message}; cause=${detail.cause ?? '-'}`
+  tryit(() =>
+    report({
+      message,
+      error,
+      ...(sessionId === undefined ? {} : { sessionId }),
+      ...(provider === undefined ? {} : { provider })
+    })
+  )()
 }
 
 const failureBody = (
   error: Error,
-  seen: RequestSeen
+  seen: RequestSeen,
+  report: Report | undefined
 ): { status: number; failure: HyperFailureFields } => {
-  reportInternal(error, seen)
+  reportInternal(error, seen, report)
   if (error instanceof HyperFailure) {
     return { status: statusFor(error.kind), failure: failureFields(error) }
   }
@@ -153,14 +168,15 @@ const writeSuccess = <Operation extends ServeOperation>(
 const writeFailure = (
   response: ServerResponse,
   error: Error,
-  seen: RequestSeen
+  seen: RequestSeen,
+  report: Report | undefined
 ): void => {
   if (response.headersSent) {
-    reportInternal(error, seen)
+    reportInternal(error, seen, report)
     response.end()
     return
   }
-  const { status, failure } = failureBody(error, seen)
+  const { status, failure } = failureBody(error, seen, report)
   writeJson(response, status, { ok: false, failure })
 }
 
@@ -312,7 +328,14 @@ const listen = (server: ReturnType<typeof createServer>): Promise<void> =>
   })
 
 export const serveSessionManager = async (
-  manager: SessionManager
+  manager: SessionManager,
+  options: {
+    /**
+     * Told of a request that failed for a reason its caller can't act on.
+     * Without it, nothing is said: Hyper never prints.
+     */
+    report?: Report
+  } = {}
 ): Promise<ServedManager> => {
   const dataDirectory = manager.dataDirectory
   const file = dataFolder.endpoint(dataDirectory)
@@ -347,7 +370,14 @@ export const serveSessionManager = async (
     { controller: AbortController; done: Promise<void> }
   >()
   const server = createServer((request, response) => {
-    void handle(manager, tokenFile.token, request, response, signIns)
+    void handle(
+      manager,
+      tokenFile.token,
+      request,
+      response,
+      signIns,
+      options.report
+    )
   })
   server.requestTimeout = 0
   await listen(server)
@@ -399,7 +429,8 @@ const handle = async (
   token: string,
   request: IncomingMessage,
   response: ServerResponse,
-  signIns: Map<string, { controller: AbortController; done: Promise<void> }>
+  signIns: Map<string, { controller: AbortController; done: Promise<void> }>,
+  report: Report | undefined
 ): Promise<void> => {
   // Filled once the body is read, so a failure names what was asked.
   const seen: RequestSeen = { operation: null, sessionId: null }
@@ -439,7 +470,14 @@ const handle = async (
         : null
     const controller = new AbortController()
     response.once('close', () => controller.abort())
-    await dispatch(manager, parsed.data, response, controller.signal, signIns)
+    await dispatch(
+      manager,
+      parsed.data,
+      response,
+      controller.signal,
+      signIns,
+      report
+    )
   } catch (error) {
     // A thrown value that is not an Error carries nothing safe to read.
     writeFailure(
@@ -449,7 +487,8 @@ const handle = async (
         : new HyperFailure('other', unfinished, {
             cause: error
           }),
-      seen
+      seen,
+      report
     )
   }
 }
@@ -459,7 +498,8 @@ const dispatch = async (
   body: ReturnType<typeof serveRequestSchema.parse>,
   response: ServerResponse,
   signal: AbortSignal,
-  signIns: Map<string, { controller: AbortController; done: Promise<void> }>
+  signIns: Map<string, { controller: AbortController; done: Promise<void> }>,
+  report: Report | undefined
 ): Promise<void> => {
   switch (body.operation) {
     case 'checkForUpdate':
@@ -635,7 +675,7 @@ const dispatch = async (
     case 'read':
     case 'readEntries':
     case 'readTurns':
-      await writeRead(manager, body, response)
+      await writeRead(manager, body, response, report)
       return
     case 'stopEverything':
       await manager.stopEverything({ signal })
@@ -1152,7 +1192,8 @@ const writeRead = async (
     ReturnType<typeof serveRequestSchema.parse>,
     { operation: 'read' | 'readEntries' | 'readTurns' }
   >,
-  response: ServerResponse
+  response: ServerResponse,
+  report: Report | undefined
 ): Promise<void> => {
   const gate = streamGate<ReadLine>(response)
   const stream = lazyOpen(gate)
@@ -1212,10 +1253,14 @@ const writeRead = async (
   })()
   if (error !== undefined) {
     if (!stream.opened()) throw error
-    const { failure } = failureBody(error, {
-      operation: body.operation,
-      sessionId: body.sessionId
-    })
+    const { failure } = failureBody(
+      error,
+      {
+        operation: body.operation,
+        sessionId: body.sessionId
+      },
+      report
+    )
     await gate.push({ stream: 'failure', failure })
     gate.end()
     return

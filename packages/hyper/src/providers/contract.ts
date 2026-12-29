@@ -58,6 +58,7 @@ import type {
   Seq,
   SourceKey
 } from '../keeper/record.js'
+import type { Diagnostic } from '../manager/public.js'
 import type { HistoryFileReader, HistoryRecord } from '../usage/history.js'
 import type { ModelMapping, ModelVariant } from './catalogue.js'
 import type {
@@ -97,8 +98,16 @@ export interface Provider<
   startsCommand?(text: string): boolean
   /** How to launch and speak to this harness. */
   readonly agent: ProviderAgent<State, Body>
-  /** Receive helper runtime paths chosen by the session manager. */
-  configure?(input: { readonly nodeBinary: string }): void
+  /**
+   * Receive what the session manager chose: the Node that runs helper
+   * programs, and the consumer's report function, for a problem no call
+   * returns. It does nothing when the consumer gave none. A provider never
+   * writes to the process's own stdout or stderr.
+   */
+  configure?(input: {
+    readonly nodeBinary: string
+    readonly report: (diagnostic: Diagnostic) => void
+  }): void
   /** Install offer and optional install actions. */
   readonly setup?: ProviderSetup
   /** Account evidence and explicitly available account operations. */

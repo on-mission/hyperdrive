@@ -13,6 +13,7 @@ import type {
 } from '../index.js'
 import { createInstallRegistry, installRecipe } from '../install.js'
 import type { VersionIssue } from '../options.js'
+import { type ReportLine, silent } from '../report.js'
 import {
   type InstallStart,
   type ResolvedProviderSetup,
@@ -159,7 +160,8 @@ export const cursorSupport = {
 
 export const createCursorServices = (
   options: ProviderOptions,
-  nodeBinary: string
+  nodeBinary: string,
+  report: ReportLine = silent
 ) => {
   if (options.clientName.length === 0)
     throw new HyperFailure('invalid-request', 'The client name is not valid.', {
@@ -174,8 +176,9 @@ export const createCursorServices = (
     directory === null ? null : createCursorWorker(directory, nodeBinary)
   const installs =
     directory === null
-      ? newInstalls(id)
+      ? newInstalls(id, report)
       : createInstallRegistry(cursorSetup, id, {
+          report,
           async runInProcess(input) {
             await installSdk(directory)(input)
             // Refresh account and catalogue capability checks. This services

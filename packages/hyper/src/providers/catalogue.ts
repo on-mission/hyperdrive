@@ -3,6 +3,7 @@ import { z } from 'zod'
 import { instantSchema } from '../events/instant.js'
 import { type NamedModel, namedModelSchema } from '../events/model-name.js'
 import { describeFailure, HyperFailure, unreachable } from '../failure.js'
+import type { ReportLine } from './report.js'
 
 export const roleSchema = z.enum([
   'effort',
@@ -649,12 +650,13 @@ const brokenParsers = new WeakSet<ModelMapping<ModelVariant>['parse']>()
 const reportBrokenParser = (
   parse: ModelMapping<ModelVariant>['parse'],
   vendorId: string,
-  problem: string
+  problem: string,
+  report: ReportLine | undefined
 ): void => {
-  if (brokenParsers.has(parse)) return
+  if (report === undefined || brokenParsers.has(parse)) return
   brokenParsers.add(parse)
-  process.stderr.write(
-    `${`hyper: a provider's model id parser failed on ${JSON.stringify(vendorId)}: ${problem}. Its models are named unread.`}\n`
+  report(
+    `hyper: a provider's model id parser failed on ${JSON.stringify(vendorId)}: ${problem}. Its models are named unread.`
   )
 }
 
@@ -666,7 +668,8 @@ const reportBrokenParser = (
  */
 export const resolveModelName = (
   vendorId: string,
-  parse: ModelMapping<ModelVariant>['parse'] | undefined
+  parse: ModelMapping<ModelVariant>['parse'] | undefined,
+  report?: ReportLine
 ): NamedModel => {
   if (vendorId.length === 0 || parse === undefined)
     return unreadModelName(vendorId)
@@ -675,14 +678,20 @@ export const resolveModelName = (
     reportBrokenParser(
       parse,
       vendorId,
-      describeFailure(error).message || 'it threw without a reason'
+      describeFailure(error).message || 'it threw without a reason',
+      report
     )
     return unreadModelName(vendorId)
   }
   // A plug-in's parser is typed, not trusted: check what it returned.
   const read = parsedNameSchema.safeParse(name)
   if (!read.success) {
-    reportBrokenParser(parse, vendorId, 'it did not return a model name')
+    reportBrokenParser(
+      parse,
+      vendorId,
+      'it did not return a model name',
+      report
+    )
     return unreadModelName(vendorId)
   }
   return { id: vendorId, ...read.data }

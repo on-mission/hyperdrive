@@ -2,6 +2,7 @@ import { existsSync } from 'node:fs'
 import { readdir, stat } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
+import { tryit } from 'radash'
 import { compact } from '../conversation/compact.js'
 import { Handoff } from '../conversation/handoff.js'
 import {
@@ -194,7 +195,13 @@ export const createSessionManagerForKeeper = async (
   options: KeeperInterfaceOptions
 ): Promise<SessionManager> => {
   const nodeBinary = resolve(options.nodeBinary)
-  for (const provider of options.providers) provider.configure?.({ nodeBinary })
+  for (const provider of options.providers)
+    provider.configure?.({
+      nodeBinary,
+      report: diagnostic => {
+        tryit(() => options.report?.(diagnostic))()
+      }
+    })
   const dataDirectory = resolve(options.dataDirectory)
   const hasSession = (id: SessionId) =>
     existsSync(join(dataDirectory, 'sessions', id, 'session.sqlite'))

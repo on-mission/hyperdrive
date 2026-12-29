@@ -1,5 +1,6 @@
 import type { BuiltInProvider, ProviderAgent } from '../contract.js'
 import type { ProviderOptions, ProviderSupport } from '../index.js'
+import { providerReport } from '../report.js'
 import { ToolSocket } from '../tool-socket.js'
 import { GrokCatalog } from './catalog.js'
 import { createDriver } from './driver.js'
@@ -107,10 +108,11 @@ const createAgent = (options: {
 export const grok = (
   options: ProviderOptions
 ): BuiltInProvider<State, Body> => {
-  const opened = createGrokServices(options)
+  const reports = providerReport(grokProviderId)
+  const opened = createGrokServices(options, reports.line)
   let services: typeof opened | undefined = opened
   const current = () => {
-    services ??= createGrokServices(options)
+    services ??= createGrokServices(options, reports.line)
     return services
   }
   return {
@@ -121,6 +123,7 @@ export const grok = (
     queuedPromptFormat: 'content-blocks',
     // Grok runs a command from the first text block when it begins with "/".
     startsCommand: text => text.startsWith('/'),
+    configure: ({ report }) => reports.use(report),
     agent: createAgent(options),
     commands: { list: input => current().commands.list(input) },
     get setup() {

@@ -26,7 +26,10 @@ test.skipIf(keeperBinary === null)(
     if (keeperBinary === null) throw new Error('Keeper is unavailable.')
     const directory = await mkdtemp(join(testTempRoot(), 'hyper-stuck-close-'))
     const original = cursor({ clientName: 'Hyper' })
-    original.configure?.({ nodeBinary: process.execPath })
+    original.configure?.({
+      nodeBinary: process.execPath,
+      report: () => undefined
+    })
     const manager = await createSessionManager({
       dataDirectory: directory,
       keeperBinary,

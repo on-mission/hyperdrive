@@ -1,5 +1,6 @@
 import type { BuiltInProvider, ProviderAgent } from '../contract.js'
 import type { ProviderOptions } from '../index.js'
+import { providerReport } from '../report.js'
 import { ToolSocket } from '../tool-socket.js'
 import { codexApplied } from './catalogue.js'
 import { createDriver } from './driver.js'
@@ -61,10 +62,11 @@ const createAgent = (
 export const codex = (
   options: ProviderOptions
 ): BuiltInProvider<State, Body> => {
-  const metadata = createCodexServices(options)
+  const reports = providerReport('codex')
+  const metadata = createCodexServices(options, reports.line)
   let services: typeof metadata | undefined = metadata
   const current = () => {
-    services ??= createCodexServices(options)
+    services ??= createCodexServices(options, reports.line)
     return services
   }
   return {
@@ -73,6 +75,7 @@ export const codex = (
     company: metadata.company,
     support: codexSupport,
     queuedPromptFormat: 'content-blocks',
+    configure: ({ report }) => reports.use(report),
     agent: createAgent(async input => {
       const launch = await current().launch()
       return codexLaunch({

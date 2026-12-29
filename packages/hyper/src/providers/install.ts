@@ -10,6 +10,7 @@ import {
   type ShellHandle
 } from '../platform/index.js'
 import { claimInstall, type InstallLock } from '../platform/install-lock.js'
+import { type ReportLine, silent } from './report.js'
 import {
   type ImmediateInstall,
   type InstallEvent,
@@ -20,14 +21,6 @@ import {
   type SetupInfo
 } from './setup.js'
 
-type Report = (line: string) => void
-
-// The served process's stderr is its local log. Ids and causes only:
-// never installer output.
-const reportToStderr: Report = line => {
-  process.stderr.write(`${line}\n`)
-}
-
 type Stuck = Map<string, { runId: string; lock: InstallLock }>
 
 // A stuck run blocks every later install for this provider until its
@@ -37,7 +30,7 @@ const markStuck = (
   live: Live,
   lock: InstallLock,
   cause: 'stop-failed' | 'release-refused',
-  report: Report
+  report: ReportLine
 ): void => {
   stuck.set(live.providerId, { runId: live.runId, lock })
   tryit(report)(
@@ -117,10 +110,11 @@ const deepFreeze = (value: object): void => {
 /** Capture the shipped recipe before any consumer sees a setup view. */
 export const installRecipe = (
   setup: SetupInfo
-): ((providerId: string) => InstallRegistry) => {
+): ((providerId: string, report?: ReportLine) => InstallRegistry) => {
   const recipe = structuredClone(setup)
   deepFreeze(recipe)
-  return providerId => createInstallRegistry(recipe, providerId)
+  return (providerId, report = silent) =>
+    createInstallRegistry(recipe, providerId, { report })
 }
 
 export const createInstallRegistry = (
@@ -133,7 +127,7 @@ export const createInstallRegistry = (
     /** Decide the install offer as if the host were this OS. */
     platform?: HostOperatingSystem
     lockDirectory?: string | null
-    report?: Report
+    report?: ReportLine
   } = {}
 ): InstallRegistry => {
   const frozenRecipe = structuredClone(recipe)
@@ -320,7 +314,7 @@ const runResult = async (
   handle: ShellHandle,
   input: BeginInstallInput,
   stuck: Stuck,
-  report: Report,
+  report: ReportLine,
   afterShell?: RunInProcess
 ): Promise<InstallResult> => {
   try {
@@ -430,7 +424,7 @@ const settle = async (
   input: BeginInstallInput,
   lives: Map<string, Live>,
   stuck: Stuck,
-  report: Report,
+  report: ReportLine,
   afterShell?: RunInProcess
 ): Promise<void> => {
   const result = await runResult(live, handle, input, stuck, report, afterShell)
@@ -459,7 +453,7 @@ const beginInstall = async (
     afterShell?: RunInProcess
     platform?: HostOperatingSystem
     lockDirectory?: string | null
-    report?: Report
+    report?: ReportLine
   },
   stuck: Stuck
 ): Promise<InstallStart> => {
@@ -615,7 +609,7 @@ const beginInstall = async (
       )
     }
   }
-  const report = options.report ?? reportToStderr
+  const report = options.report ?? silent
   if (method.kind === 'in-process') {
     void handle.exit.finally(() => lock?.markNeverSpawned())
   }
