@@ -12,6 +12,7 @@ import {
   makeEntry,
   projectionVersion
 } from '../../events/projection.js'
+import { readerCacheVersion } from '../../events/reader-cache.js'
 import { recentPart } from '../../events/recent.js'
 import type { SharedEntry } from '../../events/schema.js'
 import { rowEndSequence } from '../../events/sequence.js'
@@ -404,6 +405,336 @@ test('a stale page discards a prefix invalidated during its suffix fold', async 
   onTestFinished(() => watch.mockRestore())
   await expect(tail.readPrepared(view(), 1, {})).resolves.toBeNull()
   expect(watch).toHaveBeenCalledTimes(1)
+})
+
+test('entry-ID reads use the stable tail checkpoint when the reader cache is cold', async () => {
+  const { host, directory, append, reader, view } = fixture()
+  append(
+    'old',
+    data(
+      Array.from({ length: 1100 }, (_, i) =>
+        i % 2 === 0
+          ? message(i)
+          : item(`notice-${i}`, {
+              type: 'notice',
+              message: `notice ${i}`
+            })
+      )
+    )
+  )
+  const store = DurableSessionStore.open(directory)
+  try {
+    await store.commit({
+      savedSeq: 1,
+      activeTurnId: null,
+      resume: undefined,
+      display: [],
+      raw: [
+        {
+          type: 'raw',
+          key: 'last-vendor' as SourceKey,
+          at: 2,
+          frame: { data: 'vendor' }
+        }
+      ],
+      ends: []
+    })
+    expect(store.readerCache()).toBeUndefined()
+  } finally {
+    store.close()
+  }
+  await reader().read(view(), 5, { raw: true })
+  // Make the published message window a version behind the requested read.
+  append('newer', data([item('newer', { type: 'notice', message: 'newer' })]))
+  const snapshot = view()
+  const projection = createSequencedProjection(checkpoint =>
+    createSharedProjection(
+      sessionId,
+      undefined,
+      undefined,
+      undefined,
+      checkpoint
+    )
+  )
+  const expected = [...host.historyPages(snapshot, { raw: true })].flatMap(
+    entries => [...projection.iterate({ ...snapshot, entries })]
+  )
+  const original = keeperHost.createKeeperHost
+  const from: Array<number | undefined> = []
+  const watchHost = vi
+    .spyOn(keeperHost, 'createKeeperHost')
+    .mockImplementation(options => {
+      const host = original(options)
+      return {
+        ...host,
+        historyPages(...args) {
+          from.push(args[1]?.after?.entry)
+          return host.historyPages(...args)
+        }
+      }
+    })
+  onTestFinished(() => watchHost.mockRestore())
+  const root = join(directory, '..', '..')
+  const manager = await createTestSessionManager({
+    dataDirectory: root,
+    socketRoot: root,
+    keeperBinary: '/nonexistent',
+    providers: []
+  })
+  onTestFinished(() => manager.close())
+
+  const open = DurableSessionStore.open
+  const openStores = new Set<DurableSessionStore<JsonValue>>()
+  const watchOpen = vi
+    .spyOn(DurableSessionStore, 'open')
+    .mockImplementation((...args) => {
+      const store = open(...args)
+      const close = store.close.bind(store)
+      openStores.add(store)
+      store.close = () => {
+        close()
+        openStores.delete(store)
+      }
+      return store
+    })
+  onTestFinished(() => watchOpen.mockRestore())
+
+  for (const offset of [1, 2, 11]) {
+    from.length = 0
+    const entries: SharedEntry[] = []
+    await manager.read(
+      { sessionId, after: expected.at(-offset)!.id, raw: true },
+      entry => {
+        expect(openStores.size).toBe(0)
+        entries.push(entry)
+      }
+    )
+    expect(entries).toEqual(expected.slice(expected.length - offset + 1))
+    expect(from).toEqual([1024, 1024])
+  }
+
+  from.length = 0
+  const typed: SharedEntry[] = []
+  await manager.read(
+    { sessionId, after: expected.at(-11)!.id, types: ['notice'] },
+    async entry => {
+      expect(openStores.size).toBe(0)
+      await setImmediate()
+      typed.push(entry)
+    }
+  )
+  expect(typed).toEqual(
+    expected
+      .slice(-10)
+      .filter(entry => entry.type === 'notice')
+      .map(({ seq: _, ...entry }) => entry)
+  )
+  expect(from).toEqual([1024, 1024])
+
+  from.length = 0
+  const onEntry = vi.fn()
+  await expect(
+    manager.read({ sessionId, after: 'missing', raw: true }, onEntry)
+  ).rejects.toMatchObject({
+    kind: 'invalid-request',
+    message: 'That event id is not in this session.'
+  })
+  expect(onEntry).not.toHaveBeenCalled()
+  expect(from).toEqual([1024, undefined])
+})
+
+test('an exact saved reader anchor seeks beyond the probe cap without a message-tail index', async () => {
+  const { append, directory, host, state, view } = fixture()
+  const cutoff = 1605
+  const rows = Array.from({ length: cutoff + 600 }, (_, i) => message(i))
+  append('prefix', data(rows.slice(0, cutoff)))
+  const saved = view()
+  const project = createSharedProjection(sessionId)
+  let anchor: SharedEntry | undefined
+  for (const entries of host.historyPages(saved, { raw: true }))
+    anchor = project({ ...saved, entries }, true).at(-1) ?? anchor
+  expect(anchor?.id).toBe('m1604')
+  host.writeReaderCache(sessionId, {
+    version: readerCacheVersion,
+    sessionId,
+    tail: saved.tail,
+    anchor: anchor!,
+    epoch: saved.epoch,
+    projection: project.checkpoint()
+  })
+  append('suffix', data(rows.slice(cutoff)))
+  expect(state()).toBeUndefined()
+
+  const manager = await createTestSessionManager({
+    dataDirectory: join(directory, '..', '..'),
+    socketRoot: join(directory, '..', '..'),
+    keeperBinary: '/nonexistent',
+    providers: []
+  })
+  onTestFinished(() => manager.close())
+  const range = vi.spyOn(DurableSessionStore.prototype, 'historyRange')
+  onTestFinished(() => range.mockRestore())
+  const received: string[] = []
+  await manager.read({ sessionId, after: anchor!.id }, entry => {
+    if (received.length === 0) {
+      const starts = range.mock.calls
+        .map(([from], i) => (from === cutoff ? i : -1))
+        .filter(i => i >= 0)
+      expect(starts).toHaveLength(2)
+      expect(range.mock.calls[starts[1]! - 1]?.[1]).toBe(rows.length)
+      // The last-match scan finished, but the delivery pass is still near
+      // the anchor when the first entry reaches the callback.
+      expect(range.mock.calls.at(-1)![1]).toBeLessThan(rows.length)
+    }
+    received.push(entry.id)
+  })
+  expect(received).toEqual(rows.slice(cutoff).map(row => row.id))
+  expect(range.mock.calls[0]?.[0]).toBe(cutoff)
+  expect(range.mock.calls.every(([from]) => from >= cutoff)).toBe(true)
+})
+
+test('a later indexed duplicate wins over an exact saved reader anchor', async () => {
+  const { append, directory, host, reader, view } = fixture()
+  const duplicate = (row: number) =>
+    item('duplicate-id', {
+      type: 'message.user',
+      text: `row ${row}`,
+      steer: false
+    })
+  const rows = Array.from({ length: 4105 }, (_, i) =>
+    i === 63 || i === 4096 ? duplicate(i + 1) : message(i)
+  )
+  append('prefix', data(rows.slice(0, 64)))
+  const saved = view()
+  const project = createSharedProjection(sessionId)
+  let anchor: SharedEntry | undefined
+  for (const entries of host.historyPages(saved, { raw: true }))
+    anchor = project({ ...saved, entries }, true).at(-1) ?? anchor
+  expect(anchor?.id).toBe('duplicate-id')
+  host.writeReaderCache(sessionId, {
+    version: readerCacheVersion,
+    sessionId,
+    tail: saved.tail,
+    anchor: anchor!,
+    epoch: saved.epoch,
+    projection: project.checkpoint()
+  })
+  append('suffix', data(rows.slice(64)))
+  await reader().read(view(), 1, {})
+
+  const manager = await createTestSessionManager({
+    dataDirectory: join(directory, '..', '..'),
+    socketRoot: join(directory, '..', '..'),
+    keeperBinary: '/nonexistent',
+    providers: []
+  })
+  onTestFinished(() => manager.close())
+  const range = vi.spyOn(DurableSessionStore.prototype, 'historyRange')
+  onTestFinished(() => range.mockRestore())
+
+  for (const raw of [false, true]) {
+    range.mockClear()
+    const received: string[] = []
+    await manager.read({ sessionId, after: 'duplicate-id', raw }, entry => {
+      received.push(entry.id)
+    })
+    expect(received).toEqual(rows.slice(4097).map(row => row.id))
+    expect(range.mock.calls.map(([from]) => from)).toEqual([4096, 4096])
+  }
+})
+
+test('an indexed ID seeks past the probe cap without decoding the head', async () => {
+  const { append, directory, reader, view } = fixture()
+  const rows = Array.from({ length: 1200 }, (_, i) => message(i))
+  append('messages', data(rows))
+  await reader().read(view(), 1, {})
+
+  const manager = await createTestSessionManager({
+    dataDirectory: join(directory, '..', '..'),
+    socketRoot: join(directory, '..', '..'),
+    keeperBinary: '/nonexistent',
+    providers: []
+  })
+  onTestFinished(() => manager.close())
+  const head = vi.spyOn(MessageTailStore.prototype, 'readHead')
+  const syncHead = vi.spyOn(MessageTailStore.prototype, 'head')
+  const point = vi.spyOn(MessageTailStore.prototype, 'readSeekCheckpoint')
+  const range = vi.spyOn(DurableSessionStore.prototype, 'historyRange')
+  onTestFinished(() => {
+    head.mockRestore()
+    syncHead.mockRestore()
+    point.mockRestore()
+    range.mockRestore()
+  })
+  const received: string[] = []
+  await manager.read({ sessionId, after: 'm698' }, entry => {
+    received.push(entry.id)
+  })
+  expect(received).toEqual(rows.slice(699).map(row => row.id))
+  expect(range.mock.calls[0]?.[0]).toBe(512)
+  expect(range.mock.calls.every(([from]) => from >= 512)).toBe(true)
+  expect(point.mock.calls.map(([cursor]) => cursor)).toEqual([512])
+  expect(head).not.toHaveBeenCalled()
+  expect(syncHead).not.toHaveBeenCalled()
+
+  const snapshot = view()
+  const db = new DatabaseSync(join(directory, 'session.sqlite'))
+  try {
+    db.exec(
+      "UPDATE message_tail_seek_metadata SET epoch = 'other' WHERE key = 512"
+    )
+    point.mockClear()
+    await expect(
+      reader().seekCheckpoint(snapshot, 'm698')
+    ).resolves.toBeUndefined()
+    expect(point).not.toHaveBeenCalled()
+
+    db.exec('DROP TABLE message_tail_seek_metadata')
+    await expect(
+      reader().seekCheckpoint(snapshot, 'm698')
+    ).resolves.toMatchObject({
+      indexed: true,
+      point: { cursor: 512 }
+    })
+    expect(point.mock.calls.map(([cursor]) => cursor)).toEqual([512])
+    expect(head).not.toHaveBeenCalled()
+    expect(syncHead).not.toHaveBeenCalled()
+  } finally {
+    db.close()
+  }
+})
+
+test.each([
+  false,
+  true
+])('a warm ID seek resumes after the last duplicate (raw: %s)', async raw => {
+  const { directory, append, reader, view } = fixture()
+  const rows = Array.from({ length: 1200 }, (_, index) => {
+    const row = index + 1
+    if (row === 1041 || row === 1131)
+      return item('duplicate-id', { type: 'notice', message: `row ${row}` })
+    return item(`row-${row}`, { type: 'notice', message: `row ${row}` })
+  })
+  append('notices', data(rows))
+  await reader().read(view(), 1, { raw })
+
+  const manager = await createTestSessionManager({
+    dataDirectory: join(directory, '..', '..'),
+    socketRoot: join(directory, '..', '..'),
+    keeperBinary: '/nonexistent',
+    providers: []
+  })
+  onTestFinished(() => manager.close())
+
+  const range = vi.spyOn(DurableSessionStore.prototype, 'historyRange')
+  onTestFinished(() => range.mockRestore())
+  const received: string[] = []
+  await manager.read({ sessionId, after: 'duplicate-id', raw }, entry => {
+    received.push(entry.id)
+  })
+  expect(received).toEqual(rows.slice(1131).map(row => row.id))
+  expect(range.mock.calls.length).toBeGreaterThan(0)
+  expect(range.mock.calls.every(([after]) => after >= 1024)).toBe(true)
 })
 
 test('lazy preparation yields, persists progress, and restarts from the last committed page', async () => {

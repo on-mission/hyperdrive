@@ -52,6 +52,7 @@ type Direction = {
 }
 
 const checkpointRows = 256
+export const maxEntrySeekRows = 2 * checkpointRows + pageRows
 const entryChunk = 128
 const legacyIndexLogic = `${projectionVersion}:2`
 const indexLogic = `${legacyIndexLogic}:seq:${sequenceProjectionVersion}`
@@ -873,8 +874,77 @@ export const createMessageTail = (
       return part
     })
 
+  const seekCheckpoint = (
+    view: HistorySnapshot,
+    after: string,
+    newerThan?: number
+  ) =>
+    host.withRecentReader(view.sessionId, async store => {
+      if (!store.hasHead()) return undefined
+      const through = view.through ?? view.historyRevision
+      const stable = Math.min(through, stableThrough(view))
+      const compatible = (point: {
+        cursor: number
+        epoch?: string | undefined
+        logic: string
+        prefix: string
+      }) =>
+        point.cursor > 0 &&
+        point.cursor <= stable &&
+        point.epoch === view.epoch &&
+        point.logic === indexLogic &&
+        point.prefix === prefixAt(view, point.cursor)
+      const head = store.seekMetadata(0)
+      const anchor = store.seekAnchor(
+        after,
+        store.hasPublished(view.version)
+          ? through
+          : Math.min(stable, head?.cursor ?? stable)
+      )
+      if (anchor === undefined && newerThan !== undefined) return undefined
+      // Use the index as a starting hint, then check the full suffix for the
+      // last occurrence. Without a hint, only probe a fixed distance from the end.
+      const limit = Math.min(
+        stable,
+        anchor === undefined ? through - pageRows : anchor.page - 1
+      )
+      const useHead =
+        head !== undefined &&
+        head.complete &&
+        head.cursor <= limit &&
+        compatible(head)
+      const cursor = useHead ? head.cursor : store.seekCheckpointCursor(limit)
+      if (
+        cursor === undefined ||
+        cursor <= (newerThan ?? 0) ||
+        (anchor === undefined && through - cursor > maxEntrySeekRows)
+      )
+        return undefined
+      const metadata = useHead ? head : store.seekMetadata(cursor)
+      if (
+        metadata !== undefined &&
+        (!metadata.complete || !compatible(metadata))
+      )
+        return undefined
+      // Legacy points have a relational cursor but no metadata. Validate just
+      // that one payload, without opening the head on the way.
+      const point = useHead
+        ? await store.readHead(assertOpen)
+        : await store.readSeekCheckpoint(cursor, assertOpen)
+      if (
+        point === undefined ||
+        point.cursor !== cursor ||
+        !compatible(point) ||
+        point.sequence?.overflow !== false ||
+        point.checkpoint.order.pending.length !== 0
+      )
+        return undefined
+      return { point, indexed: anchor !== undefined }
+    })
+
   return {
     read,
+    seekCheckpoint,
     async close() {
       closed = true
       dirty.clear()
