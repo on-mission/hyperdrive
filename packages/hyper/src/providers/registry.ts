@@ -9,6 +9,11 @@ import type { ProviderOptions, ProviderSupport } from './index.js'
 import type { ResolvedProviderSetup } from './setup.js'
 
 export type { ProviderOptions } from './index.js'
+export {
+  checkForUpdate,
+  readProviderLimits,
+  readProviderStatus
+} from './read-account.js'
 
 export type ProviderEntry = {
   readonly id: string

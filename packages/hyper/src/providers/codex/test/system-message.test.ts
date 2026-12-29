@@ -16,7 +16,7 @@ import { codex } from '../index.js'
 const incarnation = 'system-message-fixture' as Incarnation
 
 const setup = () => {
-  const provider = codex()
+  const provider = codex({ clientName: 'Hyper' })
   const { state } = provider.agent.fold.initial({
     nodeBinary: process.execPath,
     mode: 'continue',

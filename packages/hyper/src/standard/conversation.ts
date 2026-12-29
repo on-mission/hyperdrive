@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict'
 import { readFile, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
-import type { SessionManager } from '../index.js'
-import { Catalogue, type ConversationPart } from '../index.js'
+import type { ConversationPart, SessionManager } from '../index.js'
+import { Catalogue } from '../providers/catalogue.js'
 import {
   catalogueFor,
   lowestSelection,

@@ -59,7 +59,7 @@ const createAgent = (
 
 /** Configure the Codex harness and its optional setup and account services. */
 export const codex = (
-  options: ProviderOptions = { clientName: 'Hyper' }
+  options: ProviderOptions
 ): BuiltInProvider<State, Body> => {
   const metadata = createCodexServices(options)
   let services: typeof metadata | undefined = metadata
@@ -109,8 +109,6 @@ export const codex = (
   }
 }
 
-export const createCodexProvider = codex
-
 export const codexProvider = {
   versions,
   id: 'codex',
@@ -123,5 +121,3 @@ export const codexProvider = {
   },
   create: codex
 }
-
-export { codexLaunch } from './launch.js'

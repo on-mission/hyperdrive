@@ -55,11 +55,11 @@ type ClaudeEvidence = AccountEvidence<Method>
 import { harnessOptionsFor } from '../harness-options.js'
 import {
   inputRequired,
-  type ProviderSetup,
   type ResolvedProviderSetup,
   resolveAfterLinkInputs,
   resolveLaunchLane,
   resolveSignInLane,
+  type SetupInfo,
   type SignInLane
 } from '../setup.js'
 import type { AuthStatus } from './account.js'
@@ -477,7 +477,7 @@ const sdkOnlyMethod = {
   source: installUrl
 }
 
-const sdkOnlyRecipe: ProviderSetup = {
+const sdkOnlyRecipe: SetupInfo = {
   ...claudeSetup,
   install: {
     hosts: claudeSetup.install.hosts,

@@ -79,7 +79,7 @@ test('the exact-end recipe follows the recorded Codex helper output', async () =
     throw new Error('Missing root in helper recording')
   const root = collab.params.threadId
   const turn = collab.params.turnId
-  const bundle = codex()
+  const bundle = codex({ clientName: 'Hyper' })
   let state = bundle.agent.fold.initial({
     nodeBinary: process.execPath,
     mode: 'continue',

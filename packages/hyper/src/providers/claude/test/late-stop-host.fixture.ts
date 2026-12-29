@@ -21,7 +21,7 @@ const { createSessionManagerForKeeper } = await import(
 )
 const { claude } = await import('../index.js')
 const [root, binary, role] = process.argv.slice(2) as [string, string, string]
-const provider = claude()
+const provider = claude({ clientName: 'Hyper' })
 provider.agent.launchSpec = () => ({
   command: process.execPath,
   args: [join(root, 'agent.cjs')],

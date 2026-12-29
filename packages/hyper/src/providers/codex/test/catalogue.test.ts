@@ -190,7 +190,7 @@ function wireParams(
   text = 'hi',
   harnessOptions?: Record<string, Record<string, JsonValue>>
 ) {
-  const provider = codex()
+  const provider = codex({ clientName: 'Hyper' })
   const incarnation = 'fixture' as Incarnation
   const connection = 'stdio#0' as ConnectionId
   const common = {

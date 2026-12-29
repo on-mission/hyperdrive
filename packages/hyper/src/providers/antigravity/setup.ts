@@ -4,8 +4,8 @@ import {
   describeUnavailableLanes,
   type installMethodSchema,
   neverAcceptsSecret,
-  type ProviderSetup,
-  providerSetupSchema
+  providerSetupSchema,
+  type SetupInfo
 } from '../setup.js'
 import { supportedAntigravityRange } from './version.js'
 
@@ -188,6 +188,6 @@ const antigravityRecipe = {
   }
 } satisfies z.input<typeof providerSetupSchema>
 
-export const antigravitySetup: ProviderSetup = describeUnavailableLanes(
+export const antigravitySetup: SetupInfo = describeUnavailableLanes(
   providerSetupSchema.parse(antigravityRecipe)
 )

@@ -12,14 +12,15 @@ import {
   type InstallStart,
   isSupportedPlatform,
   type Option,
-  type ProviderSetup,
   ProviderStatus,
   type ResolvedProviderSetup,
-  readProviderLimits,
-  readProviderStatus,
   type SelectOption
 } from '@on-mission/hyperdrive'
-import type { ProviderOptions } from '@on-mission/hyperdrive/providers'
+import {
+  type ProviderOptions,
+  readProviderLimits,
+  readProviderStatus
+} from '@on-mission/hyperdrive/providers'
 import {
   ArgumentError,
   dataDirectoryArg,
@@ -490,7 +491,7 @@ export const runLogin = async (args: readonly string[]): Promise<void> => {
   )
 }
 
-type SetupLane = ProviderSetup['signIn']['lanes'][number]
+type SetupLane = ResolvedProviderSetup['signIn']['lanes'][number]
 type SetupStep = SetupLane['steps'][number]
 
 const stepDetail = (step: SetupStep): string => {
@@ -501,7 +502,7 @@ const stepDetail = (step: SetupStep): string => {
   return ''
 }
 
-const laneLines = (setup: ProviderSetup, lane: SetupLane): string[] => {
+const laneLines = (setup: ResolvedProviderSetup, lane: SetupLane): string[] => {
   const mark = lane.id === setup.signIn.defaultLane ? '  default' : ''
   const start = lane.start.startable
     ? 'startable'

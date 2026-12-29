@@ -34,7 +34,7 @@ const pendingNote = (seq: number, commandId: string): RecordEntry => ({
 })
 
 const session = () => {
-  const { fold, driver } = cursor().agent
+  const { fold, driver } = cursor({ clientName: 'Hyper' }).agent
   let state = fold.initial({
     nodeBinary: process.execPath,
     mode: 'new',

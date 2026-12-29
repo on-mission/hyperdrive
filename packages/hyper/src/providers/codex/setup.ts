@@ -5,8 +5,8 @@ import {
   type installMethodSchema,
   neverAcceptsSecret,
   notYet,
-  type ProviderSetup,
-  providerSetupSchema
+  providerSetupSchema,
+  type SetupInfo
 } from '../setup.js'
 import { codexCredentialEnvironmentNames } from './environment.js'
 import { supportedCodexRange } from './version.js'
@@ -152,6 +152,6 @@ const codexRecipe = {
   }
 } satisfies z.input<typeof providerSetupSchema>
 
-export const codexSetup: ProviderSetup = describeUnavailableLanes(
+export const codexSetup: SetupInfo = describeUnavailableLanes(
   providerSetupSchema.parse(codexRecipe)
 )

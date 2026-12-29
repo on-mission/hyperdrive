@@ -38,7 +38,7 @@ rl.on('line',line=>{const x=JSON.parse(line);
    }
  }
 })`
-    const provider = claude()
+    const provider = claude({ clientName: 'Hyper' })
     provider.agent.launchSpec = () => ({
       command: process.execPath,
       args: ['-e', script],
@@ -129,7 +129,7 @@ rl.on('line',line=>{const x=JSON.parse(line);
    else {const gate=setInterval(()=>{if(!fs.existsSync('finish'))return;clearInterval(gate);msg({type:'result',subtype:'error_during_execution',is_error:true,errors:['interrupted']})},10)}
  }
 })`
-    const provider = claude()
+    const provider = claude({ clientName: 'Hyper' })
     provider.agent.launchSpec = () => ({
       command: process.execPath,
       args: ['-e', script],

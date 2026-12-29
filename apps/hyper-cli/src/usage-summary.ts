@@ -1,22 +1,21 @@
-import { alphabetical } from 'radash'
-import { z } from 'zod'
-import { type IndexedTurn, TurnIndex } from '../conversation/turn-index.js'
-import type { NamedModel } from '../events/model-name.js'
 import {
-  instantSchema,
-  type LogEntry,
-  type SharedEntry,
-  type SummaryUsage,
-  type UsageModelShare,
-  type UsageTokens
-} from '../events/schema.js'
-import { type FailureKind, HyperFailure, unreachable } from '../failure.js'
-import type { SessionManager } from '../manager/types.js'
-import { resolveModelName } from '../providers/catalogue.js'
-import type { ProviderEntry } from '../providers/registry.js'
+  type FailureKind,
+  HyperFailure,
+  type SessionManager,
+  type SharedEntry
+} from '@on-mission/hyperdrive'
+import type { ProviderEntry } from '@on-mission/hyperdrive/providers'
+import { alphabetical } from 'radash'
+import { unreachable } from './render.js'
 
-type UsageEntry = Extract<LogEntry, { type: 'usage' }>
-type CompletedEntry = Extract<LogEntry, { type: 'turn.completed' }>
+type UsageEntry = Extract<SharedEntry, { type: 'usage' }>
+type UsageTokens = UsageEntry['tokens']
+type UsageModelShare = NonNullable<UsageEntry['byModel']>[number]
+type NamedModel = NonNullable<UsageEntry['modelName']>
+type SummaryUsage = NonNullable<
+  Extract<SharedEntry, { type: 'session.compacted' }>['summaryUsage']
+>
+type SummaryProvider = Pick<ProviderEntry, 'id' | 'parseModelId'>
 
 /**
  * One token field summed across turns and `byModel` shares. `sum` is
@@ -26,7 +25,7 @@ type CompletedEntry = Extract<LogEntry, { type: 'turn.completed' }>
  * A partial sum is visible in `--json`. In the grand totals only turns
  * contribute.
  */
-export type UsageFieldSum = {
+type UsageFieldSum = {
   sum: number | null
   missing: number
 }
@@ -82,10 +81,7 @@ export type UsageSummaryGroup = {
   costUsd: UsageCostSums
 }
 
-export type UsageSummaryTotals = Omit<
-  UsageSummaryGroup,
-  'provider' | 'model' | 'name'
->
+type UsageSummaryTotals = Omit<UsageSummaryGroup, 'provider' | 'model' | 'name'>
 
 /**
  * Sessions Hyper ran, over `[since, now]`. The vendors' own history
@@ -103,13 +99,6 @@ export type UsageSummary = {
   /** The session ids and reasons for the omitted histories. */
   unreadableSessions: readonly UnreadableSession[]
 }
-
-const summaryInputSchema = z
-  .object({
-    since: instantSchema,
-    now: instantSchema
-  })
-  .refine(input => input.since <= input.now)
 
 const emptyField = (): UsageFieldSum => ({ sum: null, missing: 0 })
 
@@ -331,25 +320,21 @@ export type SessionFacts = {
   completedTurnIds: readonly (string | null)[]
 }
 
-export type UnreadableSession = {
+type UnreadableSession = {
   sessionId: string
   kind: FailureKind
 }
 
 type BindingTurns = {
   usageByTurn: Map<string, UsageEntry>
-  seen: Set<string>
-  completedTurnIds: (string | null)[]
+  completedTurnIds: Set<string | null>
 }
 
-type Session = Pick<
-  Awaited<ReturnType<SessionManager['listSessions']>>[number],
-  'sessionId' | 'provider' | 'model'
->
-type HistoryManager = {
-  listSessions(): Promise<readonly Session[]>
-  read: SessionManager['read']
-}
+/** A turn, and the binding that was active when it began. */
+type StartedTurn = { bindingId: string; turnId: string | null; open: boolean }
+
+type HistoryManager = Pick<SessionManager, 'listSessions' | 'read'>
+type Session = Awaited<ReturnType<SessionManager['listSessions']>>[number]
 type SessionRead =
   | {
       status: 'read'
@@ -368,61 +353,36 @@ const readFacts = async (
   const { sessionId } = session
   if (session.provider === undefined || session.model === undefined)
     return { status: 'unreadable', sessionId, kind: 'other' }
-  const index = TurnIndex.builder(sessionId)
-  const entries: SharedEntry[] = []
-
-  try {
-    await manager.read({ sessionId }, entry => {
-      if (entry.at > now) return
-      entries.push(entry)
-      index.push(entry)
-    })
-  } catch (error) {
-    return {
-      status: 'unreadable',
-      sessionId,
-      kind: error instanceof HyperFailure ? error.kind : 'other'
-    }
-  }
-
-  const indexed = index.finish().turns[Symbol.iterator]()
-  const tagged = new Map<string, IndexedTurn>()
-  const selections = new Map<string, { provider: string; model: string }>()
+  const turns = new Map<string, StartedTurn>()
   const byBinding = new Map<string, BindingTurns>()
-  let latest: IndexedTurn | undefined
-  let bindingId = sessionId
+  const summaries = new Map<string, SummaryUsage>()
+  const selections = new Map<string, { provider: string; model: string }>()
   let selection = { provider: session.provider, model: session.model }
+  let bindingId = sessionId
+  let latest: StartedTurn | undefined
+  let incomplete = false
   selections.set(bindingId, selection)
 
-  const turnsOf = (entry: UsageEntry | CompletedEntry): BindingTurns => {
-    const owner =
-      latest?.completed === entry.id
-        ? latest
-        : ((entry.turnId === undefined
-            ? undefined
-            : tagged.get(entry.turnId)) ?? latest)
-    const id = owner?.bindingId ?? bindingId
-    const known = byBinding.get(id)
-    if (known !== undefined) return known
-    const fresh: BindingTurns = {
+  /** The turns of the binding that ran `turnId`. */
+  const turnsOf = (turnId: string | undefined): BindingTurns => {
+    const turn = turnId === undefined ? latest : (turns.get(turnId) ?? latest)
+    const id = turn?.bindingId ?? bindingId
+    const known = byBinding.get(id) ?? {
       usageByTurn: new Map(),
-      seen: new Set(),
-      completedTurnIds: []
+      completedTurnIds: new Set()
     }
-    byBinding.set(id, fresh)
-    return fresh
+    byBinding.set(id, known)
+    return known
   }
 
-  for (const entry of entries) {
-    if (entry.type === 'turn.started') latest = indexed.next().value
-    // Learn an id at the same point in the history as the index. This
-    // keeps a later turn with a reused id from taking an earlier event.
-    if (
-      latest !== undefined &&
-      entry.turnId === latest.vendorTurnId &&
-      latest.vendorTurnId !== null
-    )
-      tagged.set(latest.vendorTurnId, latest)
+  const take = (entry: SharedEntry): void => {
+    if (entry.type === 'turn.started')
+      latest = { bindingId, turnId: entry.turnId ?? null, open: true }
+    // Some harnesses give a turn its id only after it started.
+    if (latest?.open && typeof entry.turnId === 'string') {
+      latest.turnId ??= entry.turnId
+      if (latest.turnId === entry.turnId) turns.set(entry.turnId, latest)
+    }
     switch (entry.type) {
       case 'session.started':
         selection = { provider: entry.provider, model: entry.model }
@@ -435,6 +395,10 @@ const readFacts = async (
         selection = { provider: entry.to.provider, model: entry.to.model }
         break
       case 'session.compacted':
+        if (entry.at >= since && entry.summaryUsage !== undefined)
+          summaries.set(entry.compactionId, entry.summaryUsage)
+        bindingId = entry.toBindingId
+        break
       case 'session.restored':
       case 'session.rebound':
         bindingId = entry.toBindingId
@@ -442,50 +406,50 @@ const readFacts = async (
       case 'session.selection':
         selection = { ...selection, model: entry.model }
         break
+      case 'usage':
+        turnsOf(entry.turnId).usageByTurn.set(entry.turnId, entry)
+        break
+      case 'turn.completed':
+        if (entry.at >= since)
+          turnsOf(entry.turnId).completedTurnIds.add(entry.turnId ?? null)
+        if (
+          latest !== undefined &&
+          (entry.turnId === undefined || entry.turnId === latest.turnId)
+        )
+          latest.open = false
+        break
+      case 'raw':
+        incomplete ||= entry.issue !== undefined
+        break
     }
     selections.set(bindingId, selection)
-    if (entry.type === 'usage') {
-      turnsOf(entry).usageByTurn.set(entry.turnId, entry)
-      continue
-    }
-    if (entry.type !== 'turn.completed' || entry.at < since) continue
-    const turns = turnsOf(entry)
-    if (entry.turnId === undefined) {
-      turns.completedTurnIds.push(null)
-      continue
-    }
-    if (turns.seen.has(entry.turnId)) continue
-    turns.seen.add(entry.turnId)
-    turns.completedTurnIds.push(entry.turnId)
   }
 
-  const summaries = new Map<string, SummaryUsage>()
-  for (const entry of entries)
-    if (
-      entry.type === 'session.compacted' &&
-      entry.at >= since &&
-      entry.summaryUsage !== undefined
-    )
-      summaries.set(entry.compactionId, entry.summaryUsage)
-  const facts: SessionFacts[] = []
-  for (const [id, selected] of selections) {
-    const turns = byBinding.get(id)
-    if (turns === undefined) continue
-    facts.push({
-      provider: selected.provider,
-      sessionModel: selected.model,
-      usageByTurn: turns.usageByTurn,
-      completedTurnIds: turns.completedTurnIds
+  try {
+    await manager.read({ sessionId }, entry => {
+      if (entry.at <= now) take(entry)
     })
+  } catch (error) {
+    return {
+      status: 'unreadable',
+      sessionId,
+      kind: error instanceof HyperFailure ? error.kind : 'other'
+    }
   }
-  return {
-    status: 'read',
-    facts,
-    summaries,
-    incomplete: entries.some(
-      entry => entry.type === 'raw' && entry.issue !== undefined
-    )
-  }
+  const facts = [...selections].flatMap(([id, selected]) => {
+    const ran = byBinding.get(id)
+    return ran === undefined
+      ? []
+      : [
+          {
+            provider: selected.provider,
+            sessionModel: selected.model,
+            usageByTurn: ran.usageByTurn,
+            completedTurnIds: [...ran.completedTurnIds]
+          }
+        ]
+  })
+  return { status: 'read', facts, summaries, incomplete }
 }
 
 const toTotals = (tally: Tally): UsageSummaryTotals => ({
@@ -501,19 +465,29 @@ const toTotals = (tally: Tally): UsageSummaryTotals => ({
   }
 })
 
+/** The provider's own reading of a model id; an id nothing reads names itself. */
+const nameOf = (
+  id: string,
+  parse: SummaryProvider['parseModelId']
+): NamedModel => {
+  const { maker, family, version } = parse?.(id) ?? {
+    maker: id,
+    family: null,
+    version: null
+  }
+  return { id, maker, family, version }
+}
+
 const toGroup = (
   provider: string,
   model: string | null,
   tally: Tally,
   recordedName: NamedModel | undefined,
-  parseModelId: ProviderEntry['parseModelId']
+  parseModelId: SummaryProvider['parseModelId']
 ): UsageSummaryGroup => ({
   provider,
   model,
-  name:
-    model === null
-      ? null
-      : (recordedName ?? resolveModelName(model, parseModelId)),
+  name: model === null ? null : (recordedName ?? nameOf(model, parseModelId)),
   ...toTotals(tally)
 })
 
@@ -546,33 +520,12 @@ export const summarizeUsage = async (input: {
   manager: HistoryManager
   since: number
   now: number
-  providers: readonly Pick<ProviderEntry, 'id' | 'parseModelId'>[]
+  providers: readonly SummaryProvider[]
 }): Promise<UsageSummary> => {
-  const parsed = summaryInputSchema.safeParse({
-    since: input.since,
-    now: input.now
-  })
-  if (!parsed.success) {
-    throw new HyperFailure(
-      'invalid-request',
-      'The usage summary window is not valid.'
-    )
-  }
-  const { since, now } = parsed.data
-  const sessions = await input.manager
-    .listSessions()
-    .catch((error: unknown) => {
-      if (!(error instanceof HyperFailure) || error.sessionId === undefined) {
-        throw error
-      }
-      throw new HyperFailure(
-        error.kind,
-        `Could not list session ${error.sessionId}: ${error.message}`,
-        { ...error, cause: error }
-      )
-    })
+  const { manager, since, now, providers } = input
+  const sessions = await manager.listSessions()
   const reads = await Promise.all(
-    sessions.map(session => readFacts(input.manager, session, since, now))
+    sessions.map(session => readFacts(manager, session, since, now))
   )
   const unreadableSessions = reads.flatMap(read =>
     read.status === 'unreadable'
@@ -586,7 +539,7 @@ export const summarizeUsage = async (input: {
   for (const read of reads)
     if (read.status === 'read')
       for (const [id, usage] of read.summaries) summaries.set(id, usage)
-  const aggregated = aggregateUsage(facts, input.providers, summaries.values())
+  const aggregated = aggregateUsage(facts, providers, summaries.values())
   return {
     since,
     now,
@@ -691,27 +644,13 @@ const attributeSummary = (
   tallies.set(provider, byModel)
 }
 
-// A provider with tallies but no entry in `providers` gets unread model
-// names, which look the same as ids its parser could not read. Say so
-// once per summary per provider, in one stderr line.
-const reportMissingProviders = (
-  tallies: Tallies,
-  providerIds: ReadonlySet<string>
-): void => {
-  for (const provider of tallies.keys()) {
-    if (providerIds.has(provider)) continue
-    const line = `hyper: usage summary has no entry for provider ${JSON.stringify(provider)}; its models are named unread`
-    process.stderr.write(`${line}\n`)
-  }
-}
-
 /**
  * Group completed turns by provider and model. `byModel` shares split
  * tokens and cost. Grand totals are the turns themselves.
  */
 export const aggregateUsage = (
   sessions: readonly SessionFacts[],
-  providers: readonly Pick<ProviderEntry, 'id' | 'parseModelId'>[],
+  providers: readonly SummaryProvider[],
   summaries: Iterable<SummaryUsage> = []
 ): Pick<UsageSummary, 'groups' | 'totals'> => {
   const parsers = new Map(
@@ -725,10 +664,6 @@ export const aggregateUsage = (
     attributeSummary(tallies, names, summary)
     for (const usage of summary.records) total = addAmounts(total, usage)
   }
-  reportMissingProviders(
-    tallies,
-    new Set(providers.map(provider => provider.id))
-  )
   const groups = alphabetical(
     [...tallies.entries()],
     ([provider]) => provider

@@ -25,7 +25,7 @@ test.skipIf(keeper === null).each(['running', 'gone'] as const)(
     if (keeper === null) return
     const root = await mkdtemp(join(testTempRoot(), 'hyper-switch-options-'))
     const frames = join(root, 'claude-options')
-    const first = codex()
+    const first = codex({ clientName: 'Hyper' })
     first.agent.launchSpec = () => ({
       command: process.execPath,
       args: [
@@ -36,7 +36,7 @@ test.skipIf(keeper === null).each(['running', 'gone'] as const)(
       env: testAgentEnvironment(),
       channels: [{ type: 'stdio', id: 'stdio' }]
     })
-    const second = claude()
+    const second = claude({ clientName: 'Hyper' })
     second.agent.launchSpec = () => ({
       command: process.execPath,
       args: [

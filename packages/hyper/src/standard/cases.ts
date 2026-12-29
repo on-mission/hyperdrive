@@ -7,11 +7,11 @@ import { crc32, deflateSync } from 'node:zlib'
 import { type CommandList, commandListSchema } from '../events/commands.js'
 import { accountLimitsSchema } from '../events/schema.js'
 import {
-  Catalogue,
   createSessionManager,
   HyperFailure,
   type SharedEntry
 } from '../index.js'
+import { Catalogue } from '../providers/catalogue.js'
 import {
   approveOwnTools,
   assertHistory,

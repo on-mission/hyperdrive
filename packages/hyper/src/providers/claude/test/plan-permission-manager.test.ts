@@ -27,7 +27,7 @@ test.skipIf(keeperBinary === null)(
   'leaving plan keeps the stored full permission',
   async () => {
     const root = await mkdtemp(join(testTempRoot(), 'hyper-claude-plan-'))
-    const provider = claude()
+    const provider = claude({ clientName: 'Hyper' })
     provider.agent.launchSpec = () => ({
       command: process.execPath,
       args: ['-e', script],
@@ -95,7 +95,7 @@ test.skipIf(keeperBinary === null)(
   'switching Claude in plan mode to Cursor leaves unsupported interaction behind',
   async () => {
     const root = await mkdtemp(join(testTempRoot(), 'hyper-claude-cursor-'))
-    const source = claude()
+    const source = claude({ clientName: 'Hyper' })
     source.agent.launchSpec = () => ({
       command: process.execPath,
       args: ['-e', script],
@@ -103,7 +103,7 @@ test.skipIf(keeperBinary === null)(
       env: testAgentEnvironment(),
       channels: [{ id: 'stdio', type: 'stdio' }]
     })
-    const target = cursor()
+    const target = cursor({ clientName: 'Hyper' })
     target.agent.launchSpec = () => ({
       command: process.execPath,
       args: [

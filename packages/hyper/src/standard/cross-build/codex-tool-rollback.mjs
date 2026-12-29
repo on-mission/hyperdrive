@@ -34,7 +34,7 @@ const base = {
   settings: {},
   tools
 }
-const agent = current.codex().agent
+const agent = current.codex({ clientName: 'Hyper' }).agent
 const state = agent.fold.initial({ ...base, mode: 'new' }).state
 const context = {
   incarnation,
@@ -98,7 +98,7 @@ const note = {
 assert.ok(
   agent.fold.apply(state, note, context).out.some(item => item.type === 'send')
 )
-const previous = old.codex().agent
+const previous = old.codex({ clientName: 'Hyper' }).agent
 const replay = previous.fold.initial({
   ...base,
   mode: 'continue',

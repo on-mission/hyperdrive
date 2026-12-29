@@ -39,7 +39,7 @@ async function replay(name = 'permission-cancel') {
   for (const frame of fixture.frames)
     keeper.inbound(`${JSON.stringify(frame)}\n`)
   await writer.release(lease)
-  const base = claude()
+  const base = claude({ clientName: 'Hyper' })
   const seen: ReturnType<typeof base.agent.fold.apply>['out'][number][] = []
   const committed: Extract<
     ReturnType<typeof base.agent.fold.apply>['out'][number],

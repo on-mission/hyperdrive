@@ -52,7 +52,7 @@ const turnSummary = (input: {
   /** The session has host tools, so a host-tools server is selected. */
   hostTools?: boolean
 }) => {
-  const provider = codex()
+  const provider = codex({ clientName: 'Hyper' })
   const { state, out: opening } = provider.agent.fold.initial({
     ...start,
     ...(input.hostTools === true ? withHostTools : {}),
@@ -154,7 +154,7 @@ test('an agent an older Hyper started is never asked, and uses auto', () => {
   expect(older.summary).toBe('auto')
 
   // Rebuilt from a settled turn end that saved no value: nothing is sent.
-  const continued = codex().agent.fold.initial({
+  const continued = codex({ clientName: 'Hyper' }).agent.fold.initial({
     ...start,
     mode: 'continue',
     settings: settings(),

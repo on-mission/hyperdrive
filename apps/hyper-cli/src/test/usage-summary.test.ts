@@ -1,18 +1,16 @@
+import type { SharedEntry } from '@on-mission/hyperdrive'
 import { describe, expect, test } from 'vitest'
-import type { NamedModel } from '../../events/model-name.js'
-import { CodexModelId } from '../../providers/codex/model-id.js'
+import { requireProvider } from '../providers.js'
 import {
   aggregateUsage,
   type SessionFacts,
   type UsageSummaryGroup,
   type UsageTokenSums
-} from '../summary.js'
+} from '../usage-summary.js'
 
-type UsageEntry =
-  SessionFacts['usageByTurn'] extends ReadonlyMap<string, infer Entry>
-    ? Entry
-    : never
+type UsageEntry = Extract<SharedEntry, { type: 'usage' }>
 type UsageTokens = UsageEntry['tokens']
+type NamedModel = NonNullable<UsageEntry['modelName']>
 type UsageModelShare = NonNullable<UsageEntry['byModel']>[number]
 
 const blank = {
@@ -97,7 +95,7 @@ const group = (
   costUsd: { vendor, estimate: null, unknown: 0 }
 })
 
-// What `CodexModelId.parse` reads, written out so a test does not share
+// What Codex's model id parser reads, written out so a test does not share
 // the code's own fallback.
 const parsedGpt54: NamedModel = {
   id: 'gpt-5.4',
@@ -176,10 +174,9 @@ const rows: {
 
 describe('aggregateUsage', () => {
   test.each(rows)('$name', ({ sessions, groups, totals }) => {
-    expect(
-      aggregateUsage(sessions, [
-        { id: 'codex', parseModelId: CodexModelId.parse }
-      ])
-    ).toEqual({ groups, totals })
+    expect(aggregateUsage(sessions, [requireProvider('codex')])).toEqual({
+      groups,
+      totals
+    })
   })
 })

@@ -738,6 +738,7 @@ export const sameHistoryAfterFork = (
     Handoff.through(latest.entries) !== throughEventId
   )
     throw new HyperFailure('invalid-request', Handoff.staleMessage, {
+      refusal: 'stale-handoff',
       sessionId
     })
   return latest.expected

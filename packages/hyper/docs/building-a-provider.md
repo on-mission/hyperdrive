@@ -10,7 +10,7 @@ Someone building on Hyper can swap your harness in for Codex or Claude and every
 
 ## What you write
 
-Export one plain object that fits `Provider` from `src/providers/<id>/`. Codex talks directly to a CLI. Claude runs an SDK in a worker. Use the corresponding provider as a reference. The factory and public exports live in `index.ts`. Use `launch.ts` for process setup, `driver.ts` for encoding, `fold.ts` for replay and event mapping, `state.ts` for shared state, `services.ts` for provider services, and `test/` for tests and fixtures.
+Export one plain object that fits `Provider`. The types and helpers for writing one come from `@on-mission/hyperdrive/provider`. A provider in this repository lives in `src/providers/<id>/`. Codex talks directly to a CLI. Claude runs an SDK in a worker. Use the corresponding provider as a reference. The factory and public exports live in `index.ts`. Use `launch.ts` for process setup, `driver.ts` for encoding, `fold.ts` for replay and event mapping, `state.ts` for shared state, `services.ts` for provider services, and `test/` for tests and fixtures.
 
 | Part | Its job |
 |---|---|

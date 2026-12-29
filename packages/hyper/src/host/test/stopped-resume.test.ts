@@ -33,7 +33,7 @@ test.skipIf(keeperBinary === null).each([false, true])(
       join(testTempRoot(), 'hyper-stopped-resume-')
     )
     const report = vi.fn()
-    const original = cursor()
+    const original = cursor({ clientName: 'Hyper' })
     original.configure?.({ nodeBinary: process.execPath })
     const open = (later: boolean) =>
       createSessionManager({

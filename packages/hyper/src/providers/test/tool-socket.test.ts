@@ -7,17 +7,6 @@ import { expect, inject, test, vi } from 'vitest'
 import { z } from 'zod'
 import type { SessionEventInput } from '../../events/values.js'
 import { createKeeperHost } from '../../host/host.js'
-import {
-  type DeclaredToolSet,
-  type DecoderState,
-  decodeJsonLines,
-  type FoldOutput,
-  type Provider,
-  sourceKey,
-  stdio,
-  ToolSocket,
-  type ToolSocketState
-} from '../../index.js'
 import type {
   ConnectionId,
   Incarnation,
@@ -29,6 +18,17 @@ import {
   type HostToolCall
 } from '../../manager/public.js'
 import { prepareSocketRoot } from '../../platform/host.js'
+import {
+  type DeclaredToolSet,
+  type DecoderState,
+  decodeJsonLines,
+  type FoldOutput,
+  type Provider,
+  sourceKey,
+  stdio,
+  ToolSocket,
+  type ToolSocketState
+} from '../../provider.js'
 import { fakeProvider } from '../../test/fake-provider.js'
 import {
   testAgentEnvironment,

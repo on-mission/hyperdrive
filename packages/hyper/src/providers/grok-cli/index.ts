@@ -1,5 +1,5 @@
 import type { BuiltInProvider, ProviderAgent } from '../contract.js'
-import type { ProviderSupport } from '../index.js'
+import type { ProviderOptions, ProviderSupport } from '../index.js'
 import { ToolSocket } from '../tool-socket.js'
 import { GrokCatalog } from './catalog.js'
 import { createDriver } from './driver.js'
@@ -104,12 +104,9 @@ const createAgent = (options: {
 })
 
 /** Grok over ACP on stdio: one `grok agent --no-leader stdio` process. */
-export const grok = (options: {
-  clientName: string
-  executable?: string
-  home?: string
-  dataDirectory?: string
-}): BuiltInProvider<State, Body> => {
+export const grok = (
+  options: ProviderOptions
+): BuiltInProvider<State, Body> => {
   const opened = createGrokServices(options)
   let services: typeof opened | undefined = opened
   const current = () => {

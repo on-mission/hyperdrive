@@ -44,7 +44,7 @@ const createAgent = (
 
 /** Configure the Claude harness and its optional setup and account services. */
 export const claude = (
-  options: ProviderOptions = { clientName: 'Hyper' }
+  options: ProviderOptions
 ): BuiltInProvider<State, Body> => {
   const metadata = createClaudeServices(options)
   let services: typeof metadata | undefined = metadata
@@ -101,15 +101,11 @@ export const claude = (
   }
 }
 
-export const createClaudeProvider = claude
-
 export const claudeProvider = {
   versions,
   ...claudeMetadata,
   get setup() {
     return claudeMetadata.setup
   },
-  create: createClaudeProvider
+  create: claude
 }
-
-export { claudeLaunch } from './launch.js'

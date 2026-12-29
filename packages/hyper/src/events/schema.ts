@@ -1747,8 +1747,8 @@ export type SummaryUsage = z.infer<typeof summaryUsageSchema>
  * Claude reports `utilization` on a 0–1 scale, and that value is
  * multiplied by 100 before it is stored. The number may exceed 100.
  * Readers do not cap it. It is null when the vendor did not send one.
- * `resetsAt` is epoch milliseconds. `windowUsedPercent` returns the last
- * reported percent, including after the reset time; null remains unknown.
+ * `resetsAt` is epoch milliseconds. After it passes, `usedPercent` is still
+ * the last reported percent.
  *
  * `fetchedAt` is when that window's numbers were read, epoch
  * milliseconds. It is not the event's `at`, which is when Hyper wrote

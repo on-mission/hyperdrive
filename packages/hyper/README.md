@@ -69,7 +69,7 @@ A host tool must settle promptly when the `signal` passed to its handler aborts.
 | Cursor | `cursor` | Node.js worker running the Cursor SDK |
 | Antigravity | `antigravity` | `agy acp` over stdio |
 
-Import the five factories from `@on-mission/hyperdrive`, or enumerate `builtInProviders` from `@on-mission/hyperdrive/providers`. Each entry has an id, display name, company, capability declaration and `create(options)`. The provider subpaths also export the individual entries. See [provider support](https://github.com/on-mission/hyperdrive/blob/main/packages/hyper/docs/providers.md) for what works with each harness and what has been verified.
+Import the five factories from `@on-mission/hyperdrive`, or enumerate `builtInProviders` from `@on-mission/hyperdrive/providers`. To write your own provider, see [Building a provider](docs/building-a-provider.md); its types and helpers are in `@on-mission/hyperdrive/provider`. Each entry has an id, display name, company, capability declaration and `create(options)`. The provider subpaths also export the individual entries. See [provider support](https://github.com/on-mission/hyperdrive/blob/main/packages/hyper/docs/providers.md) for what works with each harness and what has been verified.
 
 Pass `clientName` to name your application to the harness. The factory options support a data directory and, where the harness allows them, an executable and home override. The SDK providers use the data directory for their SDK installation.
 

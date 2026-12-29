@@ -96,7 +96,7 @@ const turnStarted = (id: string) => ({
 })
 
 test("a user message Codex took from another client is the turn's message.user, marked as the harness's", () => {
-  const provider = codex()
+  const provider = codex({ clientName: 'Hyper' })
   const { state } = provider.agent.fold.initial({
     nodeBinary: process.execPath,
     mode: 'continue',
@@ -136,7 +136,7 @@ test("a user message Codex took from another client is the turn's message.user, 
 })
 
 test('the user message of a turn our own prompt started stays ours: no second message.user', () => {
-  const provider = codex()
+  const provider = codex({ clientName: 'Hyper' })
   const { state } = provider.agent.fold.initial({
     nodeBinary: process.execPath,
     mode: 'continue',

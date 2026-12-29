@@ -17,7 +17,7 @@ if(x.kind==='open')say({kind:'opened',agentId:'vendor'});
 if(x.kind==='prompt'){fs.writeFileSync(process.env.ROOT+'/'+x.commandId,JSON.stringify(x.host?.tools??[]));if(x.commandId==='first'){const p=process.env.ROOT+'/finish';const t=setInterval(()=>{if(fs.existsSync(p)){clearInterval(t);say({kind:'turn-finished',status:'finished'});}},10)}else say({kind:'turn-finished',status:'finished'});}
 });`
 const provider = (factory: typeof cursor, root: string) => {
-  const p = factory()
+  const p = factory({ clientName: 'Hyper' })
   return {
     ...p,
     models: {

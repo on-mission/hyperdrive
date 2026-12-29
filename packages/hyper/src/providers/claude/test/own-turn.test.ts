@@ -27,7 +27,7 @@ test.skipIf(keeperBinary === null)(
     )
     const script = `const fs=require('node:fs');const rl=require('node:readline').createInterface({input:process.stdin});const say=x=>process.stdout.write(JSON.stringify(x)+'\\n');const msg=x=>say({kind:'message',message:x});let done=false;setInterval(()=>{if(done||!fs.existsSync(${JSON.stringify(join(root, 'continue'))}))return;done=true;for(const m of ${JSON.stringify(fixture.after)})msg(m)},10);rl.on('line',line=>{const x=JSON.parse(line);if(x.kind==='start')say({kind:'started'});if(x.kind==='input'){msg({type:'command_lifecycle',command_uuid:x.message.uuid,state:'started'});msg({type:'result',subtype:'success',is_error:false,user_message_uuids:[x.message.uuid],result:'done'});for(const m of ${JSON.stringify(fixture.before)})msg(m)}})`
     const make = () => {
-      const provider = claude()
+      const provider = claude({ clientName: 'Hyper' })
       provider.agent.launchSpec = () => ({
         command: process.execPath,
         args: ['-e', script],
@@ -143,7 +143,7 @@ test.skipIf(keeperBinary === null).each(['stop'] as const)(
   async mode => {
     const root = await mkdtemp(join(testTempRoot(), 'hyper-claude-overlap-'))
     const script = `const rl=require('node:readline').createInterface({input:process.stdin});const say=x=>process.stdout.write(JSON.stringify(x)+'\\n');const msg=x=>say({kind:'message',message:x});rl.on('line',line=>{const x=JSON.parse(line);if(x.kind==='start')say({kind:'started'});if(x.kind==='input'&&x.message.uuid==='first'){msg({type:'command_lifecycle',command_uuid:'first',state:'started'});msg({type:'result',subtype:'success',is_error:false,user_message_uuids:['first'],result:'done'});msg({type:'system',subtype:'task_notification',task_id:'task',status:'completed'})}else if(x.kind==='input'){msg({type:'stream_event',event:{type:'message_start',message:{id:'wake'}}});msg({type:'stream_event',event:{type:'content_block_start',index:0,content_block:{type:'text',text:''}}});msg({type:'stream_event',event:{type:'content_block_delta',index:0,delta:{type:'text_delta',text:'wake evidence'}}});}else if(x.kind==='control'&&x.method==='interrupt'){msg({type:'result',subtype:'error_during_execution',is_error:true,errors:['interrupted']})}})`
-    const provider = claude()
+    const provider = claude({ clientName: 'Hyper' })
     provider.agent.launchSpec = () => ({
       command: process.execPath,
       args: ['-e', script],

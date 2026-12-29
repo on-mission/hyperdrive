@@ -59,7 +59,7 @@ test.skipIf(keeperBinary === null)(
     const root = await mkdtemp(join(testTempRoot(), 'hyper-ask-order-'))
     const socketRoot = testSocketRoot(root, 's')
     await prepareSocketRoot(socketRoot)
-    const codexProvider = codex()
+    const codexProvider = codex({ clientName: 'Hyper' })
     const provider = {
       ...codexProvider,
       agent: {

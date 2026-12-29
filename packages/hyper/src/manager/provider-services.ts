@@ -15,6 +15,7 @@ import {
 } from '../providers/contract.js'
 import {
   checkForUpdate,
+  readProviderLimits,
   readProviderStatus
 } from '../providers/read-account.js'
 import type { InstallResult } from '../providers/setup.js'
@@ -36,30 +37,6 @@ export type ProviderServiceMethods = Pick<
   | 'usageHistory'
   | 'planLimits'
 >
-
-export const readProviderLimits = async (
-  provider: Provider,
-  signal: AbortSignal
-) => {
-  const answer = await provider.account.limits?.(signal)
-  switch (answer?.kind) {
-    case undefined:
-    case 'not-reported':
-      return null
-    case 'read':
-      return answer.limits
-    case 'signed-out':
-      throw new HyperFailure('signed-out', 'The provider is not signed in.', {
-        provider: provider.id
-      })
-    case 'not-installed':
-      throw new HyperFailure(
-        'not-installed',
-        'The provider is not installed.',
-        { provider: provider.id }
-      )
-  }
-}
 
 export const createProviderServices = (options: {
   directory: string

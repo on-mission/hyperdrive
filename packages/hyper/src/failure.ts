@@ -66,11 +66,13 @@ const capabilitySchema = z.custom<FailureCapability>(
  * A refusal a caller tells apart from others with the same kind, so it
  * never reads the message: `already-on-provider` refuses a switch to the
  * provider the session is already on, which a caller may read as already
- * switched.
+ * switched. `stale-handoff` refuses a switch whose handoff no longer matches
+ * the conversation; build a new one.
  */
 export const hyperRefusalSchema = z.enum([
   'already-on-provider',
   'command-id-conflict',
+  'stale-handoff',
   'turn-running'
 ])
 
@@ -225,7 +227,7 @@ export const operationFailure = (
   failure: Failure,
   context: Pick<
     FailureOptions,
-    'sessionId' | 'provider' | 'turnId' | 'cause'
+    'sessionId' | 'provider' | 'turnId' | 'cause' | 'refusal'
   > = {}
 ): HyperFailure => {
   const { code, message, detail } = failure

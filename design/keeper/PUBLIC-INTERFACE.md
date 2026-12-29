@@ -249,7 +249,7 @@ A provider is a plain object that meets one public interface. It can be a module
 
 - Pass the provider object directly to the manager.
 - Keep harness-specific behavior with its provider. The built-in roster names the providers available to consumers.
-- Everything needed to write one is exported from Hyper's public entry points, and can be written without type casts.
+- Everything needed to write one is exported from `@on-mission/hyperdrive/provider`, and can be written without type casts.
 - One object covers everything a provider does. Authors never see an internal split between running agents and account services.
 
 ```ts
@@ -414,6 +414,7 @@ If a harness cannot run a command, that call or turn reports the harness's error
 | `planLimits()` returns null | The provider has no plan limits to report. | Nothing is available to read for this provider or account. |
 | `planLimits()` returns limits | A report was understood. | `windows` lists what Hyper understood; an empty list does not prove there are none, and `raw` carries the provider's full answer where available. |
 | `planLimits()` throws | The provider is signed out or not installed, or the read failed or could not be understood. | Setup and sign-in information remain available, and the read can be retried. |
+| `refusal: stale-handoff` | The conversation moved on after the handoff was built. | `handoff()` builds a new one. |
 | `refusal: command-id-conflict` | That command id was already used with different input. | A different request can use a new command id. |
 | `delivery: unknown` | Hyper can't say whether the message arrived. | Repeating with the same command id never delivers it twice. |
 | `hyper-unavailable` on `send()` | The manager let go before the outcome was known. | Reopening and repeating with the same command id delivers it once or reports that its arrival is unknown. |
@@ -609,6 +610,7 @@ The last row is the provider's, by its harness's rule. Cursor refuses by itself 
 
 ## 6. Interface decisions
 
+- Three entry points: `@on-mission/hyperdrive` is what an app uses, `@on-mission/hyperdrive/providers` lists the built-in providers and reads one without a manager, and `@on-mission/hyperdrive/provider` is what a provider author builds with.
 - One public manager is exported by `@on-mission/hyperdrive`. The served manager has the same session operations except local `detach()`. A local `in-browser` sign-in returns an optional initial URL, a promise for the first later link or null, and a completion promise. A lane that runs a vendor command can also return `output`, a promise for everything the vendor printed, as-is, once the sign-in ends; on Antigravity's code lanes it holds agy's "Signed in as … (plan …)" line. The served client receives only the initial result, with neither completion, output nor a later link; use `status()` to check the account.
 - Approval requests reach the consumer. Approval outcomes can include `responded`.
 - A background helper can use a consumer tool after the main turn ends. The call can have `turnId: null`.

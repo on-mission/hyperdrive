@@ -202,12 +202,10 @@ export const providerSetupSchema = z
     }
   })
 
-export type ProviderSetup = z.infer<typeof providerSetupSchema>
+export type SetupInfo = z.infer<typeof providerSetupSchema>
 
 /** Present unavailable built-in lanes without steps that Hyper cannot run. */
-export const describeUnavailableLanes = (
-  setup: ProviderSetup
-): ProviderSetup => ({
+export const describeUnavailableLanes = (setup: SetupInfo): SetupInfo => ({
   ...setup,
   signIn: {
     ...setup.signIn,
@@ -308,7 +306,7 @@ export type SignInRequest = {
 
 /** The lane a sign-in will run. Refuses anything Hyper must not start. */
 export const resolveSignInLane = (
-  setup: ProviderSetup,
+  setup: SetupInfo,
   options?: SignInRequest
 ): SignInLane => {
   const id = options?.lane ?? setup.signIn.defaultLane
@@ -367,7 +365,7 @@ export const resolveAfterLinkInputs = (
  * refused, never sent down another lane.
  */
 export const resolveLaunchLane = <Id extends string>(
-  setup: ProviderSetup,
+  setup: SetupInfo,
   launchable: readonly Id[],
   options?: SignInRequest
 ): Id => {
@@ -385,7 +383,7 @@ export const resolveLaunchLane = <Id extends string>(
  * `InstallRun.command` is what runs.
  */
 export const installOffer = (
-  setup: ProviderSetup,
+  setup: SetupInfo,
   input: {
     explicitExecutable: boolean
     /** Decide as if the host were this OS. Absent means this host. */

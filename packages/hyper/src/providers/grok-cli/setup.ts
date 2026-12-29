@@ -5,8 +5,8 @@ import {
   type installMethodSchema,
   neverAcceptsSecret,
   notYet,
-  type ProviderSetup,
-  providerSetupSchema
+  providerSetupSchema,
+  type SetupInfo
 } from '../setup.js'
 import { grokXaiKeyEnvironment } from './environment.js'
 import { pinnedGrokVersion, supportedGrokRange } from './version.js'
@@ -163,6 +163,6 @@ const grokRecipe = {
   }
 } satisfies z.input<typeof providerSetupSchema>
 
-export const grokSetup: ProviderSetup = describeUnavailableLanes(
+export const grokSetup: SetupInfo = describeUnavailableLanes(
   providerSetupSchema.parse(grokRecipe)
 )

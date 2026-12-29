@@ -16,8 +16,8 @@ import {
   type InstallMethod,
   type InstallResult,
   installOffer,
-  type ProviderSetup,
-  type ResolvedProviderSetup
+  type ResolvedProviderSetup,
+  type SetupInfo
 } from './setup.js'
 
 type Report = (line: string) => void
@@ -59,7 +59,7 @@ export type InstallStart =
 
 export type BeginInstallInput = {
   providerId: string
-  setup: ProviderSetup
+  setup: SetupInfo
   state: () => Promise<'missing' | 'current' | 'outdated'>
   explicitExecutable: boolean
   clearLookup?: () => void
@@ -116,7 +116,7 @@ const deepFreeze = (value: object): void => {
 
 /** Capture the shipped recipe before any consumer sees a setup view. */
 export const installRecipe = (
-  setup: ProviderSetup
+  setup: SetupInfo
 ): ((providerId: string) => InstallRegistry) => {
   const recipe = structuredClone(setup)
   deepFreeze(recipe)
@@ -124,7 +124,7 @@ export const installRecipe = (
 }
 
 export const createInstallRegistry = (
-  recipe: ProviderSetup,
+  recipe: SetupInfo,
   providerId: string,
   options: {
     runShell?: RunShell

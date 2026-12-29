@@ -110,7 +110,7 @@ test.each([
   const { FakeKeeper, incarnation, stdio } = await import(
     '../../../test/fake-keeper.js'
   )
-  const bundle = claude(),
+  const bundle = claude({ clientName: 'Hyper' }),
     keeper = new FakeKeeper()
   const state = bundle.agent.fold.initial({
     nodeBinary: process.execPath,
@@ -178,7 +178,7 @@ test('fold forwards suggestions, unknown requests and raw SDK responses', async 
   const { FakeKeeper, incarnation, stdio } = await import(
     '../../../test/fake-keeper.js'
   )
-  const bundle = claude(),
+  const bundle = claude({ clientName: 'Hyper' }),
     keeper = new FakeKeeper()
   const state = bundle.agent.fold.initial({
     nodeBinary: process.execPath,

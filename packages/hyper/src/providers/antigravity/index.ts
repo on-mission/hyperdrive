@@ -125,7 +125,7 @@ const offerPlan = (catalogue: Catalogue): Catalogue => ({
 
 /** Configure the Antigravity harness and its services. */
 export const antigravity = (
-  options: AntigravityOptions = { clientName: 'Hyper' }
+  options: AntigravityOptions
 ): BuiltInProvider<State, Body> => {
   let services: ReturnType<typeof createAntigravityServices> | undefined
   const current = () => {
@@ -167,8 +167,6 @@ export const antigravity = (
   }
 }
 
-export const createAntigravityProvider = antigravity
-
 export const antigravityProvider = {
   versions,
   id: antigravityMetadata.id,
@@ -179,7 +177,7 @@ export const antigravityProvider = {
   get setup() {
     return antigravityMetadata.setup
   },
-  create: createAntigravityProvider
+  create: antigravity
 }
 
 export type { Body } from './state.js'

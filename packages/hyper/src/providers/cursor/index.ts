@@ -58,7 +58,7 @@ const createAgent = (
 type CursorServices = ReturnType<typeof createCursorServices>
 
 export const cursor = (
-  options: ProviderOptions = { clientName: 'Hyper' }
+  options: ProviderOptions
 ): BuiltInProvider<State, Body> => {
   let services: CursorServices | undefined
   let nodeBinary: string | undefined
@@ -155,8 +155,6 @@ export const cursor = (
   return provider
 }
 
-export const createCursor = cursor
-
 export const cursorProvider = {
   versions,
   id: cursorProviderId,
@@ -169,5 +167,3 @@ export const cursorProvider = {
   },
   create: cursor
 }
-
-export { cursorLaunch } from './launch.js'

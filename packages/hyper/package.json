@@ -35,6 +35,10 @@
     },
     "./compat.json": "./compat.json",
     "./package.json": "./package.json",
+    "./provider": {
+      "types": "./dist/provider.d.ts",
+      "default": "./dist/provider.js"
+    },
     "./providers": {
       "types": "./dist/providers/registry.d.ts",
       "default": "./dist/providers/registry.js"

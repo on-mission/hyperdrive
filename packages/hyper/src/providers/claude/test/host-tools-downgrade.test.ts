@@ -29,7 +29,7 @@ const setupProvider = (
   root: string,
   pending: boolean | 'recover' | 'ordered'
 ) => {
-  const p = factory()
+  const p = factory({ clientName: 'Hyper' })
   return {
     ...p,
     models: {

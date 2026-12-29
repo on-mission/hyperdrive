@@ -15,7 +15,7 @@ const shellStart = {
 } as const
 
 test('stop ends an open shell tool once with status stopped', () => {
-  const { fold } = cursor().agent
+  const { fold } = cursor({ clientName: 'Hyper' }).agent
   let { state } = fold.initial({
     nodeBinary: process.execPath,
     mode: 'new',
@@ -109,7 +109,7 @@ test('stop ends an open shell tool once with status stopped', () => {
 })
 
 test('a late vendor tool completion after stop does not duplicate tool.completed', () => {
-  const { fold } = cursor().agent
+  const { fold } = cursor({ clientName: 'Hyper' }).agent
   let { state } = fold.initial({
     nodeBinary: process.execPath,
     mode: 'new',

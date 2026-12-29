@@ -10,6 +10,16 @@ Breaking changes to names. Saved sessions are unchanged and need no migration.
 - Every call that took `providerId` takes `provider`.
 - A message's role is `role` everywhere: on `send()` and `startSession()` (was `kind`), on `message.user` and `message.queued` entries (was `kind`), on conversation messages (was `messageKind`), and on the prompts a provider receives (was `kind`). `support.messageKinds` is `support.messageRoles`, and `support.images.kinds` is `support.images.roles`.
 
+Breaking changes to exports.
+
+- A new entry point, `@on-mission/hyperdrive/provider`, holds what a provider author needs: the contract types, the record types and helpers such as `stdio`, `sourceKey`, `decodeJsonLines`, `ToolSocket`, `TurnFailure` and `PlanId`. They are no longer in the root entry. `ProviderSetup` there is the contract's; the shape its `read()` returns is `SetupInfo`.
+- `readProviderStatus`, `readProviderLimits` and `checkForUpdate` moved to `@on-mission/hyperdrive/providers`.
+- The root entry now exports the types of every manager call's input and result.
+- Hyper's internal helpers are no longer exported: `Handoff`, `TurnIndex`, `createId`, `applyProjection`, `emptyProjection`, `windowUsedPercent`, `summarizeUsage`, `hostValue`, `hostOperatingSystem`, `toolSubjectMaxLength`, `hasUnreadableApprovalText`, `hasUnreadableApprovalCommand`, `approvalCancelChoiceId`, `defaultHostToolMessages`, `planKinds`, `sessionStoreVersion`, and the zod schemas for catalogues, images and MCP servers.
+- Each built-in provider has one factory: `createCodexProvider`, `createClaudeProvider`, `createCursor` and `createAntigravityProvider` are gone. Every factory requires `clientName`, the name your app gives the vendor.
+- A switch, restore or summary whose handoff is out of date is refused with `refusal: 'stale-handoff'`.
+- A `plan` entry saved before plans had a `role` is given one when it is read.
+
 ## 0.1.1
 
 - Restoring a long conversation no longer blocks the host: history is read once, in time-sliced pages, and the handoff text is built only when a fresh restore needs it.
