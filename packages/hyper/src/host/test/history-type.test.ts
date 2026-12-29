@@ -23,7 +23,11 @@ const definition = {
   declaredTools: { tools: [], hash: 'empty' }
 }
 
-const commit = async (store: DurableSessionStore<null>, seq: number) => {
+const commit = async (
+  store: DurableSessionStore<null>,
+  seq: number,
+  padding = ''
+) => {
   await store.commit({
     savedSeq: seq as Seq,
     activeTurnId: null,
@@ -44,7 +48,7 @@ const commit = async (store: DurableSessionStore<null>, seq: number) => {
       {
         type: 'raw',
         key: `raw-${seq}` as SourceKey,
-        frame: { vendor: true },
+        frame: { vendor: true, padding },
         at: seq
       },
       {
@@ -193,6 +197,37 @@ test('backfill commits a partial marker before yielding to the event loop', asyn
     expect(
       observer.historyTypePositions(['quit-turn'], 0, through)
     ).toHaveLength(through)
+  } finally {
+    observer.close()
+    store.close()
+    rmSync(directory, { recursive: true, force: true })
+  }
+})
+
+test('large raw rows yield before the typed backfill reaches its row limit', async () => {
+  const directory = mkdtempSync(join(tmpdir(), 'hyper-history-type-bytes-'))
+  const store = DurableSessionStore.create<null>(directory, definition)
+  const observer = DurableSessionStore.open<null>(directory)
+  try {
+    const padding = 'x'.repeat(700 * 1024)
+    for (let seq = 1; seq <= 3; seq++) await commit(store, seq, padding)
+    const baseline = readTypeIndex(directory)
+    const db = new DatabaseSync(join(directory, 'session.sqlite'))
+    try {
+      db.exec(
+        'DELETE FROM history_type; UPDATE history_type_mark SET position = 0'
+      )
+    } finally {
+      db.close()
+    }
+    const [partial, complete] = await Promise.all([
+      setImmediate().then(() => observer.typedThrough()),
+      store.ensureHistoryTypes()
+    ])
+    expect(partial).toBe(2)
+    expect(complete).toBe(true)
+    expect(observer.typedThrough()).toBe(3)
+    expect(readTypeIndex(directory)).toEqual(baseline)
   } finally {
     observer.close()
     store.close()

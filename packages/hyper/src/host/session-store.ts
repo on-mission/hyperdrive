@@ -2412,12 +2412,22 @@ export class DurableSessionStore<Body extends JsonValue> {
       if (from >= through) return true
       const to = Math.min(from + 2_000, through)
       const slice = timing?.start()
+      let reached = from
       try {
         this.transaction(() => {
-          const entries = this.historyRange(from, to, true)
-          slice?.phase('historyDecode')
-          if (entries.at(-1)?.cursor.entry !== to) return false
+          // A single saved row can exceed this budget. Decode and index it
+          // alone before yielding, so a chunk never holds a page of payloads.
+          const byteBudget = 1024 * 1024
+          let bytes = 0
+          const rows = this.historyRows(
+            true,
+            'WHERE history.position > ? AND history.position <= ? ORDER BY history.position'
+          ).iterate(from, to)
+          const entries = this.iterateHistory(rows, undefined, length => {
+            bytes += length
+          })
           for (const entry of entries) {
+            slice?.phase('historyDecode')
             const decoded = {
               providerId: entry.definition.providerId,
               ...(entry.decodeIssues === undefined
@@ -2438,19 +2448,26 @@ export class DurableSessionStore<Body extends JsonValue> {
                 change: entry.change,
                 ...decoded
               })
+            reached = entry.cursor.entry
+            slice?.phase('historyIndex')
+            if (
+              bytes >= byteBudget ||
+              entry.decodeIssues?.some(issue => issue.part === 'raw')
+            )
+              break
           }
           this.db
             .prepare(
               'UPDATE history_type_mark SET position = ? WHERE position < ?'
             )
-            .run(to, to)
-          return true
+            .run(reached, reached)
         })
+        if (reached === from || (this.historyTypeMark() ?? 0) < reached)
+          return false
+        if (reached === through) return true
       } finally {
         slice?.end('indexTransaction')
       }
-      if ((this.historyTypeMark() ?? 0) < to) return false
-      if (to === through) return true
       await setImmediate()
     }
   }
@@ -3174,18 +3191,30 @@ export class DurableSessionStore<Body extends JsonValue> {
       DurableSessionStore<Body>['savedBindings']
     > = this.savedBindings()
   ): HistoryEntry<Body>[] {
+    return Array.from(this.iterateHistory(rows, bindings))
+  }
+
+  private *iterateHistory(
+    rows: Iterable<Record<string, unknown>>,
+    bindings: ReturnType<
+      DurableSessionStore<Body>['savedBindings']
+    > = this.savedBindings(),
+    onBytes?: (length: number) => void
+  ): Generator<HistoryEntry<Body>> {
     const byBinding = new Map(
       bindings.map(
         binding => [binding.definition.incarnation, binding] as const
       )
     )
-    return Array.from(rows, row => {
+    for (const row of rows) {
       const incarnation = row['binding'] as Incarnation
       const binding = byBinding.get(incarnation)
       if (binding === undefined) throw new Error('Missing history binding.')
+      const value = row['value'] as Uint8Array
+      onBytes?.(value.byteLength)
       const saved = decodeHistoryBlob<
         LocalHistory<Body> & Pick<HistoryEntry<Body>, 'decodeIssues'>
-      >(row['value'] as Uint8Array, 'row', readableHistoryRow)
+      >(value, 'row', readableHistoryRow)
       const raw =
         row['raw'] == null
           ? undefined
@@ -3204,7 +3233,16 @@ export class DurableSessionStore<Body extends JsonValue> {
                         typeof entry['at'] === 'number'
                       )
                     }),
-              bytes => this.decodeRawHistory(bytes, row['raw_codec'])
+              bytes => {
+                let length = bytes.byteLength
+                try {
+                  const decoded = this.decodeRawHistory(bytes, row['raw_codec'])
+                  length = decoded.byteLength
+                  return decoded
+                } finally {
+                  onBytes?.(length)
+                }
+              }
             )
       const decodeIssues = [
         ...(saved.value?.decodeIssues ?? []),
@@ -3219,8 +3257,8 @@ export class DurableSessionStore<Body extends JsonValue> {
           row['source'] === 'keeper' ? binding.resume : saved.value?.resume,
         ...(decodeIssues.length === 0 ? {} : { decodeIssues })
       }
-      if (saved.issue !== undefined)
-        return {
+      if (saved.issue !== undefined) {
+        yield {
           ...head,
           type: 'batch',
           batch: {
@@ -3232,8 +3270,10 @@ export class DurableSessionStore<Body extends JsonValue> {
             ends: []
           }
         }
-      if (saved.value.type === 'change')
-        return {
+        continue
+      }
+      if (saved.value.type === 'change') {
+        yield {
           ...head,
           type: 'change',
           change:
@@ -3241,7 +3281,9 @@ export class DurableSessionStore<Body extends JsonValue> {
               ? saved.value.change
               : (raw.value as JsonValue)
         }
-      return {
+        continue
+      }
+      yield {
         ...head,
         type: 'batch',
         batch: {
@@ -3249,7 +3291,7 @@ export class DurableSessionStore<Body extends JsonValue> {
           raw: (raw?.value ?? []) as HistoryBatch<Body>['raw']
         }
       }
-    })
+    }
   }
 
   history(raw = true): readonly HistoryEntry<Body>[] {
