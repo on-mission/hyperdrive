@@ -205,7 +205,7 @@ export const createAllSessions = ({
     }
   }
 
-  async function release(): Promise<void> {
+  async function release(beforeClose?: () => Promise<void>): Promise<void> {
     const running = new Set<LiveAgent>()
     const abortRegistered = () => {
       for (const live of roster.all()) {
@@ -226,6 +226,7 @@ export const createAllSessions = ({
         const results = await Promise.allSettled(
           Array.from(running, live => live.result)
         )
+        await beforeClose?.()
         const errors = results.flatMap(result =>
           result.status === 'rejected' ? [result.reason] : []
         )

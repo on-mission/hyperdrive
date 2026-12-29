@@ -1301,6 +1301,14 @@ export const createSessionManagerForKeeper = async (
     anchor?: Entry
   }
   const sequenceHeads = new Map<string, SequenceHead>()
+  const legacyLastTurns = new Map<
+    SessionId,
+    {
+      epoch: string
+      turnId: string
+      entry: ReturnType<KeeperHost['lastTurn']>
+    }
+  >()
   const dirtyHeads = new Set<SessionId>()
   let advancingHeads = false
   const advanceSequenceHeadLater = (id: SessionId): void => {
@@ -2356,24 +2364,26 @@ export const createSessionManagerForKeeper = async (
     services.cancel()
     releaseShell()
     const task = (async () => {
-      await tailClosed
-      await Promise.allSettled(liveCatchUps.values())
-      for (const sessionId of changedReaderSessions) {
-        const current = liveReads.get(sessionId)
-        if (current !== undefined)
-          saveReader(
-            sessionId,
-            current.tail,
-            current.project,
-            current.anchor,
-            current.epoch
-          )
-      }
-      changedReaderSessions.clear()
-      liveReads.clear()
-      await host.release()
+      await host.release(async () => {
+        await tailClosed
+        await Promise.allSettled(liveCatchUps.values())
+        for (const sessionId of changedReaderSessions) {
+          const current = liveReads.get(sessionId)
+          if (current !== undefined)
+            saveReader(
+              sessionId,
+              current.tail,
+              current.project,
+              current.anchor,
+              current.epoch
+            )
+        }
+        changedReaderSessions.clear()
+        liveReads.clear()
+      })
       host.clearHistoryEpochs()
       sequenceHeads.clear()
+      legacyLastTurns.clear()
       phase = 'detached'
       for (const attempt of approvals.values())
         attempt.result.reject(releasedFolder())
@@ -2991,6 +3001,7 @@ export const createSessionManagerForKeeper = async (
         routing.forget(sessionId)
         liveReads.delete(sessionId)
         sequenceHeads.delete(sessionId)
+        legacyLastTurns.delete(asId(sessionId))
         host.forgetHistoryEpoch(asId(sessionId))
         savedReaderTails.delete(sessionId)
         messageTail.forget(asId(sessionId))
@@ -3296,18 +3307,24 @@ export const createSessionManagerForKeeper = async (
       let turn:
         | (NonNullable<ReturnType<KeeperHost['lastTurn']>> & { seq?: number })
         | undefined = snapshot.summary.lastTurnEntry ?? undefined
-      // Older summaries saved only the turn ID. The fallback looks up the
-      // indexed completion and its optional quit marker, excluding raw data.
+      // Older summaries saved only the turn ID. Resolve its indexed completion
+      // and optional quit marker once per epoch without reading raw history.
+      const turnId = snapshot.summary.lastCompletedTurn
       if (
         snapshot.summary.lastTurnEntry === undefined &&
-        snapshot.summary.lastCompletedTurn !== undefined
+        turnId !== undefined
       ) {
-        try {
-          turn = host.lastTurn(id, snapshot.summary.lastCompletedTurn)
-        } catch (error) {
-          report(`Could not read the last turn: ${String(error)}`)
-        }
-      }
+        const cached = legacyLastTurns.get(id)
+        if (cached?.epoch === epoch && cached.turnId === turnId)
+          turn = cached.entry
+        else
+          try {
+            turn = host.lastTurn(id, turnId)
+            legacyLastTurns.set(id, { epoch, turnId, entry: turn })
+          } catch (error) {
+            report(`Could not read the last turn: ${String(error)}`)
+          }
+      } else legacyLastTurns.delete(id)
       if (
         turn !== undefined &&
         head?.turn?.id === turn.id &&

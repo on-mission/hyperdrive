@@ -350,10 +350,16 @@ test('a typed read equals the full read filtered, including backfill, fallback, 
       join(sessionDir, 'incarnations', incarnation)
     )
     try {
+      expect(indexed.typedThrough()).toBe(0)
+      await indexed.ensureHistoryTypes()
       expect(indexed.typedThrough()).toBe(indexed.historyRevision())
       expect(
         indexed.historyTypePositions(['notice'], 0, indexed.typedThrough())
       ).not.toHaveLength(0)
+      const types = ['notice', 'session.state'] as const
+      expect((await collect(manager, { types })).entries).toEqual(
+        filtered(full.entries, types)
+      )
     } finally {
       indexed.close()
     }
@@ -445,7 +451,7 @@ test('a typed read keeps a wrapped notice and a diagnostic raw entry', async () 
 test.each([
   'write',
   'backfill'
-])('a state-only read sees raw approval facts indexed by %s', async indexing => {
+])('a state-only read preserves raw approval facts with %s', async indexing => {
   const base = await mkdtemp(
     join(testTempRoot(), 'hyper-typed-read-raw-approval-')
   )
@@ -507,6 +513,16 @@ test.each([
       })
     )
     expect((await collect(manager, { types })).entries).toEqual(full)
+    if (indexing === 'backfill') {
+      const unfilled = DurableSessionStore.open<JsonValue>(directory)
+      try {
+        expect(unfilled.typedThrough()).toBe(0)
+        await unfilled.ensureHistoryTypes()
+      } finally {
+        unfilled.close()
+      }
+      expect((await collect(manager, { types })).entries).toEqual(full)
+    }
   } finally {
     await manager.close()
   }
