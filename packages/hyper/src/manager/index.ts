@@ -480,7 +480,13 @@ export const createSessionManagerForKeeper = async (
     if (!pendingReaderSaves.delete(sessionId)) return
     const current = liveReads.get(sessionId)
     if (current !== undefined)
-      saveReader(sessionId, current.tail, current.project, current.anchor, current.epoch)
+      saveReader(
+        sessionId,
+        current.tail,
+        current.project,
+        current.anchor,
+        current.epoch
+      )
   }
   const rememberReaderTail = (
     sessionId: string,
@@ -527,15 +533,14 @@ export const createSessionManagerForKeeper = async (
   const projectPages = async (
     sessionId: string,
     view: ReturnType<KeeperHost['historySnapshot']>,
-    project: (
-      ...args: Parameters<ReturnType<typeof createSharedProjection>>
-    ) => Entry[],
+    project: ReturnType<typeof createSharedProjection>,
     from: number | undefined,
     onEntries: (entries: Entry[]) => void | Promise<void>,
     observe?: (entries: readonly LogEntry[]) => void,
     types?: readonly Entry['type'][] | undefined,
     indexed?: { value: boolean } | undefined,
-    canonical = true
+    canonical = true,
+    beforeProject?: () => void
   ): Promise<Entry | undefined> => {
     // A typed walk is only a whole read. A suffix continues a projection that
     // already saw every row, and an `after` anchor may be a type nobody asked
@@ -567,6 +572,7 @@ export const createSessionManagerForKeeper = async (
             definition: view.definition,
             resume: view.resume
           }
+          beforeProject?.()
           entries = canonical
             ? [
                 ...createSequencedProjection(() => project).iterate(
@@ -858,10 +864,7 @@ export const createSessionManagerForKeeper = async (
       const last = await projectPages(
         sessionId,
         view,
-        (...args) => {
-          projected = true
-          return project(...args)
-        },
+        project,
         reset ? undefined : state.tail.entry,
         entries => {
           if (phase === 'detached' || phase === 'closed')
@@ -871,6 +874,12 @@ export const createSessionManagerForKeeper = async (
         entries => {
           if (queue === undefined) routing.observe(sessionId, entries)
           else for (const entry of entries) observeQueueEntry(queue, entry)
+        },
+        undefined,
+        undefined,
+        true,
+        () => {
+          projected = true
         }
       )
       if (!anchored.state.found) {
@@ -880,7 +889,12 @@ export const createSessionManagerForKeeper = async (
       }
       if (queue !== undefined) routing.restoreObserved(sessionId, queue)
       const anchor = last ?? (reset ? undefined : state.anchor)
-      liveReads.set(sessionId, { epoch: view.epoch, tail: view.tail, project, anchor })
+      liveReads.set(sessionId, {
+        epoch: view.epoch,
+        tail: view.tail,
+        project,
+        anchor
+      })
       if (completed && phase === 'open') pendingReaderSaves.add(sessionId)
     })
     const done = run.then(
@@ -2088,7 +2102,13 @@ export const createSessionManagerForKeeper = async (
         // A failed catch-up can discard a projection it already mutated.
         const current = liveReads.get(sessionId)
         if (current !== undefined)
-          saveReader(sessionId, current.tail, current.project, current.anchor, current.epoch)
+          saveReader(
+            sessionId,
+            current.tail,
+            current.project,
+            current.anchor,
+            current.epoch
+          )
       }
       await host.release()
       host.clearHistoryEpochs()
