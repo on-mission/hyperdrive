@@ -498,7 +498,7 @@ export const serveResponseSchemas = {
       historyVersion: historyVersionSchema.exactOptional(),
       epoch: z.string().exactOptional(),
       lastSeq: sequenceNumberSchema.nullable().exactOptional(),
-      lastEntryId: identifierSchema.nullable(),
+      lastEntryId: identifierSchema.nullable().exactOptional(),
       lastTurn: turnCompletedEntrySchema
         .and(z.object({ seq: sequenceNumberSchema.exactOptional() }))
         .nullable()

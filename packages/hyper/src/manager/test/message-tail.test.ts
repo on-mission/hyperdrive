@@ -213,7 +213,11 @@ test('approval holds keep the durable checkpoint before the hold and drain in sl
     5,
     {}
   )
-  expectWindow(await tail.read(held, 5, {}), expected)
+  const heldWindow = await tail.read(held, 5, {})
+  expectWindow(heldWindow, expected)
+  expect(heldWindow?.through).toBeLessThan(
+    rowEndSequence(held.historyRevision) ?? 0
+  )
   expect(state()?.cursor).toBe(pageRows)
   expect(state()?.checkpoint.order.pending).toEqual([])
   const db = new DatabaseSync(join(directory, 'session.sqlite'), {
@@ -416,6 +420,64 @@ test.each([
     expect({ entries, older, newer }).toEqual(expected)
   } finally {
     await manager.close()
+  }
+})
+
+test('a warm newest window covers trailing raw rows without decoding vendor payloads', async () => {
+  const { directory, append, reader, view } = fixture()
+  append('message', data([message(0)]))
+  const store = DurableSessionStore.open(directory)
+  try {
+    await store.commit({
+      savedSeq: 1,
+      activeTurnId: null,
+      resume: undefined,
+      display: [],
+      ends: [],
+      raw: [
+        {
+          type: 'raw',
+          key: 'late-raw' as SourceKey,
+          frame: 'trailing vendor data',
+          at: 2
+        }
+      ]
+    })
+  } finally {
+    store.close()
+  }
+  const snapshot = view()
+  await reader().read(snapshot, 1, {})
+  const decode = vi.spyOn(
+    DurableSessionStore.prototype as unknown as {
+      decodeRawHistory(): Uint8Array
+    },
+    'decodeRawHistory'
+  )
+  try {
+    expect(await reader().readPrepared(snapshot, 1, {})).toMatchObject({
+      entries: [{ id: 'm0' }],
+      newer: false,
+      through: rowEndSequence(snapshot.historyRevision)
+    })
+    expect(decode).not.toHaveBeenCalled()
+    const db = new DatabaseSync(join(directory, 'session.sqlite'))
+    try {
+      db.prepare('UPDATE history SET value = ? WHERE position = ?').run(
+        Buffer.from([0xff]),
+        snapshot.historyRevision
+      )
+    } finally {
+      db.close()
+    }
+    // Read the captured, previously indexed window. A damaged trailing row
+    // must not move the cursor beyond the intact message.
+    expect(await reader().readPrepared(snapshot, 1, {})).toMatchObject({
+      entries: [{ id: 'm0' }],
+      through: rowEndSequence(1)
+    })
+  } finally {
+    decode.mockRestore()
   }
 })
 

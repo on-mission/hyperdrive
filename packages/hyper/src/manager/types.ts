@@ -453,7 +453,7 @@ export type SessionManager = {
         historyVersion?: HistoryVersion
         lastSeq?: number | null
         epoch?: string
-        lastEntryId: string | null
+        lastEntryId?: string | null
         lastTurn: Extract<SharedEntry, { type: 'turn.completed' }> | null
       })
   >

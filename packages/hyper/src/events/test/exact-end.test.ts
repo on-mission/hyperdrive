@@ -211,9 +211,8 @@ test('the exact-end recipe follows the recorded Codex helper output', async () =
           : []
       )
     })
-    const { lastEntryId } = await manager.getSession(session)
-    if (lastEntryId === undefined)
-      throw new Error('The session view is unreadable.')
+    const view = await manager.getSession(session)
+    const lastEntryId = view.lastEntryId ?? null
     const full = await read(manager, null)
     const anchor = full.findLastIndex(entry => entry.id === lastEntryId)
     if (lastEntryId !== null) expect(anchor).toBeGreaterThanOrEqual(0)

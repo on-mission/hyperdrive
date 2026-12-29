@@ -78,12 +78,11 @@ if (role === 'a') {
   })
   for (let i = 0; i < 500; i++) {
     if (seen.includes('turn.completed')) {
-      await new Promise<void>(resolve => setImmediate(resolve))
-      process.send?.({
-        type: 'ready',
-        anchor: (await manager.getSession(session)).lastEntryId
-      })
-      break
+      const anchor = (await manager.getSession(session)).lastEntryId
+      if (anchor != null) {
+        process.send?.({ type: 'ready', anchor })
+        break
+      }
     }
     await new Promise(resolve => setTimeout(resolve, 10))
   }
