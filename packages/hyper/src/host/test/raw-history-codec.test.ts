@@ -1,4 +1,4 @@
-import { hash, randomBytes } from 'node:crypto'
+import { createHash, hash, randomBytes } from 'node:crypto'
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -23,6 +23,8 @@ import {
   chunkedRawHistory,
   literalRawHistory,
   RawHistoryCodec,
+  rawHistoryGearHi,
+  rawHistoryGearLo,
   rawHistoryWriteBudget
 } from '../raw-history-codec.js'
 import { encodeSavedValue } from '../saved-value.js'
@@ -32,6 +34,28 @@ import {
   type ReplacementPlan,
   sessionStoreVersion
 } from '../session-store.js'
+
+const md5Available = (() => {
+  try {
+    createHash('md5').update(Buffer.alloc(0)).digest()
+    return true
+  } catch {
+    return false
+  }
+})()
+
+test.skipIf(!md5Available)(
+  'the embedded gear table matches the FastCDC MD5 table',
+  () => {
+    expect(rawHistoryGearHi).toHaveLength(256)
+    expect(rawHistoryGearLo).toHaveLength(256)
+    for (let index = 0; index < 256; index++) {
+      const digest = createHash('md5').update(Buffer.alloc(64, index)).digest()
+      expect(rawHistoryGearHi[index]).toBe(digest.readUInt32BE(0))
+      expect(rawHistoryGearLo[index]).toBe(digest.readUInt32BE(4))
+    }
+  }
+)
 
 const temp = () => {
   const path = mkdtempSync(join(tmpdir(), 'hyper-raw-chunks-'))
