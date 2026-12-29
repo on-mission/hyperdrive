@@ -12,23 +12,11 @@ import {
 import type { Incarnation } from '../../keeper/record.js'
 import { localSocketRoot, prepareSocketRoot } from '../../platform/host.js'
 import { stdioChannel } from '../../test/fake-keeper.js'
+import { stopTestKeeper } from '../../test/stop-keeper.js'
 import { testAgentEnvironment } from '../../test/temp-root.js'
 import { createKeeperProcesses } from '../agent/process.js'
 
 const keeperBinary = inject('hyperKeeperBinary')
-
-const stopKeeper = async (keeper: KeeperClient) => {
-  try {
-    const identity = await keeper.identify()
-    const lease = await keeper.acquire(
-      identity.maxEpochSeen + 1,
-      identity.protocolVersion
-    )
-    await keeper.stop(lease, 0)
-  } finally {
-    keeper.close()
-  }
-}
 
 test.skipIf(keeperBinary === null)(
   "a descriptor whose pid and address now belong to a newer Keeper reads as gone, and the newer Keeper's is untouched",
@@ -59,7 +47,7 @@ test.skipIf(keeperBinary === null)(
     let newer: KeeperClient | undefined
     try {
       await prepareSocketRoot(socketRoot)
-      await stopKeeper(await spawnIn('ended'))
+      await stopTestKeeper(await spawnIn('ended'), 0)
       newer = await spawnIn('newer')
       // What pid reuse leaves behind: the ended Keeper's descriptor, naming
       // the pid and so the address that the newer Keeper now holds.
@@ -96,8 +84,11 @@ test.skipIf(keeperBinary === null)(
       expect((await again.identify()).incarnation).toBe('newer-incarnation')
       again.close()
     } finally {
-      if (newer !== undefined) await stopKeeper(newer).catch(() => {})
-      await rm(directory, { force: true, recursive: true })
+      try {
+        if (newer !== undefined) await stopTestKeeper(newer, 0)
+      } finally {
+        await rm(directory, { force: true, recursive: true, maxRetries: 5 })
+      }
       await rm(socketRoot, { force: true, recursive: true }).catch(() => {})
     }
   },

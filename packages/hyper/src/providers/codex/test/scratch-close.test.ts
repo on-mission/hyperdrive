@@ -53,12 +53,27 @@ setInterval(() => {}, 1000);
       settings: { folder: root },
       preserveUsage: async () => {}
     })
+    let earlyExit: Error | undefined
     const settled = deletion.then(
-      () => 'returned',
-      () => 'rejected'
+      () => {
+        earlyExit = new Error(
+          'Scratch deletion returned before the blocked request'
+        )
+        return 'returned'
+      },
+      cause => {
+        earlyExit = new Error(
+          'Scratch deletion failed before the blocked request',
+          { cause }
+        )
+        return 'rejected'
+      }
     )
     await vi.waitFor(
-      async () => expect(await readFile(stagePath, 'utf8')).toBe(blocked),
+      async () => {
+        if (earlyExit !== undefined) throw earlyExit
+        expect(await readFile(stagePath, 'utf8')).toBe(blocked)
+      },
       { timeout: 10_000 }
     )
     const pid = Number(await readFile(pidPath, 'utf8'))
