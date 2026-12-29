@@ -14,6 +14,7 @@ import {
   parseJsonText
 } from '../events/json.js'
 import { rawEntrySchema } from '../events/schema.js'
+import type { SequencePosition } from '../events/sequence.js'
 import type { HistoryVersion } from '../events/values.js'
 import { failureFromFields, HyperFailure, unreachable } from '../failure.js'
 import type { SessionManager } from '../manager/index.js'
@@ -56,7 +57,8 @@ import {
   serveSuccessSchema,
   streamDropSchema,
   streamEndSchema,
-  streamFailureSchema
+  streamFailureSchema,
+  streamPositionSchema
 } from './wire.js'
 
 type Reply = {
@@ -1372,6 +1374,15 @@ export const connectSessionManager = async (options: {
             settle(null, {
               older: end.data.older,
               newer: end.data.newer,
+              ...(end.data.epoch === undefined
+                ? {}
+                : { epoch: end.data.epoch }),
+              ...(end.data.through === undefined
+                ? {}
+                : { through: end.data.through }),
+              ...(end.data.reset === undefined
+                ? {}
+                : { reset: end.data.reset }),
               ...(end.data.historyVersion === undefined
                 ? {}
                 : { historyVersion: end.data.historyVersion })
@@ -1413,7 +1424,7 @@ export const connectSessionManager = async (options: {
     },
     async subscribe(input: SubscribeInput, listener) {
       const cursor: { lastEventId: string | null; dropped: boolean } = {
-        lastEventId: input.after,
+        lastEventId: typeof input.after === 'string' ? input.after : null,
         dropped: false
       }
       const fail = (
@@ -1424,7 +1435,9 @@ export const connectSessionManager = async (options: {
         cursor.dropped = true
         input.onDrop?.({ reason, lastEventId })
       }
-      return startStream(
+      const sequenced = input.after !== null && typeof input.after === 'object'
+      const position = Promise.withResolvers<SequencePosition | undefined>()
+      const stop = await startStream(
         {
           operation: 'subscribe',
           sessionId: input.sessionId,
@@ -1434,8 +1447,19 @@ export const connectSessionManager = async (options: {
         },
         async (value, stop) => {
           if (cursor.dropped) return
+          const admitted = streamPositionSchema.safeParse(value)
+          if (admitted.success) {
+            const { stream: _, ...result } = admitted.data
+            position.resolve(result)
+            if (result.reset) {
+              cursor.dropped = true
+              stop()
+            }
+            return
+          }
           const drop = streamDropSchema.safeParse(value)
           if (drop.success) {
+            position.resolve(undefined)
             fail(drop.data.reason, drop.data.lastEventId ?? cursor.lastEventId)
             stop()
             return
@@ -1454,9 +1478,11 @@ export const connectSessionManager = async (options: {
             cursor.lastEventId = decoded.serverId
         },
         reason => {
+          position.resolve(undefined)
           fail(reason, cursor.lastEventId)
         }
       )
+      return sequenced ? Object.assign(stop, await position.promise) : stop
     },
     async stopEverything({ signal } = {}) {
       await call(

@@ -18,7 +18,7 @@ import { deliversEntry } from './typed-read.js'
 // Raise this when the displayed feed or saved projection state changes. It
 // is also part of every historyVersion: raise it (or TURN_INDEX_LOGIC)
 // whenever read output changes for the same log, items logic included.
-export const projectionVersion = 2
+export const projectionVersion = 3
 
 type History = ReturnType<ReturnType<typeof createKeeperHost>['readHistory']>
 export type ApprovalRequested = Extract<

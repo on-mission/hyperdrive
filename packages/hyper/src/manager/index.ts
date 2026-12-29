@@ -37,6 +37,8 @@ import type {
   MessageKind
 } from '../events/schema.js'
 import { logEntrySchema } from '../events/schema.js'
+import { conversationCursorSchema, rowEndSequence } from '../events/sequence.js'
+import { createSequencedProjection } from '../events/sequenced-projection.js'
 import {
   sessionViewSchema,
   unreadableSessionSchema,
@@ -73,7 +75,6 @@ import {
   initialObservedQueue,
   observeQueueEntry
 } from '../host/message-queue.js'
-import { UnreadableMessageTail } from '../host/message-tail-store.js'
 import type { SendResult } from '../host/send/types.js'
 import type { StoreMigrationProgress } from '../host/store-migrations/stores.js'
 import { storeOpenFailure } from '../host/store-migrations/stores.js'
@@ -96,7 +97,6 @@ import { requireMessageKind } from './message-kind.js'
 import { createMessageTail } from './message-tail.js'
 import { createProviderServices } from './provider-services.js'
 import type { Diagnostic } from './public.js'
-import { readRecent } from './recent.js'
 import { checkCommandKind, createRouting } from './routing.js'
 import { sessionSettings } from './session-settings.js'
 import type { AnyHostTools } from './tools.js'
@@ -544,16 +544,17 @@ export const createSessionManagerForKeeper = async (
         try {
           const page = pages.next()
           if (page.done) break
-          entries = project(
-            {
-              entries: page.value,
-              historyRevision: view.historyRevision,
-              definition: view.definition,
-              resume: view.resume
-            },
-            true,
-            observe
-          )
+          entries = [
+            ...createSequencedProjection(() => project).iterate(
+              {
+                entries: page.value,
+                historyRevision: view.historyRevision,
+                definition: view.definition,
+                resume: view.resume
+              },
+              observe
+            )
+          ]
         } catch (cause) {
           throw unreadable(sessionId, cause)
         }
@@ -930,9 +931,13 @@ export const createSessionManagerForKeeper = async (
       state === undefined || update.reset
         ? createSharedProjection(sessionId, nameModel, reportRejectedEvent)
         : state.project
-    const replay = project(update, raw, entries =>
-      routing.observe(sessionId, entries, update.reset)
-    )
+    const observed: LogEntry[] = []
+    const replay = [
+      ...createSequencedProjection(() => project).iterate(update, entries => {
+        for (const entry of entries) observed.push(entry)
+      })
+    ]
+    routing.observe(sessionId, observed, update.reset)
     const previous =
       update.reset && state?.anchor !== undefined
         ? replay.findLastIndex(entry => entry.id === state.anchor?.id)
@@ -2990,46 +2995,63 @@ export const createSessionManagerForKeeper = async (
       await host.prepareHistory(id)
       const view = host.historySnapshot(id)
       const historyVersion = view.version
-      if (input.messages !== undefined) {
-        let part: ReturnType<typeof recentPart> | null
-        try {
-          part = await messageTail.readPrepared(view, input.messages, input)
-        } catch (error) {
-          if (!(error instanceof UnreadableMessageTail)) throw error
-          part = null
+      const epoch = view.epoch
+      const cursor =
+        input.after !== null && typeof input.after === 'object'
+          ? conversationCursorSchema.parse(input.after)
+          : undefined
+      const project = createSequencedProjection(() =>
+        createSharedProjection(id, nameModel, reportRejectedEvent)
+      )
+      const head = rowEndSequence(view.historyRevision) ?? 0
+      if (cursor !== undefined && (cursor.epoch !== epoch || cursor.seq > head))
+        return {
+          older: false,
+          newer: false,
+          historyVersion,
+          epoch,
+          through: head,
+          reset: true as const
         }
-        if (part === null) {
-          messageTail.rebuild(id)
-          // Keep using the untyped recent cache while the tail index catches up.
-          part =
-            input.raw || input.types !== undefined
-              ? undefined
-              : await readRecent(
-                  host,
-                  view,
-                  input.messages,
-                  input,
-                  nameModel,
-                  reportRejectedEvent,
-                  report
-                )
-          if (part === undefined) {
-            const entries: Entry[] = []
-            await projectPages(
-              id,
-              view,
-              createSharedProjection(id, nameModel, reportRejectedEvent),
-              undefined,
-              page => {
-                for (const entry of page)
-                  if (deliversEntry(entry, input)) entries.push(entry)
-              },
-              undefined,
-              input.types
+
+      const window: Entry[] = []
+      const after = typeof input.after === 'string' ? input.after : undefined
+      let found = after === undefined || input.messages !== undefined
+      const pages = host.historyPages(view, { raw: true })
+      const slice = timeSlice()
+      try {
+        for (const entries of pages) {
+          for (const entry of project.iterate({ ...view, entries })) {
+            if (!found) {
+              if (entry.id === after) found = true
+              continue
+            }
+            if (
+              cursor !== undefined &&
+              (entry.seq === undefined || entry.seq <= cursor.seq)
             )
-            part = recentPart(entries, input.messages, input)
+              continue
+            if (!deliversEntry(entry, input)) continue
+            if (input.messages === undefined) await onEntry(entry)
+            else window.push(entry)
           }
+          await slice()
         }
+      } finally {
+        pages.return(undefined)
+      }
+      const { through } = project.position()
+      if (input.messages !== undefined) {
+        const part = recentPart(
+          window,
+          input.messages,
+          cursor === undefined
+            ? {
+                ...(input.before === undefined ? {} : { before: input.before }),
+                ...(input.after === undefined ? {} : { after: after ?? null })
+              }
+            : { after: null }
+        )
         if (part === undefined)
           throw new HyperFailure(
             'invalid-request',
@@ -3037,33 +3059,54 @@ export const createSessionManagerForKeeper = async (
             { sessionId: input.sessionId }
           )
         for (const entry of part.entries) await onEntry(entry)
-        return { older: part.older, newer: part.newer, historyVersion }
-      }
-      const after = input.after ?? null
-      const { found } = await replay(
-        input.sessionId,
-        {
-          after,
-          ...(input.types === undefined ? {} : { types: input.types })
-        },
-        async page => {
-          for (const entry of page)
-            if (deliversEntry(entry, input)) await onEntry(entry)
+        return {
+          older: part.older || (cursor?.seq ?? 0) > 0,
+          newer: part.newer,
+          historyVersion,
+          epoch,
+          through: part.newer
+            ? (part.entries.at(-1)?.seq ?? cursor?.seq ?? 0)
+            : through
         }
-      )
+      }
       if (!found)
         throw new HyperFailure(
           'invalid-request',
           'That event id is not in this session.',
           { sessionId: input.sessionId }
         )
-      return { older: after !== null, newer: false, historyVersion }
+      return {
+        older: after !== undefined || (cursor?.seq ?? 0) > 0,
+        newer: false,
+        historyVersion,
+        epoch,
+        through
+      }
     },
     async subscribe(input, listener) {
       admitRead()
       const id = asId(input.sessionId)
       if (!hasSession(id)) history(input.sessionId)
       await host.prepareHistory(id)
+      const cursor =
+        input.after !== null && typeof input.after === 'object'
+          ? conversationCursorSchema.parse(input.after)
+          : undefined
+      const view = cursor === undefined ? undefined : host.historySnapshot(id)
+      const position =
+        view === undefined
+          ? undefined
+          : {
+              epoch: view.epoch,
+              through: rowEndSequence(view.historyRevision) ?? 0
+            }
+      if (
+        cursor !== undefined &&
+        position !== undefined &&
+        (cursor.epoch !== position.epoch || cursor.seq > position.through)
+      )
+        return Object.assign(() => {}, position, { reset: true as const })
+      const after = typeof input.after === 'string' ? input.after : null
       const raw = input.raw ?? false
       // The set it joins is taken in the join tick, never earlier: another
       // subscription may create or replace it while this one replays.
@@ -3073,8 +3116,15 @@ export const createSessionManagerForKeeper = async (
       subscription = subscribeEntries({
         raw,
         ...(input.types === undefined ? {} : { types: input.types }),
-        after: input.after,
-        listener,
+        after,
+        listener: entry => {
+          if (
+            cursor !== undefined &&
+            (entry.seq === undefined || entry.seq <= cursor.seq)
+          )
+            return
+          return listener(entry)
+        },
         initial: [],
         more: true,
         ...(input.onDrop === undefined ? {} : { onDrop: input.onDrop }),
@@ -3116,8 +3166,8 @@ export const createSessionManagerForKeeper = async (
         const replayed = await replay(
           input.sessionId,
           {
-            after: input.after,
-            live: input.after === null,
+            after,
+            live: after === null,
             ...(input.types === undefined ? {} : { types: input.types })
           },
           deliver
@@ -3158,7 +3208,10 @@ export const createSessionManagerForKeeper = async (
             throw unreadable(input.sessionId, cause)
           }
           if (more === undefined) continue
-          const entries = state.project(more, true)
+          const project = state.project
+          const entries = [
+            ...createSequencedProjection(() => project).iterate(more)
+          ]
           sub.appendInitial(entries)
           state = {
             tail: more.tail,
@@ -3223,7 +3276,7 @@ export const createSessionManagerForKeeper = async (
         // Drain anything committed after the catch-up, including a replacement.
         publishLater(input.sessionId)
       }
-      return subscription.close
+      return Object.assign(subscription.close, position)
     },
     async answerQuestion(input) {
       if (phase !== 'open') throw releasedFolder()

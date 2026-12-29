@@ -36,6 +36,11 @@ import type {
   SendInput
 } from '../events/send-input.js'
 import type {
+  ConversationCursor,
+  SequencePosition,
+  SubscriptionStop
+} from '../events/sequence.js'
+import type {
   ChangeSelectionInput,
   DeleteSessionInput,
   ForkSessionInput,
@@ -73,7 +78,7 @@ import type { ListWorkResult, WorkOutputResult, WorkReply } from './work.js'
 
 export type SubscribeInput = {
   sessionId: string
-  after: string | null
+  after: string | ConversationCursor | null
   raw?: boolean
   /**
    * Only entries of these types. The same list `read` takes. Live entries
@@ -259,13 +264,15 @@ export type SessionManager = {
     sessionId: string
     fromTurn?: TurnId
     toTurn?: TurnId
-  }) => Promise<{
-    /** Use items for the conversation. turns is a short overview. */
-    turns: ConversationTurn[]
-    items: ConversationItem[]
-    /** The history version taken when the read began (see readTurns). */
-    historyVersion?: HistoryVersion
-  }>
+  }) => Promise<
+    {
+      /** Use items for the conversation. turns is a short overview. */
+      turns: ConversationTurn[]
+      items: ConversationItem[]
+      /** The history version taken when the read began (see readTurns). */
+      historyVersion?: HistoryVersion
+    } & Partial<SequencePosition>
+  >
   ask: (input: { sessionId: string; text: string }) => Promise<string>
   /**
    * Moves the session to another provider. It is refused, with nothing
@@ -459,23 +466,25 @@ export type SessionManager = {
     input: {
       sessionId: string
       raw?: boolean
-      after?: string | null
+      after?: string | ConversationCursor | null
       before?: string
       messages?: number
       /** Only entries of these types, in log order. */
       types?: readonly SharedEntry['type'][]
     },
     onEntry: (entry: SharedEntry) => void | Promise<void>
-  ) => Promise<{
-    older: boolean
-    newer: boolean
-    /** The history version taken when the read began (see readTurns). */
-    historyVersion?: HistoryVersion
-  }>
+  ) => Promise<
+    {
+      older: boolean
+      newer: boolean
+      /** The history version taken when the read began (see readTurns). */
+      historyVersion?: HistoryVersion
+    } & Partial<SequencePosition>
+  >
   subscribe: (
     input: SubscribeInput,
     listener: (entry: SharedEntry) => void | Promise<void>
-  ) => Promise<() => void>
+  ) => Promise<SubscriptionStop>
   stopEverything: (options?: StopWait) => Promise<void>
   readonly dataDirectory: string
   close: (options?: StopWait) => Promise<void>

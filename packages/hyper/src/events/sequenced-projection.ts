@@ -26,14 +26,16 @@ export const createSequencedProjection = (
   let lastSeq = checkpoint?.lastSeq ?? null
   let overflow = checkpoint?.overflow ?? false
   const iterate = function* (
-    history: History
+    history: History,
+    observe?: Parameters<Projection['iterate']>[2]
   ): Generator<SharedEntry | SequencedEntry> {
     for (const row of history.entries) {
       const position = row.cursor.entry
       let index = 0
       for (const entry of projection.iterate(
         { ...history, entries: [row] },
-        true
+        true,
+        observe
       )) {
         if (entry === undefined) continue
         const seq = entrySequence(position, index++)

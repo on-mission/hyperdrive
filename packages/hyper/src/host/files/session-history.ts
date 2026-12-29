@@ -107,11 +107,12 @@ export const createSessionHistory = (
     from: HistoryTail & { entry: number },
     raw: boolean
   ) => {
-    const entries = store.historySince(from, raw).map((row, index) => ({
+    const base = from.entry - from.position
+    const entries = store.historySince(from, raw).map(row => ({
       ...row,
-      cursor: { entry: from.entry + index + 1, eventIndex: null }
+      cursor: { entry: base + row.cursor.entry, eventIndex: null }
     }))
-    const historyRevision = from.entry + entries.length
+    const historyRevision = base + tail.position
     return {
       entries,
       historyRevision,

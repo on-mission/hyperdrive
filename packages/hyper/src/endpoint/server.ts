@@ -41,7 +41,8 @@ import {
   serveResponseSchemas,
   type streamDropSchema,
   type streamEndSchema,
-  type streamFailureSchema
+  type streamFailureSchema,
+  type streamPositionSchema
 } from './wire.js'
 
 export type ServedManager = {
@@ -214,6 +215,7 @@ type StreamGate<Line> = {
 type SubscribeLine =
   | ServeResponseMap['subscribe']
   | z.infer<typeof streamDropSchema>
+  | z.infer<typeof streamPositionSchema>
 
 type ReadLine =
   | ConversationPart
@@ -1125,6 +1127,15 @@ const writeSubscribe = async (
   }
   response.on('close', finish)
   await stream.ensure()
+  if (stop.epoch !== undefined && stop.through !== undefined) {
+    await gate.push({
+      stream: 'position',
+      epoch: stop.epoch,
+      through: stop.through,
+      ...(stop.reset === undefined ? {} : { reset: stop.reset })
+    })
+    if (stop.reset) finish()
+  }
 }
 
 // A read streams its entries, one per line, then an end line. A failure

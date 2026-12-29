@@ -31,6 +31,11 @@ import {
   turnCompletedEntrySchema
 } from '../events/schema.js'
 import {
+  conversationCursorSchema,
+  sequenceNumberSchema,
+  sequencePositionSchema
+} from '../events/sequence.js'
+import {
   changeSelectionInputSchema,
   deleteSessionInputSchema,
   forkSessionInputSchema,
@@ -119,12 +124,19 @@ export const historyVersionSchema = z.custom<HistoryVersion>(
 )
 
 /** A streamed read's last line: every entry before it was sent. */
+export const streamPositionSchema = sequencePositionSchema.extend({
+  stream: z.literal('position')
+})
+
 export const streamEndSchema = z.object({
   stream: z.literal('end'),
   older: z.boolean(),
   newer: z.boolean(),
   /** Absent from a server that predates it. */
-  historyVersion: historyVersionSchema.exactOptional()
+  historyVersion: historyVersionSchema.exactOptional(),
+  epoch: z.string().exactOptional(),
+  through: sequenceNumberSchema.exactOptional(),
+  reset: z.literal(true).exactOptional()
 })
 
 /** A streamed read that failed after its first entry. */
@@ -401,7 +413,10 @@ export const serveRequestSchema = z.discriminatedUnion('operation', [
   z.object({
     operation: z.literal('read'),
     sessionId: identifierSchema,
-    after: identifierSchema.nullable().optional(),
+    after: z
+      .union([identifierSchema, conversationCursorSchema])
+      .nullable()
+      .optional(),
     before: identifierSchema.optional(),
     messages: z.number().int().positive().optional(),
     raw: z.boolean().optional(),
@@ -410,7 +425,7 @@ export const serveRequestSchema = z.discriminatedUnion('operation', [
   z.object({
     operation: z.literal('subscribe'),
     sessionId: identifierSchema,
-    after: identifierSchema.nullable(),
+    after: z.union([identifierSchema, conversationCursorSchema]).nullable(),
     raw: z.boolean().optional(),
     types: z.array(z.string().min(1)).optional()
   }),

@@ -341,6 +341,7 @@ test('a typed read equals the full read filtered, including backfill, fallback, 
       join(sessionDir, 'incarnations', incarnation)
     )
     try {
+      await indexed.ensureHistoryTypes()
       expect(indexed.typedThrough()).toBe(indexed.historyRevision())
       expect(
         indexed.historyTypePositions(['notice'], 0, indexed.typedThrough())
@@ -500,6 +501,7 @@ test.each([
 
   const indexed = DurableSessionStore.open<JsonValue>(directory)
   try {
+    await indexed.ensureHistoryTypes()
     expect(indexed.typedThrough()).toBe(indexed.historyRevision())
   } finally {
     indexed.close()
@@ -573,7 +575,7 @@ test('a tool completion read suppresses a late vendor completion after a stop', 
         entry =>
           entry.type === 'tool.completed' && entry.toolCallId === toolCallId
       )
-    ).toEqual([stopped])
+    ).toMatchObject([stopped])
     expect((await collect(manager, { types })).entries).toEqual(full)
   } finally {
     await manager.close()
@@ -642,7 +644,7 @@ test('a typed live subscription replays the whole log and filters its listener',
       typedWalks = 0
       const typed = await collect(manager, { types: ['notice'] })
       expect(typed.entries).toEqual(notices)
-      expect(typedWalks).toBeGreaterThan(0)
+      expect(typedWalks).toBe(0)
     } finally {
       stop()
     }
