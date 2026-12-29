@@ -1922,6 +1922,8 @@ export const createSessionManagerForKeeper = async (
       }
     })().finally(() => {
       rangeJob = undefined
+      const next = rangePending.entries().next()
+      if (!next.done) scheduleRange(...next.value)
     })
   }
   const closeRange = async () => {
