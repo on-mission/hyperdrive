@@ -10,6 +10,7 @@ import type {
 } from '../../events/values.js'
 import { HyperFailure } from '../../failure.js'
 import type { Incarnation } from '../../keeper/record.js'
+import type { Diagnostic } from '../../manager/public.js'
 import type { ResumeHandle } from '../../providers/contract.js'
 import type {
   DurableSessionStore,
@@ -18,6 +19,7 @@ import type {
   HistoryTail,
   SessionDefinition
 } from '../session-store.js'
+import { storeWork } from '../store-work.js'
 import type { SessionFiles } from './session-files.js'
 
 /** Rows read from the store at once, and the most a page gathers; fixed internal sizes. */
@@ -78,7 +80,10 @@ const historyVersion = (
     .digest('hex')
     .slice(0, 32) as HistoryVersion
 
-export const createSessionHistory = (files: SessionFiles) => {
+export const createSessionHistory = (
+  files: SessionFiles,
+  report?: (diagnostic: Diagnostic) => void
+) => {
   /** What the active store saved after `from`, on the same incarnation. */
   const since = (
     store: ReturnType<SessionFiles['openActive']>['store'],
@@ -408,11 +413,21 @@ export const createSessionHistory = (files: SessionFiles) => {
           segment.incarnation === undefined
             ? files.open(view.sessionId)
             : files.open(view.sessionId, segment.incarnation)
+        const timing = storeWork(
+          report,
+          'typed-backfill',
+          view.sessionId,
+          store.definition.incarnation
+        )
         try {
-          if (!(await store.ensureHistoryTypes(endOf(segment))))
+          if (!(await store.ensureHistoryTypes(endOf(segment), timing)))
             return undefined
         } finally {
-          store.close()
+          try {
+            store.close()
+          } finally {
+            timing?.finish()
+          }
         }
       } catch {
         return undefined

@@ -25,10 +25,10 @@ import {
   createSharedProjection,
   eventId,
   makeEntry,
-  projectionVersion,
   subscribeEntries
 } from '../events/projection.js'
 import { recentEntryId } from '../events/read-from.js'
+import { readerCacheVersion } from '../events/reader-cache.js'
 import { recentPart } from '../events/recent.js'
 import type {
   GoalAction,
@@ -77,6 +77,7 @@ import { UnreadableMessageTail } from '../host/message-tail-store.js'
 import type { SendResult } from '../host/send/types.js'
 import type { StoreMigrationProgress } from '../host/store-migrations/stores.js'
 import { storeOpenFailure } from '../host/store-migrations/stores.js'
+import { type StoreSlice, storeWork } from '../host/store-work.js'
 import { timeSlice } from '../host/time-slice.js'
 import type { RequestId } from '../keeper/record.js'
 import { dataFolder } from '../platform/data-folder.js'
@@ -407,6 +408,12 @@ export const createSessionManagerForKeeper = async (
     reportedRejections.add(entryId)
     options.report({ message })
   }
+  const pendingReaderSaves = new Set<string>()
+  const timedStoreWork = (
+    step: string,
+    sessionId: string,
+    incarnation: string | (() => string | undefined)
+  ) => storeWork(options.report, step, sessionId, incarnation)
   const saveReader = (
     sessionId: string,
     tail: ReturnType<KeeperHost['readLiveHistory']>['tail'],
@@ -424,17 +431,27 @@ export const createSessionManagerForKeeper = async (
       previous.entry === tail.entry
     )
       return
+    const timing = timedStoreWork(
+      'reader-checkpoint',
+      sessionId,
+      tail.incarnation
+    )
+    const slice = timing?.start()
     try {
+      const projection = project.readerCheckpoint(anchor)
+      slice?.phase('guardClone')
+      if (projection === undefined) return
       host.writeReaderCache(
         asId(sessionId),
         {
-          version: projectionVersion,
+          version: readerCacheVersion,
           sessionId,
           tail,
           anchor,
-          projection: project.checkpoint()
+          projection
         },
-        replaceInvalid
+        replaceInvalid,
+        slice
       )
       savedReaderTails.set(sessionId, tail)
     } catch (error) {
@@ -443,7 +460,17 @@ export const createSessionManagerForKeeper = async (
           message: `Could not save reader cache: ${String(error)}`
         })
       } catch {}
+    } finally {
+      slice?.end('storeWrite')
+      timing?.finish()
     }
+  }
+  const savePendingReader = (sessionId: string): void => {
+    if (phase !== 'open' || liveCatchUps.has(sessionId)) return
+    if (!pendingReaderSaves.delete(sessionId)) return
+    const current = liveReads.get(sessionId)
+    if (current !== undefined)
+      saveReader(sessionId, current.tail, current.project, current.anchor)
   }
   const rememberReaderTail = (
     sessionId: string,
@@ -484,7 +511,9 @@ export const createSessionManagerForKeeper = async (
   const projectPages = async (
     sessionId: string,
     view: ReturnType<KeeperHost['historySnapshot']>,
-    project: ReturnType<typeof createSharedProjection>,
+    project: (
+      ...args: Parameters<ReturnType<typeof createSharedProjection>>
+    ) => Entry[],
     from: number | undefined,
     onEntries: (entries: Entry[]) => void | Promise<void>,
     observe?: (entries: readonly LogEntry[]) => void,
@@ -757,7 +786,9 @@ export const createSessionManagerForKeeper = async (
         }
       }
     }
-    const run = (async () => {
+    // Register the catch-up before the first page can advance the shared
+    // projection or invoke a subscriber.
+    const run = Promise.resolve().then(async () => {
       const view = host.historySnapshot(asId(sessionId))
       const reset = view.tail.incarnation !== state.tail.incarnation
       const project = reset
@@ -776,7 +807,10 @@ export const createSessionManagerForKeeper = async (
       const last = await projectPages(
         sessionId,
         view,
-        project,
+        (...args) => {
+          projected = true
+          return project(...args)
+        },
         reset ? undefined : state.tail.entry,
         entries => {
           if (phase === 'detached' || phase === 'closed')
@@ -784,7 +818,6 @@ export const createSessionManagerForKeeper = async (
           return anchored.handle(entries)
         },
         entries => {
-          projected = true
           if (queue === undefined) routing.observe(sessionId, entries)
           else for (const entry of entries) observeQueueEntry(queue, entry)
         }
@@ -797,30 +830,37 @@ export const createSessionManagerForKeeper = async (
       if (queue !== undefined) routing.restoreObserved(sessionId, queue)
       const anchor = last ?? (reset ? undefined : state.anchor)
       liveReads.set(sessionId, { tail: view.tail, project, anchor })
-      if (completed && phase === 'open')
-        saveReader(sessionId, view.tail, project, anchor)
-    })()
+      if (completed && phase === 'open') pendingReaderSaves.add(sessionId)
+    })
     const done = run.then(
       () => {
         if (liveCatchUps.get(sessionId) === done) liveCatchUps.delete(sessionId)
+        savePendingReader(sessionId)
         if (phase === 'open' && known.has(sessionId)) publish(sessionId)
       },
       error => {
         if (liveCatchUps.get(sessionId) === done) liveCatchUps.delete(sessionId)
-        if (error instanceof HyperFailure && error.kind === 'cancelled') return
-        try {
-          options.report?.({
-            message: error instanceof Error ? error.message : String(error),
-            sessionId
-          })
-        } catch {}
+        const cancelled =
+          error instanceof HyperFailure && error.kind === 'cancelled'
+        if (!cancelled)
+          try {
+            options.report?.({
+              message: error instanceof Error ? error.message : String(error),
+              sessionId
+            })
+          } catch {}
         // Before any page, nothing changed: the next commit tries again.
-        if (!projected) return
+        if (!projected) {
+          savePendingReader(sessionId)
+          return
+        }
         // After one, the projection, routing and listeners are partway: the
         // shared state goes, routing takes the store's own queue, and the
         // listeners end (as when their anchor is gone) rather than get pages
         // twice.
         liveReads.delete(sessionId)
+        pendingReaderSaves.delete(sessionId)
+        if (phase === 'detached' || phase === 'closed') return
         try {
           routing.restoreObserved(
             sessionId,
@@ -833,19 +873,26 @@ export const createSessionManagerForKeeper = async (
     )
     liveCatchUps.set(sessionId, done)
   }
-  const advanceHistory = (sessionId: string, through?: number): boolean => {
+  const advanceHistory = (
+    sessionId: string,
+    through?: number,
+    timing?: {
+      slice: StoreSlice
+      incarnation: (incarnation: string) => void
+    }
+  ): boolean => {
+    // A paged catch-up owns the shared projection until it installs the
+    // cursor that goes with it. It publishes again when it is done.
+    if (liveCatchUps.has(sessionId)) return through === undefined
     const listeners = subscriptions.get(sessionId)
     if (listeners === undefined || listeners.size === 0) {
-      routing.restoreObserved(
-        sessionId,
-        host.sessionSnapshot({ sessionId: asId(sessionId) }).summary
-          .observedQueue
-      )
+      const snapshot = host.sessionSnapshot({ sessionId: asId(sessionId) })
+      timing?.incarnation(snapshot.definition.incarnation)
+      timing?.slice.phase('queueSnapshot')
+      routing.restoreObserved(sessionId, snapshot.summary.observedQueue)
       liveReads.delete(sessionId)
       return true
     }
-    // A paged catch-up is running: it advances again when it is done.
-    if (liveCatchUps.has(sessionId)) return through === undefined
     const state = liveReads.get(sessionId)
     const raw = true
     // At most a page on the same incarnation is read here; a replacement or a
@@ -854,10 +901,12 @@ export const createSessionManagerForKeeper = async (
       state === undefined
         ? host.readLiveHistory(asId(sessionId), undefined, raw)
         : host.readLiveHistoryNear(asId(sessionId), state.tail, pageRows, raw)
+    timing?.slice.phase('subscriberHistory')
     if (near === undefined) {
       if (state !== undefined) catchUpLive(sessionId, state)
       return through === undefined
     }
+    timing?.incarnation(near.tail.incarnation)
     const read = near
     const entries =
       through === undefined
@@ -903,22 +952,45 @@ export const createSessionManagerForKeeper = async (
       }
       return true
     }
+    timing?.slice.phase('subscriberProjection')
     const projected = previous < 0 ? replay : replay.slice(previous + 1)
     const anchor = replay.at(-1) ?? (update.reset ? undefined : state?.anchor)
     liveReads.set(sessionId, { tail: update.tail, project, anchor })
     for (const listener of listeners ?? []) listener.push(projected)
-    if (projected.some(entry => entry.type === 'turn.completed'))
-      setImmediate(() => {
-        if (phase !== 'open') return
-        const current = liveReads.get(sessionId)
-        if (current !== undefined)
-          saveReader(sessionId, current.tail, current.project, current.anchor)
-      })
+    if (
+      phase === 'open' &&
+      projected.some(entry => entry.type === 'turn.completed') &&
+      !pendingReaderSaves.has(sessionId)
+    ) {
+      pendingReaderSaves.add(sessionId)
+      setImmediate(() => savePendingReader(sessionId))
+    }
     return true
   }
   const publish = (sessionId: string): void => {
-    advanceHistory(sessionId)
-    routing.wake(sessionId)
+    let incarnation: string | undefined =
+      liveReads.get(sessionId)?.tail.incarnation
+    const timing = timedStoreWork('publish', sessionId, () => incarnation)
+    const slice = timing?.start()
+    try {
+      advanceHistory(
+        sessionId,
+        undefined,
+        slice === undefined
+          ? undefined
+          : {
+              slice,
+              incarnation: value => {
+                incarnation = value
+              }
+            }
+      )
+      slice?.phase('subscriberFanOut')
+      routing.wake(sessionId)
+    } finally {
+      slice?.end('routingWake')
+      timing?.finish()
+    }
     if (!opening && phase === 'open') messageTail.committed(asId(sessionId))
   }
   const publishLater = (sessionId: string): void => {
@@ -1284,7 +1356,8 @@ export const createSessionManagerForKeeper = async (
     nameModel,
     reportRejectedEvent,
     admitRead,
-    (message, sessionId) => report(message, { sessionId })
+    (message, sessionId) => report(message, { sessionId }),
+    options.report === undefined ? undefined : timedStoreWork
   )
   const savedSettings = (sessionId: string, value: unknown) => {
     if (value === undefined) return {}
@@ -1862,11 +1935,12 @@ export const createSessionManagerForKeeper = async (
     if (phase === 'detached' || phase === 'closed') throw releasedFolder()
     if (releasing !== undefined) return releasing
     phase = 'releasing'
+    pendingReaderSaves.clear()
     routing.clearQueueRetries()
     services.cancel()
     releaseShell()
     const task = (async () => {
-      for (const [sessionId, live] of liveReads) {
+      for (const sessionId of liveReads.keys()) {
         try {
           advanceHistory(sessionId)
           await liveCatchUps.get(sessionId)
@@ -1877,8 +1951,10 @@ export const createSessionManagerForKeeper = async (
             })
           } catch {}
         }
-        const current = liveReads.get(sessionId) ?? live
-        saveReader(sessionId, current.tail, current.project, current.anchor)
+        // A failed catch-up can discard a projection it already mutated.
+        const current = liveReads.get(sessionId)
+        if (current !== undefined)
+          saveReader(sessionId, current.tail, current.project, current.anchor)
       }
       await host.release()
       phase = 'detached'
@@ -2500,6 +2576,7 @@ export const createSessionManagerForKeeper = async (
         savedReaderTails.delete(sessionId)
         messageTail.forget(asId(sessionId))
         known.delete(sessionId)
+        pendingReaderSaves.delete(sessionId)
         pending.delete(sessionId)
         failed.delete(asId(sessionId))
       })

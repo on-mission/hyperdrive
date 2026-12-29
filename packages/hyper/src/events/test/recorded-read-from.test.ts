@@ -14,7 +14,7 @@ import { incarnation, sessionId, stdio } from '../../test/fake-keeper.js'
 import { fixtureDefinition } from '../../test/fake-provider.js'
 import type { JsonValue } from '../json.js'
 import { createSharedProjection, sharedEntries } from '../projection.js'
-import { projectReaderCache } from '../reader-cache.js'
+import { projectReaderCache, readerCacheVersion } from '../reader-cache.js'
 import { compareRecentParts } from './recent-exactness.js'
 
 type History = Parameters<typeof sharedEntries>[1]
@@ -232,7 +232,7 @@ test.each(cases)('$name recorded fold output compares at every public ID', ({
     if (anchor !== undefined) {
       const cached = projectReaderCache({
         cache: {
-          version: 2,
+          version: readerCacheVersion,
           sessionId,
           tail: { incarnation, position, entry: position },
           anchor,

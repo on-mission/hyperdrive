@@ -6,8 +6,12 @@ import {
 } from './projection.js'
 import type { SharedEntry } from './schema.js'
 
+// The old numeric version could save a catch-up projection ahead of its
+// cursor. Keep a separate revision for fixes that only affect this cache.
+export const readerCacheVersion = `${projectionVersion}:1` as const
+
 export type ReaderCache = {
-  version: typeof projectionVersion
+  version: typeof readerCacheVersion
   sessionId: string
   tail: HistoryTail & { entry: number }
   anchor: SharedEntry
@@ -21,7 +25,7 @@ export const validReaderCache = (
   if (value === null || typeof value !== 'object') return false
   const cache = value as ReaderCache
   return (
-    cache.version === projectionVersion &&
+    cache.version === readerCacheVersion &&
     cache.sessionId === sessionId &&
     typeof cache.tail?.incarnation === 'string' &&
     Number.isSafeInteger(cache.tail.position) &&
