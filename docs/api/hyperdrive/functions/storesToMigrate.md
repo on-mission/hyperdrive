@@ -8,8 +8,8 @@
 
 > **storesToMigrate**(`dataDirectory`): `string`[]
 
-The stores this build will bring up to date when it opens the folder, from
-each store's version number alone: nothing else in it is read.
+The stores this build can bring up to date when it first opens them, from
+each store's version number alone.
 
 ## Parameters
 

@@ -8,8 +8,8 @@
 
 > **StoreMigrationProgress** = `object`
 
-Stores done of the total, and their bytes: one large store takes as long as
-many small ones, so the bytes are the honest measure of progress.
+Progress for the file being migrated. A lazily opened file reports zero
+and one against a total of one. Byte counts describe that file.
 
 ## Properties
 

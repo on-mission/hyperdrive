@@ -23,7 +23,7 @@ when there is one.
 
 ##### kind
 
-`"signed-out"` \| `"limit-reached"` \| `"not-installed"` \| `"version-too-old"` \| `"provider-unavailable"` \| `"hyper-unavailable"` \| `"model-unavailable"` \| `"context-too-long"` \| `"sequence-capacity"` \| `"conversation-missing"` \| `"unsupported-by-provider"` \| `"invalid-request"` \| `"session-not-found"` \| `"already-running"` \| `"unauthorized"` \| `"cancelled"` \| `"other"`
+`"signed-out"` \| `"limit-reached"` \| `"not-installed"` \| `"version-too-old"` \| `"provider-unavailable"` \| `"hyper-unavailable"` \| `"store-migration-failed"` \| `"model-unavailable"` \| `"context-too-long"` \| `"sequence-capacity"` \| `"conversation-missing"` \| `"unsupported-by-provider"` \| `"invalid-request"` \| `"session-not-found"` \| `"already-running"` \| `"unauthorized"` \| `"cancelled"` \| `"other"`
 
 ##### message
 
@@ -73,7 +73,7 @@ when there is one.
 
 ### kind
 
-> `readonly` **kind**: `"signed-out"` \| `"limit-reached"` \| `"not-installed"` \| `"version-too-old"` \| `"provider-unavailable"` \| `"hyper-unavailable"` \| `"model-unavailable"` \| `"context-too-long"` \| `"sequence-capacity"` \| `"conversation-missing"` \| `"unsupported-by-provider"` \| `"invalid-request"` \| `"session-not-found"` \| `"already-running"` \| `"unauthorized"` \| `"cancelled"` \| `"other"`
+> `readonly` **kind**: `"signed-out"` \| `"limit-reached"` \| `"not-installed"` \| `"version-too-old"` \| `"provider-unavailable"` \| `"hyper-unavailable"` \| `"store-migration-failed"` \| `"model-unavailable"` \| `"context-too-long"` \| `"sequence-capacity"` \| `"conversation-missing"` \| `"unsupported-by-provider"` \| `"invalid-request"` \| `"session-not-found"` \| `"already-running"` \| `"unauthorized"` \| `"cancelled"` \| `"other"`
 
 ***
 
