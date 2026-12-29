@@ -219,11 +219,11 @@ test('the exact-end recipe follows the recorded Codex helper output', async () =
     if (lastEntryId !== null) expect(anchor).toBeGreaterThanOrEqual(0)
     const suffix = await read(manager, lastEntryId)
     const expected = full.slice(anchor + 1)
-    expect(suffix).toEqual(
-      lastEntryId === null
-        ? expected
-        : expected.map(({ seq: _, ...entry }) => entry)
+    expect(suffix.map(({ seq: _, ...entry }) => entry)).toEqual(
+      expected.map(({ seq: _, ...entry }) => entry)
     )
+    expect(suffix.every(({ seq }) => Number.isSafeInteger(seq))).toBe(true)
+    expect(suffix.map(({ seq }) => seq)).toEqual(expected.map(({ seq }) => seq))
     const exact = suffix.at(-1)?.id ?? lastEntryId
     expect(exact).toBe(full.at(-1)?.id ?? null)
     expect(await subscribe(manager, exact)).toEqual([])
