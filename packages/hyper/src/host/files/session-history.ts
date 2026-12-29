@@ -473,20 +473,16 @@ export const createSessionHistory = (
               after.entry - segment.base - (after.eventIndex === null ? 0 : 1)
             )
       if (start >= end) continue
-      // One store per segment, open while its pages are read.
-      const store =
-        segment.incarnation === undefined
-          ? files.open(view.sessionId)
-          : files.open(view.sessionId, segment.incarnation)
-      try {
-        for (let from = start; from < end; ) {
-          // A deleted session ends the read; its store may still be open here.
-          if (!existsSync(join(files.root(view.sessionId), 'session.sqlite')))
-            throw new HyperFailure(
-              'session-not-found',
-              'No session exists with that id.',
-              { sessionId: view.sessionId }
-            )
+      for (let from = start; from < end; ) {
+        // A deleted session ends the read before another page is opened.
+        if (!existsSync(join(files.root(view.sessionId), 'session.sqlite')))
+          throw new HyperFailure(
+            'session-not-found',
+            'No session exists with that id.',
+            { sessionId: view.sessionId }
+          )
+        const store = files.open(view.sessionId, segment.incarnation)
+        try {
           // One page: chunks of rows until the page holds enough events.
           let rows = 0
           while (from < end && rows < pageRows && events < pageEvents) {
@@ -518,12 +514,12 @@ export const createSessionHistory = (
             rows += to - from
             from = to
           }
-          yield pending
-          pending = []
-          events = 0
+        } finally {
+          store.close()
         }
-      } finally {
-        store.close()
+        yield pending
+        pending = []
+        events = 0
       }
     }
     if (pending.length > 0) yield pending
@@ -622,22 +618,25 @@ export const createSessionHistory = (
         yield* yieldPending()
         continue
       }
-      if (!existsSync(join(files.root(view.sessionId), 'session.sqlite')))
-        throw new HyperFailure(
-          'session-not-found',
-          'No session exists with that id.',
-          { sessionId: view.sessionId }
-        )
-      const store =
-        segment.incarnation === undefined
-          ? files.open(view.sessionId)
-          : files.open(view.sessionId, segment.incarnation)
-      try {
-        const positions = store.historyTypePositions(types, 0, end)
-        for (let index = 0; index < positions.length; ) {
-          const slice = positions.slice(index, index + pageRows)
-          index += slice.length
-          for (const row of store.historyAt(slice, raw, segment.bindings)) {
+      for (let position = 0; position < end; ) {
+        if (!existsSync(join(files.root(view.sessionId), 'session.sqlite')))
+          throw new HyperFailure(
+            'session-not-found',
+            'No session exists with that id.',
+            { sessionId: view.sessionId }
+          )
+        const store = files.open(view.sessionId, segment.incarnation)
+        try {
+          const positions = store.historyTypePositions(
+            types,
+            position,
+            end,
+            pageRows
+          )
+          const last = positions.at(-1)
+          if (last === undefined) break
+          position = positions.length < pageRows ? end : last
+          for (const row of store.historyAt(positions, raw, segment.bindings)) {
             const entry = row as HistoryEntry<JsonValue>
             if (segment.seeds.has(row.cursor.entry))
               entry.resume = segment.seeds.get(row.cursor.entry)
@@ -647,10 +646,10 @@ export const createSessionHistory = (
             }
             pending.push(entry)
           }
-          yield* yieldPending()
+        } finally {
+          store.close()
         }
-      } finally {
-        store.close()
+        yield* yieldPending()
       }
       yield* yieldPending()
     }

@@ -752,18 +752,16 @@ export const createSessionManagerForKeeper = async (
         )
         if (match !== undefined) return match
       }
-      if (input.canonical !== false) {
-        let point: ReturnType<typeof messageTail.seekCheckpoint> = undefined
-        try {
-          point = messageTail.seekCheckpoint(view, after)
-        } catch {
-          // A derived checkpoint can be unavailable or unreadable.
-        }
-        if (point !== undefined) {
-          const match = await trySuffix(point.cursor, point.checkpoint)
-          if (match !== undefined) return match
-          searchedFrom = point.cursor
-        }
+      let point: ReturnType<typeof messageTail.seekCheckpoint> = undefined
+      try {
+        point = messageTail.seekCheckpoint(view, after)
+      } catch {
+        // A derived checkpoint can be unavailable or unreadable.
+      }
+      if (point !== undefined) {
+        const match = await trySuffix(point.cursor, point.checkpoint)
+        if (match !== undefined) return match
+        searchedFrom = point.cursor
       }
       if (
         compatible !== undefined &&

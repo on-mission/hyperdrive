@@ -195,18 +195,53 @@ test('entry-ID reads use the stable tail checkpoint when the reader cache is col
   })
   onTestFinished(() => manager.close())
 
+  const open = DurableSessionStore.open
+  const openStores = new Set<DurableSessionStore<JsonValue>>()
+  const watchOpen = vi
+    .spyOn(DurableSessionStore, 'open')
+    .mockImplementation((...args) => {
+      const store = open(...args)
+      const close = store.close.bind(store)
+      openStores.add(store)
+      store.close = () => {
+        close()
+        openStores.delete(store)
+      }
+      return store
+    })
+  onTestFinished(() => watchOpen.mockRestore())
+
   for (const offset of [1, 2, 11]) {
     from.length = 0
     const entries: SharedEntry[] = []
     await manager.read(
       { sessionId, after: expected.at(-offset)!.id, raw: true },
       entry => {
+        expect(openStores.size).toBe(0)
         entries.push(entry)
       }
     )
     expect(entries).toEqual(expected.slice(expected.length - offset + 1))
     expect(from).toEqual([1024])
   }
+
+  from.length = 0
+  const typed: SharedEntry[] = []
+  await manager.read(
+    { sessionId, after: expected.at(-11)!.id, types: ['notice'] },
+    async entry => {
+      expect(openStores.size).toBe(0)
+      await setImmediate()
+      typed.push(entry)
+    }
+  )
+  expect(typed).toEqual(
+    expected
+      .slice(-10)
+      .filter(entry => entry.type === 'notice')
+      .map(({ seq: _, ...entry }) => entry)
+  )
+  expect(from).toEqual([1024])
 
   from.length = 0
   const onEntry = vi.fn()
