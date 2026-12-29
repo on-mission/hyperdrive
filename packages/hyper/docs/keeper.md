@@ -6,6 +6,8 @@ The TypeScript host holds one data-folder lock and a lease on each attached Keep
 
 Past-incarnation stores are immutable while the host is open. Hyper owns any repairs to these stores and invalidates cached views and sequence epochs when it repairs them. Close and reopen the host around any external archive change, including replacing or removing an archive file.
 
+Display reads use saved raw source keys to preserve entry positions. For rows with a valid key layout, those reads leave the vendor BLOB and its chunks unread. Use `read({ raw: true })` to diagnose damage detectable only when decoding those bytes, such as missing or changed chunks.
+
 ## Stop, close and detach
 
 - `stop()` interrupts one turn.
