@@ -205,6 +205,8 @@ Waiting messages stay on hold, in order, until the consumer does one of four thi
 - repeats a send that was already accepted, with the same `commandId`
 - calls `continueTurn()` and the harness takes it (see *Continuing a cut-off turn*); the waiting messages then follow the continued turn
 
+The host loads saved session metadata when it opens the data folder and updates its in-memory list as session state changes. `listSessions` reads this list without opening stores or reading history. Its work scales with the sessions and metadata it returns.
+
 For a readable session, `getSession` and `listSessions` report `queueHold` as `stopped` when Stop or a missing conversation holds waiting messages, or `opened` when opening, another delivery failure or a usage limit holds them. A `stopped` hold takes precedence, and `queueHold` is `null` when no waiting messages are held.
 
 The hold stays even if the agent was busy at reattach and finishes its turn later. **A turn finishing does not release the hold.** A hold that was released before the last manager went away is applied again on open.

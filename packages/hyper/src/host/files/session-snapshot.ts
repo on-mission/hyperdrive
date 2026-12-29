@@ -28,7 +28,7 @@ type Timed = <T>(phase: keyof SavedSnapshotTiming, read: () => T) => T
 const readSnapshot = <Extra extends object>(
   files: SessionFiles,
   id: SessionId,
-  pastMode: 'none' | 'full' | 'cached',
+  pastMode: 'none' | 'full' | 'cached' | 'list',
   timing: SavedSnapshotTiming | undefined,
   extra: (
     store: Store,
@@ -57,7 +57,20 @@ const readSnapshot = <Extra extends object>(
     let forkedFrom = current.forkedFrom
     let since = current.projection?.since
     let pastVendorSessionIds: string[]
-    const bindingMode = pastMode === 'cached' ? 'narrow' : 'full'
+    const bindingMode =
+      pastMode === 'cached' || pastMode === 'list' ? 'narrow' : 'full'
+    let listBase:
+      | {
+          directory: string
+          retired: ReadonlySet<string>
+          vendorIds: readonly string[]
+          rootStart?: HistorySummary['start']
+          start?: HistorySummary['start']
+          rootForkedFrom?: HistorySummary['forkedFrom']
+          forkedFrom?: HistorySummary['forkedFrom']
+          since?: number | undefined
+        }
+      | undefined
     const bindings = (
       from: Store,
       resume?: Parameters<Store['savedBindings']>[0]
@@ -88,6 +101,7 @@ const readSnapshot = <Extra extends object>(
           }),
           { mode: bindingMode, historyVersion: () => index.historyVersion() }
         )
+        const directories = new Set([index.directory])
         const vendorIds = new Set([...seed, ...bindingIds(root?.bindings)])
         let cacheable = root?.cacheable === true
         let previousStart: HistorySummary['start']
@@ -101,6 +115,7 @@ const readSnapshot = <Extra extends object>(
             break
           }
           const to = plan.result.to
+          directories.add(files.incarnation(id, to))
           const previousView = files.readPastView(
             id,
             to,
@@ -146,7 +161,8 @@ const readSnapshot = <Extra extends object>(
           forkedFrom: previousForkedFrom,
           since: previousSince,
           vendorIds: [...vendorIds],
-          cacheable
+          cacheable,
+          directories
         }
       }
       const { value, vendorIds } = files.readPastSession(
@@ -154,13 +170,24 @@ const readSnapshot = <Extra extends object>(
         index,
         store.definition.incarnation,
         currentVendorId,
-        pastMode === 'cached',
+        pastMode === 'cached' || pastMode === 'list',
         readPast
       )
       start = value.rootStart ?? start ?? value.start
       forkedFrom = value.forkedFrom ?? forkedFrom ?? value.rootForkedFrom
       since ??= value.since
       pastVendorSessionIds = vendorIds
+      if (pastMode === 'list')
+        listBase = {
+          directory: store.directory,
+          vendorIds: value.vendorIds,
+          retired: value.directories,
+          rootStart: value.rootStart,
+          start: value.start,
+          forkedFrom: value.forkedFrom,
+          rootForkedFrom: value.rootForkedFrom,
+          since: value.since
+        }
       if (timing !== undefined)
         timing.pastIncarnations += performance.now() - walkStarted
     } else {
@@ -168,6 +195,17 @@ const readSnapshot = <Extra extends object>(
         pastMode === 'none'
           ? seed
           : [...seed, ...bindingIds(bindings(store, state))]
+      if (pastMode === 'list')
+        listBase = {
+          directory: store.directory,
+          retired: new Set<string>(),
+          vendorIds: [
+            ...new Set([
+              ...seed,
+              ...bindingIds(bindings(store, { resume: undefined }))
+            ])
+          ]
+        }
       pastVendorSessionIds = [...new Set(ids)].filter(
         id => id !== currentVendorId
       )
@@ -182,6 +220,7 @@ const readSnapshot = <Extra extends object>(
       forkedFrom,
       since,
       pastVendorSessionIds,
+      listBase,
       ...state,
       ...extra(store, current, promotion, timed)
     }
@@ -195,8 +234,8 @@ export const savedSnapshot = (
   id: SessionId,
   view?: boolean,
   timing?: SavedSnapshotTiming
-) =>
-  readSnapshot(
+) => {
+  const { listBase: _listBase, ...saved } = readSnapshot(
     files,
     id,
     view === true ? 'full' : 'none',
@@ -217,6 +256,8 @@ export const savedSnapshot = (
       }
     }
   )
+  return saved
+}
 
 export const savedViewSnapshot = (
   files: SessionFiles,
@@ -247,3 +288,20 @@ export const savedViewSnapshot = (
       }
     }
   )
+
+/** The saved portion of the list view. Refresh only at attach or changes to
+ * the active binding, not when the active store commits ordinary history. */
+export const savedListSnapshot = (files: SessionFiles, id: SessionId) => {
+  const { listBase, ...saved } = readSnapshot(
+    files,
+    id,
+    'list',
+    undefined,
+    store => ({
+      definition: store.definition,
+      deferred: store.deferredViewFacts()
+    })
+  )
+  if (listBase === undefined) throw new Error('Missing list snapshot metadata.')
+  return { ...saved, base: listBase }
+}

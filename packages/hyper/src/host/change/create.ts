@@ -12,6 +12,7 @@ import {
   workingFolder
 } from '../agent/start-input.js'
 import { savedSnapshot } from '../files/session-snapshot.js'
+import { removeSessionView } from '../files/session-view-updates.js'
 import {
   type CreateSessionInput,
   DurableSessionStore
@@ -258,6 +259,7 @@ export const createSessionFactory = ({
             initialFork === undefined ? 'active' : 'candidate'
           )
           await rm(directory, { recursive: true, force: true })
+          removeSessionView(directory)
         }
         throw error
       }

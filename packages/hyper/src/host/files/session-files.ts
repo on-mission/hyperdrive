@@ -31,6 +31,7 @@ type PastSessionView = {
   since: number | undefined
   vendorIds: string[]
   cacheable: boolean
+  directories: ReadonlySet<string>
 }
 type CachedPastSessionView = {
   version: string
@@ -397,6 +398,10 @@ export const createSessionFiles = (options: {
     rememberHistoryRepairs,
     readPastView,
     readPastSession,
+    invalidatePastDirectory(id: SessionId, directory: string) {
+      pastViews.get(id)?.delete(join(directory, 'session.sqlite'))
+      pastSessions.delete(id)
+    },
     historyCacheToken(id: SessionId) {
       // Repairs may commit several batches before yielding back to readers.
       // Do not reuse an archive snapshot anywhere in that interval.

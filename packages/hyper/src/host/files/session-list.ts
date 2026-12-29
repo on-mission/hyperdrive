@@ -1,0 +1,215 @@
+import type { SessionId } from '../../events/values.js'
+import { HyperFailure } from '../../failure.js'
+import type { RequestId } from '../../keeper/record.js'
+import type { OpenRequest } from '../../providers/contract.js'
+import { requestTurn } from '../commands.js'
+import { isSessionId, type SessionFiles } from './session-files.js'
+import { savedListSnapshot } from './session-snapshot.js'
+import {
+  type DeferredViewFact,
+  observeSessionViews,
+  type StoreViewUpdate
+} from './session-view-updates.js'
+
+type Seed = ReturnType<typeof savedListSnapshot>
+type Summary = ReturnType<typeof factsFrom>['summary']
+type QueueFacts = { stopped: boolean; parked: boolean; queued: boolean }
+type Entry = Pick<
+  Seed,
+  'base' | 'definition' | 'deferred' | 'resume' | 'activeTurnId'
+> & {
+  summary: Summary
+  since: number | undefined
+  queue: QueueFacts
+  deferredMessages: number
+  deferredReplies: Map<RequestId, number>
+}
+
+const factsFrom = (summary: Seed['summary']) => {
+  const queue = summary.observedQueue?.queue
+  return {
+    summary: {
+      openApprovals: summary.openApprovals,
+      goal: summary.goal,
+      selectionIssue: summary.selectionIssue,
+      settings: summary.settings,
+      start: summary.start,
+      forkedFrom: summary.forkedFrom
+    },
+    since: summary.projection?.since,
+    queue: {
+      stopped: queue?.stopped === true,
+      parked: queue?.parked === true,
+      queued: (queue?.queued.length ?? 0) > 0
+    }
+  }
+}
+
+const countDeferred = (entry: Entry, fact: DeferredViewFact, by: 1 | -1) => {
+  if (fact === true) entry.deferredMessages += by
+  else {
+    const count = (entry.deferredReplies.get(fact) ?? 0) + by
+    if (count === 0) entry.deferredReplies.delete(fact)
+    else entry.deferredReplies.set(fact, count)
+  }
+}
+
+const patch = (entry: Entry, change: StoreViewUpdate): void => {
+  if (change.definition !== undefined) entry.definition = change.definition
+  if (change.state !== undefined) {
+    entry.resume = change.state.resume
+    entry.activeTurnId = change.state.activeTurnId
+  }
+  if (change.summary !== undefined)
+    Object.assign(entry, factsFrom(change.summary))
+  for (const [id, fact] of change.deferred ?? []) {
+    const previous = entry.deferred.get(id)
+    if (previous !== undefined) countDeferred(entry, previous, -1)
+    if (fact === null) entry.deferred.delete(id)
+    else {
+      entry.deferred.set(id, fact)
+      countDeferred(entry, fact, 1)
+    }
+  }
+}
+
+/** Saved view facts live here. Process, request and gate state come from the
+ * owner when formatting the list, so they need no separate invalidation. */
+export const createSessionList = (
+  files: SessionFiles,
+  sessionsRoot: string
+) => {
+  const entries = new Map<SessionId, Entry | HyperFailure>()
+  const ordered: SessionId[] = []
+  let stop: (() => void) | undefined
+  const search = (id: SessionId): number => {
+    let low = 0
+    let high = ordered.length
+    while (low < high) {
+      const middle = (low + high) >>> 1
+      const candidate = ordered[middle]
+      if (candidate !== undefined && candidate < id) low = middle + 1
+      else high = middle
+    }
+    return low
+  }
+  const put = (id: SessionId, entry: Entry | HyperFailure) => {
+    if (!entries.has(id)) ordered.splice(search(id), 0, id)
+    entries.set(id, entry)
+  }
+  const forget = (id: SessionId) => {
+    if (entries.delete(id)) ordered.splice(search(id), 1)
+  }
+  const load = (id: SessionId) => {
+    try {
+      const saved = savedListSnapshot(files, id)
+      const entry: Entry = {
+        ...factsFrom(saved.summary),
+        base: saved.base,
+        definition: saved.definition,
+        deferred: saved.deferred,
+        resume: saved.resume,
+        activeTurnId: saved.activeTurnId,
+        deferredMessages: 0,
+        deferredReplies: new Map()
+      }
+      for (const fact of saved.deferred.values()) countDeferred(entry, fact, 1)
+      put(id, entry)
+    } catch (cause) {
+      put(
+        id,
+        new HyperFailure('other', 'The session log could not be read.', {
+          cause,
+          sessionId: id
+        })
+      )
+    }
+  }
+
+  return {
+    start() {
+      stop ??= observeSessionViews(sessionsRoot, {
+        update(id, store, update) {
+          if (!isSessionId(id)) return
+          const key = id as SessionId
+          const entry = entries.get(key)
+          const root = store.directory === files.root(id)
+          if (entry === undefined || entry instanceof HyperFailure) {
+            if (root && update.refresh) load(key)
+            return
+          }
+          const retired = entry.base.retired.has(store.directory)
+          if (
+            retired ||
+            (update.refresh &&
+              (root || entry.base.directory === store.directory))
+          ) {
+            if (retired) files.invalidatePastDirectory(key, store.directory)
+            load(key)
+            return
+          }
+          if (entry.base.directory === store.directory) patch(entry, update)
+        },
+        remove(id) {
+          forget(id as SessionId)
+        }
+      })
+    },
+    seed(ids: readonly SessionId[]) {
+      for (const id of ids) if (!entries.has(id)) load(id)
+    },
+    ids: () => ordered,
+    snapshot(
+      id: SessionId,
+      held: boolean,
+      requests: ReadonlyMap<RequestId, OpenRequest> | undefined
+    ) {
+      const entry = entries.get(id)
+      if (entry instanceof HyperFailure) throw entry
+      if (entry === undefined)
+        throw new HyperFailure(
+          'session-not-found',
+          'No session exists with that id.',
+          { sessionId: id }
+        )
+      const { summary, base, definition, queue } = entry
+      let queueHold: 'stopped' | 'opened' | null = null
+      if (queue.stopped || queue.parked || held) {
+        const hasWork =
+          queue.queued ||
+          entry.deferredMessages > 0 ||
+          (requests !== undefined &&
+            [...requests].some(
+              ([requestId, request]) =>
+                request.kind === 'question' &&
+                requestTurn(request) === null &&
+                entry.deferredReplies.has(requestId)
+            ))
+        if (hasWork) queueHold = queue.stopped ? 'stopped' : 'opened'
+      }
+      return {
+        definition: {
+          ...definition,
+          settings: summary.settings ?? definition.settings
+        },
+        summary,
+        start: base.rootStart ?? summary.start ?? base.start,
+        forkedFrom:
+          base.forkedFrom ?? summary.forkedFrom ?? base.rootForkedFrom,
+        since: entry.since ?? base.since,
+        pastVendorSessionIds: base.vendorIds.filter(
+          id => id !== entry.resume?.vendorSessionId
+        ),
+        activeTurnId: entry.activeTurnId,
+        resume: entry.resume,
+        queueHold
+      }
+    },
+    close() {
+      stop?.()
+      stop = undefined
+      entries.clear()
+      ordered.length = 0
+    }
+  }
+}

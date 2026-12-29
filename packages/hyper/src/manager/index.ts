@@ -2059,6 +2059,17 @@ export const createSessionManagerForKeeper = async (
         sessionId: id
       })
     }
+    return formatView(id, snapshot, timing)
+  }
+
+  const formatView = (
+    id: SessionId,
+    snapshot: ReturnType<
+      KeeperHost['listedSessionSnapshot' | 'sessionViewSnapshot']
+    >,
+    timing?: ViewTiming
+  ) => {
+    const sessionId: string = id
     const {
       model: configuredModel,
       settings,
@@ -2320,6 +2331,15 @@ export const createSessionManagerForKeeper = async (
   for (const detail of opened.failed)
     recordFailure(detail.sessionId, detail.failure, detail)
 
+  host.startSessionList()
+  let listSeedFailure: { error: unknown } | undefined
+  try {
+    host.seedSessionList(await ids())
+  } catch (error) {
+    // Match an enumeration failure without preventing the manager from
+    // opening other entry points.
+    listSeedFailure = { error }
+  }
   opening = false
   const requireImages = (
     provider: string,
@@ -3506,38 +3526,21 @@ export const createSessionManagerForKeeper = async (
 
     async listSessions() {
       admitRead()
-      const read = (id: SessionId, timing?: ViewTiming) =>
-        unreadableView(id) ?? viewOf(id, timing)
-      if (options.report === undefined) return everySession(read)
-      const started = performance.now()
-      let enumerate = 0
-      const timings: { id: SessionId; ms: number; phases: ViewTiming }[] = []
-      const sessions = await everySession(
-        id => {
-          const viewStarted = performance.now()
-          const phases = newViewTiming()
-          const view = read(id, phases)
-          timings.push({ id, ms: performance.now() - viewStarted, phases })
-          return view
-        },
-        () => {
-          enumerate = performance.now() - started
-        }
-      )
-      const total = performance.now() - started
-      if (total >= 300) {
-        const sumOfViews = timings.reduce((sum, view) => sum + view.ms, 0)
-        const other = total - sumOfViews - enumerate
-        const slowest = timings
-          .sort((a, b) => b.ms - a.ms)
-          .slice(0, 3)
-          .map(
-            ({ id, ms, phases }) =>
-              `${id}=${viewMs(ms)} (${formatViewTiming(phases)})`
-          )
-        report(
-          `Slow session list: total=${viewMs(total)} sumOfViews=${viewMs(sumOfViews)} enumerate=${viewMs(enumerate)} other=${viewMs(other)} sessions=${sessions.length} slowest=${slowest.join(' ')}`
+      if (listSeedFailure !== undefined) throw listSeedFailure.error
+      const started =
+        options.report === undefined ? undefined : performance.now()
+      const sessions = host
+        .listSessionIds()
+        .map(
+          id =>
+            unreadableView(id) ?? formatView(id, host.listedSessionSnapshot(id))
         )
+      if (started !== undefined) {
+        const total = performance.now() - started
+        if (total >= 300)
+          report(
+            `Slow session list: total=${viewMs(total)} sessions=${sessions.length}`
+          )
       }
       return sessions
     },

@@ -39,7 +39,7 @@ const createViewStore = (dataDirectory: string, sessionId: string) => {
   }).close()
 }
 
-test('listing reports one phase breakdown at 100 ms and stays quiet at 99 ms', async () => {
+test('getSession reports one phase breakdown at 100 ms and stays quiet at 99 ms', async () => {
   const base = await mkdtemp(join(tmpdir(), 'hyper-view-timing-'))
   onTestFinished(() => rm(base, { recursive: true, force: true }))
   const dataDirectory = join(base, 'data')
@@ -73,12 +73,14 @@ test('listing reports one phase breakdown at 100 ms and stays quiet at 99 ms', a
     })
   try {
     reports.length = 0
-    const fast = await manager.listSessions()
-    expect(fast).toMatchObject([{ sessionId }])
+    const fast = await manager.getSession({ sessionId: sessionId as SessionId })
+    expect(fast).toMatchObject({ sessionId })
     expect(reports).toEqual([])
 
     summaryMs = 90
-    expect(await manager.listSessions()).toEqual(fast)
+    expect(
+      await manager.getSession({ sessionId: sessionId as SessionId })
+    ).toEqual(fast)
     expect(reports).toEqual([
       {
         sessionId,
@@ -94,17 +96,11 @@ test('listing reports one phase breakdown at 100 ms and stays quiet at 99 ms', a
   }
 })
 
-test('a list taking 300 ms splits enumeration from views and reports the slowest three', async () => {
+test('listing reports slow formatting without enumerating or opening stores', async () => {
   const base = await mkdtemp(join(tmpdir(), 'hyper-list-timing-'))
   onTestFinished(() => rm(base, { recursive: true, force: true }))
   const dataDirectory = join(base, 'data')
-  const durations = new Map([
-    ['a', 5],
-    ['b', 86],
-    ['c', 73],
-    ['d', 95]
-  ])
-  for (const id of durations.keys()) createViewStore(dataDirectory, id)
+  for (const id of ['d', 'b', 'a', 'c']) createViewStore(dataDirectory, id)
   const reports: Diagnostic[] = []
   const manager = await createTestSessionManager({
     dataDirectory,
@@ -113,51 +109,26 @@ test('a list taking 300 ms splits enumeration from views and reports the slowest
     providers: [],
     report: diagnostic => reports.push(diagnostic)
   })
-
-  let clock = 0
-  enumeration.onRead = () => {
-    clock += 40
-  }
-  const historySummary = DurableSessionStore.prototype.historySummary
-  const perf = vi.spyOn(performance, 'now').mockImplementation(() => clock)
-  const summary = vi
-    .spyOn(DurableSessionStore.prototype, 'historySummary')
-    .mockImplementation(function (this: DurableSessionStore<JsonValue>) {
-      clock += durations.get(this.definition.sessionId) ?? 0
-      return historySummary.call(this)
-    })
+  const enumerate = vi.fn()
+  enumeration.onRead = enumerate
+  const open = vi.spyOn(DurableSessionStore, 'open')
+  const perf = vi
+    .spyOn(performance, 'now')
+    .mockReturnValueOnce(0)
+    .mockReturnValue(300)
   try {
     reports.length = 0
-    const sessions = await manager.listSessions()
-    expect(sessions.map(session => session.sessionId)).toEqual([
-      'a',
-      'b',
-      'c',
-      'd'
-    ])
-    expect(reports).toEqual([])
-
-    durations.set('a', 6)
-    expect(await manager.listSessions()).toEqual(sessions)
+    expect(
+      (await manager.listSessions()).map(session => session.sessionId)
+    ).toEqual(['a', 'b', 'c', 'd'])
     expect(reports).toEqual([
-      {
-        message:
-          'Slow session list: total=300.0ms sumOfViews=260.0ms enumerate=40.0ms other=0.0ms sessions=4 slowest=' +
-          [
-            ['d', '95'],
-            ['b', '86'],
-            ['c', '73']
-          ]
-            .map(
-              ([id, ms]) =>
-                `${id}=${ms}.0ms (openActive=0.0ms state=0.0ms snapshotState=0.0ms historySummary=${ms}.0ms pastIncarnations=0.0ms pastStoresOpened=0 savedBindings=0.0ms heldDeferred=0.0ms close=0.0ms sessionViewSchema.parse=0.0ms)`
-            )
-            .join(' ')
-      }
+      { message: 'Slow session list: total=300.0ms sessions=4' }
     ])
+    expect(open).not.toHaveBeenCalled()
+    expect(enumerate).not.toHaveBeenCalled()
   } finally {
     enumeration.onRead = undefined
-    summary.mockRestore()
+    open.mockRestore()
     perf.mockRestore()
     await manager.close()
   }
@@ -167,12 +138,14 @@ test('idle, active and held session views skip full state and history positions'
   const base = await mkdtemp(join(tmpdir(), 'hyper-list-view-only-'))
   onTestFinished(() => rm(base, { recursive: true, force: true }))
   const dataDirectory = join(base, 'data')
-  const manager = await createTestSessionManager({
-    dataDirectory,
-    socketRoot: base,
-    keeperBinary: 'unused',
-    providers: []
-  })
+  const openManager = () =>
+    createTestSessionManager({
+      dataDirectory,
+      socketRoot: base,
+      keeperBinary: 'unused',
+      providers: []
+    })
+  const manager = await openManager()
   const sessions = join(dataDirectory, 'sessions')
   for (const id of ['active', 'held', 'idle'])
     createViewStore(dataDirectory, id)
@@ -240,7 +213,8 @@ test('idle, active and held session views skip full state and history positions'
       providerState: null,
       failure: null
     }
-    expect(await manager.listSessions()).toEqual([
+    const listed = await manager.listSessions()
+    expect(listed).toEqual([
       {
         ...idleView,
         sessionId: 'active',
@@ -251,18 +225,50 @@ test('idle, active and held session views skip full state and history positions'
       { ...idleView, sessionId: 'held', queueHold: 'stopped' },
       { ...idleView, sessionId: 'idle' }
     ])
-    expect(open.mock.calls.map(([path]) => path)).toEqual(
-      ['active', 'held', 'idle'].map(id => join(sessions, id))
-    )
-    expect(snapshot).toHaveBeenCalledTimes(3)
+    expect(open).not.toHaveBeenCalled()
+    expect(snapshot).not.toHaveBeenCalled()
     expect(state).not.toHaveBeenCalled()
     expect(revision).not.toHaveBeenCalled()
+    const running = DurableSessionStore.open(join(sessions, 'active'))
+    try {
+      running.markStopped()
+    } finally {
+      running.close()
+    }
+    const stopped = await manager.getSession({
+      sessionId: 'active' as SessionId
+    })
+    const saved = await manager.listSessions()
+    expect(saved[0]).toMatchObject({
+      activeTurnId: stopped.activeTurnId,
+      state: stopped.state,
+      vendorSessionId: stopped.vendorSessionId
+    })
+    expect(stopped.activeTurnId).toBeNull()
+    await manager.deleteSession({ sessionId: 'idle' as SessionId })
+    expect((await manager.listSessions()).map(view => view.sessionId)).toEqual([
+      'active',
+      'held'
+    ])
   } finally {
     snapshot.mockRestore()
     revision.mockRestore()
     state.mockRestore()
     open.mockRestore()
     await manager.close()
+  }
+  const reopened = await openManager()
+  try {
+    expect(await reopened.listSessions()).toMatchObject([
+      {
+        sessionId: 'active',
+        activeTurnId: null,
+        vendorSessionId: 'running-vendor'
+      },
+      { sessionId: 'held', queueHold: 'stopped' }
+    ])
+  } finally {
+    await reopened.close()
   }
 })
 
@@ -363,9 +369,7 @@ test('tail and type index writes keep the past views warm across session lists',
     ])
     expect(state).not.toHaveBeenCalled()
     expect(revision).not.toHaveBeenCalled()
-    expect(open.mock.calls.some(([directory]) => directory === archive)).toBe(
-      true
-    )
+    expect(open).not.toHaveBeenCalled()
     files.withIndex(sessionId, index =>
       index.messageTailIndex().saveOpen('tail-index-update', {
         cursor: 0,
@@ -386,10 +390,8 @@ test('tail and type index writes keep the past views warm across session lists',
     bindings.mockClear()
     snapshot.mockClear()
     expect(await manager.listSessions()).toEqual(first)
-    expect(snapshot).toHaveBeenCalledTimes(1)
-    expect(open.mock.calls.some(([directory]) => directory === archive)).toBe(
-      false
-    )
+    expect(snapshot).not.toHaveBeenCalled()
+    expect(open).not.toHaveBeenCalled()
     expect(bindings).not.toHaveBeenCalled()
 
     files.withIndex(sessionId, index =>
@@ -399,15 +401,110 @@ test('tail and type index writes keep the past views warm across session lists',
     expect(await manager.listSessions()).toMatchObject([
       { pastVendorSessionIds: ['root-resume'] }
     ])
-    expect(open.mock.calls.some(([directory]) => directory === archive)).toBe(
-      false
+    expect(open).not.toHaveBeenCalled()
+
+    const next = 'next' as Incarnation
+    promote(active, next)
+    const promoted = DurableSessionStore.open(
+      files.incarnation(sessionId, next)
     )
+    try {
+      promoted.setInitialResume({ vendorSessionId: 'next-resume' })
+    } finally {
+      promoted.close()
+    }
+    const fresh = await manager.getSession({ sessionId })
+    open.mockClear()
+    expect(fresh.vendorSessionId).toBe('next-resume')
+    expect(await manager.listSessions()).toEqual([
+      expect.objectContaining({
+        vendorSessionId: fresh.vendorSessionId,
+        pastVendorSessionIds: fresh.pastVendorSessionIds,
+        state: fresh.state,
+        failure: fresh.failure
+      })
+    ])
+    expect(open).not.toHaveBeenCalled()
   } finally {
     snapshot.mockRestore()
     revision.mockRestore()
     state.mockRestore()
     bindings.mockRestore()
     open.mockRestore()
+    await manager.close()
+  }
+})
+
+test('an unreadable store on refresh replaces the cached view with the normal failure', async () => {
+  const base = await mkdtemp(join(tmpdir(), 'hyper-list-unreadable-'))
+  onTestFinished(() => rm(base, { recursive: true, force: true }))
+  const dataDirectory = join(base, 'data')
+  const sessionId = 'unreadable' as SessionId
+  const files = createSessionFiles({
+    sessionsRoot: join(dataDirectory, 'sessions')
+  })
+  createViewStore(dataDirectory, sessionId)
+  const manager = await createTestSessionManager({
+    dataDirectory,
+    socketRoot: base,
+    keeperBinary: 'unused',
+    providers: []
+  })
+  try {
+    expect(await manager.listSessions()).toMatchObject([{ sessionId }])
+    const to = 'replacement' as Incarnation
+    files.withIndex(sessionId, index => {
+      const definition = { ...index.definition, incarnation: to }
+      DurableSessionStore.create(
+        files.incarnation(sessionId, to),
+        definition
+      ).close()
+      const cause = new Error('unreadable replacement')
+      const openStore = DurableSessionStore.open
+      let openedCandidate = false
+      const open = vi
+        .spyOn(DurableSessionStore, 'open')
+        .mockImplementation(directory => {
+          if (directory === files.incarnation(sessionId, to)) {
+            if (openedCandidate) throw cause
+            openedCandidate = true
+          }
+          return openStore(directory)
+        })
+      try {
+        files.promoteReplacement(
+          index,
+          {
+            input: {
+              sessionId,
+              operationId: 'replace-unreadable',
+              expected: { incarnation, historyRevision: 0 },
+              mode: { kind: 'fresh' },
+              historyChange: null
+            },
+            definition,
+            result: { from: incarnation, to, status: 'confirmed' },
+            step: 'committed'
+          },
+          0,
+          false
+        )
+      } finally {
+        open.mockRestore()
+      }
+    })
+    const open = vi.spyOn(DurableSessionStore, 'open')
+    try {
+      await expect(manager.listSessions()).rejects.toMatchObject({
+        kind: 'other',
+        message: 'The session log could not be read.',
+        cause: expect.objectContaining({ message: 'unreadable replacement' })
+      })
+      expect(open).not.toHaveBeenCalled()
+    } finally {
+      open.mockRestore()
+    }
+  } finally {
     await manager.close()
   }
 })

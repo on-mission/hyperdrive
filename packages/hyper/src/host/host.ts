@@ -42,6 +42,7 @@ import { createTakeAway } from './change/take-away.js'
 import { blocksDelivery, requestHoldsSession } from './commands.js'
 import { createSessionFiles } from './files/session-files.js'
 import { createSessionHistory } from './files/session-history.js'
+import { createSessionList } from './files/session-list.js'
 import { createSessionLookup } from './files/session-lookup.js'
 import {
   type SavedSnapshotTiming,
@@ -79,6 +80,7 @@ export const createKeeperHost = (options: KeeperHostOptions) => {
       ? {}
       : { report: (message: string) => options.report?.({ message }) })
   })
+  const list = createSessionList(files, sessionsRoot)
   const history = createSessionHistory(files, options.report)
   const lookup = createSessionLookup(files)
   const processes = createKeeperProcesses({
@@ -298,7 +300,14 @@ export const createKeeperHost = (options: KeeperHostOptions) => {
     whileStopping: stopSignals.during,
     attach: allSessions.attachAll,
     retrySession: allSessions.retry,
-    release: allSessions.release,
+    release: (beforeClose?: Parameters<typeof allSessions.release>[0]) =>
+      allSessions.release(async () => {
+        try {
+          await beforeClose?.()
+        } finally {
+          list.close()
+        }
+      }),
     batchResult: receipts.batchResult,
     batchTurn: receipts.batchTurn,
     wasNotSubmitted: receipts.wasNotSubmitted,
@@ -677,6 +686,25 @@ export const createKeeperHost = (options: KeeperHostOptions) => {
         once: true
       })
       return promise
+    },
+
+    startSessionList: list.start,
+    seedSessionList: list.seed,
+    listSessionIds: list.ids,
+    listedSessionSnapshot(sessionId: SessionId) {
+      const live = roster.get(sessionId)
+      const saved = list.snapshot(
+        sessionId,
+        gates.isHeld(sessionId),
+        live?.requests
+      )
+      return {
+        ...saved,
+        child:
+          live?.store.definition.incarnation === saved.definition.incarnation
+            ? (live.child ?? undefined)
+            : undefined
+      }
     },
 
     sessionViewSnapshot(sessionId: SessionId, timing?: SavedSnapshotTiming) {

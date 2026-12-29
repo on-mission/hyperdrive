@@ -65,6 +65,11 @@ import type {
 import { grokProviderId } from '../providers/grok-cli/provider-id.js'
 import type { DeferredCommand } from './commands.js'
 import { carriesMessage, isHeldQueueCommand, isPrompt } from './commands.js'
+import {
+  type DeferredViewFact,
+  type StoreViewUpdate,
+  sessionViewObserver
+} from './files/session-view-updates.js'
 import type {
   CommandEntry,
   CommandResult,
@@ -569,8 +574,19 @@ const writePortableValues = false
  */
 export const sessionStoreVersion = 15
 
+const deferredViewFact = (
+  command: DeferredCommand['command']
+): DeferredViewFact | undefined =>
+  carriesMessage(command) || command.type === 'steer'
+    ? true
+    : command.type === 'reply' || command.type === 'answer'
+      ? command.request
+      : undefined
+
 export class DurableSessionStore<Body extends JsonValue> {
   private currentDefinition: SessionDefinition
+  private readonly viewObserver: ReturnType<typeof sessionViewObserver>
+  private pendingView?: StoreViewUpdate
   readonly ledger: SessionLedger
   readonly directory: string
 
@@ -592,6 +608,7 @@ export class DurableSessionStore<Body extends JsonValue> {
   ) {
     this.db = db
     this.directory = directory
+    this.viewObserver = sessionViewObserver(directory)
     this.currentDefinition = definition
     const commands = table<CommandEntry>(
       db,
@@ -624,7 +641,7 @@ export class DurableSessionStore<Body extends JsonValue> {
           if (entry.result?.refused !== undefined) {
             this.transaction(() => {
               save()
-              this.finishDeferred.run(key)
+              this.finishDeferred(key)
             })
             return
           }
@@ -713,7 +730,9 @@ export class DurableSessionStore<Body extends JsonValue> {
         writePortableValues ? encodeSavedValue(initial) : serialize(initial)
       )
       db.exec('COMMIT')
-      return new DurableSessionStore(directory, db, definition)
+      const store = new DurableSessionStore<Body>(directory, db, definition)
+      store.updateView({ refresh: true })
+      return store
     } catch (error) {
       db.close()
       throw error
@@ -796,8 +815,41 @@ export class DurableSessionStore<Body extends JsonValue> {
     work()
   }
 
-  private finishTransaction(result: 'COMMIT' | 'ROLLBACK'): void {
+  private updateView(update: StoreViewUpdate): void {
+    const observer = this.viewObserver()
+    if (observer === undefined) return
+    if (this.db.isTransaction) {
+      this.pendingView = { ...this.pendingView, ...update }
+      return
+    }
+    try {
+      observer(this as unknown as DurableSessionStore<JsonValue>, update)
+    } catch {
+      // A derived list observer cannot change a durable write's result.
+    }
+  }
+
+  private updateDeferredView(id: string, value: DeferredViewFact | null): void {
+    if (this.viewObserver() === undefined) return
+    const changes = this.pendingView?.deferred ?? new Map()
+    changes.set(id, value)
+    this.updateView({ deferred: changes })
+  }
+
+  private finishTransaction(
+    result: 'COMMIT' | 'ROLLBACK',
+    definition?: SessionDefinition
+  ): void {
     this.db.exec(result)
+    const pending = this.pendingView
+    delete this.pendingView
+    if (result === 'ROLLBACK') return
+    if (definition !== undefined) this.currentDefinition = definition
+    if (pending !== undefined || definition !== undefined)
+      this.updateView({
+        ...pending,
+        ...(definition === undefined ? {} : { definition })
+      })
   }
 
   private stateFields(row: Record<string, unknown>) {
@@ -847,6 +899,8 @@ export class DurableSessionStore<Body extends JsonValue> {
           activeTurnId
         )
     )
+    if (this.viewObserver() !== undefined)
+      this.updateView({ state: { resume, resumeStatus, activeTurnId } })
   }
 
   markExited(): void {
@@ -867,6 +921,7 @@ export class DurableSessionStore<Body extends JsonValue> {
         .run(this.encode(definition), definition.incarnation)
     )
     this.currentDefinition = definition
+    this.updateView({ definition })
   }
 
   saveRestart(plan: RestartPlan): void {
@@ -949,7 +1004,7 @@ export class DurableSessionStore<Body extends JsonValue> {
             saved.delivery ?? { delivery: 'unknown' },
             -1
           )
-          this.finishDeferred.run(saved.input.id)
+          this.finishDeferred(saved.input.id)
         }
       }
       if (plan.retryUnstartedPrompt !== undefined)
@@ -985,8 +1040,8 @@ export class DurableSessionStore<Body extends JsonValue> {
             })
       })
       this.advanceHistory(0, [], { resetSettings: true })
-      this.finishTransaction('COMMIT')
-      this.currentDefinition = definition
+      this.updateView({ refresh: true })
+      this.finishTransaction('COMMIT', definition)
     } catch (error) {
       this.finishTransaction('ROLLBACK')
       throw error
@@ -1283,10 +1338,13 @@ export class DurableSessionStore<Body extends JsonValue> {
       .batch.hostTools?.[Number(row['offset'])]
   }
 
-  private get finishDeferred() {
-    return this.db.prepare(
+  private finishDeferredStatement?: StatementSync
+  private finishDeferred(id: string): void {
+    this.finishDeferredStatement ??= this.db.prepare(
       'UPDATE deferred_commands SET finished = 1 WHERE id = ? AND finished = 0'
     )
+    const result = this.finishDeferredStatement.run(id)
+    if (result.changes !== 0) this.updateDeferredView(id, null)
   }
 
   stageCreation(
@@ -1323,6 +1381,7 @@ export class DurableSessionStore<Body extends JsonValue> {
       for (const [binding, resume] of seedResumes)
         saveResume.run(this.encode(resume), binding)
       this.advanceHistory(seed.length, seed, { seed: true })
+      this.updateView({ refresh: true })
       if (scratch !== undefined)
         this.db
           .prepare('INSERT INTO scratch_ownership VALUES (?)')
@@ -1510,6 +1569,7 @@ export class DurableSessionStore<Body extends JsonValue> {
       this.db
         .prepare('INSERT INTO promotion VALUES (?, ?, ?)')
         .run(plan.result.to, historyBase, Number(hasUserMessages))
+      this.updateView({ refresh: true })
     })
   }
 
@@ -1520,7 +1580,7 @@ export class DurableSessionStore<Body extends JsonValue> {
         .get(plan.input.operationId)
       const prior =
         previous === undefined ? undefined : unpack<ReplacementPlan>(previous)
-      if (
+      const changedCommitted =
         prior?.step === 'committed' &&
         (plan.step !== 'committed' ||
           prior.result.to !== plan.result.to ||
@@ -1532,8 +1592,7 @@ export class DurableSessionStore<Body extends JsonValue> {
             prior.input.historyChange,
             plan.input.historyChange
           ))
-      )
-        this.rewriteHistoryGeneration()
+      if (changedCommitted) this.rewriteHistoryGeneration()
       this.db
         .prepare(`
         INSERT INTO replacements VALUES (?, ?) ON CONFLICT(id) DO UPDATE SET value = excluded.value
@@ -1551,6 +1610,7 @@ export class DurableSessionStore<Body extends JsonValue> {
               : { sequenceBaseline: prior.sequenceBaseline })
           })
         )
+      if (changedCommitted) this.updateView({ refresh: true })
     }
     if (this.db.isTransaction) save()
     else this.transaction(save)
@@ -1647,7 +1707,21 @@ export class DurableSessionStore<Body extends JsonValue> {
         .prepare('INSERT INTO deferred_commands(id, value) VALUES (?, ?)')
         .run(input.id, this.encode({ input, epoch }))
     )
+    const fact = deferredViewFact(input.command)
+    if (fact !== undefined) this.updateDeferredView(input.id, fact)
     return { delivery: 'queued' }
+  }
+
+  deferredViewFacts(): Map<string, DeferredViewFact> {
+    const facts = new Map<string, DeferredViewFact>()
+    for (const row of this.db
+      .prepare('SELECT value FROM deferred_commands WHERE finished = 0')
+      .iterate()) {
+      const { input } = unpack<DeferredRow>(row)
+      const fact = deferredViewFact(input.command)
+      if (fact !== undefined) facts.set(input.id, fact)
+    }
+    return facts
   }
 
   async unsentDeferredPrompts(): Promise<DeferredCommand[]> {
@@ -1733,6 +1807,7 @@ export class DurableSessionStore<Body extends JsonValue> {
   ): void {
     const current = this.deferred(id)
     if (current === undefined || current.delivery !== undefined) return
+    const finished = !waitsForDeferredTurn(current.input, delivery)
     this.write(() =>
       this.db
         .prepare(
@@ -1744,10 +1819,11 @@ export class DurableSessionStore<Body extends JsonValue> {
             delivery,
             dispatchedAt: current.dispatchedAt ?? dispatchedAt
           }),
-          waitsForDeferredTurn(current.input, delivery) ? 0 : 1,
+          Number(finished),
           id
         )
     )
+    if (finished) this.updateDeferredView(id, null)
   }
 
   private transaction(work: () => void | boolean): void {
@@ -2180,10 +2256,12 @@ export class DurableSessionStore<Body extends JsonValue> {
         changed = true
       }
     }
-    if (changed)
+    if (changed) {
       this.db
         .prepare('UPDATE history_head SET value = ?')
         .run(serialize(summary))
+      this.updateView({ summary })
+    }
   }
 
   private advanceHistory(
@@ -2417,6 +2495,7 @@ export class DurableSessionStore<Body extends JsonValue> {
     this.db
       .prepare('UPDATE history_head SET value = ?')
       .run(this.encode(summary))
+    this.updateView({ summary })
   }
 
   /** Whether this store has the type index. A store that does not is read in full. */
@@ -3677,9 +3756,9 @@ export class DurableSessionStore<Body extends JsonValue> {
           .prepare('UPDATE bindings SET value = ? WHERE id = ?')
           .run(this.encode(definition), definition.incarnation)
       if (batch.starts?.some(start => start.commandId !== undefined)) {
-        const finish = this.finishDeferred
         for (const start of batch.starts)
-          if (start.commandId !== undefined) finish.run(start.commandId)
+          if (start.commandId !== undefined)
+            this.finishDeferred(start.commandId)
       }
       this.saveState(state)
       if (state.pendingHandoff != null) {
@@ -3722,8 +3801,10 @@ export class DurableSessionStore<Body extends JsonValue> {
       )
       for (const id of unconfirmedSteers) this.recordUnconfirmedSteer(id)
       slice?.phase('historyHead')
-      this.finishTransaction('COMMIT')
-      this.currentDefinition = definition
+      this.finishTransaction(
+        'COMMIT',
+        latestTools === undefined ? undefined : definition
+      )
     } catch (error) {
       if (began) this.finishTransaction('ROLLBACK')
       throw error

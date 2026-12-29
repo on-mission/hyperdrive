@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto'
 import { rm, stat } from 'node:fs/promises'
 import type { JsonValue, SessionId } from '../../events/values.js'
 import { type AgentResult, failure } from '../failed.js'
+import { removeSessionView } from '../files/session-view-updates.js'
 import { DurableSessionStore } from '../session-store.js'
 import type { ChangeContext } from './context.js'
 import { changeDiagnostic } from './diagnostic.js'
@@ -44,6 +45,7 @@ export const createDelete = ({
         }))
       ) {
         files.invalidatePastViews(input.sessionId)
+        removeSessionView(root)
         return { ok: true }
       }
       const directory = files.withIndex(input.sessionId, index => {
@@ -65,6 +67,7 @@ export const createDelete = ({
       const removed = diagnostic('folder-remove')
       try {
         await rm(root, { recursive: true, force: true })
+        removeSessionView(root)
         files.invalidatePastViews(input.sessionId)
         removed()
       } catch (error) {
