@@ -134,16 +134,29 @@ test('lazy preparation yields, persists progress, and restarts from the last com
   }
   DurableSessionStore.open(directory, { migrate: true }).close()
   expect(state()).toBeUndefined()
-  let interrupted = false
+  let yielded = false
   const seen = setImmediate().then(() => {
-    interrupted = true
-    return state()?.cursor
+    yielded = true
   })
-  const first = reader(() => {
-    if (interrupted) throw new Error('host closed')
-  }).read(view(), 5, {})
-  await expect(first).rejects.toThrow('host closed')
-  await expect(seen).resolves.toBe(pageRows)
+  let interrupted = false
+  const originalSave = MessageTailStore.prototype.save
+  const save = vi
+    .spyOn(MessageTailStore.prototype, 'save')
+    .mockImplementation(function (this: MessageTailStore, ...args) {
+      const result = originalSave.apply(this, args)
+      if (args[0].cursor === pageRows) interrupted = true
+      return result
+    })
+  try {
+    const first = reader(() => {
+      if (interrupted) throw new Error('host closed')
+    }).read(view(), 5, {})
+    await expect(first).rejects.toThrow('host closed')
+  } finally {
+    save.mockRestore()
+  }
+  await seen
+  expect(yielded).toBe(true)
   expect(state()?.cursor).toBe(pageRows)
 
   const expected = recentPart(full(), 5, {})
@@ -501,8 +514,9 @@ test('a legacy tail stays readable while a sequenced index is staged and retired
   const watchSave = vi
     .spyOn(MessageTailStore.prototype, 'save')
     .mockImplementation(function (this: MessageTailStore, ...args) {
-      saved.apply(this, args)
+      const result = saved.apply(this, args)
       if (this.slot !== 0 && args[0].cursor > 0) writing.resolve()
+      return result
     })
   onTestFinished(() => watchSave.mockRestore())
   const retired = MessageTailStore.prototype.clearRows

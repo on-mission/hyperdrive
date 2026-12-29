@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto'
 import { setImmediate } from 'node:timers/promises'
 import {
   createSharedProjection,
@@ -18,6 +19,7 @@ import {
   pageRows
 } from '../host/files/session-history.js'
 import type { createKeeperHost } from '../host/host.js'
+import { createMessageTailSaver } from '../host/message-tail-save.js'
 import type {
   MessageTailHead,
   MessageTailPoint,
@@ -223,7 +225,7 @@ export const createMessageTail = (
     )
 
   const checkpoint = (project: Project, epoch: string) => {
-    const { projection, ...sequence } = project.checkpoint()
+    const { projection, ...sequence } = project.checkpoint(false)
     return { checkpoint: projection, sequence, epoch }
   }
 
@@ -267,6 +269,7 @@ export const createMessageTail = (
     const timing = timedStoreWork?.('message-tail', id, view.tail.incarnation)
     await host.prepareMessageTailSlots(view, assertOpen)
     let slice = timing?.start()
+    let saver: ReturnType<typeof createMessageTailSaver> | undefined
     const through = stableThrough(view)
     try {
       const selection = index(id, store => {
@@ -406,9 +409,46 @@ export const createMessageTail = (
                 : head.savedCheckpoint,
             ...checkpoint(project, view.epoch)
           }
-          slice?.phase('cloneCheckpoint')
+          slice?.end('saveCheckpoint')
+          slice = undefined
           assertOpen()
-          write(store => store.save(saved, messages))
+          saver ??= createMessageTailSaver()
+          const bytes = await saver.encode(saved, assertOpen)
+          const chunk = 128 * 1024
+          let value: Uint8Array | { messageTailPayload: string } = bytes
+          if (bytes.byteLength > chunk) {
+            const payload = randomUUID()
+            for (let offset = 0; offset < bytes.byteLength; offset += chunk) {
+              assertOpen()
+              const writeSlice = timing?.start()
+              write(store =>
+                store.stagePayload(
+                  payload,
+                  offset,
+                  bytes.subarray(offset, offset + chunk)
+                )
+              )
+              writeSlice?.end('stageCheckpoint')
+              await setImmediate()
+            }
+            value = { messageTailPayload: payload }
+          }
+          assertOpen()
+          slice = timing?.start()
+          const retired = write(store => store.save(saved, messages, value))
+          slice?.end('publishCheckpoint')
+          slice = undefined
+          if (retired !== undefined) {
+            for (;;) {
+              assertOpen()
+              const cleanup = timing?.start()
+              const more = write(store => store.discardPayload(retired))
+              cleanup?.end('retireCheckpoint')
+              if (!more) break
+              await setImmediate()
+            }
+          }
+          slice = timing?.start()
           head = saved
           messages.length = 0
         } else if (cursor < view.historyRevision) flush()
@@ -441,6 +481,7 @@ export const createMessageTail = (
     } finally {
       slice?.end('tailBookkeeping')
       timing?.finish()
+      await saver?.close()
     }
   }
 

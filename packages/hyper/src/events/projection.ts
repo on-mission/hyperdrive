@@ -562,14 +562,16 @@ export const createSharedProjection = (
     sessionState: () => state.record,
     hasPending: orderApprovals.hasPending,
     hasPendingIssue: orderApprovals.hasPendingIssue,
-    checkpoint: (): SharedProjectionCheckpoint =>
-      structuredClone({
+    checkpoint: (copy = true): SharedProjectionCheckpoint => {
+      const snapshot = {
         projection,
         order: { ...order, pending: orderApprovals.pending() },
         state,
         quit,
         usageProviders
-      }),
+      }
+      return copy ? structuredClone(snapshot) : snapshot
+    },
     readerCheckpoint(
       anchor: SharedEntry
     ): SharedProjectionCheckpoint | undefined {

@@ -67,6 +67,12 @@ const prefix = (slot: MessageTailSlot) =>
   slot === 0 ? 'message_tail_' : 'message_tail_next_'
 const trimRows = 128
 
+type PayloadPointer = { readonly messageTailPayload: string }
+const payloadPointer = (value: unknown): value is PayloadPointer =>
+  value != null &&
+  typeof value === 'object' &&
+  typeof (value as Partial<PayloadPointer>).messageTailPayload === 'string'
+
 /** The session-wide message index lives beside the turn index in the root store. */
 export class MessageTailStore {
   private readonly db: DatabaseSync
@@ -201,8 +207,16 @@ export class MessageTailStore {
   ): T | undefined {
     if (row === undefined) return undefined
     try {
-      const value = deserialize(row['value'] as Uint8Array) as T
-      if (valid(value)) return value
+      let value: unknown = deserialize(row['value'] as Uint8Array)
+      if (payloadPointer(value)) {
+        const parts = this.prepare(`
+          SELECT bytes FROM message_tail_payload WHERE payload = ? ORDER BY part
+        `).all(value.messageTailPayload)
+        value = deserialize(
+          Buffer.concat(parts.map(part => part['bytes'] as Uint8Array))
+        )
+      }
+      if (valid(value as T)) return value as T
     } catch (cause) {
       throw new UnreadableMessageTail('Could not decode the message index.', {
         cause
@@ -243,7 +257,9 @@ export class MessageTailStore {
     this.transaction(() => {
       for (const [table, key] of [
         ['message', 'number'],
-        ['checkpoint', 'cursor']
+        ['checkpoint', 'cursor'],
+        ['payload', 'rowid'],
+        ['payload_ref', 'rowid']
       ]) {
         if (!this.exists(prefix(this.slot) + table)) continue
         const result = this.prepare(
@@ -297,19 +313,80 @@ export class MessageTailStore {
     })
   }
 
-  save(head: MessageTailHead, messages: readonly TailMessage[] = []): void {
+  stagePayload(payload: string, part: number, bytes: Uint8Array): void {
+    this.db.exec(
+      this.sql(`
+      CREATE TABLE IF NOT EXISTS message_tail_payload (
+        payload TEXT, part INTEGER, bytes BLOB NOT NULL, PRIMARY KEY (payload, part)
+      );
+      CREATE TABLE IF NOT EXISTS message_tail_payload_ref (
+        cursor INTEGER PRIMARY KEY, payload TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS message_tail_payload_ref_id
+        ON message_tail_payload_ref (payload)
+    `)
+    )
+    this.prepare('INSERT INTO message_tail_payload VALUES (?, ?, ?)').run(
+      payload,
+      part,
+      bytes
+    )
+  }
+
+  discardPayload(payload: string): boolean {
+    if (!this.exists(prefix(this.slot) + 'payload')) return false
+    const removed = this.prepare(`
+      DELETE FROM message_tail_payload WHERE rowid IN (
+        SELECT rowid FROM message_tail_payload WHERE payload = ? AND
+          NOT EXISTS (SELECT 1 FROM message_tail_payload_ref WHERE payload = ?)
+          LIMIT 4
+      )
+    `).run(payload, payload).changes
+    return removed === 4
+  }
+
+  save(
+    head: MessageTailHead,
+    messages: readonly TailMessage[] = [],
+    prepared?: Uint8Array | PayloadPointer
+  ): string | undefined {
+    let retired: string | undefined
     this.transaction(() => {
       this.db.exec(this.sql('DELETE FROM message_tail_open'))
       this.writeMessages(messages)
-      const value = serialize(head)
+      const checkpoint = head.savedCheckpoint === head.cursor && head.cursor > 0
+      const value =
+        prepared instanceof Uint8Array ? prepared : serialize(prepared ?? head)
+      const payload = payloadPointer(prepared)
+        ? prepared.messageTailPayload
+        : undefined
+      if (this.exists(prefix(this.slot) + 'payload_ref')) {
+        const previous = this.prepare(
+          'SELECT payload FROM message_tail_payload_ref WHERE cursor = -1'
+        ).get()
+        retired = previous?.['payload'] as string | undefined
+        const update = (cursor: number) => {
+          if (payload === undefined)
+            this.prepare(
+              'DELETE FROM message_tail_payload_ref WHERE cursor = ?'
+            ).run(cursor)
+          else
+            this.prepare(
+              'INSERT OR REPLACE INTO message_tail_payload_ref VALUES (?, ?)'
+            ).run(cursor, payload)
+        }
+        update(-1)
+        if (checkpoint) update(head.cursor)
+      }
       this.prepare(
         'INSERT OR REPLACE INTO message_tail_head VALUES (1, ?)'
       ).run(value)
-      if (head.savedCheckpoint === head.cursor && head.cursor > 0)
+      if (checkpoint)
         this.prepare(
           'INSERT OR REPLACE INTO message_tail_checkpoint VALUES (?, ?, ?)'
         ).run(head.cursor, head.messages, value)
     })
+    return retired
   }
 
   saveOpen(
