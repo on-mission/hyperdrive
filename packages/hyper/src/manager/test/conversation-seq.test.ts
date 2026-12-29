@@ -61,7 +61,10 @@ const fixture = async (beforeOpen?: (root: string) => void) => {
 
 const read = async (
   manager: Pick<SessionManager, 'read'>,
-  input: Omit<Parameters<SessionManager['read']>[0], 'sessionId'> = {}
+  input: Omit<
+    Extract<Parameters<SessionManager['read']>[0], { entries?: never }>,
+    'sessionId'
+  > = {}
 ) => {
   const entries: SharedEntry[] = []
   const result = await manager.read({ sessionId, ...input }, entry => {
@@ -353,6 +356,245 @@ test('served reads and subscriptions preserve sequence positions and reset', asy
     reset()
   } finally {
     await server.close()
+  }
+})
+
+const readEntryPage = async (
+  manager: Pick<SessionManager, 'read'>,
+  input: Omit<
+    Extract<Parameters<SessionManager['read']>[0], { entries: number }>,
+    'sessionId'
+  >
+) => {
+  const entries: SharedEntry[] = []
+  const result = await manager.read({ sessionId, ...input }, entry => {
+    entries.push(entry)
+  })
+  return { ...result, entries }
+}
+
+test('typed entry windows warm without walking and page by exclusive position over the wire', async () => {
+  const openHost = keeperHost.createKeeperHost
+  const walk = vi.fn()
+  const host = vi
+    .spyOn(keeperHost, 'createKeeperHost')
+    .mockImplementation(options => {
+      const host = openHost(options)
+      return {
+        ...host,
+        historyPages(...args) {
+          walk()
+          return host.historyPages(...args)
+        }
+      }
+    })
+  onTestFinished(() => host.mockRestore())
+  const { root, manager, path } = await fixture()
+  const store = DurableSessionStore.open(path)
+  try {
+    store.appendHistory(
+      'sparse',
+      Array.from(
+        { length: 660 },
+        (_, i) =>
+          makeEntry(
+            sessionId,
+            i % 200 === 0
+              ? { type: 'notice', message: `notice ${i}` }
+              : { type: 'message.user', text: `message ${i}`, steer: false },
+            `sparse-${i}`,
+            1
+          ) as JsonValue
+      )
+    )
+    store.appendHistory('usage', [
+      makeEntry(
+        sessionId,
+        {
+          type: 'usage',
+          turnId: 'usage-turn',
+          model: 'gpt-5.4',
+          tokens: {
+            input: 1,
+            cachedRead: 0,
+            cacheCreation: 0,
+            output: 1,
+            reasoning: 0,
+            total: 2
+          },
+          cost: null,
+          context: { used: null, limit: null }
+        },
+        'usage-entry',
+        1
+      ) as JsonValue
+    ])
+  } finally {
+    store.close()
+  }
+  const server = await serveSessionManager(manager)
+  try {
+    const client = await connectSessionManager({ dataDirectory: root })
+    const input = { entries: 2, types: ['notice', 'usage'] as const }
+    expect(await readEntryPage(client, input)).toMatchObject({
+      ready: false,
+      entries: []
+    })
+    expect(walk).not.toHaveBeenCalled()
+    const full = await read(manager)
+    const matches = full.entries.filter(
+      entry => entry.type === 'notice' || entry.type === 'usage'
+    )
+    expect(matches.at(-1)).toMatchObject({
+      type: 'usage',
+      modelName: expect.anything()
+    })
+    walk.mockClear()
+    await expect
+      .poll(() => readEntryPage(client, input))
+      .toMatchObject({
+        ready: true,
+        older: true,
+        newer: false,
+        entries: matches.slice(-2)
+      })
+    const epoch = full.epoch!
+    const before = { epoch, seq: matches.at(-2)!.seq! }
+    expect(await readEntryPage(client, { ...input, before })).toMatchObject({
+      ready: true,
+      older: true,
+      newer: true,
+      entries: matches.slice(-4, -2)
+    })
+    expect(
+      await readEntryPage(client, {
+        ...input,
+        before: { ...before, epoch: 'stale' }
+      })
+    ).toMatchObject({
+      reset: true,
+      epoch,
+      entries: []
+    })
+    expect(walk).not.toHaveBeenCalled()
+  } finally {
+    await server.close()
+  }
+})
+
+test('typed entries replay nearby large releases and stage payloads beyond a long hold', async () => {
+  const { manager, path } = await fixture()
+  const large = 'large'.repeat(1600)
+  const item = (id: string, fields: object) =>
+    makeEntry(sessionId, fields, id, 1) as JsonValue
+  const store = DurableSessionStore.open(path)
+  try {
+    store.appendHistory('large-and-held', [
+      item('nearby', { type: 'notice', message: large }),
+      item('start', { type: 'turn.started', turnId: 'hold-turn' }),
+      item('request', {
+        type: 'approval.requested',
+        turnId: 'hold-turn',
+        approvalId: 'hold',
+        subject: { kind: 'command', command: 'pwd' },
+        choices: [
+          { id: 'allow', origin: 'request', effect: 'approve', scope: 'once' }
+        ]
+      }),
+      item('end', {
+        type: 'turn.completed',
+        turnId: 'hold-turn',
+        outcome: 'completed'
+      }),
+      ...Array.from({ length: 530 }, (_, i) =>
+        item(`held-${i}`, {
+          type: 'message.user',
+          text: 'held',
+          steer: false
+        })
+      ),
+      item('distant', { type: 'notice', message: large }),
+      item('resolved', {
+        type: 'approval.resolved',
+        turnId: 'hold-turn',
+        approvalId: 'hold',
+        outcome: 'withdrawn'
+      })
+    ])
+  } finally {
+    store.close()
+  }
+  const full = await read(manager, { raw: true })
+  const expected = full.entries
+    .filter(entry => entry.type === 'notice')
+    .slice(-2)
+  expect(expected.map(entry => entry.id)).toEqual(['nearby', 'distant'])
+  await expect
+    .poll(() => readEntryPage(manager, { entries: 2, types: ['notice'] }))
+    .toMatchObject({ ready: true, entries: expected })
+  const check = new DatabaseSync(join(path, 'session.sqlite'), {
+    readOnly: true
+  })
+  try {
+    const mode = check.prepare(
+      'SELECT mode FROM message_tail_release WHERE seq = ?'
+    )
+    expect(expected.map(entry => mode.get(entry.seq!)?.['mode'])).toEqual([
+      'replay',
+      'payload'
+    ])
+  } finally {
+    check.close()
+  }
+})
+
+test('typed raw entry windows restore the saved frame and exclude healthy raw slots from display', async () => {
+  const { root, manager, path } = await fixture()
+  const store = DurableSessionStore.open(path)
+  try {
+    await store.commit({
+      savedSeq: 1,
+      activeTurnId: null,
+      resume: undefined,
+      display: [],
+      raw: [
+        {
+          type: 'raw',
+          key: 'tail-raw' as SourceKey,
+          at: 10,
+          label: 'vendor',
+          frame: { text: 'complete vendor payload' }
+        }
+      ],
+      ends: []
+    })
+  } finally {
+    store.close()
+  }
+  const full = await read(manager, { raw: true })
+  const raw = full.entries.filter(entry => entry.type === 'raw')
+  expect(raw).toHaveLength(1)
+  await expect
+    .poll(() =>
+      readEntryPage(manager, { entries: 2, types: ['raw'], raw: true })
+    )
+    .toMatchObject({ ready: true, entries: raw })
+  expect(
+    await readEntryPage(manager, { entries: 2, types: ['raw'] })
+  ).toMatchObject({ ready: true, entries: [] })
+  await manager.close()
+  const reopened = await createTestSessionManager({
+    dataDirectory: root,
+    socketRoot: root,
+    keeperBinary: '/nonexistent',
+    providers: []
+  })
+  try {
+    expect(
+      await readEntryPage(reopened, { entries: 2, types: ['raw'], raw: true })
+    ).toMatchObject({ ready: true, entries: raw })
+  } finally {
+    await reopened.close()
   }
 })
 

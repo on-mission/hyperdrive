@@ -7,6 +7,12 @@ import { rowEndSequence } from '../events/sequence.js'
 import type { SequencedProjectionCheckpoint } from '../events/sequenced-projection.js'
 import { messageTailSchema } from './store-migrations/12-message-tail.js'
 
+import {
+  MessageTailReleases,
+  type ReleasePublication,
+  type TailRelease
+} from './message-tail-release.js'
+
 export type TailRawSlot = {
   file?: string
   position: number
@@ -137,6 +143,10 @@ export class MessageTailStore {
       'SELECT value FROM message_tail_generation WHERE id = 1'
     ).get()
     return Number(row?.['value'] ?? 0)
+  }
+
+  releases(): MessageTailReleases {
+    return new MessageTailReleases(this.db, prefix(this.slot))
   }
 
   retired(): MessageTailSlot | undefined {
@@ -412,6 +422,7 @@ export class MessageTailStore {
   }
 
   private invalidateHead(): void {
+    this.releases().invalidate()
     const head = this.exists(`${prefix(this.slot)}head`)
       ? this.prepare('DELETE FROM message_tail_head WHERE id = 1').run()
       : undefined
@@ -463,11 +474,13 @@ export class MessageTailStore {
         ['message', 'number'],
         ['checkpoint', 'cursor'],
         ['seek_metadata', 'key'],
+        ['release', 'seq'],
+        ['release_payload', 'rowid'],
         ['payload', 'rowid'],
         ['payload_ref', 'rowid']
-      ]) {
+      ] as const) {
         if (!this.exists(prefix(this.slot) + table)) continue
-        const limit = table === 'payload' ? 4 : trimRows
+        const limit = table.endsWith('payload') ? 4 : trimRows
         const result = this.prepare(
           `DELETE FROM message_tail_${table} WHERE ${key} IN
           (SELECT ${key} FROM message_tail_${table} ORDER BY ${key} LIMIT ?)`
@@ -511,11 +524,16 @@ export class MessageTailStore {
     }
   }
 
-  stage(messages: readonly TailMessage[]): void {
-    if (messages.length === 0) return
+  stage(
+    messages: readonly TailMessage[],
+    releases: readonly TailRelease[] = []
+  ): void {
+    if (messages.length === 0 && releases.length === 0) return
     this.transaction(() => {
-      this.db.exec(this.sql('DELETE FROM message_tail_open'))
+      if (messages.length > 0)
+        this.db.exec(this.sql('DELETE FROM message_tail_open'))
       this.writeMessages(messages)
+      this.releases().write(releases)
     })
   }
 
@@ -555,12 +573,14 @@ export class MessageTailStore {
     head: MessageTailHead,
     messages: readonly TailMessage[] = [],
     prepared?: Uint8Array | PayloadPointer,
-    rawSlots: readonly TailRawSlot[] = []
+    rawSlots: readonly TailRawSlot[] = [],
+    releases?: ReleasePublication
   ): string | undefined {
     let retired: string | undefined
     this.publish(rawSlots, () => {
       this.db.exec(this.sql('DELETE FROM message_tail_open'))
       this.writeMessages(messages)
+      if (releases !== undefined) this.releases().publish(releases)
       const checkpoint = head.savedCheckpoint === head.cursor && head.cursor > 0
       // Keep the small admission facts beside the checkpoint and publish
       // them atomically with its payload.
@@ -632,10 +652,12 @@ export class MessageTailStore {
     tail: OpenMessageTail,
     messages: readonly TailMessage[] = [],
     retire?: MessageTailSlot,
-    rawSlots: readonly TailRawSlot[] = []
+    rawSlots: readonly TailRawSlot[] = [],
+    releases?: ReleasePublication
   ): void {
     this.publish(rawSlots, () => {
       this.writeMessages(messages)
+      if (releases !== undefined) this.releases().publish(releases)
       this.prepare(
         'INSERT OR REPLACE INTO message_tail_open VALUES (1, ?, ?)'
       ).run(version, serialize(tail))

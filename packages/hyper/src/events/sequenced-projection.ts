@@ -32,7 +32,8 @@ export const createSequencedProjection = (
   let drainingRow = false
   const iterate = function* (
     history: History,
-    observe?: Parameters<Projection['iterate']>[2]
+    observe?: Parameters<Projection['iterate']>[2],
+    observeUsage?: Parameters<Projection['iterate']>[3]
   ): Generator<SharedEntry | SequencedEntry> {
     if (drainingRow) throw Error('The previous projection row was not drained')
     for (const row of history.entries) {
@@ -44,7 +45,8 @@ export const createSequencedProjection = (
       for (const entry of projection.iterate(
         { ...history, entries: [row] },
         true,
-        observe
+        observe,
+        observeUsage
       )) {
         if (entry === undefined) continue
         const seq = entrySequence(position, index++)

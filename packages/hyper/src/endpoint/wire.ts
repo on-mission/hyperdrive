@@ -132,6 +132,7 @@ export const streamEndSchema = z.object({
   stream: z.literal('end'),
   older: z.boolean(),
   newer: z.boolean(),
+  ready: z.boolean().exactOptional(),
   /** Absent from a server that predates it. */
   historyVersion: historyVersionSchema.exactOptional(),
   epoch: z.string().exactOptional(),
@@ -423,6 +424,14 @@ export const serveRequestSchema = z.discriminatedUnion('operation', [
     types: z.array(z.string().min(1)).optional()
   }),
   z.object({
+    operation: z.literal('readEntries'),
+    sessionId: identifierSchema,
+    before: conversationCursorSchema.optional(),
+    entries: z.number().int().positive(),
+    raw: z.boolean().optional(),
+    types: z.tuple([z.string().min(1)]).rest(z.string().min(1))
+  }),
+  z.object({
     operation: z.literal('subscribe'),
     sessionId: identifierSchema,
     after: z.union([identifierSchema, conversationCursorSchema]).nullable(),
@@ -511,6 +520,7 @@ export const serveResponseSchemas = {
   leftAtOpen: z.array(leftAtOpenSchema).readonly(),
   versionsInUse: hyperVersionsSchema,
   read: sharedEntrySchema,
+  readEntries: sharedEntrySchema,
   readTurns: conversationPartSchema,
   subscribe: sharedEntrySchema,
   stopEverything: z.null()
