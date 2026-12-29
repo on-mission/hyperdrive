@@ -255,6 +255,90 @@ test('entry-ID reads use the stable tail checkpoint when the reader cache is col
   expect(from).toEqual([1024, undefined])
 })
 
+test('a stale message page combines the committed prefix and bounded append without preparing', async () => {
+  const { host, directory, append, reader, state, view, full } = fixture()
+  append('old', data(Array.from({ length: 1100 }, (_, i) => message(i))))
+  const tail = reader()
+  await tail.read(view(), 5, { raw: true })
+  const head = state()!
+  host.withRecent(sessionId, store =>
+    store.messageTailIndex().stage([
+      {
+        number: head.messages + 1,
+        page: head.cursor + 1,
+        entry: head.entries + 1,
+        id: 'unpublished',
+        type: 'message.user'
+      }
+    ])
+  )
+  const store = DurableSessionStore.open(directory)
+  try {
+    await store.commit({
+      savedSeq: 1,
+      activeTurnId: null,
+      resume: undefined,
+      display: [],
+      raw: [
+        {
+          type: 'raw',
+          key: 'new-vendor' as SourceKey,
+          at: 2,
+          frame: { data: 'vendor' }
+        }
+      ],
+      ends: []
+    })
+  } finally {
+    store.close()
+  }
+  append(
+    'new',
+    data([
+      message(1100),
+      message(1101),
+      item('new-tail', {
+        type: 'notice',
+        message: 'new tail'
+      })
+    ])
+  )
+  const snapshot = view()
+  const expected = full()
+  const range = vi.spyOn(DurableSessionStore.prototype, 'historyRange')
+  const prepare = vi.spyOn(host, 'prepareMessageTailSlots')
+  onTestFinished(() => {
+    range.mockRestore()
+    prepare.mockRestore()
+  })
+  for (const direction of [
+    {},
+    { raw: true },
+    { after: 'm1096', raw: true },
+    { after: 'm1082' },
+    { before: 'm1100', raw: true },
+    { before: 'm1095' },
+    { types: ['message.user', 'notice'] as const }
+  ]) {
+    range.mockClear()
+    const result = await tail.readPrepared(snapshot, 5, direction)
+    expectWindow(
+      result,
+      recentPart(
+        expected.filter(entry => deliversEntry(entry, direction)),
+        5,
+        direction
+      )
+    )
+    expect(range.mock.calls.length).toBeGreaterThan(0)
+    expect(range.mock.calls.every(([after]) => after >= 768)).toBe(true)
+  }
+  expect(
+    await tail.readPrepared(snapshot, 5, { before: 'unpublished' })
+  ).toBeUndefined()
+  expect(prepare).not.toHaveBeenCalled()
+})
+
 test('lazy preparation yields, persists progress, and restarts from the last committed page', async () => {
   const { host, directory, append, reader, state, view, full } = fixture()
   append('legacy', data(Array.from({ length: 600 }, (_, i) => message(i))))
@@ -729,6 +813,47 @@ test('a legacy tail stays readable while a sequenced index is staged and retired
     expect(store.open(snapshot.version)).toBeDefined()
   })
   expect(fullReads).toBe(0)
+})
+
+test('a wide legacy window replays from its own checkpoint', async () => {
+  const { directory, append, reader, view } = fixture()
+  append('prefix', data(Array.from({ length: 600 }, (_, i) => message(i))))
+  append(
+    'notices',
+    data(
+      Array.from({ length: 2100 }, (_, i) =>
+        item(`notice-${i}`, { type: 'notice', message: 'between messages' })
+      )
+    )
+  )
+  append('last', data([message(600)]))
+  const snapshot = view()
+  const tail = reader()
+  const expected = await tail.read(snapshot, 2, {})
+  const db = new DatabaseSync(join(directory, 'session.sqlite'))
+  try {
+    const row = db
+      .prepare('SELECT value FROM message_tail_head WHERE id = 1')
+      .get()!
+    const {
+      epoch: _,
+      sequence: __,
+      ...legacy
+    } = deserialize(row['value'] as Uint8Array)
+    db.prepare('UPDATE message_tail_head SET value = ?').run(
+      serialize({ ...legacy, logic: `${projectionVersion}:2` })
+    )
+  } finally {
+    db.close()
+  }
+  const range = vi.spyOn(DurableSessionStore.prototype, 'historyRange')
+  onTestFinished(() => range.mockRestore())
+  const page = await tail.readPrepared(snapshot, 2, {})
+  expect(page?.entries).toEqual(
+    expected?.entries.map(({ seq: _, ...entry }) => entry)
+  )
+  expect(range.mock.calls.length).toBeGreaterThan(0)
+  expect(range.mock.calls.every(([after]) => after >= 512)).toBe(true)
 })
 
 test('an out-of-row checkpoint cannot skip the remainder of a canonical row', async () => {
@@ -1423,10 +1548,12 @@ test.each([
   )
   try {
     const tail = reader()
-    expect(await tail.readPrepared(snapshot, 2, {})).toEqual({
-      rawSlotsWarming: true
+    expect(await tail.readPrepared(snapshot, 2, {})).toMatchObject({
+      entries: [{ id: 'm0' }, { id: 'm1' }],
+      through: rowEndSequence(snapshot.historyRevision)
     })
-    expect(decode).not.toHaveBeenCalled()
+    expect(decode).toHaveBeenCalledTimes(1)
+    decode.mockClear()
     expect(await tail.read(snapshot, 2, {})).toMatchObject({
       entries: [{ id: 'm0' }, { id: 'm1' }],
       through: rowEndSequence(snapshot.historyRevision)

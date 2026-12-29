@@ -160,12 +160,17 @@ export class MessageTailStore {
     return this.decode(row, checkpoint)
   }
 
-  anchor(id: string, type?: MessageType): TailMessage | undefined {
+  anchor(
+    id: string,
+    type?: MessageType,
+    through = Number.MAX_SAFE_INTEGER
+  ): TailMessage | undefined {
     return this.readMessage(
       this.prepare(`
-      SELECT * FROM message_tail_message WHERE id = ? ${type === undefined ? '' : 'AND type = ?'}
+      SELECT * FROM message_tail_message WHERE id = ? AND number <= ?
+      ${type === undefined ? '' : 'AND type = ?'}
       ORDER BY number DESC LIMIT 1
-    `).get(...(type === undefined ? [id] : [id, type]))
+    `).get(...(type === undefined ? [id, through] : [id, through, type]))
     )
   }
 
@@ -173,15 +178,32 @@ export class MessageTailStore {
     side: 'before' | 'after',
     pivot: number,
     offset: number,
-    type?: MessageType
+    type?: MessageType,
+    through = Number.MAX_SAFE_INTEGER
   ): TailMessage | undefined {
     const operator = side === 'before' ? '<' : '>'
     const order = side === 'before' ? 'DESC' : 'ASC'
     return this.readMessage(
       this.prepare(`
-      SELECT * FROM message_tail_message WHERE number ${operator} ? ${type === undefined ? '' : 'AND type = ?'}
+      SELECT * FROM message_tail_message WHERE number ${operator} ? AND number <= ?
+      ${type === undefined ? '' : 'AND type = ?'}
       ORDER BY number ${order} LIMIT 1 OFFSET ?
-    `).get(...(type === undefined ? [pivot, offset] : [pivot, type, offset]))
+    `).get(
+        ...(type === undefined
+          ? [pivot, through, offset]
+          : [pivot, through, type, offset])
+      )
+    )
+  }
+
+  countAfter(pivot: number, through: number, type?: MessageType): number {
+    return Number(
+      this.prepare(`
+      SELECT count(*) AS count FROM message_tail_message
+      WHERE number > ? AND number <= ? ${type === undefined ? '' : 'AND type = ?'}
+    `).get(
+        ...(type === undefined ? [pivot, through] : [pivot, through, type])
+      )?.['count'] ?? 0
     )
   }
 

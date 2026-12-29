@@ -1750,7 +1750,8 @@ export const createSessionManagerForKeeper = async (
     reportRejectedEvent,
     admitRead,
     (message, sessionId) => report(message, { sessionId }),
-    options.report === undefined ? undefined : timedStoreWork
+    options.report === undefined ? undefined : timedStoreWork,
+    prepareReadSlots
   )
   const savedSettings = (sessionId: string, value: unknown) => {
     if (value === undefined) return {}
@@ -3425,17 +3426,12 @@ export const createSessionManagerForKeeper = async (
               })
             | null
             | undefined
-          let warmingRawSlots = false
           try {
-            const prepared = await messageTail.readPrepared(
+            part = await messageTail.readPrepared(
               view,
               indexed.messages,
               indexed
             )
-            if (prepared != null && 'rawSlotsWarming' in prepared) {
-              warmingRawSlots = true
-              part = null
-            } else part = prepared
           } catch (error) {
             if (!(error instanceof UnreadableMessageTail)) throw error
             part = null
@@ -3448,7 +3444,7 @@ export const createSessionManagerForKeeper = async (
           if (part === null) {
             // Keep using the untyped recent cache while the tail index catches up.
             part =
-              indexed.raw || indexed.types !== undefined || warmingRawSlots
+              indexed.raw || indexed.types !== undefined
                 ? undefined
                 : await readRecent(
                     host,

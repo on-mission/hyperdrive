@@ -52,9 +52,8 @@ const checkpointRows = 256
 const entryChunk = 128
 const legacyIndexLogic = `${projectionVersion}:2`
 const indexLogic = `${legacyIndexLogic}:seq:${sequenceProjectionVersion}`
-const coldMessageWindowRows = 2048
+const maxUnindexedRows = 2048
 const vendorRaw = 'vendor-raw'
-const rawSlotsWarming = { rawSlotsWarming: true } as const
 
 // Full pages are immutable once written. Re-project the active store's last
 // partial page so an appended approval closure sees the same page as a full read.
@@ -136,8 +135,44 @@ const lastDelivered = (
   return last
 }
 
-const locate = (
+type MessagePositions = Pick<
+  MessageTailStore,
+  'anchor' | 'seek' | 'checkpointBefore'
+>
+
+/** Merge the unindexed suffix with the committed prefix. Staged messages
+ * beyond the captured head can be rewritten by the background builder. */
+const withSuffix = (
   store: MessageTailStore,
+  head: MessageTailHead,
+  suffix: readonly TailMessage[]
+): MessagePositions => ({
+  anchor: (id, type) =>
+    suffix.findLast(
+      message =>
+        message.id === id && (type === undefined || type === message.type)
+    ) ?? store.anchor(id, type, head.messages),
+  seek(side, pivot, offset, type) {
+    const matching = suffix.filter(
+      message =>
+        (type === undefined || message.type === type) &&
+        (side === 'before' ? message.number < pivot : message.number > pivot)
+    )
+    if (side === 'before')
+      return offset < matching.length
+        ? matching[matching.length - offset - 1]
+        : store.seek(side, pivot, offset - matching.length, type, head.messages)
+    const saved = store.seek(side, pivot, offset, type, head.messages)
+    if (saved !== undefined) return saved
+    const prefixCount =
+      pivot < head.messages ? store.countAfter(pivot, head.messages, type) : 0
+    return matching[offset - prefixCount]
+  },
+  checkpointBefore: number => store.checkpointBefore(number)
+})
+
+const locate = (
+  store: MessagePositions,
   head: MessageTailHead,
   tail: MessageTailPositions,
   count: number,
@@ -190,7 +225,8 @@ export const createMessageTail = (
     step: string,
     id: SessionId,
     incarnation: string | (() => string | undefined)
-  ) => StoreWork
+  ) => StoreWork,
+  onMissingSlots?: (view: HistorySnapshot) => void
 ) => {
   const pending = new Map<SessionId, Promise<void>>()
   const ready = new Map<SessionId, boolean>()
@@ -204,7 +240,7 @@ export const createMessageTail = (
     view: HistorySnapshot,
     from: number,
     through = view.historyRevision,
-    raw = false
+    raw: boolean | 'slots' = false
   ) => host.messageTailPages(view, from, through, raw)
 
   const projection = (id: SessionId, point?: MessageTailPoint, naming = true) =>
@@ -506,14 +542,15 @@ export const createMessageTail = (
     view: HistorySnapshot,
     direction: Direction,
     legacy: boolean,
-    range: NonNullable<ReturnType<typeof locate>>
+    range: NonNullable<ReturnType<typeof locate>>,
+    missingSlots: () => void
   ) => {
     const id = view.sessionId
     const { from, last, point, newer } = range
     const entries: SharedEntry[] = []
+    const raw = direction.raw === true ? true : 'slots'
     if (legacy) {
       const start = point?.cursor ?? 0
-      if (last.page - start > coldMessageWindowRows) return null
       const project = createSharedProjection(
         id,
         nameModel,
@@ -523,14 +560,8 @@ export const createMessageTail = (
       )
       let number = point?.entries ?? 0
       let work = 0
-      legacyWindow: for (const page of pages(
-        view,
-        start,
-        last.page,
-        direction.raw
-      )) {
-        if (page.some(row => row.missingRawSlots === true))
-          return rawSlotsWarming
+      legacyWindow: for (const page of pages(view, start, last.page, raw)) {
+        if (page.some(row => row.missingRawSlots === true)) missingSlots()
         for (const entry of project.iterate({ ...view, entries: page }, true)) {
           if (number === last.entry) break legacyWindow
           if (
@@ -564,10 +595,9 @@ export const createMessageTail = (
         view,
         point?.cursor ?? 0,
         last.page,
-        direction.raw
+        raw
       )) {
-        if (page.some(row => row.missingRawSlots === true))
-          return rawSlotsWarming
+        if (page.some(row => row.missingRawSlots === true)) missingSlots()
         for (const entry of projectPage(project, view, page)) {
           // One look-ahead distinguishes a cut inside this row from a
           // completed row without advancing the returned position further.
@@ -597,6 +627,42 @@ export const createMessageTail = (
     return { entries, older: from > 0, newer, through: covered }
   }
 
+  const extendForRead = async (
+    view: HistorySnapshot,
+    head: MessageTailHead,
+    direction: Direction,
+    missingSlots: () => void
+  ) => {
+    const tail: MessageTailPositions = {
+      cursor: head.cursor,
+      messages: head.messages,
+      entries: head.entries,
+      lastByType: new Map(head.lastByType)
+    }
+    const messages: TailMessage[] = []
+    const project = projection(view.sessionId, head, false)
+    const through = view.through ?? view.historyRevision
+    const raw = direction.raw === true ? true : 'slots'
+    for (const page of pages(view, head.cursor, through, raw)) {
+      assertOpen()
+      if (page.some(row => row.missingRawSlots === true)) missingSlots()
+      tail.cursor = page.at(-1)?.cursor.entry ?? tail.cursor
+      let work = 0
+      for (const entry of projectPage(project, view, page)) {
+        if (entry.seq === undefined) throw sequenceCapacity(view.sessionId)
+        const message = addEntry(tail, entry)
+        if (message !== undefined) messages.push(message)
+        if (++work === entryChunk) {
+          work = 0
+          await setImmediate()
+          assertOpen()
+        }
+      }
+      if (tail.cursor < through) await setImmediate()
+    }
+    return { tail, messages }
+  }
+
   const readWindow = async (
     view: HistorySnapshot,
     count: number,
@@ -613,20 +679,28 @@ export const createMessageTail = (
         const legacy =
           head?.logic === legacyIndexLogic &&
           head.prefix === prefixAt(view, head.cursor)
-        if (!legacy && !validHead(view, head)) return null
+        if (head === undefined || (!legacy && !validHead(view, head)))
+          return null
         const tail = store.open(view.version)
-        if (tail === undefined || head === undefined) return null
-        const range = locate(store, head, tail, count, direction)
-        const point = range?.point
+        const through = view.through ?? view.historyRevision
         if (
-          !legacy &&
-          point !== undefined &&
-          (point.epoch !== view.epoch || point.sequence === undefined)
+          tail === undefined &&
+          (legacy ||
+            head.cursor > through ||
+            through - head.cursor > maxUnindexedRows)
         )
-          throw new UnreadableMessageTail(
-            'The checkpoint does not match the sequence index.'
-          )
-        return { legacy, range, slot: store.slot, retired: store.retired() }
+          return null
+        const range =
+          tail === undefined
+            ? null
+            : locate(store, head, tail, count, direction)
+        return {
+          head,
+          legacy,
+          range,
+          slot: store.slot,
+          retired: store.retired()
+        }
       } catch (error) {
         if (error instanceof UnreadableMessageTail) store.invalidate()
         throw error
@@ -634,20 +708,63 @@ export const createMessageTail = (
     })
     if (prepared === null) return null
     ready.set(id, true)
-    const { legacy, range, slot, retired } = prepared
+    const { head, legacy, slot, retired } = prepared
     if (retired !== undefined && !pending.has(id))
       void serial(id, () => cleanRetired(id)).catch(error =>
         report(`Could not retire message tail: ${String(error)}`, id)
       )
-    if (range === undefined) return undefined
+    let needsRawSlots = false
+    const missingSlots = () => {
+      needsRawSlots = true
+    }
     try {
-      return await replayWindow(view, direction, legacy, range)
+      let { range } = prepared
+      if (range === null) {
+        const { tail, messages } = await extendForRead(
+          view,
+          head,
+          direction,
+          missingSlots
+        )
+        assertOpen()
+        range = index(id, store => {
+          const current = store.head()
+          if (
+            store.slot !== slot ||
+            current === undefined ||
+            current.epoch !== head.epoch ||
+            current.logic !== head.logic ||
+            current.cursor < head.cursor
+          )
+            return null
+          return locate(
+            withSuffix(store, head, messages),
+            head,
+            tail,
+            count,
+            direction
+          )
+        })
+      }
+      if (range == null) return range
+      const point = range.point
+      if (
+        !legacy &&
+        point !== undefined &&
+        (point.epoch !== view.epoch || point.sequence === undefined)
+      )
+        throw new UnreadableMessageTail(
+          'The checkpoint does not match the sequence index.'
+        )
+      return await replayWindow(view, direction, legacy, range, missingSlots)
     } catch (error) {
       if (error instanceof UnreadableMessageTail) {
         assertOpen()
         index(id, store => store.at(slot).invalidatePublished(view.version))
       }
       throw error
+    } finally {
+      if (needsRawSlots) onMissingSlots?.(view)
     }
   }
 
@@ -658,7 +775,7 @@ export const createMessageTail = (
       const part = await readWindow(view, count, direction)
       views.set(view.sessionId, view)
       await cleanRetired(view.sessionId)
-      return part != null && 'rawSlotsWarming' in part ? null : part
+      return part
     })
 
   const seekCheckpoint = (view: HistorySnapshot, after: string) =>
