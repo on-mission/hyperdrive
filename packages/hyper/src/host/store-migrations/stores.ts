@@ -114,7 +114,6 @@ export const migrateStoreFile = async (
   report: (bytes: number, done: 0 | 1) => void
 ): Promise<void> => {
   const path = join(directory, 'session.sqlite')
-  authorize()
   let version: number
   try {
     version = inspectStore(path, (_db, version) => version)
@@ -131,6 +130,7 @@ export const migrateStoreFile = async (
     version = await runStoreWorker(directory, 'recover-version')
   }
   if (!canMigrate(version)) return
+  authorize()
   const { size } = statSync(path)
   report(size, 0)
   try {

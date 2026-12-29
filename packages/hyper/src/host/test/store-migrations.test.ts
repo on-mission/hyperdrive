@@ -1414,9 +1414,21 @@ test('store preparation recovers a hot rollback journal before checking the sche
   )
   expect(writer.error, writer.stderr).toBeUndefined()
   expect(() => version(path)).toThrow(/readonly database/)
+  const filesWithoutLease = createSessionFiles({
+    sessionsRoot: join(dataDirectory, 'sessions'),
+    ownsFolder: () => false
+  })
+  const id = 'fixture-session' as SessionId
+  await expect(filesWithoutLease.prepareStores(id)).rejects.toMatchObject({
+    kind: 'cancelled'
+  })
+  expect(() => version(path)).toThrow(/readonly database/)
 
   await prepareHistory(dataDirectory)
   expect(version(path)).toBe(sessionStoreVersion)
+  await expect(filesWithoutLease.prepareStores(id)).resolves.toContain(
+    dirname(path)
+  )
   const db = new DatabaseSync(path, { readOnly: true })
   try {
     expect(
