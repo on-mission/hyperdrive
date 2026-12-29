@@ -161,6 +161,251 @@ test.each([
   }
 })
 
+test('a stale message page combines the committed prefix and preserves canonical sequence numbers', async () => {
+  const { host, directory, append, reader, state, view } = fixture()
+  append('old', data(Array.from({ length: 1100 }, (_, i) => message(i))))
+  const tail = reader()
+  await tail.read(view(), 5, { raw: true })
+  const head = state()!
+  host.withRecent(sessionId, store =>
+    store.messageTailIndex().stage([
+      {
+        number: head.messages + 1,
+        page: head.cursor + 1,
+        entry: head.entries + 1,
+        id: 'unpublished',
+        type: 'message.user'
+      }
+    ])
+  )
+  const store = DurableSessionStore.open(directory)
+  try {
+    await store.commit({
+      savedSeq: 1,
+      activeTurnId: null,
+      resume: undefined,
+      display: [],
+      raw: [
+        {
+          type: 'raw',
+          key: 'new-vendor' as SourceKey,
+          at: 2,
+          frame: { data: 'vendor' }
+        }
+      ],
+      ends: []
+    })
+  } finally {
+    store.close()
+  }
+  append(
+    'new',
+    data([
+      message(1100),
+      message(1101),
+      item('new-tail', {
+        type: 'notice',
+        message: 'new tail'
+      })
+    ])
+  )
+  const snapshot = view()
+  const project = createSequencedProjection(checkpoint =>
+    createSharedProjection(
+      sessionId,
+      undefined,
+      undefined,
+      undefined,
+      checkpoint
+    )
+  )
+  const expected = [...host.historyPages(snapshot, { raw: true })].flatMap(
+    entries => [...project.iterate({ ...snapshot, entries })]
+  )
+  const range = vi.spyOn(DurableSessionStore.prototype, 'historyRange')
+  const prepare = vi.spyOn(host, 'prepareMessageTailSlots')
+  onTestFinished(() => {
+    range.mockRestore()
+    prepare.mockRestore()
+  })
+  for (const direction of [
+    {},
+    { raw: true },
+    { after: 'm1096', raw: true },
+    { after: 'm1082' },
+    { before: 'm1100', raw: true },
+    { before: 'm1095' },
+    { types: ['message.user', 'notice'] as const }
+  ]) {
+    range.mockClear()
+    const result = await tail.readPrepared(snapshot, 5, direction)
+    const canonical = recentPart(
+      expected.filter(entry => deliversEntry(entry, direction)),
+      5,
+      direction
+    )
+    expect(canonical).toBeDefined()
+    expect(result).toMatchObject(canonical!)
+    expect(result?.entries).toEqual(canonical?.entries)
+    expect(Number.isSafeInteger(result?.through)).toBe(true)
+    expect(range.mock.calls.length).toBeGreaterThan(0)
+    expect(range.mock.calls.every(([after]) => after >= 768)).toBe(true)
+  }
+  expect(
+    await tail.readPrepared(snapshot, 5, { before: 'unpublished' })
+  ).toBeUndefined()
+  expect(prepare).not.toHaveBeenCalled()
+})
+
+test.each([
+  { kind: 'display', options: {} },
+  { kind: 'raw', options: { raw: true } },
+  {
+    kind: 'typed',
+    options: {
+      types: [
+        'message.user',
+        'text.completed',
+        'session.state',
+        'turn.started',
+        'notice'
+      ] as const
+    }
+  }
+])('stale $kind pages keep the head fold at its saved position', async ({
+  options
+}) => {
+  const { host, append, reader, view } = fixture()
+  append('old', data(Array.from({ length: 64 }, (_, i) => message(i))))
+  const tail = reader()
+  await tail.read(view(), 1, {})
+  append(
+    'new-turn',
+    data([
+      item('new-user', {
+        type: 'message.user',
+        text: 'question',
+        steer: false
+      }),
+      item('new-start', { type: 'turn.started', turnId: 'new-turn' }),
+      item('new-answer', {
+        type: 'text.completed',
+        text: 'answer',
+        turnId: 'new-turn'
+      })
+    ])
+  )
+
+  const readHead = vi.spyOn(MessageTailStore.prototype, 'readHead')
+  onTestFinished(() => readHead.mockRestore())
+  const check = async (direction: { after?: string }) => {
+    const snapshot = view()
+    const project = createSequencedProjection(checkpoint =>
+      createSharedProjection(
+        sessionId,
+        undefined,
+        undefined,
+        undefined,
+        checkpoint
+      )
+    )
+    const canonical = [...host.historyPages(snapshot, { raw: true })].flatMap(
+      entries => [...project.iterate({ ...snapshot, entries })]
+    )
+    const input = { ...options, ...direction }
+    const expected = recentPart(
+      canonical.filter(entry => deliversEntry(entry, input)),
+      1,
+      input
+    )
+    expect(expected?.entries.map(entry => entry.type)).toContain(
+      'session.state'
+    )
+    expect(expected?.entries.map(entry => entry.id)).not.toContain('trailing')
+    readHead.mockClear()
+    expect(await tail.readPrepared(snapshot, 1, input)).toMatchObject(expected!)
+    expect(readHead).toHaveBeenCalledTimes(1)
+  }
+
+  await check({})
+  append(
+    'extra',
+    data([item('trailing', { type: 'notice', message: 'after the cut' })])
+  )
+  await check({ after: 'new-user' })
+})
+
+test('a stale head beyond the suffix limit is declined without decoding it', async () => {
+  const { append, reader, view } = fixture()
+  append('old', data(Array.from({ length: 64 }, (_, i) => message(i))))
+  const tail = reader()
+  await tail.read(view(), 1, {})
+  append('gap', data(Array.from({ length: 2050 }, (_, i) => message(i + 64))))
+
+  const head = vi.spyOn(MessageTailStore.prototype, 'readHead')
+  const range = vi.spyOn(DurableSessionStore.prototype, 'historyRange')
+  onTestFinished(() => {
+    head.mockRestore()
+    range.mockRestore()
+  })
+  await expect(tail.readPrepared(view(), 1, {})).resolves.toBeNull()
+  expect(head).not.toHaveBeenCalled()
+  expect(range).not.toHaveBeenCalled()
+})
+
+test('a caught-up deep before page decodes the historical point instead of the head', async () => {
+  const { append, reader, view, host } = fixture()
+  append('messages', data(Array.from({ length: 1200 }, (_, i) => message(i))))
+  const snapshot = view()
+  const tail = reader()
+  await tail.read(snapshot, 1, {})
+  const project = createSequencedProjection(() =>
+    createSharedProjection(sessionId)
+  )
+  const canonical = [...host.historyPages(snapshot, { raw: true })].flatMap(
+    entries => [...project.iterate({ ...snapshot, entries })]
+  )
+  const direction = { before: 'm698' }
+  const head = vi.spyOn(MessageTailStore.prototype, 'readHead')
+  const range = vi.spyOn(DurableSessionStore.prototype, 'historyRange')
+  onTestFinished(() => {
+    head.mockRestore()
+    range.mockRestore()
+  })
+  expect(await tail.readPrepared(snapshot, 5, direction)).toMatchObject(
+    recentPart(canonical, 5, direction)!
+  )
+  expect(range.mock.calls[0]?.[0]).toBe(512)
+  expect(
+    range.mock.calls.every(([from, through]) => from >= 512 && through < 750)
+  ).toBe(true)
+  expect(head).not.toHaveBeenCalled()
+})
+
+test('a stale page discards a prefix invalidated during its suffix fold', async () => {
+  const { host, append, reader, state, view } = fixture()
+  append('old', data(Array.from({ length: 64 }, (_, i) => message(i))))
+  const tail = reader()
+  await tail.read(view(), 1, {})
+  const head = state()!
+  append('new', data([message(64)]))
+
+  const pages = host.messageTailPages
+  const watch = vi
+    .spyOn(host, 'messageTailPages')
+    .mockImplementationOnce((...args) => {
+      host.withRecent(sessionId, store => {
+        const index = store.messageTailIndex()
+        index.invalidate()
+        index.save(head)
+      })
+      return pages(...args)
+    })
+  onTestFinished(() => watch.mockRestore())
+  await expect(tail.readPrepared(view(), 1, {})).resolves.toBeNull()
+  expect(watch).toHaveBeenCalledTimes(1)
+})
+
 test('lazy preparation yields, persists progress, and restarts from the last committed page', async () => {
   const { host, directory, append, reader, state, view, full } = fixture()
   append('legacy', data(Array.from({ length: 600 }, (_, i) => message(i))))
@@ -265,6 +510,7 @@ test('closing the tail cancels and awaits an active checkpoint worker', async ()
 test('a large checkpoint publishes staged chunks and restores open tool output', async () => {
   const { append, reader, view, state, directory } = fixture()
   const text = 'output'.repeat(100_000)
+  const count = pageRows * 5
   append(
     'staged-checkpoint',
     data([
@@ -282,12 +528,12 @@ test('a large checkpoint publishes staged chunks and restores open tool output',
         turnId: 'turn',
         text
       }),
-      ...Array.from({ length: pageRows }, (_, index) => message(index))
+      ...Array.from({ length: count }, (_, index) => message(index))
     ])
   )
   const snapshot = view()
   const part = await reader().read(snapshot, 2, {})
-  expect(part?.entries.at(-1)?.id).toBe(`m${pageRows - 1}`)
+  expect(part?.entries.at(-1)?.id).toBe(`m${count - 1}`)
   const output = [...state()!.checkpoint.projection.tools.values()][0]?.output
   expect(output?.length).toBe(1)
   expect(output?.[0] === text).toBe(true)
@@ -305,15 +551,15 @@ test('a large checkpoint publishes staged chunks and restores open tool output',
   } finally {
     db.close()
   }
-  const original = MessageTailStore.prototype.readHead
+  const original = MessageTailStore.prototype.readCheckpointBefore
   let appended = false
   const concurrentWrite = vi
-    .spyOn(MessageTailStore.prototype, 'readHead')
-    .mockImplementation(function (this: MessageTailStore, check) {
-      const reading = original.call(this, check)
+    .spyOn(MessageTailStore.prototype, 'readCheckpointBefore')
+    .mockImplementation(function (this: MessageTailStore, number, check) {
+      const reading = original.call(this, number, check)
       if (!appended) {
         appended = true
-        append('during-checkpoint-read', data([message(pageRows)]))
+        append('during-checkpoint-read', data([message(count)]))
       }
       return reading
     })
@@ -628,6 +874,7 @@ test('a legacy tail stays readable while a sequenced index is staged and retired
   await reader().read(snapshot, 5, {})
   const db = new DatabaseSync(join(directory, 'session.sqlite'))
   try {
+    db.exec('DROP TABLE message_tail_seek_metadata')
     for (const table of ['message_tail_head', 'message_tail_checkpoint']) {
       const update = db.prepare(`UPDATE ${table} SET value = ? WHERE rowid = ?`)
       for (const row of db
@@ -760,6 +1007,48 @@ test('a legacy tail stays readable while a sequenced index is staged and retired
     expect(store.open(snapshot.version)).toBeDefined()
   })
   expect(fullReads).toBe(0)
+})
+
+test('a wide legacy window replays from its own checkpoint', async () => {
+  const { directory, append, reader, view } = fixture()
+  append('prefix', data(Array.from({ length: 600 }, (_, i) => message(i))))
+  append(
+    'notices',
+    data(
+      Array.from({ length: 2100 }, (_, i) =>
+        item(`notice-${i}`, { type: 'notice', message: 'between messages' })
+      )
+    )
+  )
+  append('last', data([message(600)]))
+  const snapshot = view()
+  const tail = reader()
+  const expected = await tail.read(snapshot, 2, {})
+  const db = new DatabaseSync(join(directory, 'session.sqlite'))
+  try {
+    const row = db
+      .prepare('SELECT value FROM message_tail_head WHERE id = 1')
+      .get()!
+    const {
+      epoch: _,
+      sequence: __,
+      ...legacy
+    } = deserialize(row['value'] as Uint8Array)
+    db.exec('DROP TABLE message_tail_seek_metadata')
+    db.prepare('UPDATE message_tail_head SET value = ?').run(
+      serialize({ ...legacy, logic: `${projectionVersion}:2` })
+    )
+  } finally {
+    db.close()
+  }
+  const range = vi.spyOn(DurableSessionStore.prototype, 'historyRange')
+  onTestFinished(() => range.mockRestore())
+  const page = await tail.readPrepared(snapshot, 2, {})
+  expect(page?.entries).toEqual(
+    expected?.entries.map(({ seq: _, ...entry }) => entry)
+  )
+  expect(range.mock.calls.length).toBeGreaterThan(0)
+  expect(range.mock.calls.every(([after]) => after >= 512)).toBe(true)
 })
 
 test('an out-of-row checkpoint cannot skip the remainder of a canonical row', async () => {
@@ -1428,10 +1717,12 @@ test.each([
   )
   try {
     const tail = reader()
-    expect(await tail.readPrepared(snapshot, 2, {})).toEqual({
-      rawSlotsWarming: true
+    expect(await tail.readPrepared(snapshot, 2, {})).toMatchObject({
+      entries: [{ id: 'm0' }, { id: 'm1' }],
+      through: rowEndSequence(snapshot.historyRevision)
     })
-    expect(decode).not.toHaveBeenCalled()
+    expect(decode).toHaveBeenCalledTimes(1)
+    decode.mockClear()
     expect(await tail.read(snapshot, 2, {})).toMatchObject({
       entries: [{ id: 'm0' }, { id: 'm1' }],
       through: rowEndSequence(snapshot.historyRevision)
