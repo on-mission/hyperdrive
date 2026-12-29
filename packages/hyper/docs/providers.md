@@ -40,13 +40,13 @@ In code, read a provider's `support` before you offer a feature. [Verification](
 
 ## Longer work
 
-| Provider | Goals | Background and held work | Sub-agents shown separately |
-| --- | --- | --- | --- |
-| Claude Code | Partial[^claude-goals] | Partial[^claude-work] | Supported |
-| Codex | Supported | Partial[^codex-work] | Supported |
-| Cursor | Not supported[^cursor-goals] | Not supported[^cursor-work] | Supported |
-| Grok CLI | Partial[^grok-goals] | Partial[^grok-work] | Supported[^grok-helpers] |
-| Antigravity | Not supported[^agy-goals] | Partial[^agy-work] | Not supported[^agy-helpers] |
+| Provider | Goals | Turns the harness starts itself | Background and held work | Sub-agents shown separately |
+| --- | --- | --- | --- | --- |
+| Claude Code | Partial[^claude-goals] | Supported | Partial[^claude-work] | Supported |
+| Codex | Supported | Supported | Partial[^codex-work] | Supported |
+| Cursor | Not supported[^cursor-goals] | Supported[^cursor-turns] | Not supported[^cursor-work] | Supported |
+| Grok CLI | Partial[^grok-goals] | Supported | Partial[^grok-work] | Supported[^grok-helpers] |
+| Antigravity | Not supported[^agy-goals] | Supported | Partial[^agy-work] | Not supported[^agy-helpers] |
 
 ## Conversations
 
@@ -167,6 +167,7 @@ An offline test proves how Hyper handles recorded or made-up harness output. A s
 [^agy-goals]: Antigravity has a `/goal` command, but its behavior over the protocol Hyper uses has not been verified.
 [^claude-work]: Reports background tasks and schedules, reads task output and cancels tasks. Claude Code cannot list them on request or cancel a schedule.
 [^codex-work]: Lists and cancels background terminals and Codex's own queued messages. Codex has no separate call to read a terminal's output.
+[^cursor-turns]: Only to continue a goal, inside a run that the consumer started. Cursor never starts a turn from idle.
 [^cursor-work]: Cursor's SDK hides background shells and has no call to list or stop them.
 [^grok-work]: Reports, cancels and reads background tasks, and cancels schedules. Grok cannot list schedules on request, and has no way to cancel everything at once.
 [^agy-work]: Reports background commands and schedules that outlive their turn. Antigravity can only cancel everything at once, and gives no output until a task ends.

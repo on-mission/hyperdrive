@@ -135,7 +135,8 @@ export const cursorSupport = {
   // T3 forks Cursor threads by handing history to a fresh session instead.
   fork: { latest: false, throughTurn: false, ephemeral: false },
   hostTools: 'changeable',
-  vendorTurns: false,
+  // Only to continue a goal, inside a run the consumer started.
+  vendorTurns: true,
   // No held work: the SDK (1.6.1) hides background shells from its stream and
   // has no call to list or stop them.
   work: false,
