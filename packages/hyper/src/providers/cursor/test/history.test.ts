@@ -3,7 +3,11 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { afterEach, beforeEach, expect, test } from 'vitest'
-import { cursorHistory, readCursorScratchHistory } from '../history.js'
+import {
+  cursorHistory,
+  readCursorScratchHistory,
+  readCursorStore
+} from '../history.js'
 
 let home: string
 beforeEach(async () => {
@@ -106,6 +110,41 @@ test('reads a record per run with usage, read-only', async () => {
     files: 1,
     malformed: 1,
     failedFiles: 0
+  })
+})
+
+const manyRuns = (count: number) =>
+  Array.from({ length: count }, (_, index) => [
+    `run-${index}`,
+    'agent-one',
+    'composer-2.5',
+    null,
+    // Runs without usage sit between the counted ones.
+    index % 5 === 0 ? null : usage(100 + index),
+    '2026-12-20T10:00:00.000Z',
+    null,
+    null
+  ])
+
+test('reads every run of a store longer than a page once', async () => {
+  const rows = manyRuns(1000)
+  await store(rows)
+  const { records } = await read()
+  expect(records.map(record => record.dedupeKey)).toEqual(
+    rows.filter(row => row[4] !== null).map(row => `cursor:${row[0]}`)
+  )
+})
+
+test('other work runs between pages, and can cancel the read', async () => {
+  await store(manyRuns(1000))
+  const path = join(
+    home,
+    '.cursor/projects/work-demo/sdk-agent-store/a1b2/index.db'
+  )
+  const stop = new AbortController()
+  setImmediate(() => stop.abort())
+  await expect(readCursorStore(path, stop.signal)).rejects.toMatchObject({
+    kind: 'cancelled'
   })
 })
 
