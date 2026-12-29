@@ -275,6 +275,9 @@ test('an empty row beyond sequence capacity leaves ID-based reads available', as
   await expect(manager.getSession({ sessionId })).rejects.toMatchObject({
     kind: 'sequence-capacity'
   })
+  await expect(read(manager)).rejects.toMatchObject({
+    kind: 'sequence-capacity'
+  })
   await expect(
     read(manager, { after: { epoch: 'previous', seq: 0 } })
   ).rejects.toMatchObject({ kind: 'sequence-capacity' })

@@ -3158,17 +3158,14 @@ export const createSessionManagerForKeeper = async (
       const head = rowEndSequence(
         Math.min(view.historyRevision, expected.historyRevision)
       )
-      if (cursor !== undefined && head === undefined) throw sequenceCapacity(id)
-      if (
-        cursor !== undefined &&
-        (cursor.epoch !== epoch || cursor.seq > (head ?? 0))
-      )
+      if (head === undefined) throw sequenceCapacity(id)
+      if (cursor !== undefined && (cursor.epoch !== epoch || cursor.seq > head))
         return {
           older: false,
           newer: false,
           historyVersion,
           epoch,
-          through: head ?? 0,
+          through: head,
           reset: true as const
         }
 
@@ -3179,12 +3176,10 @@ export const createSessionManagerForKeeper = async (
       try {
         for (const entries of pages) {
           for (const entry of project.iterate({ ...view, entries })) {
-            if (input.messages !== undefined && entry.seq !== undefined)
+            if (entry.seq === undefined) throw sequenceCapacity(id)
+            if (input.messages !== undefined)
               lastInRow.set(Math.floor(entry.seq / sequenceStride), entry.seq)
-            if (cursor !== undefined) {
-              if (entry.seq === undefined) throw sequenceCapacity(id)
-              if (entry.seq <= cursor.seq) continue
-            }
+            if (cursor !== undefined && entry.seq <= cursor.seq) continue
             if (!deliversEntry(entry, input)) continue
             if (input.messages === undefined) await onEntry(entry)
             else window.push(entry)
@@ -3195,7 +3190,7 @@ export const createSessionManagerForKeeper = async (
         pages.return(undefined)
       }
       const { through, overflow } = project.position()
-      if (cursor !== undefined && overflow) throw sequenceCapacity(id)
+      if (overflow) throw sequenceCapacity(id)
       if (input.messages !== undefined) {
         const part = recentPart(
           window,
