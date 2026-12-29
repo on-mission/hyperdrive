@@ -258,7 +258,9 @@ export const codexSupport = {
     pause: true,
     tokenBudget: true
   },
-  commandsFromText: false,
+  // Codex runs a skill from `$name` anywhere in a message (seen live on
+  // 0.177.4). A `/name` reaches the model as words.
+  commandsFromText: true,
   commands: { withoutSession: true },
   vendorTools: {
     // Codex ignores new config on a thread it has open.

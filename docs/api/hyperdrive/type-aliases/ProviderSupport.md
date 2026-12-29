@@ -44,9 +44,12 @@ session, without creating a conversation in the harness.
 
 > `readonly` **commandsFromText**: `boolean`
 
-True when the harness runs its own commands and skills from a message's
-text (`/name …`). False: a command typed as a message reaches the model
-as words. The provider's `startsCommand` states the harness's rule.
+True when the harness runs its own commands or skills from a message's
+text, in whatever form it takes them: `/name …`, or `$name` for a Codex
+skill. False: a command typed as a message reaches the model as words.
+The provider's `startsCommand` states the rule for text that must be
+sent as a turn of its own; Codex has none, since `$name` works anywhere
+in the text. Each listed command's `invoke` is the text that runs it.
 
 ***
 
