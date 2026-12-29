@@ -1,9 +1,10 @@
-import { chmodSync, mkdtempSync, writeFileSync } from 'node:fs'
+import { mkdtempSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { expect, inject, test } from 'vitest'
 import { createSessionManager } from '../../../index.js'
+import { nodeStandIn } from '../../../test/node-stand-in.js'
 import { antigravity } from '../index.js'
 
 const standIn = fileURLToPath(new URL('./stand-in-agy.cjs', import.meta.url))
@@ -13,12 +14,7 @@ const it = test.skipIf(keeper === null)
 /** Through the keeper: agy takes the model and refuses the mode; the view shows what was applied. */
 it('a model change agy takes, with its mode refused, shows the model applied and the mode kept', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'antigravity-settings-'))
-  const path = join(dir, 'agy')
-  writeFileSync(
-    path,
-    `#!/bin/sh\nexec '${process.execPath}' '${standIn}' "$@"\n`
-  )
-  chmodSync(path, 0o755)
+  const path = nodeStandIn(join(dir, 'agy'), { entry: standIn })
   const previous = process.env['STAND_IN_REFUSE_MODE']
   process.env['STAND_IN_REFUSE_MODE'] = 'plan'
   const manager = await createSessionManager({

@@ -1,8 +1,9 @@
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdtemp, readFile, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { expect, inject, test, vi } from 'vitest'
 import { createSessionManager, type SharedEntry } from '../../../index.js'
+import { nodeStandIn } from '../../../test/node-stand-in.js'
 import { grok } from '../index.js'
 
 const keeperBinary = inject('hyperKeeperBinary')
@@ -20,13 +21,10 @@ test.skipIf(keeperBinary === null)(
   'a gone conversation throws once, keeps its id, and the next send asks again',
   async () => {
     const folder = await mkdtemp(join(tmpdir(), 'hyper-grok-gone-'))
-    const executable = join(folder, 'grok')
     const dataDirectory = join(folder, 'data')
     const methods = join(folder, 'methods.txt')
-    await writeFile(
-      executable,
-      `#!${process.execPath}
-const { appendFileSync } = require('node:fs')
+    const executable = nodeStandIn(join(folder, 'grok'), {
+      source: `const { appendFileSync } = require('node:fs')
 const lines = require('node:readline').createInterface({ input: process.stdin })
 const log = ${JSON.stringify(methods)}
 const gone = ${JSON.stringify(pathNotFound)}
@@ -53,9 +51,8 @@ lines.on('line', line => {
   }
   console.log(JSON.stringify(reply))
 })
-`,
-      { mode: 0o700 }
-    )
+`
+    })
     const { models: _models, ...provider } = grok({
       clientName: 'test',
       dataDirectory,

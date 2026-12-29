@@ -7,6 +7,7 @@ import { serialize } from 'node:v8'
 import { expect, onTestFinished, test } from 'vitest'
 import { restoreTo } from '../../conversation/restore.js'
 import { turns } from '../../conversation/test/history-fixture.js'
+import type { SharedEntry } from '../../events/schema.js'
 import { TurnId } from '../../events/turn-id.js'
 import type { JsonValue, SessionId } from '../../events/values.js'
 import type { Incarnation, SourceKey } from '../../keeper/record.js'
@@ -467,6 +468,46 @@ test('a failed history commit rolls back new chunks, the row and the saved posit
     expect(damaged && rawOf([damaged])).toEqual([])
   } finally {
     store.close()
+  }
+})
+
+test('only a raw read reports chunk damage when the row has valid raw slots', async () => {
+  const root = temp()
+  const path = join(root, 'sessions', sessionId)
+  const store = DurableSessionStore.create(path, definition)
+  try {
+    await store.commit(batch(1, 32000))
+    await store.commit(batch(2, 37000))
+  } finally {
+    store.close()
+  }
+  sqlite(path, db => {
+    expect(rawRows(db)[1]?.['codec']).toBe(chunkedRawHistory)
+    db.exec('DELETE FROM raw_history_chunk')
+  })
+  const manager = await createTestSessionManager({
+    dataDirectory: root,
+    socketRoot: root,
+    keeperBinary: '/nonexistent',
+    providers: []
+  })
+  try {
+    const read = async (raw: boolean) => {
+      const entries: SharedEntry[] = []
+      await manager.read({ sessionId, raw }, entry => {
+        entries.push(entry)
+      })
+      return entries
+    }
+    expect(await read(false)).toEqual([])
+    expect(await read(true)).toContainEqual(
+      expect.objectContaining({
+        type: 'raw',
+        issue: expect.stringContaining('Missing or invalid raw history chunk.')
+      })
+    )
+  } finally {
+    await manager.close()
   }
 })
 

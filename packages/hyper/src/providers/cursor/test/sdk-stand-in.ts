@@ -55,6 +55,8 @@ export const writeSdkStandIn = async (
     `
 import { writeFileSync } from 'node:fs';
 import { appendFile, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
+const directory = ${JSON.stringify(directory)};
 export class RateLimitError extends Error { constructor() { super('limit'); this.rateLimit = { reset: 4102444800 }; } }
 export class AuthenticationError extends Error {}
 export function getDefaultSdkAuthPath() { return 'stand-in-auth.json'; }
@@ -98,7 +100,7 @@ if ('${mode}' === 'limits-http') {
           headers: { 'content-type': 'application/json' }
         });
         if (exchanges === 5) return new Promise((_, reject) => {
-          const marker = ${JSON.stringify(join(directory, 'limits-abort'))};
+          const marker = join(directory, 'limits-abort');
           options.signal.addEventListener('abort', () => {
             writeFileSync(marker, 'aborted');
             reject(options.signal.reason);
@@ -131,7 +133,7 @@ export class Cursor {
       )
         throw new Error('wrong login');
       if ('${mode}' === 'login-exit') process.exit(79);
-      writeFileSync('${directory}/login-api-key-name', apiKeyName);
+      writeFileSync(join(directory, 'login-api-key-name'), apiKeyName);
       if ('${mode}' === 'login-stuck-before-link' || '${mode}' === 'login-stuck-after-link') {
         if (state.interruptedLogin === null) {
           if ('${mode}' === 'login-stuck-after-link') onLoginUrl(loginUrl);
@@ -158,14 +160,14 @@ export class Cursor {
   static models = { list: async () => [{ id: 'grok-4.7', displayName: 'Grok 4.7', parameters: [{ id: 'effort', values: [{value:'low'}, {value:'high'}] }], variants: [{displayName:'Low',params:[{id:'effort',value:'low'}],isDefault:true}] }, { id: 'claude-opus-5-5', displayName: 'Claude Opus 5.5' }] };
 }
 export class Agent {
-  static async create(options) { await appendFile('${directory}/vendor-calls', 'create\\n'); if ('${mode}' === 'mcp' && options.mcpServers?.research?.command !== 'search-cli') throw new Error('MCP missing'); await writeFile('${directory}/pid', String(process.pid)); return new Agent(options); }
-  static async resume(id, options) { await appendFile('${directory}/vendor-calls', 'resume\\n'); if ('${mode}' === 'resume' && id !== 'vendor-session') throw new Error('wrong resume'); return new Agent(options); }
+  static async create(options) { await appendFile(join(directory, 'vendor-calls'), 'create\\n'); if ('${mode}' === 'mcp' && options.mcpServers?.research?.command !== 'search-cli') throw new Error('MCP missing'); await writeFile(join(directory, 'pid'), String(process.pid)); return new Agent(options); }
+  static async resume(id, options) { await appendFile(join(directory, 'vendor-calls'), 'resume\\n'); if ('${mode}' === 'resume' && id !== 'vendor-session') throw new Error('wrong resume'); return new Agent(options); }
   static async disposeLocalStores() {}
   constructor(options) { this.agentId = 'vendor-session'; this.options = options; }
   async getUsage() { if ('${mode}' === 'usage-fails') throw new Error('unavailable'); return this.finished ? { usage:{inputTokens:12,outputTokens:8,totalTokens:20,cacheReadTokens:2,cacheWriteTokens:0}, cost:{chargedCents:25,rawCostCents:30}, runs:[{runId:'turn-one',usage:{inputTokens:12,outputTokens:8,totalTokens:20,cacheReadTokens:2,cacheWriteTokens:0},cost:{chargedCents:25,rawCostCents:30}}] } : {usage:{inputTokens:0,outputTokens:0,totalTokens:0,cacheReadTokens:0,cacheWriteTokens:0},cost:{chargedCents:0,rawCostCents:0},runs:[]}; }
   async send(text, { onDelta, local, model: selected }) {
-    await writeFile('${directory}/send-' + ++state.sends + '.json', JSON.stringify(selected));
-    await appendFile('${directory}/vendor-calls', 'send\\n');
+    await writeFile(join(directory, 'send-' + ++state.sends + '.json'), JSON.stringify(selected));
+    await appendFile(join(directory, 'vendor-calls'), 'send\\n');
     const turn = state.sends;
     const model = selected.id;
     const updates = [
@@ -180,7 +182,7 @@ export class Agent {
     ];
     return {
       steer: async text => text === 'deliver' ? 'complete_delivered' : 'revert_to_followup',
-      cancel: async () => { this.cancelled = true; if ('${mode}' === 'second-long') this.finish?.(); if ('${mode}' === 'long') { await writeFile('${directory}/cancelled', 'yes'); this.finish?.(); } },
+      cancel: async () => { this.cancelled = true; if ('${mode}' === 'second-long') this.finish?.(); if ('${mode}' === 'long') { await writeFile(join(directory, 'cancelled'), 'yes'); this.finish?.(); } },
       wait: async () => {
         if ('${mode}' === 'long') await new Promise(resolve => { this.finish = resolve; });
         if ('${mode}' === 'second-long' && turn > 1) await new Promise(resolve => { this.finish = resolve; });

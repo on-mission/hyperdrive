@@ -64,7 +64,6 @@ export const createSequencedProjection = (
     iterate,
     position: () => ({ through, lastSeq, lastEntryId, overflow }),
     hasPending: () => projection.hasPending(),
-    readerCheckpoint: projection.readerCheckpoint,
     checkpoint: (): SequencedProjectionCheckpoint => {
       if (drainingRow)
         throw Error('Cannot checkpoint a partially drained projection row')

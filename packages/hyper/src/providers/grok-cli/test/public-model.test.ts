@@ -1,8 +1,9 @@
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdtemp, readFile, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { expect, inject, test, vi } from 'vitest'
 import { createSessionManager, type SharedEntry } from '../../../index.js'
+import { nodeStandIn } from '../../../test/node-stand-in.js'
 import { catalogueSchema } from '../../catalogue.js'
 import { grok } from '../index.js'
 import { GrokModelId } from '../model-id.js'
@@ -47,8 +48,7 @@ const catalogue = catalogueSchema.parse({
   models: [model('grok-4.7'), model('grok-4.5')]
 })
 
-const script = (log: string) => `#!${process.execPath}
-const { appendFileSync } = require('node:fs')
+const script = (log: string) => `const { appendFileSync } = require('node:fs')
 const lines = require('node:readline').createInterface({ input: process.stdin })
 const log = ${JSON.stringify(log)}
 appendFileSync(log, 'argv ' + process.argv.slice(1).join(' ') + '\\n')
@@ -86,9 +86,10 @@ test.skipIf(keeperBinary === null)(
   'startSession forwards an unknown permission to Grok',
   async () => {
     const folder = await mkdtemp(join(tmpdir(), 'hyper-grok-perm-'))
-    const executable = join(folder, 'grok')
     const log = join(folder, 'calls.txt')
-    await writeFile(executable, script(log), { mode: 0o700 })
+    const executable = nodeStandIn(join(folder, 'grok'), {
+      source: script(log)
+    })
     const opened = grok({
       clientName: 'test',
       dataDirectory: join(folder, 'data'),
@@ -132,9 +133,10 @@ test.skipIf(keeperBinary === null)(
   'an unlisted model with an unknown permission reaches Grok',
   async () => {
     const folder = await mkdtemp(join(tmpdir(), 'hyper-grok-unlisted-'))
-    const executable = join(folder, 'grok')
     const log = join(folder, 'calls.txt')
-    await writeFile(executable, script(log), { mode: 0o700 })
+    const executable = nodeStandIn(join(folder, 'grok'), {
+      source: script(log)
+    })
     const opened = grok({
       clientName: 'test',
       dataDirectory: join(folder, 'data'),
@@ -178,8 +180,9 @@ test.skipIf(keeperBinary === null)(
   20_000
 )
 
-const earlyFallbackScript = (log: string) => `#!${process.execPath}
-const { appendFileSync } = require('node:fs')
+const earlyFallbackScript = (
+  log: string
+) => `const { appendFileSync } = require('node:fs')
 const lines = require('node:readline').createInterface({ input: process.stdin })
 const log = ${JSON.stringify(log)}
 const say = value => console.log(JSON.stringify({ jsonrpc: '2.0', ...value }))
@@ -242,9 +245,10 @@ test.skipIf(keeperBinary === null)(
   'a fallback that finishes before the prompt reply ends the session',
   async () => {
     const folder = await mkdtemp(join(tmpdir(), 'hyper-grok-early-turn-'))
-    const executable = join(folder, 'grok')
     const log = join(folder, 'calls.txt')
-    await writeFile(executable, earlyFallbackScript(log), { mode: 0o700 })
+    const executable = nodeStandIn(join(folder, 'grok'), {
+      source: earlyFallbackScript(log)
+    })
     const opened = grok({
       clientName: 'test',
       dataDirectory: join(folder, 'data'),
@@ -309,8 +313,9 @@ test.skipIf(keeperBinary === null)(
   30_000
 )
 
-const ownTurnBeforeModelScript = (log: string) => `#!${process.execPath}
-const { appendFileSync } = require('node:fs')
+const ownTurnBeforeModelScript = (
+  log: string
+) => `const { appendFileSync } = require('node:fs')
 const lines = require('node:readline').createInterface({ input: process.stdin })
 const log = ${JSON.stringify(log)}
 const say = value => console.log(JSON.stringify({ jsonrpc: '2.0', ...value }))
@@ -347,16 +352,13 @@ test.skipIf(keeperBinary === null)(
   'a reattach waits for startup model confirmation',
   async () => {
     const folder = await mkdtemp(join(tmpdir(), 'hyper-grok-model-hold-'))
-    const executable = join(folder, 'grok')
     const log = join(folder, 'calls.txt')
-    await writeFile(
-      executable,
-      ownTurnBeforeModelScript(log).replace(
+    const executable = nodeStandIn(join(folder, 'grok'), {
+      source: ownTurnBeforeModelScript(log).replace(
         '  const result =\n',
         "  if (request.method === 'session/set_model') return\n  const result =\n"
-      ),
-      { mode: 0o700 }
-    )
+      )
+    })
     const dataDirectory = join(folder, 'data')
     const open = async () => {
       const provider = grok({
@@ -423,9 +425,10 @@ test.skipIf(keeperBinary === null)(
   'clearing speed does not restore the flattened fast value on relaunch',
   async () => {
     const folder = await mkdtemp(join(tmpdir(), 'hyper-grok-clear-speed-'))
-    const executable = join(folder, 'grok')
     const log = join(folder, 'calls.txt')
-    await writeFile(executable, script(log), { mode: 0o700 })
+    const executable = nodeStandIn(join(folder, 'grok'), {
+      source: script(log)
+    })
     const opened = grok({
       clientName: 'test',
       dataDirectory: join(folder, 'data'),

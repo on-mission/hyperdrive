@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { expect, inject, test, vi } from 'vitest'
 import { createSessionManager, type SharedEntry } from '../../../index.js'
+import { nodeStandIn } from '../../../test/node-stand-in.js'
 import { grok } from '../index.js'
 
 const keeperBinary = inject('hyperKeeperBinary')
@@ -11,14 +12,11 @@ test.skipIf(keeperBinary === null)(
   'forkSession returns the child for the host id after a saved Grok turn',
   async () => {
     const folder = await mkdtemp(join(tmpdir(), 'hyper-grok-fork-'))
-    const executable = join(folder, 'grok')
     const dataDirectory = join(folder, 'data')
     const requests = join(folder, 'requests.jsonl')
     const release = join(folder, 'release')
-    await writeFile(
-      executable,
-      `#!${process.execPath}
-const { appendFileSync, existsSync } = require('node:fs')
+    const executable = nodeStandIn(join(folder, 'grok'), {
+      source: `const { appendFileSync, existsSync } = require('node:fs')
 const lines = require('node:readline').createInterface({
   input: process.stdin
 })
@@ -82,9 +80,8 @@ lines.on('line', line => {
     answer({ newSessionId: 'child-1' })
   }, 15)
 })
-`,
-      { mode: 0o700 }
-    )
+`
+    })
     const { models: _models, ...provider } = grok({
       clientName: 'test',
       dataDirectory,

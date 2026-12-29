@@ -1,6 +1,7 @@
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { beforeEach, expect, test, vi } from 'vitest'
+import { testTempRoot } from '../../test/temp-root.js'
 import { createAntigravityServices } from '../antigravity/services.js'
 import { sdkDirectory, sdkEntry, sdkVersion } from '../claude/sdk-install.js'
 import { createClaudeServices } from '../claude/services.js'
@@ -100,7 +101,9 @@ const withClaude = async (
     root: string
   ) => Promise<void>
 ) => {
-  const root = await mkdtemp('/tmp/hyper-claude-scratch-guard-')
+  const root = await mkdtemp(
+    join(testTempRoot(), 'hyper-claude-scratch-guard-')
+  )
   try {
     const providerDirectory = join(root, 'providers', 'claude')
     const entry = sdkEntry(providerDirectory)
@@ -150,7 +153,7 @@ test('Claude gives the worker the exact scratch ID and workspace', async () => {
 })
 
 test('Grok preserves the scratch usage, then sends the exact ID as one CLI argument', async () => {
-  const home = await mkdtemp('/tmp/hyper-grok-scratch-')
+  const home = await mkdtemp(join(testTempRoot(), 'hyper-grok-scratch-'))
   const session = join(home, 'sessions', '%2Fworkspace', 'scratch-A_1')
   await mkdir(session, { recursive: true })
   await writeFile(
@@ -198,7 +201,7 @@ test('Grok preserves the scratch usage, then sends the exact ID as one CLI argum
 })
 
 test('Grok deletes a found scratch that saved no usage', async () => {
-  const home = await mkdtemp('/tmp/hyper-grok-scratch-')
+  const home = await mkdtemp(join(testTempRoot(), 'hyper-grok-scratch-'))
   await mkdir(join(home, 'sessions', '%2Fworkspace', 'scratch-B_2'), {
     recursive: true
   })
@@ -221,7 +224,7 @@ test('Grok deletes a found scratch that saved no usage', async () => {
 })
 
 test('Grok keeps a scratch whose session folder is not found', async () => {
-  const home = await mkdtemp('/tmp/hyper-grok-scratch-')
+  const home = await mkdtemp(join(testTempRoot(), 'hyper-grok-scratch-'))
   const services = createGrokServices({ clientName: 'Test', home })
   try {
     mocks.run.mockResolvedValueOnce(output('Usage: grok sessions delete'))

@@ -24,9 +24,14 @@ import {
   MessageTailStore,
   UnreadableMessageTail
 } from '../../host/message-tail-store.js'
+import { decodeSavedValue, encodeSavedValue } from '../../host/saved-value.js'
 import { DurableSessionStore } from '../../host/session-store.js'
-import type { Incarnation, SourceKey } from '../../keeper/record.js'
-import { incarnation, sessionId } from '../../test/fake-keeper.js'
+import {
+  type Incarnation,
+  type SourceKey,
+  sourceKey
+} from '../../keeper/record.js'
+import { incarnation, sessionId, stdio } from '../../test/fake-keeper.js'
 import { fixtureDefinition } from '../../test/fake-provider.js'
 import { createTestSessionManager } from '../../test/session-manager.js'
 import { createMessageTail } from '../message-tail.js'
@@ -1098,5 +1103,205 @@ test('an unprepared display window preserves corruption diagnostics and their by
     )
   } finally {
     await manager.close()
+  }
+})
+
+test('warm display windows preserve raw slots without decoding vendor payloads', async () => {
+  const { directory, host, append, reader, view } = fixture()
+  append('user', data([message(0)]))
+  const key = (byteOffset: number, kind: string) =>
+    sourceKey({
+      anchor: { incarnation, connection: stdio, dir: 'in', seq: 0, byteOffset },
+      kind
+    })
+  const store = DurableSessionStore.open<JsonValue>(directory)
+  try {
+    await store.commit({
+      savedSeq: 0,
+      activeTurnId: null,
+      resume: undefined,
+      display: [
+        {
+          type: 'event',
+          key: key(10, 'display'),
+          event: {
+            type: 'text.completed',
+            text: 'answer',
+            turnId: 'turn',
+            at: 1
+          }
+        }
+      ],
+      raw: [5, 15].map(byteOffset => ({
+        type: 'raw' as const,
+        key: key(byteOffset, 'raw'),
+        at: 2,
+        frame: { large: 'x'.repeat(256 * 1024) }
+      })),
+      ends: []
+    })
+  } finally {
+    store.close()
+  }
+  const snapshot = view()
+  const full = createSequencedProjection(() =>
+    createSharedProjection(sessionId)
+  )
+  const all = [...host.historyPages(snapshot, { raw: true })].flatMap(
+    entries => [...full.iterate({ ...snapshot, entries })]
+  )
+  const decode = vi.spyOn(
+    DurableSessionStore.prototype as unknown as {
+      decodeRawHistory(): Uint8Array
+    },
+    'decodeRawHistory'
+  )
+  try {
+    const tail = reader()
+    const expected = recentPart(
+      all.filter(entry => deliversEntry(entry, {})),
+      2,
+      {}
+    )
+    expect(await tail.read(snapshot, 2, {})).toMatchObject(expected!)
+    expect(await tail.readPrepared(snapshot, 2, {})).toMatchObject(expected!)
+    expect(decode).not.toHaveBeenCalled()
+    expect(await tail.readPrepared(snapshot, 2, { raw: true })).toMatchObject(
+      recentPart(all, 2, {})!
+    )
+    expect(decode).toHaveBeenCalled()
+  } finally {
+    decode.mockRestore()
+  }
+})
+
+test.each([
+  'missing',
+  'inline',
+  'side table',
+  'damaged payload'
+] as const)('a warm window handles %s raw-slot metadata', async kind => {
+  const { host, directory, append, reader, view, full } = fixture()
+  append('user', data([message(0)]))
+  const store = DurableSessionStore.open<JsonValue>(directory)
+  try {
+    await store.commit({
+      savedSeq: 0,
+      activeTurnId: null,
+      resume: undefined,
+      display: [],
+      raw: [
+        {
+          type: 'raw',
+          key: 'legacy' as SourceKey,
+          at: 1,
+          frame: 'vendor output'
+        }
+      ],
+      ends: []
+    })
+  } finally {
+    store.close()
+  }
+  append('assistant', data([message(1)]))
+
+  const db = new DatabaseSync(join(directory, 'session.sqlite'))
+  try {
+    const row = db
+      .prepare("SELECT position, value FROM history WHERE source = 'keeper'")
+      .get()!
+    const { rawKeys: _rawKeys, ...legacy } = decodeSavedValue(
+      row['value'] as Uint8Array
+    ) as Record<string, unknown>
+    db.prepare('UPDATE history SET value = ? WHERE position = ?').run(
+      encodeSavedValue(
+        kind === 'inline' ? { ...legacy, rawKeys: 'invalid keys' } : legacy
+      ),
+      row['position']!
+    )
+    if (kind === 'side table')
+      db.prepare('INSERT INTO history_raw_slots VALUES (?, ?)').run(
+        row['position']!,
+        encodeSavedValue(['valid key', 42])
+      )
+    if (kind === 'damaged payload') {
+      db.prepare('UPDATE history_raw SET value = ? WHERE position = ?').run(
+        Buffer.from('invalid legacy raw payload'),
+        row['position']!
+      )
+      db.prepare('DELETE FROM history_raw_slots WHERE position = ?').run(
+        row['position']!
+      )
+    }
+  } finally {
+    db.close()
+  }
+  const snapshot = view()
+  // Recreate a prepared index from the previous reader, which counted full
+  // raw frames and had no per-row layout.
+  const pages = host.messageTailPages
+  const oldPages = vi
+    .spyOn(host, 'messageTailPages')
+    .mockImplementation((view, from, through) =>
+      pages(view, from, through, true)
+    )
+  const oldPreparation = vi
+    .spyOn(host, 'prepareMessageTailSlots')
+    .mockResolvedValue(undefined)
+  try {
+    await reader().read(snapshot, 2, {})
+  } finally {
+    oldPreparation.mockRestore()
+    oldPages.mockRestore()
+  }
+
+  if (kind === 'damaged payload') {
+    const expected = full().filter(entry => deliversEntry(entry, {}))
+    expect(expected).toContainEqual(
+      expect.objectContaining({ type: 'raw', issue: expect.any(String) })
+    )
+    const root = join(directory, '..', '..')
+    const manager = await createTestSessionManager({
+      dataDirectory: root,
+      socketRoot: root,
+      keeperBinary: 'unused',
+      providers: []
+    })
+    try {
+      const actual: SharedEntry[] = []
+      await manager.read({ sessionId, messages: 2 }, entry => {
+        actual.push(entry)
+      })
+      expect(actual.map(({ seq: _, ...entry }) => entry)).toEqual(expected)
+    } finally {
+      await manager.close()
+    }
+    return
+  }
+
+  const decode = vi.spyOn(
+    DurableSessionStore.prototype as unknown as {
+      decodeRawHistory(): Uint8Array
+    },
+    'decodeRawHistory'
+  )
+  try {
+    const tail = reader()
+    expect(await tail.readPrepared(snapshot, 2, {})).toEqual({
+      rawSlotsWarming: true
+    })
+    expect(decode).not.toHaveBeenCalled()
+    expect(await tail.read(snapshot, 2, {})).toMatchObject({
+      entries: [{ id: 'm0' }, { id: 'm1' }],
+      through: rowEndSequence(snapshot.historyRevision)
+    })
+    expect(decode).toHaveBeenCalledTimes(1)
+    decode.mockClear()
+    expect(await reader().readPrepared(snapshot, 2, {})).toMatchObject({
+      through: rowEndSequence(snapshot.historyRevision)
+    })
+    expect(decode).not.toHaveBeenCalled()
+  } finally {
+    decode.mockRestore()
   }
 })

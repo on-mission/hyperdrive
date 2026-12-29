@@ -2,7 +2,7 @@ import { existsSync } from 'node:fs'
 import { mkdtemp, readFile, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
-import { fileURLToPath } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 import { afterEach, expect, test, vi } from 'vitest'
 import { createSessionManager } from '../../index.js'
 import { writeSdkStandIn } from '../../providers/cursor/test/sdk-stand-in.js'
@@ -88,7 +88,9 @@ test('Electron without nodeBinary throws', () => {
       message: expect.stringMatching(/Electron.*Pass nodeBinary/)
     })
   )
-  expect(nodeBinaryFor('/bundled/node', electron)).toBe('/bundled/node')
+  expect(nodeBinaryFor('/bundled/node', electron)).toBe(
+    resolve('/bundled/node')
+  )
   expect(() =>
     nodeBinaryFor(undefined, { execPath: '/bun', versions: { bun: '1.3.0' } })
   ).toThrow(expect.objectContaining({ message: expect.stringMatching(/Bun/) }))
@@ -109,7 +111,7 @@ test('each built launcher finds its worker beside it, with no environment variab
     await writeSdkStandIn(sdk, 'normal')
     vi.stubEnv('HYPER_CURSOR_WORKER_PATH', '/somewhere/else.js')
     const { workerLaunch } = await import(
-      join(dist, 'providers/cursor/launch.js')
+      pathToFileURL(join(dist, 'providers/cursor/launch.js')).href
     )
     const launch = await workerLaunch(sdk)
     expect(launch.workerPath).toBe(

@@ -1,9 +1,10 @@
-import { chmodSync, mkdtempSync, writeFileSync } from 'node:fs'
+import { mkdtempSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { basename, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { expect, inject, test } from 'vitest'
 import { createSessionManager } from '../../../index.js'
+import { nodeStandIn } from '../../../test/node-stand-in.js'
 import { antigravity } from '../index.js'
 
 /**
@@ -18,12 +19,7 @@ const keeper = inject('hyperKeeperBinary')
 const it = test.skipIf(keeper === null)
 
 const executable = (dir: string): string => {
-  const path = join(dir, 'agy')
-  writeFileSync(
-    path,
-    `#!/bin/sh\nexec '${process.execPath}' '${standIn}' "$@"\n`
-  )
-  chmodSync(path, 0o755)
+  const path = nodeStandIn(join(dir, 'agy'), { entry: standIn })
   return path
 }
 
@@ -34,7 +30,7 @@ const field = <T>(entry: Entry, key: string): T => entry[key] as T
 
 /** A path reduced to its file name, so two folders compare equal. */
 const fileOf = (value: unknown): unknown =>
-  typeof value === 'string' && value.includes('/') ? basename(value) : value
+  typeof value === 'string' && /[/\\]/u.test(value) ? basename(value) : value
 
 /** A public event, reduced to what it says. Input and ids are not compared. */
 const normal = (entry: Entry): Record<string, unknown> => {

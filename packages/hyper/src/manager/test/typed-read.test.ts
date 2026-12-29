@@ -14,6 +14,7 @@ import * as keeperHost from '../../host/host.js'
 import { DurableSessionStore } from '../../host/session-store.js'
 import type { Seq, SourceKey } from '../../keeper/record.js'
 import { createTestSessionManager } from '../../test/session-manager.js'
+import { testTempRoot } from '../../test/temp-root.js'
 
 const fixture = fileURLToPath(
   new URL('../../host/test/fixtures/store-v3', import.meta.url)
@@ -213,7 +214,7 @@ const dropTypeIndex = (dataDirectory: string) => {
 }
 
 test('a typed read equals the full read filtered, including backfill, fallback, and subscribe', async () => {
-  const base = await mkdtemp('/tmp/hyper-typed-read-')
+  const base = await mkdtemp(join(testTempRoot(), 'hyper-typed-read-'))
   onTestFinished(() => rm(base, { recursive: true, force: true }))
   const dataDirectory = join(base, 'data')
   cpSync(fixture, dataDirectory, { recursive: true })
@@ -385,7 +386,9 @@ test('a typed read equals the full read filtered, including backfill, fallback, 
 })
 
 test('a typed read keeps a wrapped notice and a diagnostic raw entry', async () => {
-  const base = await mkdtemp('/tmp/hyper-typed-read-projected-')
+  const base = await mkdtemp(
+    join(testTempRoot(), 'hyper-typed-read-projected-')
+  )
   onTestFinished(() => rm(base, { recursive: true, force: true }))
   const dataDirectory = join(base, 'data')
   cpSync(fixture, dataDirectory, { recursive: true })
@@ -443,7 +446,9 @@ test.each([
   'write',
   'backfill'
 ])('a state-only read sees raw approval facts indexed by %s', async indexing => {
-  const base = await mkdtemp('/tmp/hyper-typed-read-raw-approval-')
+  const base = await mkdtemp(
+    join(testTempRoot(), 'hyper-typed-read-raw-approval-')
+  )
   onTestFinished(() => rm(base, { recursive: true, force: true }))
   const dataDirectory = join(base, 'data')
   cpSync(fixture, dataDirectory, { recursive: true })
@@ -515,7 +520,9 @@ test.each([
 })
 
 test('a tool completion read suppresses a late vendor completion after a stop', async () => {
-  const base = await mkdtemp('/tmp/hyper-typed-read-tool-stop-')
+  const base = await mkdtemp(
+    join(testTempRoot(), 'hyper-typed-read-tool-stop-')
+  )
   onTestFinished(() => rm(base, { recursive: true, force: true }))
   const dataDirectory = join(base, 'data')
   cpSync(fixture, dataDirectory, { recursive: true })
@@ -589,7 +596,7 @@ test('a tool completion read suppresses a late vendor completion after a stop', 
 })
 
 test('a typed live subscription replays the whole log and filters its listener', async () => {
-  const base = await mkdtemp('/tmp/hyper-typed-read-live-')
+  const base = await mkdtemp(join(testTempRoot(), 'hyper-typed-read-live-'))
   onTestFinished(() => rm(base, { recursive: true, force: true }))
   const dataDirectory = join(base, 'data')
   cpSync(fixture, dataDirectory, { recursive: true })

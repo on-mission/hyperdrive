@@ -41,7 +41,10 @@ const paths = (): Paths => {
   return state.paths
 }
 
+const windows = process.platform === 'win32'
+
 beforeAll(async () => {
+  if (windows) return
   // Short: a Unix socket path has a length limit (104 bytes on macOS).
   const root = await mkdtemp(join(tmpdir(), 'hyper-se-'))
   state.root = root
@@ -84,99 +87,108 @@ const escaped = (path: string): string => path.replaceAll('/', '%2f')
 
 const ordinary = { PATH: '/usr/bin:/bin', HOME: '/home/person', LANG: 'C' }
 
-describe('dropDeadSessionEnvironment: the desktop bus address', () => {
-  test.each<{ name: string; address: (p: Paths) => string; kept: boolean }>([
-    {
-      name: 'a unix path that does not exist',
-      address: p => `unix:path=${p.deadSocket}`,
-      kept: false
-    },
-    {
-      name: 'a dead unix path with a guid',
-      address: p =>
-        `unix:path=${p.deadSocket},guid=0123456789abcdef0123456789abcdef`,
-      kept: false
-    },
-    {
-      name: 'every unix path dead',
-      address: p => `unix:path=${p.deadSocket};unix:path=${p.otherDeadSocket}`,
-      kept: false
-    },
-    {
-      name: 'a dead unix path written with %2f escapes',
-      address: p => `unix:path=${escaped(p.deadSocket)}`,
-      kept: false
-    },
-    {
-      name: 'a live unix socket',
-      address: p => `unix:path=${p.liveSocket}`,
-      kept: true
-    },
-    {
-      name: 'a unix path to a file that exists',
-      address: p => `unix:path=${p.liveFile}`,
-      kept: true
-    },
-    {
-      // Read undecoded, this path does not exist; it must not be dropped.
-      name: 'a live unix socket written with %2f escapes',
-      address: p => `unix:path=${escaped(p.liveSocket)}`,
-      kept: true
-    },
-    {
-      name: 'a dead path beside a live one',
-      address: p => `unix:path=${p.deadSocket};unix:path=${p.liveSocket}`,
-      kept: true
-    },
-    {
-      name: 'an abstract unix socket',
-      address: () => 'unix:abstract=/tmp/dbus-AbCdEf,guid=0123',
-      kept: true
-    },
-    {
-      name: 'a dead path beside an abstract socket',
-      address: p => `unix:path=${p.deadSocket};unix:abstract=/tmp/dbus-AbCdEf`,
-      kept: true
-    },
-    {
-      name: 'a tcp address',
-      address: () => 'tcp:host=localhost,port=1',
-      kept: true
-    },
-    {
-      name: 'a unix dir address',
-      address: p => `unix:dir=${p.deadFolder}`,
-      kept: true
-    },
-    {
-      name: 'a unix tmpdir address',
-      address: p => `unix:tmpdir=${p.deadFolder}`,
-      kept: true
-    },
-    {
-      name: 'another transport',
-      address: () => 'launchd:env=DBUS_LAUNCHD_SESSION_BUS_SOCKET',
-      kept: true
-    },
-    { name: 'an empty value', address: () => '', kept: true },
-    { name: 'a value with no transport', address: () => 'garbage', kept: true },
-    {
-      name: 'a unix key with no =',
-      address: p => `unix:path${p.deadSocket}`,
-      kept: true
-    }
-  ])('$name: kept=$kept', ({ address, kept }) => {
-    const value = address(paths())
-    const input = { ...ordinary, [bus]: value }
-    expect(dropDeadSessionEnvironment(input)).toEqual(
-      kept ? input : omit(input, [bus])
-    )
-  })
-})
+describe.skipIf(windows)(
+  'dropDeadSessionEnvironment: the desktop bus address',
+  () => {
+    test.each<{ name: string; address: (p: Paths) => string; kept: boolean }>([
+      {
+        name: 'a unix path that does not exist',
+        address: p => `unix:path=${p.deadSocket}`,
+        kept: false
+      },
+      {
+        name: 'a dead unix path with a guid',
+        address: p =>
+          `unix:path=${p.deadSocket},guid=0123456789abcdef0123456789abcdef`,
+        kept: false
+      },
+      {
+        name: 'every unix path dead',
+        address: p =>
+          `unix:path=${p.deadSocket};unix:path=${p.otherDeadSocket}`,
+        kept: false
+      },
+      {
+        name: 'a dead unix path written with %2f escapes',
+        address: p => `unix:path=${escaped(p.deadSocket)}`,
+        kept: false
+      },
+      {
+        name: 'a live unix socket',
+        address: p => `unix:path=${p.liveSocket}`,
+        kept: true
+      },
+      {
+        name: 'a unix path to a file that exists',
+        address: p => `unix:path=${p.liveFile}`,
+        kept: true
+      },
+      {
+        // Read undecoded, this path does not exist; it must not be dropped.
+        name: 'a live unix socket written with %2f escapes',
+        address: p => `unix:path=${escaped(p.liveSocket)}`,
+        kept: true
+      },
+      {
+        name: 'a dead path beside a live one',
+        address: p => `unix:path=${p.deadSocket};unix:path=${p.liveSocket}`,
+        kept: true
+      },
+      {
+        name: 'an abstract unix socket',
+        address: () => 'unix:abstract=/tmp/dbus-AbCdEf,guid=0123',
+        kept: true
+      },
+      {
+        name: 'a dead path beside an abstract socket',
+        address: p =>
+          `unix:path=${p.deadSocket};unix:abstract=/tmp/dbus-AbCdEf`,
+        kept: true
+      },
+      {
+        name: 'a tcp address',
+        address: () => 'tcp:host=localhost,port=1',
+        kept: true
+      },
+      {
+        name: 'a unix dir address',
+        address: p => `unix:dir=${p.deadFolder}`,
+        kept: true
+      },
+      {
+        name: 'a unix tmpdir address',
+        address: p => `unix:tmpdir=${p.deadFolder}`,
+        kept: true
+      },
+      {
+        name: 'another transport',
+        address: () => 'launchd:env=DBUS_LAUNCHD_SESSION_BUS_SOCKET',
+        kept: true
+      },
+      { name: 'an empty value', address: () => '', kept: true },
+      {
+        name: 'a value with no transport',
+        address: () => 'garbage',
+        kept: true
+      },
+      {
+        name: 'a unix key with no =',
+        address: p => `unix:path${p.deadSocket}`,
+        kept: true
+      }
+    ])('$name: kept=$kept', ({ address, kept }) => {
+      const value = address(paths())
+      const input = { ...ordinary, [bus]: value }
+      expect(dropDeadSessionEnvironment(input)).toEqual(
+        kept ? input : omit(input, [bus])
+      )
+    })
+  }
+)
 
 // No permission to look is not evidence the path is gone: such a value may
 // still be how the vendor reaches the keyring, so it is kept.
-describe.skipIf(process.getuid?.() === 0)(
+describe.skipIf(windows || process.getuid?.() === 0)(
   'dropDeadSessionEnvironment: a path that cannot be checked',
   () => {
     const closed = (): string => join(state.root, 'closed')
@@ -210,7 +222,7 @@ describe.skipIf(process.getuid?.() === 0)(
   }
 )
 
-describe('processEnvironment', () => {
+describe.skipIf(windows)('processEnvironment', () => {
   const shellOff = (): void => {
     vi.spyOn(loginShellEnvironment, 'isOn').mockReturnValue(false)
   }

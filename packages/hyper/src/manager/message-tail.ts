@@ -35,6 +35,7 @@ type Host = Pick<
   | 'historySnapshot'
   | 'extendHistorySnapshot'
   | 'messageTailPages'
+  | 'prepareMessageTailSlots'
   | 'readHistory'
   | 'withRecent'
 >
@@ -53,6 +54,7 @@ const legacyIndexLogic = `${projectionVersion}:2`
 const indexLogic = `${legacyIndexLogic}:seq:${sequenceProjectionVersion}`
 const coldMessageWindowRows = 2048
 const vendorRaw = 'vendor-raw'
+const rawSlotsWarming = { rawSlotsWarming: true } as const
 
 // Full pages are immutable once written. Re-project the active store's last
 // partial page so an appended approval closure sees the same page as a full read.
@@ -201,8 +203,9 @@ export const createMessageTail = (
   const pages = (
     view: HistorySnapshot,
     from: number,
-    through = view.historyRevision
-  ) => host.messageTailPages(view, from, through)
+    through = view.historyRevision,
+    raw = false
+  ) => host.messageTailPages(view, from, through, raw)
 
   const projection = (id: SessionId, point?: MessageTailPoint, naming = true) =>
     createSequencedProjection(
@@ -262,6 +265,7 @@ export const createMessageTail = (
   const prepare = async (view: HistorySnapshot) => {
     const id = view.sessionId
     const timing = timedStoreWork?.('message-tail', id, view.tail.incarnation)
+    await host.prepareMessageTailSlots(view, assertOpen)
     let slice = timing?.start()
     const through = stableThrough(view)
     try {
@@ -365,6 +369,7 @@ export const createMessageTail = (
       slice?.phase('restoreProjection')
       for (const page of pages(view, head.cursor)) {
         slice?.phase('loadPage')
+        if (page.some(row => row.missingRawSlots === true)) return
         const cursor = page.at(-1)?.cursor.entry
         if (cursor === undefined) continue
         tail.cursor = cursor
@@ -518,7 +523,14 @@ export const createMessageTail = (
       )
       let number = point?.entries ?? 0
       let work = 0
-      legacyWindow: for (const page of pages(view, start, last.page)) {
+      legacyWindow: for (const page of pages(
+        view,
+        start,
+        last.page,
+        direction.raw
+      )) {
+        if (page.some(row => row.missingRawSlots === true))
+          return rawSlotsWarming
         for (const entry of project.iterate({ ...view, entries: page }, true)) {
           if (number === last.entry) break legacyWindow
           if (
@@ -548,7 +560,14 @@ export const createMessageTail = (
       const project = projection(id, point)
       let number = point?.entries ?? 0
       let work = 0
-      window: for (const page of pages(view, point?.cursor ?? 0, last.page)) {
+      window: for (const page of pages(
+        view,
+        point?.cursor ?? 0,
+        last.page,
+        direction.raw
+      )) {
+        if (page.some(row => row.missingRawSlots === true))
+          return rawSlotsWarming
         for (const entry of projectPage(project, view, page)) {
           // One look-ahead distinguishes a cut inside this row from a
           // completed row without advancing the returned position further.
@@ -639,7 +658,7 @@ export const createMessageTail = (
       const part = await readWindow(view, count, direction)
       views.set(view.sessionId, view)
       await cleanRetired(view.sessionId)
-      return part
+      return part != null && 'rawSlotsWarming' in part ? null : part
     })
 
   return {

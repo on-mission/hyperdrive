@@ -6,6 +6,7 @@ import { fileURLToPath } from 'node:url'
 import { expect, inject, test, vi } from 'vitest'
 import { connectKeeper } from '../../keeper/client.js'
 import { stdio } from '../../test/fake-keeper.js'
+import { stopTestKeeper } from '../../test/stop-keeper.js'
 import { testSocketRoot, testTempRoot } from '../../test/temp-root.js'
 import { acquireHostLock } from '../host-lock.js'
 import { DurableSessionStore, sessionStoreVersion } from '../session-store.js'
@@ -856,19 +857,9 @@ test
         const keeper = await connectKeeper(
           join(dataDirectory, 'sessions', id)
         ).catch(() => null)
-        if (keeper !== null) {
-          const identity = await keeper.identify()
-          await keeper.stop(
-            await keeper.acquire(
-              identity.maxEpochSeen + 1,
-              identity.protocolVersion
-            ),
-            0
-          )
-          keeper.close()
-        }
+        if (keeper !== null) await stopTestKeeper(keeper, 0)
       }
-      await rm(root, { recursive: true, force: true })
+      await rm(root, { recursive: true, force: true, maxRetries: 5 })
     }
   },
   10_000

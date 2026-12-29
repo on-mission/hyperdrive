@@ -353,16 +353,18 @@ export const createKeeperHost = (options: KeeperHostOptions) => {
     messageTailPages(
       view: Parameters<typeof history.pages>[0],
       from: number,
-      through: number
+      through: number,
+      raw = false
     ) {
       return history.pages(
         { ...view, through },
         {
-          raw: true,
+          raw: raw ? true : 'display',
           ...(from === 0 ? {} : { after: { entry: from, eventIndex: null } })
         }
       )
     },
+    prepareMessageTailSlots: history.prepareRawSlots,
     extendHistorySnapshot: history.extendSnapshot,
     historyPagesTyped: history.typedPages,
     withRecent<T>(

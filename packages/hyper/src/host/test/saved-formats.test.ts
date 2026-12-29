@@ -3,6 +3,7 @@ import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { serialize } from 'node:v8'
 import { expect, test } from 'vitest'
+import { testTempRoot } from '../../test/temp-root.js'
 import { DurableSessionStore, sessionStoreVersion } from '../session-store.js'
 
 test.each([
@@ -11,7 +12,7 @@ test.each([
   'v4-portable',
   'corrupt-cell'
 ])('brings the %s release sample to the current version and reads it back', async sample => {
-  const folder = mkdtempSync('/tmp/hyper-format-sample-')
+  const folder = mkdtempSync(join(testTempRoot(), 'hyper-format-sample-'))
   const target = join(folder, 'session.sqlite')
   copyFileSync(
     new URL(
@@ -86,7 +87,7 @@ test.each([
 })
 
 test('a store newer than this build is refused', () => {
-  const folder = mkdtempSync('/tmp/hyper-format-newer-')
+  const folder = mkdtempSync(join(testTempRoot(), 'hyper-format-newer-'))
   const target = join(folder, 'session.sqlite')
   copyFileSync(
     new URL('./fixtures/saved-formats/v3-node/session.sqlite', import.meta.url),
