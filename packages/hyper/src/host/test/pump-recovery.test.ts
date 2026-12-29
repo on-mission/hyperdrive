@@ -27,6 +27,7 @@ const host = (
     effects?: Partial<PumpEffects<null>>
     epoch?: number
     queueHeld?: () => boolean
+    onReady?: () => void
     handoff?: () => string
     actions?: readonly EncodedAction[]
     agent?: ReturnType<typeof fakeProvider>['agent']
@@ -71,6 +72,7 @@ const host = (
     effects,
     ledger,
     commands,
+    ...(input.onReady === undefined ? {} : { onReady: input.onReady }),
     ...(input.queueHeld === undefined ? {} : { queueHeld: input.queueHeld }),
     signal: controller.signal
   })
@@ -86,6 +88,54 @@ const host = (
     abort: () => controller.abort()
   }
 }
+
+test('Stop during reattach replay keeps a saved prompt unwritten and retryable', async () => {
+  const keeper = new FakeKeeper()
+  const ledger = new MemorySessionLedger()
+  const id = 'reattach-stop'
+  await ledger.saveCommand({
+    id,
+    command: { type: 'prompt', text: 'saved prompt' },
+    owningTurnId: null,
+    writes: encoded,
+    unsubmitted: true
+  })
+  const marking = Promise.withResolvers<void>()
+  const resume = Promise.withResolvers<void>()
+  const ready = Promise.withResolvers<void>()
+  const mark = ledger.markCommandSubmitted.bind(ledger)
+  vi.spyOn(ledger, 'markCommandSubmitted').mockImplementationOnce(async id => {
+    await mark(id)
+    marking.resolve()
+    await resume.promise
+  })
+  let held = false
+  const session = host(keeper, {
+    ledger,
+    queueHeld: () => held,
+    onReady: ready.resolve
+  })
+  try {
+    await marking.promise
+    held = true
+    resume.resolve()
+    await ready.promise
+    expect(keeper.calls.filter(call => call.type === 'write')).toEqual([])
+    expect((await ledger.getCommand(id))?.result).toEqual({
+      delivery: 'not-written'
+    })
+    held = false
+    session.commands.notify()
+    await vi.waitFor(() =>
+      expect(keeper.calls.filter(call => call.type === 'write')).toEqual([
+        { type: 'write', opId: opId.command(incarnation, id, 0) }
+      ])
+    )
+  } finally {
+    resume.resolve()
+    await session.stop()
+  }
+})
 
 test('Stop during submission keeps an explicit prompt retry unwritten and retryable', async () => {
   const keeper = new FakeKeeper()

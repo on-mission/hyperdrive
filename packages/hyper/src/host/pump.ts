@@ -1546,7 +1546,7 @@ export const pump = async <
           if (delivery !== 'not-written') await recordResult(entry, delivery)
           continue
         }
-        await writeCommand(entry, true)
+        await writeCommand(entry, true, () => heldByQueue(entry.command))
       }
       for (;;) {
         if (ended || signal?.aborted) return
