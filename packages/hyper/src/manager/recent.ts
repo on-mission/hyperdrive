@@ -6,6 +6,7 @@ import {
 } from '../events/recent.js'
 import type { SharedEntry } from '../events/schema.js'
 import {
+  HistoryRewritten,
   type HistorySnapshot,
   wholePages
 } from '../host/files/session-history.js'
@@ -79,6 +80,11 @@ export const readRecent = async (
       else entries.push(entry)
     return entries
   }
+  /** Never saves what an older version of the history projected to. */
+  const assertCurrent = () => {
+    if (host.historyEpoch(sessionId) !== view.epoch)
+      throw new HistoryRewritten(sessionId)
+  }
   const damaged = (rows: Rows, entries: readonly SharedEntry[]) =>
     rows.some(row => (row.decodeIssues?.length ?? 0) > 0) ||
     entries.some(entry => entry.type === 'raw' && entry.issue !== undefined)
@@ -140,6 +146,7 @@ export const readRecent = async (
   }
   total += ids.length
   if (persist) {
+    assertCurrent()
     try {
       host.withRecent(sessionId, store => store.saveRecent(sections, reset))
     } catch (error) {
@@ -247,12 +254,14 @@ export const readRecent = async (
       return true
     }
   )
-  if (canSave && refined.length > 0)
+  if (canSave && refined.length > 0) {
+    assertCurrent()
     try {
       host.withRecent(sessionId, store => store.saveRecent(refined, false))
     } catch (error) {
       report(`Could not save recent reader states: ${String(error)}`)
     }
+  }
   if (part === undefined) return undefined
   return {
     entries: part.entries,

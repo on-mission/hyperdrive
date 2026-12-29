@@ -71,6 +71,13 @@ export async function* wholePages(
   }
 }
 
+/** Saved rows changed in place after the read's snapshot was taken. */
+export class HistoryRewritten extends HyperFailure {
+  constructor(sessionId: string) {
+    super('other', 'The conversation changed during the read.', { sessionId })
+  }
+}
+
 type HistorySegment = {
   /** Undefined for the root store. */
   incarnation: Incarnation | undefined
@@ -78,6 +85,8 @@ type HistorySegment = {
   base: number
   /** This store's last position when the snapshot was taken. */
   last: number
+  /** The store's most recent rewrite when the snapshot was taken. */
+  rewrite: string | null
   /** The replacement row that opens this store, at entry `base`. */
   change?: HistoryEntry<JsonValue>
   /** The store's bindings as the snapshot found them, so later pages decode with the same ones. */
@@ -316,6 +325,7 @@ export const createSessionHistory = (
             incarnation: plan?.result.to,
             base: start,
             last,
+            rewrite: segment.historyGeneration().rewrite,
             bindings: segment.savedBindings(),
             seeds: segment.seedResumes(),
             ...(plan === undefined
@@ -348,7 +358,7 @@ export const createSessionHistory = (
         historyRevision: revision,
         through,
         definition: store.definition,
-        resume: store.state().resume,
+        resume: store.snapshotState().resume,
         tail,
         counters,
         epoch,
@@ -550,6 +560,15 @@ export const createSessionHistory = (
     }
   }
 
+  const assertUnchanged = (
+    sessionId: SessionId,
+    segment: HistorySegment,
+    store: DurableSessionStore<JsonValue>
+  ): void => {
+    if (store.historyGeneration().rewrite !== segment.rewrite)
+      throw new HistoryRewritten(sessionId)
+  }
+
   const assertExists = (sessionId: SessionId): void => {
     if (!existsSync(join(files.root(sessionId), 'session.sqlite')))
       throw new HyperFailure(
@@ -563,7 +582,9 @@ export const createSessionHistory = (
    * The snapshot's rows in log order, a page at a time. Reuse one store
    * connection per segment. Each page is materialized before yielding, so
    * no SQLite statement or transaction stays active between pages. With
-   * `parts`, a page of many bytes arrives in several parts.
+   * `parts`, a page of many bytes arrives in several parts, and a store
+   * rewritten since the snapshot throws HistoryRewritten: rows of two
+   * versions never meet in one read.
    */
   function* historyPages(
     view: HistorySnapshot,
@@ -644,6 +665,8 @@ export const createSessionHistory = (
                   entries: store.historyRange(from, to, raw, segment.bindings),
                   more: false
                 }
+            // Checked after the rows, so what was read is the snapshot's.
+            if (parts) assertUnchanged(view.sessionId, segment, store)
             const chunk = part.entries
             if (chunk.length === 0 && !split && to < end) {
               const next = store.nextHistoryPosition(to, end)
@@ -856,6 +879,7 @@ export const createSessionHistory = (
               partBytes,
               segment.bindings
             )
+            assertUnchanged(view.sessionId, segment, store)
             rows = part.entries
             const read = rows.at(-1)?.cursor.entry
             if (part.more && read !== undefined)

@@ -3336,3 +3336,108 @@ test.each(
   // A part ends with the row that reaches 128 KiB, here the third large one.
   expect(largest).toBeLessThan(3.5 * rowBytes)
 })
+
+test.each(
+  (['prepared-index', 'readRecent', 'whole-walk'] as const).flatMap(path =>
+    (['rewrite', 'append'] as const).map(change => ({ path, change }))
+  )
+)('a $path read never mixes versions after a $change between its parts', async ({
+  path,
+  change
+}) => {
+  const { directory, append, full, view, reader } = fixture()
+  const text = (version: string, i: number) =>
+    `${version} ${i} `.padEnd(48 * 1024, 'x')
+  append(
+    'large',
+    data(
+      Array.from({ length: 40 }, (_, i) =>
+        item(`m${i}`, {
+          type: 'message.user',
+          text: text('old', i),
+          steer: false
+        })
+      )
+    )
+  )
+  const raw = path !== 'readRecent'
+  const before = view()
+  if (path === 'prepared-index') await reader().read(before, 5, { raw })
+
+  const root = join(directory, '..', '..')
+  const manager = await createTestSessionManager({
+    dataDirectory: root,
+    socketRoot: root,
+    keeperBinary: '/nonexistent',
+    providers: []
+  })
+  onTestFinished(() => manager.close())
+  const rewrite = () => {
+    const db = new DatabaseSync(join(directory, 'session.sqlite'))
+    try {
+      const save = db.prepare('UPDATE history SET value = ? WHERE position = ?')
+      for (const row of db
+        .prepare('SELECT position, value FROM history')
+        .all()) {
+        const value = JSON.stringify(
+          decodeSavedValue(row['value'] as Uint8Array)
+        )
+        save.run(
+          encodeSavedValue(JSON.parse(value.replaceAll('old ', 'new '))),
+          row['position']!
+        )
+      }
+    } finally {
+      db.close()
+    }
+  }
+  let changed = false
+  const part = DurableSessionStore.prototype.historyPart
+  const watch = vi
+    .spyOn(DurableSessionStore.prototype, 'historyPart')
+    .mockImplementation(function (
+      this: DurableSessionStore<JsonValue>,
+      ...args
+    ) {
+      const result = part.apply(this, args)
+      // Runs while the read is parked after its first part.
+      if (!changed && result.more) {
+        changed = true
+        void setImmediate().then(() =>
+          change === 'rewrite'
+            ? rewrite()
+            : append('later', data([message(40)]))
+        )
+      }
+      return result
+    })
+  const now = vi.spyOn(performance, 'now').mockImplementation(() => {
+    slicedClock += 20
+    return slicedClock
+  })
+  const entries: SharedEntry[] = []
+  let result: Awaited<ReturnType<typeof manager.read>>
+  try {
+    result = await manager.read({ sessionId, messages: 20, raw }, entry => {
+      entries.push(entry)
+    })
+  } finally {
+    now.mockRestore()
+    watch.mockRestore()
+  }
+  expect(changed).toBe(true)
+  const after = view()
+  const served = change === 'rewrite' ? after : before
+  const version = change === 'rewrite' ? 'new' : 'old'
+  expect(full().length).toBe(change === 'rewrite' ? 40 : 41)
+  expect(after.epoch === before.epoch).toBe(change === 'append')
+  expect(result).toMatchObject({
+    epoch: served.epoch,
+    historyVersion: served.version,
+    older: true,
+    newer: false
+  })
+  expect(
+    entries.map(entry => (entry.type === 'message.user' ? entry.text : ''))
+  ).toEqual(Array.from({ length: 20 }, (_, i) => text(version, i + 20)))
+})
