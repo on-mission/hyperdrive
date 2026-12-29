@@ -54,7 +54,10 @@ const fixture = async () => {
   ]
   const stopKeeper = vi.fn(async () => {})
   /** `change` applies to the connection that attaches, not to later ones. */
-  const attach = async (change: (port: KeeperPort) => object = () => ({})) => {
+  const attach = async (
+    change: (port: KeeperPort) => object = () => ({}),
+    onFailure: () => void = () => {}
+  ) => {
     let attaching = true
     const closed = Promise.withResolvers<never>()
     void closed.promise.catch(() => undefined)
@@ -84,7 +87,8 @@ const fixture = async () => {
       socketRoot: directory,
       keeperBinary: 'unused',
       nodeBinary: process.execPath,
-      providers: [provider]
+      providers: [provider],
+      onFailure
     })
     cleanup.push(() => host.release().catch(() => undefined))
     const result = await host.attach({ lockTimeoutMs: 100 })
@@ -562,4 +566,76 @@ test('the last save reads only the rows not saved yet, however long the open tur
   expect(watched[0]).toBeGreaterThan(saved)
   expect(watched).toHaveLength(1)
   expect(texts(session).slice(-2)).toEqual(['49', 'late'])
+})
+
+/** Sends a prompt, then exits. Its write ends only after the watch has. */
+const exitBeforeOutcome = async (lastWatchFails: boolean) => {
+  const { keeper, attach, session, stopKeeper } = await fixture()
+  const saved = async () => {
+    const store = DurableSessionStore.open<JsonValue>(session)
+    try {
+      return {
+        seq: store.state().savedSeq,
+        delivery: (await store.ledger.getCommand('prompt'))?.result?.delivery
+      }
+    } finally {
+      store.close()
+    }
+  }
+  const atStop: Awaited<ReturnType<typeof saved>>[] = []
+  stopKeeper.mockImplementation(async () => {
+    atStop.push(await saved())
+  })
+  let watches = 0
+  const onFailure = vi.fn()
+  const { host } = await attach(
+    port => ({
+      async *watch(from: number) {
+        watches += 1
+        if (watches > 1 && lastWatchFails) throw new Error('it was lost')
+        let exited = false
+        for await (const item of port.watch(from)) {
+          yield item
+          if (item.type === 'entry' && item.entry.kind === 'exit') exited = true
+          if (exited && item.type === 'durable' && watches === 1) {
+            keeper.completeNext('written')
+            return
+          }
+        }
+      }
+    }),
+    onFailure
+  )
+  await host.send({
+    sessionId,
+    id: 'prompt',
+    command: { type: 'prompt', text: 'once' }
+  })
+  const exit = keeper.exit()
+  await vi.waitFor(() => expect(watches).toBe(2))
+  return { host, keeper, stopKeeper, atStop, exit, onFailure }
+}
+
+test('how a write ended is saved when Keeper records it after the exit', async () => {
+  const { stopKeeper, atStop, exit } = await exitBeforeOutcome(false)
+  await vi.waitFor(() => expect(stopKeeper).toHaveBeenCalledOnce())
+  await vi.waitFor(() =>
+    expect(atStop).toEqual([{ seq: exit + 1, delivery: 'written' }])
+  )
+})
+
+test('an exit whose record cannot be read to its end leaves the Keeper for the next stop', async () => {
+  const { host, keeper, stopKeeper, atStop, exit, onFailure } =
+    await exitBeforeOutcome(true)
+  await vi.waitFor(() =>
+    expect(onFailure).toHaveBeenCalledWith(
+      sessionId,
+      expect.objectContaining({ code: 'watch-closed' }),
+      expect.anything()
+    )
+  )
+  expect(stopKeeper).not.toHaveBeenCalled()
+  await expect(host.stopAgent({ sessionId })).resolves.toEqual({ ok: true })
+  expect(atStop).toEqual([{ seq: exit + 1, delivery: 'written' }])
+  expect(writes(keeper)).toHaveLength(1)
 })

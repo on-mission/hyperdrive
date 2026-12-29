@@ -341,6 +341,8 @@ export const pump = async <
   }
   let watch: AsyncIterator<WatchItem> | undefined
   let onEof: (() => Promise<void>) | undefined
+  /** The agent has exited and Keeper may hold rows this pump has not read. */
+  let recordUnread = false
   const interruptedWrite = { delivery: 'unknown' } as const
   /** Callers whose write lost its reply to an abort, answered at the end. */
   const interrupted: {
@@ -934,12 +936,15 @@ export const pump = async <
      * Folds what Keeper has recorded after `folded`, over the connection it
      * is given. The fold goes on from the state it has, so this reads only
      * the rows not folded yet. One sample: output after it belongs to the
-     * stop that follows.
+     * stop that follows. `reopen` starts a new watch in place of one that
+     * can give no more.
      */
-    const saveRest = async (last: KeeperPort): Promise<void> => {
+    const saveRest = async (
+      last: KeeperPort,
+      reopen = last !== keeper
+    ): Promise<void> => {
       try {
-        const fresh = last !== keeper
-        if (fresh) {
+        if (last !== keeper) {
           const { maxEpochSeen, protocolVersion } = await last.identify()
           // Fences whatever the closed connection still had in flight.
           lease = await last.acquire(maxEpochSeen + 1, protocolVersion)
@@ -948,7 +953,7 @@ export const pump = async <
         const { durableSeq } = await keeper.identify()
         durable = Math.max(durable, durableSeq ?? -1)
         if (folded >= durable) return
-        if (fresh) {
+        if (reopen) {
           void pending?.catch(() => undefined)
           void stream.return?.().catch(() => undefined)
           pending = undefined
@@ -1587,20 +1592,26 @@ export const pump = async <
           entry.result?.delivery === 'queued' ||
           deliveryOf(entry) === 'unknown'
         ) {
-          await recordResult(entry, 'unknown')
+          // Keeper may have said how the write ended after it was queued.
+          const delivery = deliveryOf(entry)
+          await recordResult(
+            entry,
+            delivery === 'queued' ? 'unknown' : delivery
+          )
         }
       }
     }
 
     /**
-     * Records what Keeper did with a write whose reply never came. One it
-     * has no record of stays open: no result can be claimed.
+     * Records what Keeper did with a write whose reply never came, or whose
+     * end the last save read. One it has no record of stays open: no result
+     * can be claimed.
      */
     const settleInterrupted = async (): Promise<void> => {
       for (const entry of (await ledger?.commands()) ?? []) {
         if (
           entry.unsubmitted !== true &&
-          entry.result === undefined &&
+          (entry.result === undefined || entry.result.delivery === 'queued') &&
           entry.writes.every((action, i) => {
             const id = actionId(entry, i, action)
             return 'note' in action ? notes.has(id) : deliveries.has(id)
@@ -2178,6 +2189,19 @@ export const pump = async <
           continue
         }
         if (item.done && agentExit !== undefined) {
+          // Keeper can record how a write ended after this watch closed, and
+          // nothing can read its record once it is stopped.
+          recordUnread = true
+          try {
+            await saveRest(keeper, true)
+          } catch (error) {
+            // Whoever asked for the abort saves the rest, or leaves it.
+            if (signal?.aborted) break
+            throw error
+          }
+          recordUnread = false
+          await act()
+          if (signal?.aborted) break
           await onEof()
           const failure = await input.onExited?.(agentExit, lease, {
             stderr: Buffer.concat(stderr).toString(),
@@ -2231,8 +2255,13 @@ export const pump = async <
     return { ok: true }
   } catch (error) {
     if (error instanceof PumpRefusal) {
-      // After an abort Keeper lives on, and its record can still be read.
-      if (error.result.failed.code === 'watch-closed' && !signal?.aborted)
+      // After an abort, or an exit whose record was not read to its end,
+      // Keeper lives on and can still say how a write ended.
+      if (
+        error.result.failed.code === 'watch-closed' &&
+        !signal?.aborted &&
+        !recordUnread
+      )
         await onEof?.()
       commands?.close(
         operationFailure(error.result.failed, {

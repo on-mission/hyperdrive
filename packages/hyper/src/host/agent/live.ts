@@ -366,7 +366,13 @@ export const createAgentRunner = ({
         try {
           if (publish && result?.failure.code === 'watch-closed') {
             const identity = await keeper.identify().catch(() => null)
-            if (identity !== null && identity.child === null) {
+            // With rows still unsaved, Keeper stays: the next attachment or
+            // stop reads them.
+            if (
+              identity !== null &&
+              identity.child === null &&
+              (identity.durableSeq ?? -1) <= (store.state().savedSeq ?? -1)
+            ) {
               await gone(store)
               await processes.stop(keeper).catch(() => undefined)
               result = null
