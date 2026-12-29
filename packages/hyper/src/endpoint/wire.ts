@@ -424,6 +424,14 @@ export const serveRequestSchema = z.discriminatedUnion('operation', [
     types: z.array(z.string().min(1)).optional()
   }),
   z.object({
+    operation: z.literal('readAfterEntries'),
+    sessionId: identifierSchema,
+    after: conversationCursorSchema,
+    entries: z.number().int().positive(),
+    raw: z.boolean().optional(),
+    types: z.array(z.string().min(1)).optional()
+  }),
+  z.object({
     operation: z.literal('readEntries'),
     sessionId: identifierSchema,
     before: conversationCursorSchema.optional(),
@@ -520,6 +528,7 @@ export const serveResponseSchemas = {
   leftAtOpen: z.array(leftAtOpenSchema).readonly(),
   versionsInUse: hyperVersionsSchema,
   read: sharedEntrySchema,
+  readAfterEntries: sharedEntrySchema,
   readEntries: sharedEntrySchema,
   readTurns: conversationPartSchema,
   subscribe: sharedEntrySchema,

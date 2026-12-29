@@ -545,6 +545,13 @@ export type SessionManager = {
         }
       | {
           entries: number
+          after: ConversationCursor
+          before?: never
+          messages?: never
+          types?: readonly SharedEntry['type'][]
+        }
+      | {
+          entries: number
           before?: ConversationCursor
           types: readonly [SharedEntry['type'], ...SharedEntry['type'][]]
           messages?: never
