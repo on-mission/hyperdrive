@@ -932,31 +932,17 @@ export const createSessionManagerForKeeper = async (
     beforeProject: () => void
   ) => {
     const id = view.sessionId
-    const saved = host.readReaderCache(id)
-    const cached =
-      saved?.epoch === view.epoch &&
-      saved.tail.entry <= through &&
-      rememberReaderTail(id, saved.tail, view.tail)
-        ? saved
-        : undefined
-    const warm = sequenceHeads.get(id)
-    const checkpoint =
-      warm?.view.epoch === view.epoch &&
-      warm.view.historyRevision <= through &&
-      warm.view.historyRevision > (cached?.tail.entry ?? 0) &&
-      warm.anchor !== undefined
-        ? warm.project.readerCheckpoint(warm.anchor)
-        : undefined
-    const after =
-      checkpoint === undefined
-        ? (cached?.tail.entry ?? 0)
-        : warm!.view.historyRevision
+    const seq = rowEndSequence(through)
+    if (seq === undefined) throw sequenceCapacity(id)
+    const saved = await sequenceCheckpoint(view, seq)
+    const after = saved?.row ?? 0
     const project = createSharedProjection(
       id,
       nameModel,
       reportRejectedEvent,
       undefined,
-      checkpoint ?? cached?.projection
+      saved?.projection,
+      true
     )
     if (after === through) return project
     const canonical = createSequencedProjection(() => project)
