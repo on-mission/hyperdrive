@@ -159,7 +159,11 @@ vi.mock('node:fs/promises', async importOriginal => {
 vi.mock('../sdk-install.js', async importOriginal => {
   const original = await importOriginal<typeof SdkInstall>()
   const sdk = await import('@anthropic-ai/claude-agent-sdk')
-  return { ...original, loadClaudeSdk: async () => sdk }
+  return {
+    ...original,
+    loadClaudeSdk: async () => sdk,
+    sdkInstalled: () => true
+  }
 })
 
 vi.mock('@anthropic-ai/claude-agent-sdk', () => ({
@@ -273,7 +277,8 @@ const providers: Array<ReturnType<typeof createClaudeServices>> = []
 const create = () => {
   const provider = createClaudeServices({
     clientName: 'test',
-    executable: fake.path
+    executable: fake.path,
+    dataDirectory: temp.folder
   })
   providers.push(provider)
   return provider

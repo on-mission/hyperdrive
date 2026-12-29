@@ -32,7 +32,8 @@ vi.mock('../sdk-install.js', async importOriginal => {
   const sdk = await import('@anthropic-ai/claude-agent-sdk')
   return {
     ...original,
-    loadClaudeSdk: async () => sdk
+    loadClaudeSdk: async () => sdk,
+    sdkInstalled: () => true
   }
 })
 
@@ -119,7 +120,11 @@ afterEach(async () => {
 })
 
 const create = (): ReturnType<typeof createClaudeServices> =>
-  createClaudeServices({ clientName: 'test', executable: fake.path })
+  createClaudeServices({
+    clientName: 'test',
+    executable: fake.path,
+    dataDirectory: temp.folder
+  })
 
 const readLimits = (provider: ReturnType<typeof createClaudeServices>) => {
   const limits = provider.account.limits
