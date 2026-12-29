@@ -3953,15 +3953,16 @@ export const createSessionManagerForKeeper = async (
           : recentWindow<Entry>(input.messages, { after: null })
       let windowLast: number | undefined
       let lastInWindowRow: number | undefined
+      const fullRead = cursor === undefined && window === undefined
       const pages = host.historyPages(pageView, {
         raw: input.raw === true ? true : 'slots',
+        fullScan: fullRead,
         ...(saved === undefined
           ? {}
           : { after: { entry: saved.row, eventIndex: null } })
       })
       const slice = timeSlice(pageView.beginYield)
       const guard = host.guardHistoryEpoch(id, epoch)
-      const fullRead = cursor === undefined && window === undefined
       const checkEpoch = () => {
         if (!guard.check())
           throw new HyperFailure(

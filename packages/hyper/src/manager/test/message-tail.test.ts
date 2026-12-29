@@ -464,13 +464,16 @@ const assertNoHistoryReadLock = (directory: string): void => {
   }
 }
 
-test('history pages reuse one connection and release SQLite locks while suspended', async () => {
+test.each([
+  false,
+  true
+])('history pages reuse one connection and release SQLite locks while suspended (full scan: %s)', async fullScan => {
   const { append, directory, host, view } = fixture()
   append('messages', data(Array.from({ length: 600 }, (_, i) => message(i))))
   const snapshot = view()
   const open = vi.spyOn(DurableSessionStore, 'open')
   const close = vi.spyOn(DurableSessionStore.prototype, 'close')
-  const pages = host.historyPages(snapshot)
+  const pages = host.historyPages(snapshot, { fullScan })
   try {
     let pagesRead = 0
     for (;;) {
@@ -484,7 +487,7 @@ test('history pages reuse one connection and release SQLite locks while suspende
     expect(open).toHaveBeenCalledTimes(1)
     expect(close).toHaveBeenCalledTimes(1)
 
-    const cancelled = host.historyPages(snapshot)
+    const cancelled = host.historyPages(snapshot, { fullScan })
     try {
       expect(cancelled.next().done).toBe(false)
       assertNoHistoryReadLock(directory)

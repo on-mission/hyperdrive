@@ -2219,6 +2219,11 @@ export class DurableSessionStore<Body extends JsonValue> {
     return Number(this.dataVersionStatement.get()?.['data_version'])
   }
 
+  /** Reduce page reads during a full scan with a bounded, connection-local mapping. */
+  mapHistoryScan(): void {
+    this.db.exec('PRAGMA mmap_size = 33554432')
+  }
+
   historyGeneration(): { id: string; rewrite: string | null } {
     const row = this.db
       .prepare('SELECT id, rewrite FROM history_generation')

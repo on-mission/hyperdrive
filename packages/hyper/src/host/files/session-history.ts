@@ -524,7 +524,11 @@ export const createSessionHistory = (
    */
   function* historyPages(
     view: HistorySnapshot,
-    options: { raw?: HistoryRaw; after?: HistoryCursor } = {}
+    options: {
+      raw?: HistoryRaw
+      after?: HistoryCursor
+      fullScan?: boolean
+    } = {}
   ): Generator<HistoryEntry<JsonValue>[]> {
     const { after } = options
     const raw = options.raw ?? true
@@ -580,6 +584,7 @@ export const createSessionHistory = (
             reader = files.pinHistoryReader(view.sessionId, () =>
               opened.close()
             )
+            if (options.fullScan) opened.mapHistoryScan()
           }
           // One page: chunks of rows until the page holds enough events.
           let rows = 0
