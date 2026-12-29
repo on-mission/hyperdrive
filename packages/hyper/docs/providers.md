@@ -185,7 +185,7 @@ An offline test proves how Hyper handles recorded or made-up harness output. A s
 [^codex-limits]: Needs a ChatGPT sign-in.
 [^agy-personal-limits]: Read through `agy usage --json`.
 [^agy-limits]: `planLimits()` returns null. Google keeps the quota call behind its own flag for these accounts. Its [plans page](https://antigravity.google/docs/plans?app=cli) says quota bars are hidden for them, and that administrators see usage in the Gemini Admin Console or Cloud Billing.
-[^agy-usage]: Antigravity sends no token counts for turns it starts itself, such as a scheduled wake-up, so those turns have no `usage` entry.
+[^agy-usage]: Antigravity sends no token counts for turns it starts itself, such as a scheduled wake-up, so those turns have no `usage` entry. Turns that end on Antigravity's quota message also carry no token counts in the recorded frames.
 [^derived]: Hyper reads the time from the harness's message, which gives a clock time (Codex) or a duration (Antigravity).
 [^cursor-reset]: Cursor's message gives a date without a time. `planLimits()` has the end of the billing cycle.
 [^grok-reset]: Grok's error gives no time. `planLimits()` has the end of the billing period.
