@@ -68,6 +68,80 @@ const read = async (
   return { ...result, entries }
 }
 
+test('position replay reads the checkpoint suffix and resets without loading pages', async () => {
+  const { manager, path } = await fixture(root => {
+    const store = DurableSessionStore.open(join(root, 'sessions', sessionId))
+    try {
+      store.appendHistory(
+        'prefix',
+        Array.from(
+          { length: 1024 },
+          (_, index) =>
+            makeEntry(
+              sessionId,
+              { type: 'notice', message: 'prefix' },
+              `prefix-${index}`,
+              10
+            ) as JsonValue
+        )
+      )
+    } finally {
+      store.close()
+    }
+  })
+  await read(manager, { after: 'first' })
+  const head = await read(manager, { types: ['notice'] })
+  expect(head.entries.at(-1)?.id).toBe('prefix-1023')
+  const history = createSessionHistory(
+    createSessionFiles({
+      sessionsRoot: join(path, '..')
+    })
+  )
+  const before = history.sequenceHead(sessionId)
+  const cursor = {
+    epoch: before.epoch,
+    seq: rowEndSequence(before.tail.entry)!
+  }
+  const store = DurableSessionStore.open(path)
+  try {
+    expect(store.readerCache()?.tail.entry).toBe(before.tail.entry)
+    store.appendHistory('suffix', [
+      makeEntry(
+        sessionId,
+        { type: 'notice', message: 'new' },
+        'new',
+        11
+      ) as JsonValue
+    ])
+  } finally {
+    store.close()
+  }
+  const open = vi.spyOn(DurableSessionStore, 'open')
+  try {
+    const received: SharedEntry[] = []
+    const stop = await manager.subscribe(
+      { sessionId, after: cursor },
+      entry => {
+        received.push(entry)
+      }
+    )
+    try {
+      await expect
+        .poll(() => received)
+        .toEqual([expect.objectContaining({ id: 'new' })])
+    } finally {
+      stop()
+    }
+    expect(open.mock.calls.length).toBeLessThan(30)
+    const suffix = await read(manager, { after: cursor })
+    expect(suffix.entries).toEqual(received)
+    const reset = await read(manager, { after: { ...cursor, epoch: 'stale' } })
+    expect(reset).toMatchObject({ reset: true, entries: [] })
+  } finally {
+    open.mockRestore()
+  }
+})
+
 test('sequence suffixes share canonical positions and indexed reads omit sequence metadata', async () => {
   const { manager } = await fixture()
   const full = await read(manager, { raw: true })
@@ -843,7 +917,8 @@ test('retired rows beyond their own promotion cutoffs do not move the sequence h
     )
     expect(history.sequenceHead(sessionId)).toEqual({
       epoch,
-      tail: snapshot.tail
+      tail: snapshot.tail,
+      version: snapshot.version
     })
   })
   const full = await read(manager)

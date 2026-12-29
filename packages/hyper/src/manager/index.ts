@@ -3687,7 +3687,12 @@ export const createSessionManagerForKeeper = async (
               ? {}
               : { turn: lastCompletedTurn })
           })
-        if (anchor !== undefined && guard.check()) {
+        if (
+          anchor !== undefined &&
+          (cachedHead?.view.epoch !== epoch ||
+            cachedHead.view.historyRevision < view.historyRevision) &&
+          guard.check()
+        ) {
           const { seq: _, ...readerAnchor } = anchor
           saveReader(
             id,

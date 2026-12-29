@@ -340,7 +340,7 @@ export const createSessionHistory = (
   ): {
     epoch: string
     tail: HistorySnapshot['tail']
-    version: string
+    version: HistoryVersion
   } => {
     const { index, store, promotion, close } = files.openActive(sessionId)
     try {

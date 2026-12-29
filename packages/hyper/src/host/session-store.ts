@@ -559,6 +559,7 @@ export class DurableSessionStore<Body extends JsonValue> {
   private advanceTypeMark?: StatementSync
   private typeTable?: boolean
   private readerCacheWrite?: StatementSync
+  private dataVersionStatement?: StatementSync
   private readonly writeCommandEntry: (key: string, entry: CommandEntry) => void
 
   private constructor(
@@ -2079,9 +2080,8 @@ export class DurableSessionStore<Body extends JsonValue> {
   }
 
   historyDataVersion(): number {
-    return Number(
-      this.db.prepare('PRAGMA data_version').get()?.['data_version']
-    )
+    this.dataVersionStatement ??= this.db.prepare('PRAGMA data_version')
+    return Number(this.dataVersionStatement.get()?.['data_version'])
   }
 
   historyGeneration(): { id: string; rewrite: string | null } {
