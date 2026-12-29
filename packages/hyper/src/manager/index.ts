@@ -3255,7 +3255,7 @@ export const createSessionManagerForKeeper = async (
           if (part === null) {
             // Keep using the untyped recent cache while the tail index catches up.
             part =
-              indexed.raw || indexed.types !== undefined
+              indexed.raw || indexed.types !== undefined || warmingRawSlots
                 ? undefined
                 : await readRecent(
                     host,
@@ -3287,11 +3287,7 @@ export const createSessionManagerForKeeper = async (
                     undefined,
                     false,
                     undefined,
-                    indexed.raw === true
-                      ? true
-                      : warmingRawSlots
-                        ? 'display'
-                        : 'slots'
+                    indexed.raw === true ? true : 'slots'
                   )
                   return true
                 }

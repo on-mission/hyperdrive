@@ -1175,8 +1175,13 @@ test('warm display windows preserve raw slots without decoding vendor payloads',
   }
 })
 
-test('a legacy warm window leaves raw decoding to resumable preparation', async () => {
-  const { host, directory, append, reader, view } = fixture()
+test.each([
+  'missing',
+  'inline',
+  'side table',
+  'damaged payload'
+] as const)('a warm window handles %s raw-slot metadata', async kind => {
+  const { host, directory, append, reader, view, full } = fixture()
   append('user', data([message(0)]))
   const store = DurableSessionStore.open<JsonValue>(directory)
   try {
@@ -1209,9 +1214,25 @@ test('a legacy warm window leaves raw decoding to resumable preparation', async 
       row['value'] as Uint8Array
     ) as Record<string, unknown>
     db.prepare('UPDATE history SET value = ? WHERE position = ?').run(
-      encodeSavedValue(legacy),
+      encodeSavedValue(
+        kind === 'inline' ? { ...legacy, rawKeys: 'invalid keys' } : legacy
+      ),
       row['position']!
     )
+    if (kind === 'side table')
+      db.prepare('INSERT INTO history_raw_slots VALUES (?, ?)').run(
+        row['position']!,
+        encodeSavedValue(['valid key', 42])
+      )
+    if (kind === 'damaged payload') {
+      db.prepare('UPDATE history_raw SET value = ? WHERE position = ?').run(
+        Buffer.from('invalid legacy raw payload'),
+        row['position']!
+      )
+      db.prepare('DELETE FROM history_raw_slots WHERE position = ?').run(
+        row['position']!
+      )
+    }
   } finally {
     db.close()
   }
@@ -1232,6 +1253,30 @@ test('a legacy warm window leaves raw decoding to resumable preparation', async 
   } finally {
     oldPreparation.mockRestore()
     oldPages.mockRestore()
+  }
+
+  if (kind === 'damaged payload') {
+    const expected = full().filter(entry => deliversEntry(entry, {}))
+    expect(expected).toContainEqual(
+      expect.objectContaining({ type: 'raw', issue: expect.any(String) })
+    )
+    const root = join(directory, '..', '..')
+    const manager = await createTestSessionManager({
+      dataDirectory: root,
+      socketRoot: root,
+      keeperBinary: 'unused',
+      providers: []
+    })
+    try {
+      const actual: SharedEntry[] = []
+      await manager.read({ sessionId, messages: 2 }, entry => {
+        actual.push(entry)
+      })
+      expect(actual.map(({ seq: _, ...entry }) => entry)).toEqual(expected)
+    } finally {
+      await manager.close()
+    }
+    return
   }
 
   const decode = vi.spyOn(

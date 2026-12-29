@@ -635,7 +635,7 @@ Hyper is the sole writer of session stores while the session manager holds the f
 
 `getSession().lastTurn` is the `turn.completed` entry of the last turn that ended, as `read()` shows it, or null. `leftAtOpen()` describes what the manager found when it opened; a fork has no last turn until it ends a turn of its own, and `lastTurn` may report a completion that `read()` still holds behind an open approval. It is also null if the saved data for that turn cannot be read. Its `seq` is available once the sequence projection has released that completion within the current epoch.
 
-A read without `raw` does not promise to report damage to raw frames. A full read reports damage to displayed entries; a part does not report damage outside the rows it reads.
+A read with `raw: true` reports damage it encounters when decoding vendor payloads, including a missing or modified chunk. Display reads report damage to displayed entries and any raw decode failures they encounter while older rows are missing slot metadata. Once a vendor row has a valid slot layout, a display read uses its keys without reading the vendor BLOB and cannot report damage detectable only by decoding that payload. A part covers only the rows it reads.
 
 `read({ messages: N })` returns the last N messages and their surrounding entries; a message is `message.user` or `text.completed`, and `before` or `after` selects a part around a message entry id. A part ends right after a message. A read that reaches the end of the conversation also includes what follows the last message. It returns `{ older, newer }`; `after: null` starts from the beginning, so reading before a message and then after the last message returned (or after null) includes that message.
 
