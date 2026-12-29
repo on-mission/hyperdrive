@@ -1569,7 +1569,11 @@ export const pump = async <
             ? commands.take(folded)
             : {
                 ...deferred,
+                stopRequested: () => heldByQueue(deferred.command),
                 resolve(result: CommandResult) {
+                  // This attempt never reached Keeper. Leave the durable
+                  // handover pending so queue release can dispatch it.
+                  if (result === stoppedBeforeWrite) return
                   input.deferredCommands?.finish(
                     deferred.id,
                     result,
