@@ -70,7 +70,8 @@ Where `planLimits()` returns null, a consumer can still show the tokens used: `r
 | Codex | Supported | Supported | Supported | Supported[^codex-limits] | Supported[^derived] |
 | Cursor | Supported | Supported | Partial[^cursor-history] | Supported | Not supported[^cursor-reset] |
 | Grok CLI | Supported[^no-email] | Supported | Supported[^grok-history] | Supported | Not supported[^grok-reset] |
-| Antigravity | Supported[^no-email] | Supported[^agy-usage] | Supported | Partial[^agy-limits] | Supported[^derived] |
+| Antigravity, personal account | Supported[^no-email] | Supported (not verified live)[^agy-usage] | Supported (not verified live) | Supported (not verified live)[^agy-personal-limits] | Supported[^derived] |
+| Antigravity, Gemini Enterprise | Supported[^no-email] | Supported[^agy-usage] | Supported | Not supported[^agy-limits] | Supported[^derived] |
 
 ## Tools
 
@@ -182,8 +183,9 @@ An offline test proves how Hyper handles recorded or made-up harness output. A s
 [^grok-history]: A sub-agent that outlives its parent's turn is missing from Grok's usage files.
 [^claude-limits]: Returns nothing when Claude reports no plan limits for the account.
 [^codex-limits]: Needs a ChatGPT sign-in.
-[^agy-limits]: Personal Google accounts only, through `agy usage --json`, which has not been verified live. Not supported on Gemini Enterprise, where `planLimits()` returns null: Google keeps the quota call behind its own flag. Its [plans page](https://antigravity.google/docs/plans?app=cli) says quota bars are hidden for these accounts, and that administrators see usage in the Gemini Admin Console or Cloud Billing.
-[^agy-usage]: Seen live on Gemini Enterprise. Personal accounts use the same code. Turns that Antigravity starts by itself, such as a scheduled tick, and turns that end on its quota message carry no token counts, because Antigravity sends none.
+[^agy-personal-limits]: Read through `agy usage --json`.
+[^agy-limits]: `planLimits()` returns null. Google keeps the quota call behind its own flag for these accounts. Its [plans page](https://antigravity.google/docs/plans?app=cli) says quota bars are hidden for them, and that administrators see usage in the Gemini Admin Console or Cloud Billing.
+[^agy-usage]: Antigravity sends no token counts for turns it starts itself, such as a scheduled wake-up, so those turns have no `usage` entry.
 [^derived]: Hyper reads the time from the harness's message, which gives a clock time (Codex) or a duration (Antigravity).
 [^cursor-reset]: Cursor's message gives a date without a time. `planLimits()` has the end of the billing cycle.
 [^grok-reset]: Grok's error gives no time. `planLimits()` has the end of the billing period.
