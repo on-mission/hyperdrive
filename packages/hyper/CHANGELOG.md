@@ -32,6 +32,8 @@ Breaking changes to behavior.
 - A summary request asks only for a summary. It used to ask for four fixed headings, and `summarizeRange()` for at most 300 words. `words` still asks for a length.
 - `summarize()` takes `prompt` as a string, like `summarizeRange()` (was `{ system, template }`), and sends `instructions` along with it. Both used to drop part of what you gave when a prompt was set.
 - `summarize()` saves a transcript file only with `writeTranscriptFile: true`.
+- `hostTools.messages` is `{ thrown?, timeout? }`. The other overrides were never sent. The `HostToolCutoff` type is gone.
+- Values Hyper never produced are gone from the types: `buffer-full` as a reason a subscriber was dropped, and `timeout` as a reason `install()` failed.
 
 ## 0.1.1
 

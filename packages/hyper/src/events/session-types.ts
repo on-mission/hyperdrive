@@ -201,7 +201,6 @@ export const startFields = (
 /** Why a subscriber stopped receiving entries, and the last one it got. */
 export const subscriberDropSchema = z.object({
   reason: z.enum([
-    'buffer-full',
     'listener-failed',
     'protocol',
     'closed',

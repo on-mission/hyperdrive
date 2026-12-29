@@ -239,11 +239,6 @@ export const installResultSchema = z.union([
   }),
   z.object({
     outcome: z.literal('failed'),
-    reason: z.literal('timeout'),
-    tail: z.array(z.string()).optional()
-  }),
-  z.object({
-    outcome: z.literal('failed'),
     reason: z.literal('spawn'),
     tail: z.array(z.string()).optional()
   }),

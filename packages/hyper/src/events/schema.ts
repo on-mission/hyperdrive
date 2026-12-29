@@ -158,9 +158,6 @@ const toolKindSchema = z.enum([
 
 export type ToolKind = z.infer<typeof toolKindSchema>
 
-/** Maximum length for callers that bound a tool subject. */
-export const toolSubjectMaxLength = 300
-
 const graphemes = new Intl.Segmenter(undefined, { granularity: 'grapheme' })
 
 /** The longest prefix of `text` within `maxCodePoints` code points that ends
@@ -900,7 +897,6 @@ const toolStartedFields = {
   toolCallId: z.string().min(1),
   name: z.string().min(1),
   input: z.string(),
-  /** Subjects with control or format characters, or over 300 characters, are omitted at the session write boundary. */
   subject: z.string().min(1).exactOptional()
 }
 // A tool the app itself gave the models. `name` is the app's own name for
@@ -951,7 +947,6 @@ const toolCompletedFields = {
   type: z.literal('tool.completed'),
   toolCallId: z.string().min(1),
   output: z.string(),
-  /** Subjects with control or format characters, or over 300 characters, are omitted at the session write boundary. */
   subject: z.string().min(1).exactOptional(),
   ...toolBodySchema.shape
 }
@@ -1144,16 +1139,6 @@ const approvalSubjectSchema = z.discriminatedUnion('kind', [
 
 export type ApprovalSubject = z.infer<typeof approvalSubjectSchema>
 
-/** Text shown as an approval target must have no control or format characters. */
-export const hasUnreadableApprovalText = (value: string): boolean =>
-  /[\p{Cc}\p{Cf}\u2028\u2029]/u.test(value)
-
-/** Commands may contain line breaks (`\n`) and tabs, but no other controls, formats, or line or paragraph separators. */
-export const hasUnreadableApprovalCommand = (value: string): boolean =>
-  /[^\P{Cc}\n\t]|[\p{Cf}\u2028\u2029]/u.test(value)
-
-export const approvalCancelChoiceId = 'cancel'
-
 const approvalChoiceBase = {
   id: nonEmptyText,
   origin: z.enum(['request', 'protocol', 'hyper']),
@@ -1209,119 +1194,6 @@ type NoNote<Choice> = Choice extends { effect: 'decline' }
 export type ApprovalChoice = NoNote<z.infer<typeof approvalChoiceShape>>
 
 const approvalChoiceSchema: z.ZodType<ApprovalChoice> = approvalChoiceShape
-
-const unreadableSubject = (subject: ApprovalSubject): boolean => {
-  switch (subject.kind) {
-    case 'command': {
-      const fields = {
-        command: subject.command,
-        cwd: subject.cwd
-      } satisfies Record<
-        Exclude<keyof typeof subject, 'kind'>,
-        string | undefined
-      >
-      return (
-        hasUnreadableApprovalCommand(fields.command) ||
-        (fields.cwd !== undefined && hasUnreadableApprovalText(fields.cwd))
-      )
-    }
-    case 'file-change':
-    case 'file-read': {
-      const fields = { paths: subject.paths } satisfies Record<
-        Exclude<keyof typeof subject, 'kind'>,
-        readonly string[]
-      >
-      return fields.paths.some(hasUnreadableApprovalText)
-    }
-    case 'network': {
-      const fields = {
-        host: subject.host,
-        url: subject.url,
-        command: subject.command
-      } satisfies Record<
-        Exclude<keyof typeof subject, 'kind'>,
-        string | undefined
-      >
-      return (
-        hasUnreadableApprovalText(fields.host) ||
-        (fields.url !== undefined && hasUnreadableApprovalText(fields.url)) ||
-        (fields.command !== undefined &&
-          hasUnreadableApprovalCommand(fields.command))
-      )
-    }
-    case 'access': {
-      const fields = {
-        description: subject.description,
-        paths: subject.paths
-      } satisfies Record<
-        Exclude<keyof typeof subject, 'kind'>,
-        string | readonly string[] | undefined
-      >
-      return (
-        hasUnreadableApprovalText(fields.description) ||
-        (fields.paths?.some(hasUnreadableApprovalText) ?? false)
-      )
-    }
-    case 'mcp-tool': {
-      const fields = {
-        tool: subject.tool,
-        server: subject.server
-      } satisfies Record<
-        Exclude<keyof typeof subject, 'kind'>,
-        string | undefined
-      >
-      return (
-        hasUnreadableApprovalText(fields.tool) ||
-        (fields.server !== undefined &&
-          hasUnreadableApprovalText(fields.server))
-      )
-    }
-    case 'folder-trust': {
-      const fields = {
-        folder: subject.folder,
-        gates: subject.gates
-      } satisfies Record<
-        Exclude<keyof typeof subject, 'kind'>,
-        string | readonly string[]
-      >
-      return (
-        hasUnreadableApprovalText(fields.folder) ||
-        fields.gates.some(hasUnreadableApprovalText)
-      )
-    }
-    case 'other': {
-      const fields = { title: subject.title } satisfies Record<
-        Exclude<keyof typeof subject, 'kind'>,
-        string
-      >
-      return hasUnreadableApprovalText(fields.title)
-    }
-    default:
-      return unreachable(subject)
-  }
-}
-
-/**
- * Whether any text an approval request shows as its target or its choices
- * holds a character that can't be shown reliably: every subject field, then
- * each choice's `id`, `remembers`, and unavailable reason. Such a request is
- * never shown. The request `reason` is not part of it: an unreadable reason
- * is dropped instead.
- */
-export const unreadableApprovalRequest = (
-  request: {
-    readonly [K in 'subject' | 'choices']: Readonly<ApprovalRequested[K]>
-  }
-): boolean =>
-  unreadableSubject(request.subject) ||
-  request.choices.some(
-    choice =>
-      hasUnreadableApprovalText(choice.id) ||
-      (choice.scope !== 'once' &&
-        hasUnreadableApprovalCommand(choice.remembers)) ||
-      (choice.unavailable !== undefined &&
-        hasUnreadableApprovalText(choice.unavailable.reason))
-  )
 
 export const approvalRequestedSchema = z
   .object({

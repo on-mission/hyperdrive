@@ -337,14 +337,6 @@ const runResult = async (
     if (live.stopRequested || outcome.kind === 'cancelled') {
       return { outcome: 'cancelled' }
     }
-    if (outcome.kind === 'timeout') {
-      flushCarry(live)
-      return {
-        outcome: 'failed',
-        reason: 'timeout',
-        tail: [...live.lines]
-      }
-    }
     if (outcome.kind === 'spawn') {
       if (handle.pid === undefined) live.lock?.markNeverSpawned()
       return {

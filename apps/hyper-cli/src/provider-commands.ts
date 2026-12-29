@@ -605,7 +605,6 @@ const formatResult = (result: InstallResult): string => {
         case 'status-check':
         case 'stop-failed':
           return `failed  ${result.reason}  ${result.message}`
-        case 'timeout':
         case 'spawn':
           return `failed  ${result.reason}`
         default:
