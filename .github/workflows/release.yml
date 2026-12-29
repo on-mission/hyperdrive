@@ -64,6 +64,8 @@ concurrency:
 jobs:
   verify:
     name: verify the candidate
+    # tag and publish need verify, so the kill switch stops all three.
+    if: vars.GLOBAL_ACTIONS_KILL_SWITCH != 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -263,14 +265,21 @@ jobs:
             state="not published"; [ -z "$existing" ] || state="published with the same integrity"
             echo "$name@$version (npm latest: ${latest:-none}; this version: $state)"
           done < "$RUNNER_TEMP/publish-order.jsonl"
+      - name: Collect what publish needs into one folder
+        if: steps.pr.outputs.release == 'true'
+        run: |
+          set -euo pipefail
+          mkdir "$RUNNER_TEMP/verified"
+          cp "$RUNNER_TEMP"/candidate/*.tgz "$RUNNER_TEMP/candidate/manifest.json" "$RUNNER_TEMP/publish-order.jsonl" "$RUNNER_TEMP/verified/"
+          ls -l "$RUNNER_TEMP/verified"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: steps.pr.outputs.release == 'true'
         with:
           name: verified-release
-          path: |
-            ${{ runner.temp }}/candidate/*.tgz
-            ${{ runner.temp }}/candidate/manifest.json
-            ${{ runner.temp }}/publish-order.jsonl
+          # One flat folder: with several paths, upload-artifact roots the
+          # artifact at their common ancestor, and the tarballs would download
+          # into a subfolder that publish doesn't look in.
+          path: ${{ runner.temp }}/verified
           if-no-files-found: error
 
   tag:
@@ -290,13 +299,16 @@ jobs:
           TAG: v${{ needs.verify.outputs.version }}
         run: |
           set -euo pipefail
-          existing="$(gh api "repos/$REPO/git/ref/tags/$TAG" --jq '.object.sha' 2>/dev/null || true)"
-          if [ -n "$existing" ]; then
+          # Absent only on HTTP 404: gh prints the error body on stdout, so the
+          # exit status, not the output, says whether the tag exists.
+          if existing="$(gh api "repos/$REPO/git/ref/tags/$TAG" --jq '.object.sha' 2>"$RUNNER_TEMP/tag.err")"; then
             if [ "$existing" != "$SHA" ]; then echo "::error::$TAG already points at $existing, not $SHA."; exit 1; fi
             echo "$TAG already at $SHA (a re-run)."
-          else
+          elif grep -q 'HTTP 404' "$RUNNER_TEMP/tag.err"; then
             gh api "repos/$REPO/git/refs" -f ref="refs/tags/$TAG" -f sha="$SHA" >/dev/null
             echo "Created $TAG at $SHA."
+          else
+            cat "$RUNNER_TEMP/tag.err"; echo "::error::Could not read $TAG."; exit 1
           fi
 
   publish:
@@ -318,7 +330,10 @@ jobs:
       - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
         with:
           node-version: ${{ needs.verify.outputs.node }}
-          registry-url: https://registry.npmjs.org
+          # No registry-url: with it, setup-node writes an .npmrc with
+          # `_authToken=${NODE_AUTH_TOKEN}` and a placeholder token. Trusted
+          # publishing authenticates with OIDC, and every npm call below names
+          # the registry itself.
           # setup-node v5 probes the packageManager (pnpm) before corepack puts
           # it on PATH and fails the job; ci.yml does the same. No cache here.
           package-manager-cache: false
@@ -335,6 +350,14 @@ jobs:
           REGISTRY: https://registry.npmjs.org/
         run: |
           set -euo pipefail
+          # Every listed tarball must be here before anything is published.
+          ls -l
+          missing=0
+          while IFS= read -r line; do
+            file="$(jq -r .file <<<"$line")"
+            [ -f "$file" ] || { echo "::error::$file is missing from the verified release"; missing=1; }
+          done < publish-order.jsonl
+          [ "$missing" = 0 ] || exit 1
           while IFS= read -r line; do
             name="$(jq -r .name <<<"$line")"; version="$(jq -r .version <<<"$line")"
             file="$(jq -r .file <<<"$line")"; integrity="$(jq -r .integrity <<<"$line")"

@@ -2,6 +2,15 @@
 
 All notable changes to `@on-mission/hyperdrive` and its Keeper packages. The project follows [Semantic Versioning](https://semver.org); while on 0.x, a breaking change raises the minor version.
 
+## 0.1.1
+
+- Restoring a long conversation no longer blocks the host: history is read once, in time-sliced pages, and the handoff text is built only when a fresh restore needs it.
+- Listing sessions is much faster for busy sessions and sessions with many past incarnations: a view reads only what it shows, and the walk over past incarnations is cached until the conversation changes.
+- Antigravity usage history lists its databases in parallel and fingerprints each once, so a cached read takes well under a second.
+- Detaching, removing an agent during startup, and failed replacements now close each Keeper connection and store exactly once, and still run a requested stop.
+- `@on-mission/hyperdrive/package.json` is exported.
+- Keeper builds are pinned to Rust 1.100.1, and checkouts keep LF line endings on every platform.
+
 ## 0.1.0
 
 The first published release.
