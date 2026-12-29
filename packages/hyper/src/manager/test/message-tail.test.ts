@@ -463,7 +463,7 @@ test('a warm page reports the last covered slot inside a canonical row', async (
 })
 
 test('a legacy tail stays readable while a sequenced index is staged and retired in chunks', async () => {
-  const { directory, append, reader, state, view, full } = fixture()
+  const { directory, append, reader, state, view, full, host } = fixture()
   append('legacy', data(Array.from({ length: 600 }, (_, i) => message(i))))
   const snapshot = view()
   await reader().read(snapshot, 5, {})
@@ -576,6 +576,14 @@ test('a legacy tail stays readable while a sequenced index is staged and retired
     }
   })
   expect(retireBatches).toBeGreaterThan(1)
+  host.withRecent(sessionId, root => {
+    const store = root.messageTailIndex()
+    expect(store.slot).toBe(1)
+    store.at(0).invalidatePublished(snapshot.version)
+    store.invalidatePublished('stale-history-version')
+    expect(store.head()?.epoch).toBe(snapshot.epoch)
+    expect(store.open(snapshot.version)).toBeDefined()
+  })
   expect(fullReads).toBe(0)
 })
 
@@ -668,7 +676,10 @@ test('an out-of-row checkpoint cannot skip the remainder of a canonical row', as
   expect(resumed[0]).toEqual(last)
 })
 
-test('an unreadable checkpoint answers from the bounded reader and rebuilds in the background', async () => {
+test.each([
+  'unreadable',
+  'missing sequence'
+] as const)('a %s checkpoint answers from the bounded reader and rebuilds in the background', async corruption => {
   const { directory, append, host, full, view } = fixture()
   append('legacy', data(Array.from({ length: 600 }, (_, i) => message(i))))
   const openHost = keeperHost.createKeeperHost
@@ -716,12 +727,21 @@ test('an unreadable checkpoint answers from the bounded reader and rebuilds in t
     )
     const db = new DatabaseSync(join(directory, 'session.sqlite'))
     try {
+      const column = db
+        .prepare('SELECT value FROM message_tail_checkpoint WHERE cursor = 512')
+        .get()
+      if (column === undefined) throw Error('Missing fixture checkpoint')
+      const { sequence: _, ...legacy } = deserialize(
+        column['value'] as Uint8Array
+      )
+      const value =
+        corruption === 'unreadable' ? Buffer.from([0]) : serialize(legacy)
       expect(
         db
           .prepare(
-            "UPDATE message_tail_checkpoint SET value = X'00' WHERE cursor = 512"
+            'UPDATE message_tail_checkpoint SET value = ? WHERE cursor = 512'
           )
-          .run().changes
+          .run(value).changes
       ).toBe(1)
     } finally {
       db.close()
@@ -735,7 +755,11 @@ test('an unreadable checkpoint answers from the bounded reader and rebuilds in t
       const checkpoint = host.withRecent(sessionId, store =>
         store.messageTailIndex().checkpointBefore(520)
       )
-      expect(checkpoint?.cursor).toBe(512)
+      expect(checkpoint).toMatchObject({
+        cursor: 512,
+        epoch: snapshot.epoch,
+        sequence: { through: rowEndSequence(512) }
+      })
     })
     await vi.waitFor(async () => {
       const warm = await read()

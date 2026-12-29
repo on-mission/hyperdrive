@@ -213,6 +213,17 @@ export class MessageTailStore {
     this.transaction(() => this.invalidateHead())
   }
 
+  invalidatePublished(version: string): void {
+    this.transaction(() => {
+      const active = this.slots()?.['active'] ?? 0
+      if (active !== this.slot) return
+      const published = this.prepare(
+        'SELECT 1 FROM message_tail_open WHERE id = 1 AND version = ?'
+      ).get(version)
+      if (published !== undefined) this.invalidateHead()
+    })
+  }
+
   invalidateForRepair(): void {
     this.invalidateHead()
     this.other().invalidateHead()

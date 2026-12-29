@@ -497,44 +497,13 @@ export const createMessageTail = (
     )
   }
 
-  const readWindow = async (
+  const replayWindow = async (
     view: HistorySnapshot,
-    count: number,
-    direction: Direction
+    direction: Direction,
+    legacy: boolean,
+    range: NonNullable<ReturnType<typeof locate>>
   ) => {
-    assertOpen()
     const id = view.sessionId
-    // Capture the bounds and checkpoint from one published slot before
-    // yielding. Replay only needs the captured history after this point.
-    const prepared = index(id, store => {
-      store.ensure()
-      try {
-        const head = store.head()
-        const legacy =
-          head?.logic === legacyIndexLogic &&
-          head.prefix === prefixAt(view, head.cursor)
-        if (!legacy && !validHead(view, head)) return null
-        const tail = store.open(view.version)
-        return tail === undefined || head === undefined
-          ? null
-          : {
-              legacy,
-              range: locate(store, head, tail, count, direction),
-              retired: store.retired()
-            }
-      } catch (error) {
-        if (error instanceof UnreadableMessageTail) store.invalidate()
-        throw error
-      }
-    })
-    if (prepared === null) return null
-    ready.set(id, true)
-    const { legacy, range, retired } = prepared
-    if (retired !== undefined && !pending.has(id))
-      void serial(id, () => cleanRetired(id)).catch(error =>
-        report(`Could not retire message tail: ${String(error)}`, id)
-      )
-    if (range === undefined) return undefined
     const { from, last, point, newer } = range
     const entries: SharedEntry[] = []
     if (legacy) {
@@ -565,6 +534,10 @@ export const createMessageTail = (
         }
         await setImmediate()
       }
+      if (number < last.entry)
+        throw new UnreadableMessageTail(
+          'The message boundary is missing from the legacy index.'
+        )
       return { entries, older: from > 0, newer }
     }
     if (rowEndSequence(view.historyRevision) === undefined)
@@ -572,13 +545,6 @@ export const createMessageTail = (
     let covered = 0
     let rowEnd = 0
     if (last.entry > 0) {
-      if (
-        point !== undefined &&
-        (point.epoch !== view.epoch || point.sequence === undefined)
-      )
-        throw new UnreadableMessageTail(
-          'The checkpoint does not match the sequence index.'
-        )
       const project = projection(id, point)
       let number = point?.entries ?? 0
       let work = 0
@@ -610,6 +576,60 @@ export const createMessageTail = (
       covered = Math.max(covered, Math.min(rowEnd, project.position().through))
     }
     return { entries, older: from > 0, newer, through: covered }
+  }
+
+  const readWindow = async (
+    view: HistorySnapshot,
+    count: number,
+    direction: Direction
+  ) => {
+    assertOpen()
+    const id = view.sessionId
+    // Capture the bounds and checkpoint from one published slot before
+    // yielding. Replay only needs the captured history after this point.
+    const prepared = index(id, store => {
+      store.ensure()
+      try {
+        const head = store.head()
+        const legacy =
+          head?.logic === legacyIndexLogic &&
+          head.prefix === prefixAt(view, head.cursor)
+        if (!legacy && !validHead(view, head)) return null
+        const tail = store.open(view.version)
+        if (tail === undefined || head === undefined) return null
+        const range = locate(store, head, tail, count, direction)
+        const point = range?.point
+        if (
+          !legacy &&
+          point !== undefined &&
+          (point.epoch !== view.epoch || point.sequence === undefined)
+        )
+          throw new UnreadableMessageTail(
+            'The checkpoint does not match the sequence index.'
+          )
+        return { legacy, range, slot: store.slot, retired: store.retired() }
+      } catch (error) {
+        if (error instanceof UnreadableMessageTail) store.invalidate()
+        throw error
+      }
+    })
+    if (prepared === null) return null
+    ready.set(id, true)
+    const { legacy, range, slot, retired } = prepared
+    if (retired !== undefined && !pending.has(id))
+      void serial(id, () => cleanRetired(id)).catch(error =>
+        report(`Could not retire message tail: ${String(error)}`, id)
+      )
+    if (range === undefined) return undefined
+    try {
+      return await replayWindow(view, direction, legacy, range)
+    } catch (error) {
+      if (error instanceof UnreadableMessageTail) {
+        assertOpen()
+        index(id, store => store.at(slot).invalidatePublished(view.version))
+      }
+      throw error
+    }
   }
 
   const read = (view: HistorySnapshot, count: number, direction: Direction) =>
