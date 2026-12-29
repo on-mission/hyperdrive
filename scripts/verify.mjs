@@ -81,7 +81,7 @@ const testProject = (name, cwd, output, { file, localEnv = env } = {}) => {
   let failure
   try {
     command(process.execPath, [
-      vitest, 'run', ...(file ? [file] : []), '--reporter=default',
+      vitest, 'run', ...(file ? [file] : []), '--maxWorkers=2', '--reporter=default',
       '--reporter=json', `--outputFile.json=${output}`
     ], { cwd, localEnv })
   } catch (error) {

@@ -5,7 +5,7 @@ root, `pnpm run verify` runs them with the newly built Keeper. To run just
 these tests after building Hyper and Keeper:
 
 ```sh
-pnpm --filter ./packages/hyper exec vitest run src/standard
+pnpm --filter ./packages/hyper exec vitest run --maxWorkers=2 src/standard
 ```
 
 Use `HYPER_KEEPER_TEST_BINARY` to point offline Vitest at an existing
@@ -17,7 +17,7 @@ providers to run. From `packages/hyper`:
 
 ```sh
 pnpm run build
-HYPER_STANDARD_LIVE=codex,claude pnpm exec vitest run src/standard/standard-live.test.ts
+HYPER_STANDARD_LIVE=codex,claude pnpm exec vitest run --maxWorkers=2 src/standard/standard-live.test.ts
 ```
 
 In PowerShell, set `$env:HYPER_STANDARD_LIVE = 'codex,claude'` before running
