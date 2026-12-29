@@ -13,9 +13,12 @@ import type { JsonValue } from '../../events/values.js'
 import { createSessionFiles } from '../../host/files/session-files.js'
 import { pageRows } from '../../host/files/session-history.js'
 import * as keeperHost from '../../host/host.js'
-import { MessageTailStore } from '../../host/message-tail-store.js'
+import {
+  MessageTailStore,
+  UnreadableMessageTail
+} from '../../host/message-tail-store.js'
 import { DurableSessionStore } from '../../host/session-store.js'
-import type { Incarnation } from '../../keeper/record.js'
+import type { Incarnation, SourceKey } from '../../keeper/record.js'
 import { incarnation, sessionId } from '../../test/fake-keeper.js'
 import { fixtureDefinition } from '../../test/fake-provider.js'
 import { createTestSessionManager } from '../../test/session-manager.js'
@@ -662,4 +665,93 @@ test('the message index follows a fork seed and then a replacement', async () =>
     })
   })
   expect(view().epoch).not.toBe(previousEpoch)
+})
+
+test('an unprepared message window streams the same entries and skips vendor BLOBs for display', async () => {
+  const { directory, append, full } = fixture()
+  const store = DurableSessionStore.open<JsonValue>(directory)
+  try {
+    for (let index = 0; index < 70; index++) {
+      await store.commit({
+        savedSeq: index,
+        activeTurnId: null,
+        resume: undefined,
+        display: [],
+        raw: [
+          {
+            type: 'raw',
+            key: `raw-${index}` as SourceKey,
+            at: 1,
+            frame: 'x'.repeat(4096)
+          }
+        ],
+        ends: []
+      })
+    }
+  } finally {
+    store.close()
+  }
+  append(
+    'messages',
+    data([
+      ...Array.from({ length: 300 }, (_, i) => message(i)),
+      item('diagnostic', {
+        type: 'raw',
+        issue: 'bad row',
+        frame: { useful: true }
+      }),
+      item('final-notice', { type: 'notice', message: 'trailer' })
+    ])
+  )
+  const baseline = full()
+  // Keep preparation out of the way so each assertion exercises the cold
+  // fallback. A typed selection bypasses the optional recent cache.
+  const originalOpen = keeperHost.createKeeperHost
+  const optionsSeen: unknown[] = []
+  const hook = vi
+    .spyOn(keeperHost, 'createKeeperHost')
+    .mockImplementation(options => {
+      const opened = originalOpen(options)
+      return {
+        ...opened,
+        withRecent() {
+          throw new UnreadableMessageTail('fixture: index unavailable')
+        },
+        historyPages(view, input) {
+          optionsSeen.push(input?.raw)
+          return opened.historyPages(view, input)
+        }
+      }
+    })
+  onTestFinished(() => hook.mockRestore())
+  const manager = await createTestSessionManager({
+    dataDirectory: join(directory, '..', '..'),
+    socketRoot: join(directory, '..', '..'),
+    keeperBinary: 'unused',
+    providers: []
+  })
+  try {
+    const entries: SharedEntry[] = []
+    const selection = {
+      types: ['message.user', 'text.completed', 'raw', 'notice']
+    } as const
+    const result = await manager.read(
+      { sessionId, messages: 3, ...selection },
+      entry => {
+        entries.push(entry)
+      }
+    )
+    const expected = recentPart(
+      baseline.filter(entry => deliversEntry(entry, selection)),
+      3,
+      {}
+    )!
+    expect({ entries, older: result.older, newer: result.newer }).toEqual(
+      expected
+    )
+    expect(optionsSeen).toContain('diagnostics')
+    expect(optionsSeen).not.toContain(true)
+  } finally {
+    await manager.close()
+  }
 })

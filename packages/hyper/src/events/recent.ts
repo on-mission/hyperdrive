@@ -51,3 +51,67 @@ export const recentPart = (
     newer: end < entries.length
   }
 }
+
+/** Keep the same window as recentPart while consuming a filtered feed once. */
+export const recentWindow = <Entry extends SharedEntry>(
+  count: number,
+  direction: { before?: string; after?: string | null }
+) => {
+  if (direction.after !== undefined) {
+    let found = direction.after === null
+    let newer = false
+    let messages = 0
+    let entries: Entry[] = []
+    return {
+      push(entry: Entry): boolean {
+        if (isMessage(entry) && entry.id === direction.after) {
+          found = true
+          newer = false
+          messages = 0
+          entries = []
+        } else if (found) {
+          if (messages < count) {
+            entries.push(entry)
+            if (isMessage(entry)) messages++
+            return true
+          }
+          newer = true
+        }
+        return false
+      },
+      finish: () =>
+        found ? { entries, older: direction.after !== null, newer } : undefined
+    }
+  }
+
+  // Each closed block ends at a message. The next block owns the gap after
+  // that message. Dropping the oldest block also drops its payload promptly.
+  const blocks = new Map<number, Entry[]>()
+  let messages = 0
+  let open: Entry[] = []
+  let before: { blocks: Entry[][]; older: boolean } | undefined
+  return {
+    push(entry: Entry): boolean {
+      if (isMessage(entry)) {
+        if (entry.id === direction.before)
+          before = { blocks: [...blocks.values()], older: messages > count }
+        open.push(entry)
+        blocks.set(messages++, open)
+        if (blocks.size > count) blocks.delete(messages - count - 1)
+        open = []
+      } else open.push(entry)
+      return true
+    },
+    finish() {
+      if (direction.before !== undefined)
+        return before === undefined
+          ? undefined
+          : { entries: before.blocks.flat(), older: before.older, newer: true }
+      return {
+        entries: [...blocks.values(), open].flat(),
+        older: messages > count,
+        newer: false
+      }
+    }
+  }
+}

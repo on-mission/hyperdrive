@@ -258,6 +258,9 @@ export class HistoryDecodeError extends Error {
   }
 }
 
+/** A display read may still need the original frame of a saved diagnostic. */
+export type HistoryRaw = boolean | 'diagnostics'
+
 export type HistoryEntry<Body extends JsonValue> = {
   cursor: HistoryCursor
   decodeIssues?: readonly HistoryDecodeIssue[]
@@ -2482,7 +2485,7 @@ export class DurableSessionStore<Body extends JsonValue> {
    */
   historyAt(
     positions: readonly number[],
-    raw: boolean,
+    raw: HistoryRaw,
     bindings?: ReturnType<DurableSessionStore<Body>['savedBindings']>
   ): readonly HistoryEntry<Body>[] {
     const entries: HistoryEntry<Body>[] = []
@@ -2492,10 +2495,11 @@ export class DurableSessionStore<Body extends JsonValue> {
       entries.push(
         ...this.unpackHistory(
           this.historyRows(
-            raw,
+            raw === true,
             `WHERE position IN (${marks}) ORDER BY position`
           ).iterate(...chunk),
-          bindings
+          bindings,
+          raw === 'diagnostics'
         )
       )
     }
@@ -3174,8 +3178,10 @@ export class DurableSessionStore<Body extends JsonValue> {
     rows: Iterable<Record<string, unknown>>,
     bindings: ReturnType<
       DurableSessionStore<Body>['savedBindings']
-    > = this.savedBindings()
+    > = this.savedBindings(),
+    diagnostics = false
   ): HistoryEntry<Body>[] {
+    let rawChangeAt: StatementSync | undefined
     const byBinding = new Map(
       bindings.map(
         binding => [binding.definition.incarnation, binding] as const
@@ -3188,11 +3194,28 @@ export class DurableSessionStore<Body extends JsonValue> {
       const saved = decodeHistoryBlob<
         LocalHistory<Body> & Pick<HistoryEntry<Body>, 'decodeIssues'>
       >(row['value'] as Uint8Array, 'row', readableHistoryRow)
+      // A display fold skips vendor frames. An explicit diagnostic change
+      // still needs its original frame because the main row holds a stub.
+      const change =
+        saved.value?.type === 'change' ? saved.value.change : undefined
+      let rawRow: Record<string, unknown> | undefined = row
+      if (
+        diagnostics &&
+        change !== undefined &&
+        rawChange(change) &&
+        (fieldsOf(change)?.['issue'] !== undefined ||
+          !logEntrySchema.safeParse(change).success)
+      ) {
+        rawChangeAt ??= this.db.prepare(
+          'SELECT value AS raw, codec AS raw_codec FROM history_raw WHERE position = ?'
+        )
+        rawRow = rawChangeAt.get(Number(row['position']))
+      }
       const raw =
-        row['raw'] == null
+        rawRow?.['raw'] == null
           ? undefined
           : decodeHistoryBlob<JsonValue | HistoryBatch<Body>['raw']>(
-              row['raw'] as Uint8Array,
+              rawRow['raw'] as Uint8Array,
               'raw',
               value =>
                 saved.value?.type === 'change'
@@ -3206,7 +3229,7 @@ export class DurableSessionStore<Body extends JsonValue> {
                         typeof entry['at'] === 'number'
                       )
                     }),
-              bytes => this.decodeRawHistory(bytes, row['raw_codec'])
+              bytes => this.decodeRawHistory(bytes, rawRow['raw_codec'])
             )
       const decodeIssues = [
         ...(saved.value?.decodeIssues ?? []),
@@ -3264,15 +3287,16 @@ export class DurableSessionStore<Body extends JsonValue> {
   historyRange(
     after: number,
     through: number,
-    raw: boolean,
+    raw: HistoryRaw,
     bindings?: ReturnType<DurableSessionStore<Body>['savedBindings']>
   ): readonly HistoryEntry<Body>[] {
     return this.unpackHistory(
       this.historyRows(
-        raw,
+        raw === true,
         'WHERE position > ? AND position <= ? ORDER BY position'
       ).iterate(after, through),
-      bindings
+      bindings,
+      raw === 'diagnostics'
     )
   }
 
