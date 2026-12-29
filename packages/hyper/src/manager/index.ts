@@ -1458,8 +1458,9 @@ export const createSessionManagerForKeeper = async (
     anchor?: Entry
   }
   const sequenceHeads = new Map<string, SequenceHead>()
-  // The lookahead has already proved another match for this selection. Keep
-  // only its in-memory release row and fold. The SQLite walk is always closed.
+  // A continuation owns a small, drained release row and its fold, without
+  // the generators for the saved row or the SQLite walk.
+  const continuationBytes = 512 * 1024
   type PositionContinuation = {
     epoch: string
     version: ReturnType<KeeperHost['historySnapshot']>['version']
@@ -1467,8 +1468,8 @@ export const createSessionManagerForKeeper = async (
     raw: boolean
     types: readonly Entry['type'][] | undefined
     project: SequenceHead['project']
-    row: ReturnType<SequenceHead['project']['iterate']>
-    next: Entry & { seq: number }
+    row: number
+    entries: readonly Entry[]
     turn: Entry | undefined
   }
   const positionContinuations = new Map<string, PositionContinuation>()
@@ -1951,7 +1952,12 @@ export const createSessionManagerForKeeper = async (
     reportRejectedEvent,
     admitRead,
     (message, sessionId) => report(message, { sessionId }),
-    options.report === undefined ? undefined : timedStoreWork
+    options.report === undefined ? undefined : timedStoreWork,
+    (id, epoch, canResume) => {
+      const pending = positionContinuations.get(id)
+      if (pending?.epoch === epoch && canResume(pending.through))
+        positionContinuations.delete(id)
+    }
   )
   const savedSettings = (sessionId: string, value: unknown) => {
     if (value === undefined) return {}
@@ -4014,9 +4020,7 @@ export const createSessionManagerForKeeper = async (
       let delivered = 0
       let lastDelivered: number | undefined
       const fromRow =
-        continuation === undefined
-          ? (saved?.row ?? 0)
-          : Math.floor(continuation.next.seq / sequenceStride)
+        continuation === undefined ? (saved?.row ?? 0) : continuation.row
       const pages = host.historyPages(pageView, {
         raw: raw ? true : 'slots',
         ...(fromRow === 0
@@ -4055,10 +4059,14 @@ export const createSessionManagerForKeeper = async (
                 ? [page.value]
                 : page.value.map(row => [row])
           for (const entries of groups) {
-            const row = resumed?.row ?? project.iterate({ ...view, entries })
-            let entry: Entry | undefined = resumed?.next ?? row.next().value
+            const row =
+              resumed?.entries.values() ?? project.iterate({ ...view, entries })
             resumed = undefined
-            for (; entry !== undefined; entry = row.next().value) {
+            for (
+              let entry: Entry | undefined = row.next().value;
+              entry !== undefined;
+              entry = row.next().value
+            ) {
               if (entry.seq === undefined) throw sequenceCapacity(id)
               anchor = entry
               if (entry.type === 'turn.completed') lastCompletedTurn = entry
@@ -4081,21 +4089,37 @@ export const createSessionManagerForKeeper = async (
               ) {
                 if (lastDelivered !== undefined && delivered === entryBound) {
                   // The next matching entry proves there is another page.
-                  // The next request starts at this in-memory row, while
-                  // through remains the last entry the caller actually received.
                   checkEpoch()
                   admitRead()
-                  positionContinuations.set(id, {
-                    epoch,
-                    version: historyVersion,
-                    through: lastDelivered,
-                    raw,
-                    types,
-                    project,
-                    row,
-                    next: entry as Entry & { seq: number },
-                    turn: lastCompletedTurn
-                  })
+                  if (
+                    host.historySequenceHead(id).version === historyVersion &&
+                    project.fitsRetainedBytes(
+                      [entries, entry, lastCompletedTurn, types],
+                      continuationBytes
+                    )
+                  ) {
+                    // Finish only this release row. The preflight bounds the
+                    // pending hold and input before pulling any more entries.
+                    const remaining = [entry, ...row]
+                    if (
+                      !project.position().overflow &&
+                      project.fitsRetainedBytes(
+                        [remaining, lastCompletedTurn, types],
+                        continuationBytes
+                      )
+                    )
+                      positionContinuations.set(id, {
+                        epoch,
+                        version: historyVersion,
+                        through: lastDelivered,
+                        raw,
+                        types,
+                        project,
+                        row: Math.floor(entry.seq / sequenceStride),
+                        entries: remaining,
+                        turn: lastCompletedTurn
+                      })
+                  }
                   return {
                     older: (cursor?.seq ?? 0) > 0,
                     newer: true,

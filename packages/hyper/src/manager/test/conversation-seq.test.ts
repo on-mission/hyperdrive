@@ -15,6 +15,7 @@ import {
   rowEndSequence,
   sequenceStride
 } from '../../events/sequence.js'
+import * as sequencedProjection from '../../events/sequenced-projection.js'
 import { createSequencedProjection } from '../../events/sequenced-projection.js'
 import type { SubscriberDrop } from '../../events/session-types.js'
 import type { JsonValue, SessionId } from '../../events/values.js'
@@ -1781,6 +1782,189 @@ test('only the first cold entry page walks the prefix', async () => {
     expect(delivered).toHaveLength(3)
   } finally {
     readRows.mockRestore()
+  }
+})
+
+test('a large released approval hold is not retained between capped pages', async () => {
+  const { manager } = await fixture(root => {
+    const store = DurableSessionStore.open(join(root, 'sessions', sessionId))
+    const item = (id: string, fields: object) =>
+      makeEntry(sessionId, fields, id, 1) as JsonValue
+    try {
+      store.appendHistory('held-suffix', [
+        item('start', { type: 'turn.started', turnId: 'held-turn' }),
+        item('request', {
+          type: 'approval.requested',
+          turnId: 'held-turn',
+          approvalId: 'hold',
+          subject: { kind: 'command', command: 'pwd' },
+          choices: [
+            { id: 'allow', origin: 'request', effect: 'approve', scope: 'once' }
+          ]
+        }),
+        item('end', {
+          type: 'turn.completed',
+          turnId: 'held-turn',
+          outcome: 'completed'
+        }),
+        ...Array.from({ length: 24 }, (_, i) =>
+          item(`held-${i}`, {
+            type: 'message.user',
+            text: 'held'.repeat(8192),
+            steer: false
+          })
+        ),
+        item('resolved', {
+          type: 'approval.resolved',
+          turnId: 'held-turn',
+          approvalId: 'hold',
+          outcome: 'withdrawn'
+        })
+      ])
+    } finally {
+      store.close()
+    }
+  })
+  const session = await manager.getSession({ sessionId })
+  const epoch = 'epoch' in session ? session.epoch : undefined
+  if (epoch === undefined) throw Error('No epoch')
+  const ranges = vi.spyOn(DurableSessionStore.prototype, 'historyRange')
+  try {
+    const delivered: string[] = []
+    const nextPage = (seq: number) =>
+      manager.read(
+        {
+          sessionId,
+          after: { epoch, seq },
+          entries: 1,
+          types: ['message.user']
+        },
+        entry => {
+          delivered.push(entry.id)
+        }
+      )
+    const first = await nextPage(rowEndSequence(4) ?? 0)
+    expect(first.newer).toBe(true)
+    ranges.mockClear()
+    const second = await nextPage(first.through ?? 0)
+    expect(second.newer).toBe(true)
+    expect(delivered).toEqual(['held-0', 'held-1'])
+    expect(ranges.mock.calls[0]?.[0]).toBe(0)
+  } finally {
+    ranges.mockRestore()
+  }
+})
+
+test('a capped page does not save its fold after history appends in delivery', async () => {
+  const { manager, path } = await fixture()
+  const session = await manager.getSession({ sessionId })
+  const epoch = 'epoch' in session ? session.epoch : undefined
+  if (epoch === undefined) throw Error('No epoch')
+  const estimate = vi.fn()
+  const create = sequencedProjection.createSequencedProjection
+  const spy = vi
+    .spyOn(sequencedProjection, 'createSequencedProjection')
+    .mockImplementation((...args) => {
+      const projection = create(...args)
+      return {
+        ...projection,
+        fitsRetainedBytes(...check) {
+          estimate()
+          return projection.fitsRetainedBytes(...check)
+        }
+      }
+    })
+  try {
+    const started = Promise.withResolvers<void>()
+    const appended = Promise.withResolvers<void>()
+    const delivered: string[] = []
+    const page = manager.read(
+      { sessionId, after: { epoch, seq: 0 }, entries: 1 },
+      async entry => {
+        delivered.push(entry.id)
+        started.resolve()
+        await appended.promise
+      }
+    )
+    await started.promise
+    const store = DurableSessionStore.open(path)
+    try {
+      store.appendHistory('during-callback', [
+        makeEntry(
+          sessionId,
+          { type: 'notice', message: 'appended' },
+          'later',
+          2
+        )
+      ] as JsonValue[])
+    } finally {
+      store.close()
+      appended.resolve()
+    }
+    const result = await page
+    expect(result).toMatchObject({ newer: true, through: sequenceStride })
+    expect(delivered).toEqual(['first'])
+    expect(estimate).not.toHaveBeenCalled()
+    expect(
+      (
+        await read(manager, { after: { epoch, seq: result.through ?? 0 } })
+      ).entries.map(entry => entry.id)
+    ).toEqual(['notice', 'second', 'third', 'later'])
+  } finally {
+    spy.mockRestore()
+  }
+})
+
+test('a compatible published checkpoint replaces a cold pagination fold', async () => {
+  const { manager, path } = await fixture(root => {
+    const store = DurableSessionStore.open(join(root, 'sessions', sessionId))
+    try {
+      store.appendHistory(
+        'many',
+        Array.from({ length: 520 }, (_, i) =>
+          makeEntry(
+            sessionId,
+            { type: 'notice', message: String(i) },
+            `tail-${i}`,
+            2
+          )
+        ) as JsonValue[]
+      )
+    } finally {
+      store.close()
+    }
+  })
+  const session = await manager.getSession({ sessionId })
+  const epoch = 'epoch' in session ? session.epoch : undefined
+  if (epoch === undefined) throw Error('No epoch')
+  const first = await manager.read(
+    { sessionId, after: { epoch, seq: rowEndSequence(514) ?? 0 }, entries: 1 },
+    () => {}
+  )
+  expect(first.newer).toBe(true)
+  await expect
+    .poll(() => {
+      const store = DurableSessionStore.open(path)
+      try {
+        return store.messageTailIndex().seekMetadata(512)?.complete
+      } finally {
+        store.close()
+      }
+    })
+    .toBe(true)
+  const ranges = vi.spyOn(DurableSessionStore.prototype, 'historyRange')
+  try {
+    const delivered: string[] = []
+    await manager.read(
+      { sessionId, after: { epoch, seq: first.through ?? 0 }, entries: 1 },
+      entry => {
+        delivered.push(entry.id)
+      }
+    )
+    expect(delivered).toEqual(['tail-511'])
+    expect(ranges.mock.calls[0]?.[0]).toBe(512)
+  } finally {
+    ranges.mockRestore()
   }
 })
 
