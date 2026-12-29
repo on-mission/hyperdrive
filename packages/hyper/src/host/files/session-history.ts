@@ -1,9 +1,12 @@
 import { createHash } from 'node:crypto'
-import { existsSync } from 'node:fs'
+import { existsSync, type FSWatcher, watch } from 'node:fs'
 import { join } from 'node:path'
 import { TURN_INDEX_LOGIC } from '../../conversation/turn-index-cache.js'
 import { projectionVersion } from '../../events/projection.js'
-import { sequenceStride } from '../../events/sequence.js'
+import {
+  sequenceProjectionVersion,
+  sequenceStride
+} from '../../events/sequence.js'
 import type {
   HistoryVersion,
   JsonValue,
@@ -88,7 +91,7 @@ const historyEpoch = (generation: readonly unknown[]): string =>
   createHash('sha256')
     .update(
       JSON.stringify([
-        projectionVersion,
+        sequenceProjectionVersion,
         TURN_INDEX_LOGIC,
         sequenceStride,
         generation
@@ -232,6 +235,10 @@ export const createSessionHistory = (
           : files.open(sessionId, promotion.incarnation)
       try {
         const tail = { ...active.historyTail(), entry: revision }
+        const epoch = historyEpoch(generation)
+        const cached = epochs.get(sessionId)
+        if (cached !== undefined && cached.epoch !== epoch)
+          forgetEpoch(sessionId)
         return {
           sessionId,
           segments,
@@ -241,7 +248,7 @@ export const createSessionHistory = (
           resume: active.state().resume,
           tail,
           counters,
-          epoch: historyEpoch(generation),
+          epoch,
           activeRewrite: active.historyGeneration().rewrite,
           // Every store's counter, the segments they form and the active
           // store: a replacement, a promotion or any write changes it. The
@@ -257,30 +264,81 @@ export const createSessionHistory = (
     }
   }
 
-  /** Check a subscription's generation without opening a projection or reading rows. */
+  type EpochCache = {
+    key: string
+    epoch: string
+    watch?: FSWatcher
+  }
+  const epochs = new Map<SessionId, EpochCache>()
+  const forgetEpoch = (sessionId: SessionId): void => {
+    epochs.get(sessionId)?.watch?.close()
+    epochs.delete(sessionId)
+  }
+  const clearEpochs = (): void => {
+    for (const id of epochs.keys()) forgetEpoch(id)
+  }
+
+  /** Root and active generations are checked synchronously on each delivery.
+   * A watch invalidates the cached archive chain if a retired file changes.
+   */
   const epoch = (sessionId: SessionId): string => {
-    const first = files.open(sessionId)
+    const { index, store, promotion, close } = files.openActive(sessionId)
     try {
-      const root = first.historyGeneration()
+      const root = index.historyGeneration()
+      const active = promotion?.incarnation
+      const local = store === index ? root : store.historyGeneration()
+      const key = JSON.stringify([root, active, local])
+      const cached = epochs.get(sessionId)
+      if (cached?.key === key) return cached.epoch
+      forgetEpoch(sessionId)
       const generation: unknown[] = [root.id, root.rewrite]
-      const active = first.promotion()?.incarnation
-      for (const plan of first.replacements()) {
+      let archived = false
+      for (const plan of index.replacements()) {
         if (plan.step !== 'committed') continue
         const incarnation = plan.result.to
-        if (incarnation !== active && !files.has(sessionId, incarnation)) {
+        if (incarnation === active) {
+          addSegmentGeneration(generation, plan, local)
+          continue
+        }
+        archived = true
+        if (!files.has(sessionId, incarnation)) {
           generation.push([incarnation, 'missing'])
           continue
         }
-        const store = files.open(sessionId, incarnation)
+        const retired = files.open(sessionId, incarnation)
         try {
-          addSegmentGeneration(generation, plan, store.historyGeneration())
+          addSegmentGeneration(generation, plan, retired.historyGeneration())
         } finally {
-          store.close()
+          retired.close()
         }
       }
-      return historyEpoch(generation)
+      const result = historyEpoch(generation)
+      if (!archived) epochs.set(sessionId, { key, epoch: result })
+      else {
+        try {
+          const watcher = watch(
+            files.root(sessionId),
+            { persistent: false, recursive: true },
+            (_event, filename) => {
+              const parts = filename?.split(/[\\/]/)
+              if (
+                (parts !== undefined && parts[0] !== 'incarnations') ||
+                parts?.[1] === active ||
+                parts?.at(-1) === 'session.sqlite-shm'
+              )
+                return
+              forgetEpoch(sessionId)
+            }
+          )
+          watcher.on('error', () => forgetEpoch(sessionId))
+          epochs.set(sessionId, { key, epoch: result, watch: watcher })
+        } catch {
+          // Without invalidation, a cached archive epoch would be stale.
+        }
+      }
+      return result
     } finally {
-      first.close()
+      close()
     }
   }
 
@@ -623,6 +681,8 @@ export const createSessionHistory = (
     readLiveNear,
     snapshot,
     epoch,
+    forgetEpoch,
+    clearEpochs,
     extendSnapshot,
     pages,
     typedPages,

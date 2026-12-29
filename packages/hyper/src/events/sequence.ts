@@ -1,3 +1,5 @@
+export const sequenceProjectionVersion = 1
+
 import { z } from 'zod'
 
 /** Positions use a 24-bit slot for the outputs released by each saved row. */

@@ -343,6 +343,8 @@ export const createKeeperHost = (options: KeeperHostOptions) => {
     readLiveHistoryNear: history.readLiveNear,
     historySnapshot: history.snapshot,
     historyEpoch: history.epoch,
+    forgetHistoryEpoch: history.forgetEpoch,
+    clearHistoryEpochs: history.clearEpochs,
     /** The session's history version now: taken before a read, it never runs ahead of what the read returns. */
     historyVersion: (sessionId: SessionId) =>
       history.snapshot(sessionId).version,
