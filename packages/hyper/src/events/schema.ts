@@ -2033,10 +2033,8 @@ export const commandTargetSchema = z.union([
   z.object({ messageId: z.string().min(1) })
 ])
 
-const commandPromptSchema = z.object({
-  system: z.string().optional(),
-  template: z.string().optional()
-})
+// The digest of a repeated command is taken over this shape.
+const commandPromptSchema = z.object({ template: z.string() })
 
 const commandSummarizerSchema = z.union([
   z.object({ hook: z.literal(true) }),
@@ -2065,6 +2063,10 @@ const commandRequestSchemas = {
     summary: z.string().optional(),
     instructions: z.string().optional(),
     includeUserMessages: z.boolean().optional(),
+    /**
+     * Save the summarized turns as a JSONL file and name its path in the
+     * handoff the model reads.
+     */
     writeTranscriptFile: z.boolean().optional(),
     prompt: commandPromptSchema.optional(),
     summarizer: commandSummarizerSchema.optional()

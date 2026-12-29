@@ -256,6 +256,7 @@ for (const [vendor, operation] of [
               sessionId: id,
               direction,
               commandId: 'live-summary',
+              writeTranscriptFile: true,
               at: { turnId: TurnId.nth(direction === 'up' ? 2 : 3) },
               instructions:
                 'Preserve the exact spelling of every code word in the specified summarized range.'

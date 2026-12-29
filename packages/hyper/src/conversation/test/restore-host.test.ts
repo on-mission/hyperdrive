@@ -589,6 +589,7 @@ test('summarize publishes the transcript and marker together, and reuses its sav
       ...input,
       commandId: 'summary-once',
       direction: 'up' as const,
+      writeTranscriptFile: true,
       summarizer: vi.fn(async () => 'A summary')
     }
     const result = await summarize(host, compaction, options)

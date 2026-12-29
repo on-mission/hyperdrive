@@ -1639,7 +1639,7 @@ contractTest('4.11 summarize', async () => {
     })
     const result = await manager.summarize({
       ...parent,
-
+      writeTranscriptFile: true,
       above: { turnId: T3 }
     })
     expect(result.collapsedTurnIds).toEqual(['T1', 'T2'])

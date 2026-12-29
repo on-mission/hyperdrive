@@ -19,7 +19,6 @@ export type {
 export type { ConversationItem } from './conversation/items.js'
 export type { RestoreInput } from './conversation/restore.js'
 export type {
-  CompactionPrompt,
   CompactionSlice,
   CompactionTurnItem,
   SummarizeInput,

@@ -28,6 +28,10 @@ Breaking changes to behavior.
 - A model's `description` is the vendor's text as given. It used to be cut to one line, and Antigravity's was dropped when it held a control character.
 - `install()` runs the vendor's installer with your process's whole environment. It used to pass a fixed list of variables, and refused to run when a proxy variable held a password.
 - A provider may offer a sign-in that takes a secret, such as an API key. The input goes to the provider as given.
+- `handoff()`, `restoreTo()` and `summarize()` hand over every turn whole. They used to cut messages at 1,500 characters and answers at 3,000, and to leave out turns past 60. `formatHandoff()` shortens only by the `limits` you give it.
+- A summary request asks only for a summary. It used to ask for four fixed headings, and `summarizeRange()` for at most 300 words. `words` still asks for a length.
+- `summarize()` takes `prompt` as a string, like `summarizeRange()` (was `{ system, template }`), and sends `instructions` along with it. Both used to drop part of what you gave when a prompt was set.
+- `summarize()` saves a transcript file only with `writeTranscriptFile: true`.
 
 ## 0.1.1
 

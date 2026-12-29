@@ -65,8 +65,6 @@ export type { CompactionSlice, CompactionTurnItem } from './slice.js'
 /** What a summarize records of its input; the call's input is typed from it. */
 type SummarizeData = CommandRequestData['summarize']
 
-export type CompactionPrompt = NonNullable<SummarizeData['prompt']>
-
 /**
  * Who writes the summary: a provider and model to ask, or a function. A
  * function is logged only as `{ hook: true }`.
@@ -79,7 +77,7 @@ type SummaryPoint = SummarizeData['target']
 
 export type SummarizeInput = Omit<
   SummarizeData,
-  'direction' | 'target' | 'summarizer'
+  'direction' | 'target' | 'summarizer' | 'prompt'
 > & {
   sessionId: string
   /**
@@ -89,6 +87,8 @@ export type SummarizeInput = Omit<
    */
   commandId?: string
   summarizer?: SummarizerHook
+  /** Asked in place of Hyper's own request for a summary. */
+  prompt?: string
 } & (
     | {
         /** Summarize the turns before this one. */
@@ -127,7 +127,11 @@ export const summaryPointOf = (input: {
 
 export const summarizeRequestOf = (input: SummarizeInput): SummarizeRequest => {
   const point = summaryPointOf(input)
-  const { above: _above, below: _below, ...rest } = input
+  const { above: _above, below: _below, prompt, ...given } = input
+  const rest = {
+    ...given,
+    ...(prompt === undefined ? {} : { prompt: { template: prompt } })
+  }
   return 'above' in point
     ? { ...rest, direction: 'up', at: point.above }
     : { ...rest, direction: 'down', at: point.below }
@@ -159,41 +163,32 @@ export const formatSliceForPrompt = (slice: CompactionSlice): string => {
   return chunks.join('\n\n')
 }
 
+/** The request sent to the summarizer. The caller's text is sent as given. */
 export const buildSummarizerPrompt = (input: {
   /** Null for everything so far; otherwise the message the summary starts from. */
   startsAt: string | null
   instructions?: string
-  prompt?: CompactionPrompt
+  /** Asked in place of Hyper's own request. */
+  prompt?: string
   sliceText?: string
 }): string => {
-  if (input.prompt?.template !== undefined) {
-    const base = input.prompt.template
-    return input.sliceText === undefined
-      ? base
-      : `${base}\n\n${input.sliceText}`
-  }
-  const headingGuide = [
-    'Organize your summary under these exact four markdown headings:',
-    '## Intent & Context',
-    '## Key Decisions & Findings',
-    '## What Changed / What Was Tried',
-    '## Carry-Forward'
-  ].join('\n')
-  const focus =
-    input.startsAt === null
-      ? 'Summarize the whole conversation so far, up to and including its last message, concisely and accurately.'
-      : `Summarize what happened from this message on, up to and including the last message: "${input.startsAt}". Anything earlier is background.`
-  const extra =
-    input.instructions !== undefined && input.instructions.trim().length > 0
-      ? `\nAdditional instructions: ${input.instructions}`
-      : ''
-  const systemPrefix =
-    input.prompt?.system !== undefined ? `${input.prompt.system}\n\n` : ''
-  const body =
-    input.sliceText === undefined
-      ? ''
-      : `\n\nConversation turns to summarize:\n\n${input.sliceText}`
-  return `${systemPrefix}${focus}\n\n${headingGuide}${extra}${body}`
+  const request =
+    input.prompt ??
+    (input.startsAt === null
+      ? 'Summarize the whole conversation so far, up to and including its last message.'
+      : `Summarize what happened from this message on, up to and including the last message: "${input.startsAt}". Anything earlier is background.`)
+  return [
+    request,
+    ...(input.instructions === undefined ? [] : [input.instructions]),
+    ...(input.sliceText === undefined
+      ? []
+      : [
+          ...(input.prompt === undefined
+            ? ['Conversation turns to summarize:']
+            : []),
+          input.sliceText
+        ])
+  ].join('\n\n')
 }
 
 type CompactedEntry = Extract<LogEntry, { type: 'session.compacted' }>
@@ -558,7 +553,7 @@ const generateSummary = async (
   >,
   operationId: string,
   /** Set for summarizeRange, which never starts the source agent. */
-  range?: { words: number; whole: boolean; fallback?: false; pinned?: true }
+  range?: { words?: number; whole: boolean; fallback?: false; pinned?: true }
 ): Promise<{
   summary: string
   expected: typeof view.expected
@@ -573,14 +568,14 @@ const generateSummary = async (
         input.direction === 'up' || range?.whole === true
           ? null
           : plan.pivotUserPreview,
-      ...(range !== undefined
+      ...(range?.words !== undefined
         ? {
             instructions: `Use at most ${range.words} words.`
           }
         : input.instructions === undefined
           ? {}
           : { instructions: input.instructions }),
-      ...(input.prompt === undefined ? {} : { prompt: input.prompt }),
+      ...(input.prompt === undefined ? {} : { prompt: input.prompt.template }),
       ...(sliceText === undefined ? {} : { sliceText })
     })
   let summaryUsage: CompactedEntry['summaryUsage']
@@ -757,8 +752,9 @@ export type SummarizeRangeInput = {
   signal?: AbortSignal
   above?: { messageId: string } | undefined
   below?: { messageId: string } | undefined
+  /** Ask for at most this many words. No length is asked for without it. */
   words?: number | undefined
-  /** Replace the complete request sent to the summarizer. */
+  /** Asked in place of Hyper's own request for a summary. */
   prompt?: string | undefined
   /** Do not start a fresh summarizer if the source cannot be forked. */
   fallback?: false | undefined
@@ -958,7 +954,6 @@ export const summarizeRange = async (
       'invalid-request',
       'Choose above or below, not both.'
     )
-  const words = input.words ?? 300
   const sessionId = input.sessionId as SessionId
   if (!host.sessionSnapshot({ sessionId }).idle)
     throw new HyperFailure(
@@ -1102,7 +1097,7 @@ export const summarizeRange = async (
       plan,
       createId(),
       {
-        words,
+        ...(input.words === undefined ? {} : { words: input.words }),
         whole,
         ...(input.fallback === false ? { fallback: false } : {}),
         ...(viewed === undefined ? {} : { pinned: true as const })
@@ -1182,14 +1177,14 @@ export const summarize = async (
       : undefined
   const compactionId = createId()
   const transcriptPath =
-    input.writeTranscriptFile === false
-      ? null
-      : await writeSummaryTranscript({
+    input.writeTranscriptFile === true
+      ? await writeSummaryTranscript({
           sessionDirectory: options.sessionDirectory(sessionId),
           compactionId,
           collapsedTurns: plan.slice.collapsedTurns,
           lines: plan.transcriptLines
         })
+      : null
   const compacted = await replacement.apply(point, (id, mode) => {
     const nativePrefix = mode.kind === 'fork'
     const { composedText, handoff } = summaryHandoff(

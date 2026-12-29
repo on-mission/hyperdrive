@@ -232,12 +232,7 @@ export const serveRequestSchema = z.discriminatedUnion('operation', [
     instructions: z.string().optional(),
     includeUserMessages: z.boolean().optional(),
     writeTranscriptFile: z.boolean().optional(),
-    prompt: z
-      .object({
-        system: z.string().optional(),
-        template: z.string().optional()
-      })
-      .optional(),
+    prompt: z.string().optional(),
     summarizer: z
       .object({
         provider: identifierSchema.optional(),

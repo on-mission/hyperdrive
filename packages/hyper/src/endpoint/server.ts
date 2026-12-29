@@ -871,18 +871,7 @@ const dispatch = async (
           ...(body.writeTranscriptFile === undefined
             ? {}
             : { writeTranscriptFile: body.writeTranscriptFile }),
-          ...(body.prompt === undefined
-            ? {}
-            : {
-                prompt: {
-                  ...(body.prompt.system === undefined
-                    ? {}
-                    : { system: body.prompt.system }),
-                  ...(body.prompt.template === undefined
-                    ? {}
-                    : { template: body.prompt.template })
-                }
-              }),
+          ...(body.prompt === undefined ? {} : { prompt: body.prompt }),
           ...(body.summarizer === undefined
             ? {}
             : {
