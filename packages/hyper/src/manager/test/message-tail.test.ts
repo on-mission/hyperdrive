@@ -257,6 +257,108 @@ test('a stale message page combines the committed prefix and preserves canonical
   expect(prepare).not.toHaveBeenCalled()
 })
 
+test.each([
+  { kind: 'display', options: {} },
+  { kind: 'raw', options: { raw: true } },
+  {
+    kind: 'typed',
+    options: {
+      types: [
+        'message.user',
+        'text.completed',
+        'session.state',
+        'turn.started',
+        'notice'
+      ] as const
+    }
+  }
+])('stale $kind pages keep the head fold at its saved position', async ({
+  options
+}) => {
+  const { host, append, reader, view } = fixture()
+  append('old', data(Array.from({ length: 64 }, (_, i) => message(i))))
+  const tail = reader()
+  await tail.read(view(), 1, {})
+  append(
+    'new-turn',
+    data([
+      item('new-user', {
+        type: 'message.user',
+        text: 'question',
+        steer: false
+      }),
+      item('new-start', { type: 'turn.started', turnId: 'new-turn' }),
+      item('new-answer', {
+        type: 'text.completed',
+        text: 'answer',
+        turnId: 'new-turn'
+      })
+    ])
+  )
+
+  const readHead = vi.spyOn(MessageTailStore.prototype, 'readHead')
+  onTestFinished(() => readHead.mockRestore())
+  const check = async (direction: { after?: string }) => {
+    const snapshot = view()
+    const project = createSequencedProjection(checkpoint =>
+      createSharedProjection(
+        sessionId,
+        undefined,
+        undefined,
+        undefined,
+        checkpoint
+      )
+    )
+    const canonical = [...host.historyPages(snapshot, { raw: true })].flatMap(
+      entries => [...project.iterate({ ...snapshot, entries })]
+    )
+    const input = { ...options, ...direction }
+    const expected = recentPart(
+      canonical.filter(entry => deliversEntry(entry, input)),
+      1,
+      input
+    )
+    expect(expected?.entries.map(entry => entry.type)).toContain(
+      'session.state'
+    )
+    expect(expected?.entries.map(entry => entry.id)).not.toContain('trailing')
+    readHead.mockClear()
+    expect(await tail.readPrepared(snapshot, 1, input)).toMatchObject(expected!)
+    expect(readHead).toHaveBeenCalledTimes(1)
+  }
+
+  await check({})
+  append(
+    'extra',
+    data([item('trailing', { type: 'notice', message: 'after the cut' })])
+  )
+  await check({ after: 'new-user' })
+})
+
+test('a stale page discards a prefix invalidated during its suffix fold', async () => {
+  const { host, append, reader, state, view } = fixture()
+  append('old', data(Array.from({ length: 64 }, (_, i) => message(i))))
+  const tail = reader()
+  await tail.read(view(), 1, {})
+  const head = state()!
+  append('new', data([message(64)]))
+
+  const pages = host.messageTailPages
+  const watch = vi
+    .spyOn(host, 'messageTailPages')
+    .mockImplementationOnce((...args) => {
+      host.withRecent(sessionId, store => {
+        const index = store.messageTailIndex()
+        index.invalidate()
+        index.save(head)
+      })
+      return pages(...args)
+    })
+  onTestFinished(() => watch.mockRestore())
+  await expect(tail.readPrepared(view(), 1, {})).resolves.toBeNull()
+  expect(watch).toHaveBeenCalledTimes(1)
+})
+
 test('lazy preparation yields, persists progress, and restarts from the last committed page', async () => {
   const { host, directory, append, reader, state, view, full } = fixture()
   append('legacy', data(Array.from({ length: 600 }, (_, i) => message(i))))

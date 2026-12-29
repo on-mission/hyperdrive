@@ -256,7 +256,12 @@ export const createMessageTail = (
     raw: boolean | 'slots' = false
   ) => host.messageTailPages(view, from, through, raw)
 
-  const projection = (id: SessionId, point?: MessageTailPoint, naming = true) =>
+  const projection = (
+    id: SessionId,
+    point?: MessageTailPoint,
+    naming = true,
+    takeCheckpoint = true
+  ) =>
     createSequencedProjection(
       checkpoint =>
         createSharedProjection(
@@ -265,7 +270,7 @@ export const createMessageTail = (
           naming ? reportRejectedEvent : undefined,
           undefined,
           checkpoint,
-          true
+          takeCheckpoint
         ),
       point?.sequence === undefined
         ? undefined
@@ -708,7 +713,9 @@ export const createMessageTail = (
       lastByType: new Map(head.lastByType)
     }
     const messages: TailMessage[] = []
-    const project = projection(view.sessionId, head, false)
+    // The final window can start at this same point. Only the speculative
+    // fold owns its copy, so it cannot advance the captured checkpoint.
+    const project = projection(view.sessionId, head, false, false)
     const through = view.through ?? view.historyRevision
     const raw = direction.raw === true ? true : 'slots'
     for (const page of pages(view, head.cursor, through, raw)) {
@@ -742,6 +749,8 @@ export const createMessageTail = (
       slot = store.slot
       if (!store.hasHead()) return null
       const published = store.open(view.version)
+      const generation =
+        published === undefined ? store.generation() : undefined
       const head = await store.readHead(assertOpen)
       const legacy =
         head?.logic === legacyIndexLogic &&
@@ -761,28 +770,23 @@ export const createMessageTail = (
           : await locate(store, head, published, count, direction, assertOpen)
       if (published !== undefined && store.open(view.version) === undefined)
         return null
-      return { head, legacy, range }
+      return { head, legacy, range, generation }
     }
     try {
       const prepared = await host.withRecentReader(id, capture)
       if (prepared === null) return null
       ready.set(id, true)
-      const { head, legacy } = prepared
+      const { head, legacy, generation } = prepared
       let { range } = prepared
       if (range === null) {
         const { tail, messages } = await extendForRead(view, head, direction)
         assertOpen()
         range = await host.withRecentReader(id, async store => {
-          if (store.slot !== slot || !store.hasHead()) return null
-          const current = await store.readHead(assertOpen)
-          if (
-            store.slot !== slot ||
-            current === undefined ||
-            current.epoch !== head.epoch ||
-            current.logic !== head.logic ||
-            current.cursor < head.cursor
-          )
-            return null
+          const stillPublished = () =>
+            store.isActive() &&
+            store.hasHead() &&
+            store.generation() === generation
+          if (store.slot !== slot || !stillPublished()) return null
           const located = await locate(
             withSuffix(store, head, messages),
             head,
@@ -791,7 +795,7 @@ export const createMessageTail = (
             direction,
             assertOpen
           )
-          return store.isActive() && store.hasHead() ? located : null
+          return stillPublished() ? located : null
         })
       }
       if (range == null) return range

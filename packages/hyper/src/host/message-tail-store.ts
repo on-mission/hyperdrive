@@ -119,6 +119,14 @@ export class MessageTailStore {
     return this.slot === (this.slots()?.['active'] ?? 0)
   }
 
+  generation(): number {
+    if (!this.exists(`${prefix(this.slot)}generation`)) return 0
+    const row = this.prepare(
+      'SELECT value FROM message_tail_generation WHERE id = 1'
+    ).get()
+    return Number(row?.['value'] ?? 0)
+  }
+
   retired(): MessageTailSlot | undefined {
     const retired = this.slots()?.['retired']
     return retired === 0 || retired === 1 ? retired : undefined
@@ -368,9 +376,27 @@ export class MessageTailStore {
   }
 
   private invalidateHead(): void {
-    for (const table of ['head', 'open'])
-      if (this.exists(prefix(this.slot) + table))
-        this.db.exec(`DELETE FROM ${prefix(this.slot)}${table}`)
+    const head = this.exists(`${prefix(this.slot)}head`)
+      ? this.prepare('DELETE FROM message_tail_head WHERE id = 1').run()
+      : undefined
+    if (this.exists(`${prefix(this.slot)}open`))
+      this.prepare('DELETE FROM message_tail_open').run()
+    if (head === undefined || head.changes === 0) return
+
+    // Normal advancement leaves the committed prefix intact. Resetting the
+    // slot invalidates any readers that captured its previous prefix.
+    if (!this.exists(`${prefix(this.slot)}generation`))
+      this.db.exec(
+        this.sql(`
+        CREATE TABLE IF NOT EXISTS message_tail_generation (
+          id INTEGER PRIMARY KEY, value INTEGER NOT NULL
+        )
+      `)
+      )
+    this.prepare(`
+      INSERT INTO message_tail_generation VALUES (1, 1)
+      ON CONFLICT(id) DO UPDATE SET value = value + 1
+    `).run()
   }
 
   invalidate(): void {
