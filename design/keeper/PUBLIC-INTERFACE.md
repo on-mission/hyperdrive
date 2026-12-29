@@ -620,6 +620,18 @@ The last row is the provider's, by its harness's rule. Cursor refuses by itself 
 - One manager at a time controls a data folder. Keeper ownership, the ordered record, and durable message dispositions let a later manager replay work without repeating it.
 - **A conversation is a log.** A read, subscribe, send or session query costs what it returns plus a bounded walk from the newest end, an index or a checkpoint, never the length of the whole history. Work that must touch all of a history (a store migration, an index build) runs in the background, resumes where it stopped, and nothing waits for it. A whole read the consumer asks for (`read()` with no bound, `readTurns()` with no range, `summarizeRange()` over everything) costs the history it returns. Paths that still grow with the whole history are bugs, listed here until fixed: an `after` id older than the newest checkpoint or missing from the conversation, a page or position read on a store with no usable checkpoint, and the first live delivery to an `after: 'end'` watch on a session with no saved checkpoint.
 
+### Asking a side question
+
+`ask({ sessionId, prompt, signal? })` asks with the conversation's context and returns `{ text, usage? }`. The conversation doesn't change: no entry, no turn, and its agent never sees the question.
+
+- **It runs in a temporary fork,** with the same model, settings, tools and folder, and `prompt` is sent as given. Where the conversation can't be forked (Cursor, or a handoff still waiting after a switch), it runs in a new temporary conversation that gets the handoff text first. A fork that is offered and fails throws; Hyper doesn't try the other way.
+- **The session must be idle.** Otherwise the call is refused with `refusal: 'turn-running'`. Once the fork is open, messages to the session don't wait for the answer.
+- **It can act.** The fork has the session's tools, so a question that leads it to edit a file edits the file. A host tool it calls gets this session's ID and `turnId: null`.
+- **Nobody is there to answer it.** If it asks a question or for permission, the call throws.
+- **`usage` is the only place the question's cost is reported,** in the shape a summary's usage has. It is absent when the harness reported none.
+
+**Temporary sessions**, for side questions and for summaries, are never in `listSessions()`. They are deleted afterwards, with the harness's own copy where the provider can delete it. One left by a crash is deleted in the background at the next open.
+
 ### Calls and options not described elsewhere
 
 - **`planSwitch({ sessionId, provider, model? })`** says what a switch would hand over, without building any text: `mode` (`full`, or `delta` when the target provider has already seen part of the conversation), the first and last turn, the last entry the plan was read through (`throughEventId`), and the target model's context window, null when it isn't known.

@@ -1,118 +1,138 @@
-import { setTimeout as delay } from 'node:timers/promises'
 import { createId } from '../events/id.js'
+import type { NamedModel } from '../events/model-name.js'
+import type { SummaryUsage } from '../events/schema.js'
 import type { SessionId } from '../events/values.js'
-import { HyperFailure, operationFailure } from '../failure.js'
+import {
+  HyperFailure,
+  operationFailure,
+  unsupportedByProvider
+} from '../failure.js'
 import type { createKeeperHost } from '../host/host.js'
-import { projectHistory } from './history.js'
-import { TurnIndex } from './turn-index.js'
+import type { Diagnostic } from '../manager/public.js'
+import { forkFailure } from './fork.js'
+import { formatHandoff } from './format-handoff.js'
+import { openScratch, type ScratchHost } from './scratch.js'
+import { readTurns } from './turns.js'
 
-type AskHost = Pick<
-  ReturnType<typeof createKeeperHost>,
-  'send' | 'readHistory' | 'sessionSnapshot' | 'interactiveRequest'
->
+export type AskInput = {
+  sessionId: string
+  prompt: string
+  signal?: AbortSignal
+}
 
-export const ask = async (
+export type AskResult = {
+  text: string
+  /** What the question cost. Absent when the harness reported no usage. */
+  usage?: SummaryUsage | undefined
+}
+
+type AskHost = ScratchHost &
+  Parameters<typeof readTurns>[0] &
+  Pick<ReturnType<typeof createKeeperHost>, 'ensureAgent' | 'sessionSnapshot'>
+
+type AskOptions = {
+  canFork(providerId: string): boolean
+  canDeliverHandoff(providerId: string): boolean
+  nameModel(provider: string, model: string): NamedModel
+  report?: ((diagnostic: Diagnostic) => void) | undefined
+}
+
+/**
+ * Open the temporary session a side question is asked in: a fork, or a new
+ * conversation given the handoff text where the conversation can't be
+ * forked. The caller holds the session's lock.
+ */
+export const openSideQuestion = async (
   host: AskHost,
-  input: { sessionId: string; text: string },
-  signal?: AbortSignal,
-  failOnRequest = false
-): Promise<string> => {
-  const sessionId = input.sessionId as SessionId
-  const id = createId()
-  const before = host.sessionSnapshot({ sessionId })
-  const after = { entry: before.expected.historyRevision, eventIndex: null }
-  const checkRequest = () => {
-    const request = host.interactiveRequest(sessionId)
-    if (request !== undefined)
-      throw new HyperFailure(
-        'other',
-        request === 'question'
-          ? 'The summarizing agent asked a question.'
-          : 'The summarizing agent asked for permission.',
-        { sessionId }
-      )
-  }
-  const sent = await host.send({
-    sessionId,
-    id,
-    command: { type: 'prompt', text: input.text },
-    idleOnly: true,
-    failOnRequest
-  })
-  if (failOnRequest) checkRequest()
-  if (sent.refused !== undefined)
-    throw operationFailure(sent.refused, { sessionId, cause: sent.refused })
-  if (sent.turnId === undefined)
-    throw new HyperFailure('invalid-request', 'ask requires a new turn.', {
-      sessionId
-    })
-
-  for (;;) {
-    const history = host.readHistory({ sessionId, raw: false, after })
-    const { entries } = history
-    const start = entries.find(
-      entry =>
-        entry.type === 'batch' &&
-        entry.batch.starts?.some(
-          turn => turn.commandId === id && turn.turnId === sent.turnId
-        )
+  sessionId: SessionId,
+  options: AskOptions
+) => {
+  if (!host.sessionSnapshot({ sessionId }).idle)
+    throw new HyperFailure(
+      'invalid-request',
+      'A side question needs an idle session.',
+      { sessionId, refusal: 'turn-running' }
     )
-    if (start !== undefined) {
-      const projected = projectHistory(sessionId, {
-        ...history,
-        entries: entries.filter(
-          entry => entry.incarnation === start.incarnation
-        )
-      })
-      if (failOnRequest) checkRequest()
-      const turn = TurnIndex.build(projected.entries).turns.find(
-        turn => turn.vendorTurnId === sent.turnId
-      )
-      const end = projected.entries.find(entry => entry.id === turn?.completed)
-      if (end?.type === 'turn.completed') {
-        const reply = projected.entries.find(entry => entry.id === turn?.agent)
-        if (end.outcome === 'completed' && reply?.type === 'text.completed')
-          return reply.text
-        throw new HyperFailure(
-          end.outcome === 'failed'
-            ? (end.failure?.kind ?? 'other')
-            : end.outcome === 'stopped'
-              ? 'cancelled'
-              : 'other',
-          end.outcome === 'failed'
-            ? (end.failure?.message ?? end.error)
-            : `The turn ${end.outcome}.`,
-          {
-            ...(end.outcome === 'failed' ? end.failure : undefined),
-            provider: history.definition.providerId,
-            sessionId,
-            turnId: end.turnId
-          }
-        )
-      }
-    }
-    const snapshot = host.sessionSnapshot({ sessionId })
-    if (
-      (start !== undefined &&
-        snapshot.definition.incarnation !== start.incarnation) ||
-      snapshot.agentGone ||
-      snapshot.idle
-    ) {
-      // The session can become idle immediately after the history read.
-      if (
-        host.sessionSnapshot({ sessionId }).expected.historyRevision !==
-        history.historyRevision
-      )
-        continue
-      throw new HyperFailure(
-        'provider-unavailable',
-        'The conversation stream closed before the reply.',
-        {
-          sessionId,
-          provider: snapshot.definition.providerId
-        }
-      )
-    }
-    await delay(40, undefined, { signal })
+  const saved = host.sessionSnapshot({ sessionId, view: true })
+  const { providerId, declaredTools } = saved.definition
+  const scratch = {
+    sourceSessionId: sessionId,
+    operationId: createId(),
+    target: {
+      providerId,
+      declaredTools,
+      settings: saved.summary.settings ?? saved.definition.settings
+    },
+    report: options.report
   }
+  if (
+    options.canFork(providerId) &&
+    saved.resume !== undefined &&
+    saved.pendingHandoff == null
+  ) {
+    const available = await host.ensureAgent(sessionId)
+    if ('refused' in available)
+      throw operationFailure(available.refused, {
+        sessionId,
+        cause: available.refused
+      })
+    return openScratch(host, {
+      ...scratch,
+      start: {
+        kind: 'fork',
+        point: { kind: 'latest' },
+        sourceSessionId: sessionId,
+        expected: host.sessionSnapshot({ sessionId }).expected
+      }
+    }).catch((error: unknown) => {
+      throw forkFailure(error, providerId, sessionId)
+    })
+  }
+  const parts = []
+  for await (const part of readTurns(host, { sessionId }, options.nameModel))
+    parts.push(part)
+  if (parts.length > 0 && !options.canDeliverHandoff(providerId))
+    throw unsupportedByProvider(
+      providerId,
+      'handoff',
+      'The provider can neither fork the conversation nor take a handoff.',
+      sessionId
+    )
+  return openScratch(host, {
+    ...scratch,
+    handoff: parts.length === 0 ? undefined : formatHandoff(parts).text
+  })
+}
+
+/** Ask in the temporary session, then delete it. */
+export const ask = async (
+  opening: ReturnType<typeof openSideQuestion>,
+  prompt: string,
+  signal: AbortSignal
+): Promise<AskResult> => {
+  const aborted = Promise.withResolvers<never>()
+  const abort = () => aborted.reject(signal.reason)
+  signal.addEventListener('abort', abort, { once: true })
+  if (signal.aborted) abort()
+  let side: Awaited<typeof opening>
+  try {
+    side = await Promise.race([opening, aborted.promise])
+  } catch (error) {
+    // The fork may still open after the caller gave up. Nothing else knows it.
+    void opening.then(
+      late => late.close(false),
+      () => undefined
+    )
+    throw error
+  } finally {
+    signal.removeEventListener('abort', abort)
+  }
+  let text: string | undefined
+  let usage: SummaryUsage | undefined
+  try {
+    text = await side.answer(prompt, signal)
+  } finally {
+    usage = await side.close(text !== undefined)
+  }
+  return { text, ...(usage === undefined ? {} : { usage }) }
 }

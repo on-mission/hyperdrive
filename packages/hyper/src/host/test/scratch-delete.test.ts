@@ -4,12 +4,8 @@ import { join } from 'node:path'
 import { expect, test, vi } from 'vitest'
 import type { SessionId } from '../../events/values.js'
 import type { Incarnation } from '../../keeper/record.js'
-import { FakeKeeper, incarnation } from '../../test/fake-keeper.js'
-import {
-  fakeProvider,
-  fixtureDefinition,
-  line
-} from '../../test/fake-provider.js'
+import { incarnation } from '../../test/fake-keeper.js'
+import { fakeProvider, fixtureDefinition } from '../../test/fake-provider.js'
 import { testTempRoot } from '../../test/temp-root.js'
 import { type HistoryRecord, historyRecordReader } from '../../usage/history.js'
 import { createKeeperHost } from '../host.js'
@@ -55,9 +51,6 @@ const exercise = async (scenario: Case) => {
     settings,
     declaredTools
   )
-  const keeper = new FakeKeeper()
-  keeper.inbound(line({ type: 'vendor-session', handle: target }))
-
   const store = DurableSessionStore.create(path, definition)
   try {
     store.stageCreation(
@@ -72,17 +65,13 @@ const exercise = async (scenario: Case) => {
         sourceVendorSessionId: sourceVendorId
       }
     )
+    store.setInitialResume({ vendorSessionId: target })
   } finally {
     store.close()
   }
 
-  // The first connection supplies the record. In a successful deletion the
-  // stopped stand-in has no Keeper left to reconnect to.
-  connectKeeper
-    .mockReset()
-    .mockResolvedValueOnce({ ...keeper.connect(), close() {} })
-    .mockResolvedValue(null)
-  const onRequest = vi.fn()
+  // Its agent ended with the crash: there is no Keeper to connect to.
+  connectKeeper.mockReset().mockResolvedValue(null)
   const host = createKeeperHost({
     directory,
     socketRoot: directory,
@@ -95,18 +84,12 @@ const exercise = async (scenario: Case) => {
         usageHistory: () =>
           historyRecordReader(async () => ({ records: [], sources: [] }))
       }
-    ],
-    onRequest
+    ]
   })
   try {
-    expect((await host.attach({ lockTimeoutMs: 100 })).attached).toEqual([
-      scratchId
-    ])
-    const snapshot = host.sessionSnapshot({ sessionId: scratchId })
-    expect(snapshot.agentGone).toBe(false)
-    expect(snapshot.resume?.vendorSessionId).toBe(target)
-    expect(snapshot.activeTurnId).toBeNull()
-    expect(onRequest).toHaveBeenCalledTimes(0)
+    const opened = await host.attach({ lockTimeoutMs: 100 })
+    expect(opened.attached).toEqual([])
+    expect(opened.scratches).toEqual([{ sessionId: scratchId, operationId }])
     const input = { scratchId, operationId }
     const result = await host.deleteScratch(input)
     if (scenario === 'deleted') {
@@ -125,9 +108,6 @@ const exercise = async (scenario: Case) => {
       expect(result).toMatchObject({ refused: { code: 'invalid-request' } })
       expect(deleteScratch).not.toHaveBeenCalled()
       expect(conversations.has(scratchVendorId)).toBe(true)
-      expect(host.sessionSnapshot({ sessionId: scratchId }).agentGone).toBe(
-        false
-      )
     }
     expect(conversations.has(sourceVendorId)).toBe(true)
   } finally {

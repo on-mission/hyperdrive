@@ -1180,8 +1180,12 @@ export const connectSessionManager = async (options: {
         serveResponseSchemas.readConversation
       )
     },
-    async ask(input) {
-      return call({ operation: 'ask', ...input }, serveResponseSchemas.ask)
+    async ask({ signal, ...input }) {
+      return call(
+        { operation: 'ask', ...input },
+        serveResponseSchemas.ask,
+        signal
+      )
     },
     async switchSession({ signal, ...input }) {
       const result = await call(

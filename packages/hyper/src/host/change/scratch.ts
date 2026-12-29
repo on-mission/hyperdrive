@@ -5,7 +5,6 @@ import {
   type HistoryRecord,
   savedHistoryRecordSchema
 } from '../../usage/history.js'
-import { requestHoldsSession } from '../commands.js'
 import { appendDeletedBindings } from '../deleted-sessions.js'
 import { failure } from '../failed.js'
 import {
@@ -15,7 +14,7 @@ import {
 import type { ChangeContext } from './context.js'
 import type { TakeAway } from './take-away.js'
 
-/** Delete an idle scratch conversation after verifying its ownership. */
+/** Stop and delete a scratch conversation after verifying its ownership. */
 export const createScratch = (
   context: Pick<
     ChangeContext,
@@ -57,26 +56,19 @@ export const createScratch = (
           index.saveScratchDeletion(owned, result)
           return result
         }
-        const live = roster.get(scratchId)
-        if (live?.ready !== true)
-          return refused(
-            'session-unavailable',
-            'The scratch conversation is unavailable.'
-          )
-        const state = live.store.state()
-        const target = state.resume?.vendorSessionId
+        // From the saved session: its agent may be running, busy or gone.
+        // It is stopped before the harness's copy is deleted.
+        const target = index.state().resume?.vendorSessionId
         if (
-          live.store.definition.incarnation !== owned.incarnation ||
+          index.definition.incarnation !== owned.incarnation ||
           target === undefined ||
-          target === owned.sourceVendorSessionId ||
-          state.activeTurnId !== null ||
-          requestHoldsSession(live.requests.values())
+          target === owned.sourceVendorSessionId
         )
           return refused(
             'invalid-request',
-            'The original idle scratch conversation could not be verified.'
+            'The original scratch conversation could not be verified.'
           )
-        const { settings } = live.store.definition
+        const { settings } = index.definition
         const selection = settingsSchema.parse(settings['settings'] ?? {})
         const preserveUsage = async (records: readonly HistoryRecord[]) => {
           if (records.length === 0) return

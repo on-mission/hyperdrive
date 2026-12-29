@@ -37,6 +37,8 @@ Breaking changes to behavior.
 - A call the running agent can't do until it is restarted, such as listing commands an older agent never announced, is refused with `refusal: 'restart-required'` and kind `invalid-request`. The kind was `other`, with the reason only in `cause`.
 - When Claude lists one model in several rows, its first row describes the model. Hyper used to choose the row by its own ranking of aliases.
 - `summarize()` with another provider as `summarizer` and no `model` is refused when that provider names no default model. It used to take the first model listed.
+- `ask()` is a side question. It is asked in a temporary copy of the conversation and leaves the conversation unchanged; it used to add an ordinary turn. It returns `{ text, usage? }` (was a string) and takes a `signal`. To add a turn, use `send()`.
+- The temporary sessions behind `ask()` and summaries are not in `listSessions()`, their host-tool calls carry the session they work for with `turnId: null`, and one left by a crash is deleted at the next open.
 
 ## 0.1.1
 

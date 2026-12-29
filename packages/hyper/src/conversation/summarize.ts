@@ -22,9 +22,12 @@ import {
   unsupportedByProvider
 } from '../failure.js'
 import type { createKeeperHost } from '../host/host.js'
-import type { ConversationTarget, HistoryEntry } from '../host/session-store.js'
+import type {
+  ConversationTarget,
+  CreateSessionInput,
+  HistoryEntry
+} from '../host/session-store.js'
 import type { Diagnostic } from '../manager/public.js'
-import { ask } from './ask.js'
 import { formatHandoff } from './format-handoff.js'
 import {
   earlierConversationEnd,
@@ -43,6 +46,7 @@ import {
   prefixReplacement,
   unfinishedWork
 } from './replacement.js'
+import { openScratch, reportScratch } from './scratch.js'
 import {
   type CompactionSlice,
   conversationRow,
@@ -488,60 +492,6 @@ type SummaryOptions = {
   report?: (diagnostic: Diagnostic) => void
 }
 
-const reportScratch = (
-  report: SummaryOptions['report'],
-  diagnostic: Diagnostic
-): void => {
-  try {
-    report?.(diagnostic)
-  } catch {
-    // A cleanup observer cannot change whether the summary succeeds.
-  }
-}
-
-const cleanupScratch = async (
-  host: SummaryHost,
-  scratchId: SessionId,
-  operationId: string,
-  report: SummaryOptions['report'],
-  readSummaryUsage?: () => CompactedEntry['summaryUsage']
-): Promise<CompactedEntry['summaryUsage']> => {
-  try {
-    const deletion = await host.deleteScratch({ scratchId, operationId })
-    if ('refused' in deletion) throw new Error(deletion.refused.message)
-    if (deletion.status === 'unknown')
-      throw new Error('The vendor deletion outcome is unknown.')
-  } catch (error) {
-    reportScratch(report, {
-      message: `Summarizer vendor scratch ${scratchId} could not be deleted: ${failureText(error)}`,
-      sessionId: scratchId,
-      error
-    })
-  }
-  let usage: CompactedEntry['summaryUsage']
-  try {
-    usage = readSummaryUsage?.()
-  } catch (error) {
-    reportScratch(report, {
-      message: `Summarizer usage could not be read: ${failureText(error)}`,
-      sessionId: scratchId,
-      error
-    })
-  }
-  try {
-    const result = await host.deleteSession({ sessionId: scratchId })
-    if ('refused' in result) throw new Error(result.refused.message)
-    return usage
-  } catch (error) {
-    reportScratch(report, {
-      message: `Temporary summarizer session ${scratchId} could not be deleted: ${failureText(error)}`,
-      sessionId: scratchId,
-      error
-    })
-    return undefined
-  }
-}
-
 const generateSummary = async (
   host: SummaryHost,
   input: SummarizeRequest,
@@ -582,69 +532,22 @@ const generateSummary = async (
   const scratch = async (
     target: ConversationTarget,
     text: string,
-    start?: NonNullable<Parameters<SummaryHost['createSession']>[0]['start']>
+    start?: CreateSessionInput['start']
   ) => {
-    const id = createId() as SessionId
-    let created = false
+    const { answer, close } = await openScratch(host, {
+      sourceSessionId: sessionId,
+      operationId,
+      target,
+      start,
+      requireRunningSource: range !== undefined,
+      report: options.report
+    })
     let reply = ''
-    const readUsage = () => {
-      const events = sharedEntries(
-        id,
-        host.readHistory({ sessionId: id, raw: false }),
-        false
-      )
-      const byTurn = new Map<string, Extract<LogEntry, { type: 'usage' }>>()
-      for (const event of events)
-        if (event.type === 'usage') byTurn.set(event.turnId, event)
-      const records = [...byTurn.values()].map(event => ({
-        model: event.model,
-        ...(event.modelName === undefined
-          ? {}
-          : { modelName: event.modelName }),
-        tokens: event.tokens,
-        cost: event.cost?.source === 'vendor' ? event.cost : null,
-        ...(event.byModel === undefined
-          ? {}
-          : {
-              byModel: event.byModel.map(share => ({
-                ...share,
-                cost: share.cost?.source === 'vendor' ? share.cost : null
-              }))
-            })
-      }))
-      if (records.length > 0) return { provider: target.providerId, records }
-      return undefined
-    }
     try {
-      await host.createSession(
-        {
-          ...target,
-          sessionId: id,
-          scratch: { sourceSessionId: sessionId, operationId },
-          ...(start === undefined ? {} : { start })
-        },
-        range !== undefined
-      )
-      created = true
-      reply = await ask(host, { sessionId: id, text }, options.signal, true)
+      reply = await answer(text, options.signal)
       return reply
     } finally {
-      if (created)
-        summaryUsage = await host.cleanupWork(() =>
-          cleanupScratch(
-            host,
-            id,
-            operationId,
-            options.report === undefined
-              ? undefined
-              : diagnostic =>
-                  options.report?.({
-                    ...diagnostic,
-                    provider: target.providerId
-                  }),
-            reply.length === 0 ? undefined : readUsage
-          )
-        )
+      summaryUsage = await close(reply.length > 0)
     }
   }
 

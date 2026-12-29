@@ -4,6 +4,7 @@ export const releaseCompat: {
   readonly keeper: number
 } = compat
 
+export type { AskInput, AskResult } from './conversation/ask.js'
 export {
   formatHandoff,
   type HandoffLimits

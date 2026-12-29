@@ -4,6 +4,7 @@ import {
   ask,
   forkSession,
   handoff,
+  openSideQuestion,
   planSwitch,
   readConversation,
   restoreTo,
@@ -61,6 +62,7 @@ export const conversationMethods = (options: {
   ): void
   nameModel(provider: string, model: string): NamedModel
   canDeliverHandoff(provider: string): boolean
+  canFork(provider: string): boolean
   canDisableMemory(provider: string): boolean
   validate(sessionId: string): void
   historyReadActivity?(sessionId: string): () => void
@@ -212,10 +214,30 @@ export const conversationMethods = (options: {
       })
   }
   return {
-    ask: input =>
-      mutating(input.sessionId, () =>
-        ask(host, { sessionId: input.sessionId, text: input.prompt })
-      ),
+    ask: ({ sessionId, prompt, signal: caller }) =>
+      host.duringWork(async working => {
+        const signal =
+          caller === undefined ? working : AbortSignal.any([working, caller])
+        try {
+          // Only opening holds the session's lock: a message sent to it does
+          // not wait for the answer.
+          return await ask(
+            mutating(sessionId, () => {
+              signal.throwIfAborted()
+              return openSideQuestion(host, sessionId as SessionId, options)
+            }),
+            prompt,
+            signal
+          )
+        } catch (error) {
+          if (caller?.aborted)
+            throw new HyperFailure('cancelled', 'The command was cancelled.', {
+              sessionId,
+              cause: error
+            })
+          throw error
+        }
+      }),
     forkSession: input =>
       mutating(input.sessionId, async () => {
         await ensureAgent(input.sessionId)

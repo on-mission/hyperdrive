@@ -588,9 +588,18 @@ const fixture = async (
                 : [])
             ],
             helpers: 'allow' as const,
-            call: async () => {
+            call: async ({
+              sessionId,
+              turnId
+            }: {
+              sessionId: string
+              turnId: string | null
+            }) => {
               if (options.holdTool) {
-                await writeFile(join(root, 'tool-started'), '')
+                await writeFile(
+                  join(root, 'tool-started'),
+                  JSON.stringify({ sessionId, turnId })
+                )
                 await toolGate
               }
               return { text: 'ok' }
@@ -686,6 +695,33 @@ const fixture = async (
 
 const parent = { sessionId: 'parent' }
 
+type Manager = Awaited<ReturnType<typeof createSessionManager>>
+
+const reopenedEntries = async (manager: Manager) => {
+  const entries: PublicEntry[] = []
+  await manager.read(parent, entry => {
+    entries.push(entry)
+  })
+  return entries
+}
+
+/** Send an ordinary message and wait for its answer. */
+const exchange = async (
+  manager: Manager,
+  session: { sessionId: string },
+  prompt: string
+) => {
+  const turns = async () => (await manager.readConversation(session)).turns
+  const before = (await turns()).length
+  await manager.send({ queue: false, ...session, prompt })
+  return vi.waitFor(async () => {
+    const last = (await turns()).slice(before).at(-1)
+    expect(last?.outcome).toBe('completed')
+    expect((await manager.getSession(session)).state).toBe('idle')
+    return last?.agent?.text
+  })
+}
+
 contractTest.each(['hold before start', 'hold this turn'] as const)(
   'cancelling a stalled range summary (%s) frees the source session',
   prompt =>
@@ -714,9 +750,9 @@ contractTest.each(['hold before start', 'hold this turn'] as const)(
 )
 
 contractTest.each([
-  ['request permission', 'The summarizing agent asked for permission.'],
-  ['permission before start', 'The summarizing agent asked for permission.'],
-  ['ask a question', 'The summarizing agent asked a question.']
+  ['request permission', 'The temporary agent asked for permission.'],
+  ['permission before start', 'The temporary agent asked for permission.'],
+  ['ask a question', 'The temporary agent asked a question.']
 ] as const)(
   'a summarizer request %s fails its fork and permits a fresh fallback',
   (prompt, reason) =>
@@ -1025,7 +1061,7 @@ contractTest('4.4 Fork after a restart, and an ephemeral fork', () =>
       forkedFrom: { ephemeral: true }
     })
     await expect(
-      next.ask({ sessionId: ephemeral.sessionId, prompt: 'ask' })
+      exchange(next, { sessionId: ephemeral.sessionId }, 'ask')
     ).resolves.toBe('the reply')
   })
 )
@@ -1374,16 +1410,31 @@ contractTest(
           )
           const reattached = await reopen('stopped')
           for (let i = 0; i < handoffRefusals; i++) {
-            await expect(
-              reattached.ask({ ...parent, prompt: 'ask' })
-            ).rejects.toThrow('Fixture declined the handoff.')
+            const commandId = `refused-${i}`
+            // Refused before it was accepted, or accepted and then failed.
+            const refusal = await reattached
+              .send({ queue: false, ...parent, commandId, prompt: 'ask' })
+              .then(
+                () =>
+                  vi.waitFor(async () => {
+                    const resolved = (await reopenedEntries(reattached)).find(
+                      entry =>
+                        entry.type === 'message.resolved' &&
+                        entry.messageId === commandId
+                    )
+                    expect(resolved).toMatchObject({ outcome: 'failed' })
+                    return (resolved as { reason?: string }).reason
+                  }),
+                (error: Error) => error.message
+              )
+            expect(refusal).toBe('Fixture declined the handoff.')
             expect(await audit()).toEqual(before)
           }
           await expect(
-            reattached.ask({ ...parent, prompt: 'ask' })
+            exchange(reattached, { ...parent }, 'ask')
           ).resolves.toBe('the reply')
           await expect(
-            reattached.ask({ ...parent, prompt: 'ask' })
+            exchange(reattached, { ...parent }, 'ask')
           ).resolves.toBe('the reply')
           expect(
             (await audit()).slice(before.length).map(row => row.command)
@@ -1470,7 +1521,7 @@ contractTest.each(['summary', 'restore', 'caller text'] as const)(
           useLegacyHandoff(directory, saved)
         )
         const before = (await audit()).length
-        await expect(next.ask({ ...parent, prompt: 'ask' })).resolves.toBe(
+        await expect(exchange(next, { ...parent }, 'ask')).resolves.toBe(
           'the reply'
         )
         expect((await audit()).slice(before).map(row => row.command)).toEqual([
@@ -1537,10 +1588,10 @@ contractTest(
         })
 
         for (const session of [child, parent]) {
-          await expect(next.ask({ ...session, prompt: 'ask' })).resolves.toBe(
+          await expect(exchange(next, { ...session }, 'ask')).resolves.toBe(
             'the reply'
           )
-          await expect(next.ask({ ...session, prompt: 'ask' })).resolves.toBe(
+          await expect(exchange(next, { ...session }, 'ask')).resolves.toBe(
             'the reply'
           )
         }
@@ -1592,40 +1643,136 @@ contractTest('4.9 readConversation', () =>
   })
 )
 
-contractTest('4.10 ask', () =>
-  fixture(async ({ manager, turn, entries, audit }) => {
+contractTest('4.10 ask', async () => {
+  await fixture(async ({ manager, turn, entries, audit }) => {
     await turn('earlier')
-    await expect(manager.ask({ ...parent, prompt: 'ask' })).resolves.toBe(
-      'the reply'
-    )
-    expect(
-      (await entries())
-        .filter(entry => entry.type === 'text.completed')
-        .map(entry => entry.text)
-    ).toEqual(['the earlier reply', 'the reply'])
+    const before = await entries()
+    await expect(
+      manager.ask({ ...parent, prompt: 'ask' })
+    ).resolves.toMatchObject({ text: 'the reply' })
+    expect(await entries()).toEqual(before)
+    expect((await audit()).slice(-2)).toMatchObject([
+      { command: { type: 'fork', point: { kind: 'latest' } } },
+      { command: { type: 'prompt', text: 'ask' } }
+    ])
+    expect((await manager.listSessions()).map(item => item.sessionId)).toEqual([
+      parent.sessionId
+    ])
     await expect(
       manager.ask({ ...parent, prompt: 'stop this reply' })
     ).rejects.toMatchObject({ kind: 'cancelled' })
+
     await manager.send({ queue: false, ...parent, prompt: 'hold this turn' })
     await vi.waitFor(async () =>
       expect((await manager.getSession(parent)).state).toBe('working')
     )
-    const before = await audit()
     await expect(
       manager.ask({ ...parent, prompt: 'ask' })
     ).rejects.toMatchObject({
-      kind: 'other',
-      message: 'An idle session is required.'
+      kind: 'invalid-request',
+      refusal: 'turn-running'
     })
-    expect(await audit()).toEqual(before)
-    await manager.stop({ ...parent, commandId: 'stop-ask-test' })
+    await manager.stop(parent)
+  })
+})
+
+contractTest('a message is not held back by a side question', () =>
+  fixture(async ({ manager, turn, audit, root }) => {
+    await turn('first')
+    const controller = new AbortController()
+    const asked = manager.ask({
+      ...parent,
+      prompt: 'hold this turn',
+      signal: controller.signal
+    })
     await vi.waitFor(async () =>
-      expect((await manager.getSession(parent)).state).toBe('idle')
+      expect(
+        (await audit()).some(row => row.command.text === 'hold this turn')
+      ).toBe(true)
     )
-    await expect(manager.ask({ ...parent, prompt: 'ask' })).resolves.toBe(
-      'the reply'
+    expect((await manager.listSessions()).map(item => item.sessionId)).toEqual([
+      parent.sessionId
+    ])
+    await turn('meanwhile')
+    controller.abort()
+    await expect(asked).rejects.toMatchObject({ kind: 'cancelled' })
+    await vi.waitFor(async () =>
+      expect(await readdir(join(root, 'data', 'sessions'))).toEqual(['parent'])
     )
   })
+)
+
+contractTest(
+  'a host tool called by a side question gets the main session',
+  () =>
+    fixture(
+      async ({ manager, turn, root }) => {
+        await turn('first')
+        const controller = new AbortController()
+        const asked = manager.ask({
+          ...parent,
+          prompt: 'hold host tool',
+          signal: controller.signal
+        })
+        asked.catch(() => undefined)
+        await vi.waitFor(async () =>
+          expect(
+            JSON.parse(await readFile(join(root, 'tool-started'), 'utf8'))
+          ).toEqual({ ...parent, turnId: null })
+        )
+        controller.abort()
+        await expect(asked).rejects.toMatchObject({ kind: 'cancelled' })
+      },
+      { holdTool: true }
+    )
+)
+
+contractTest('ask without a fork gives a new conversation the handoff', () =>
+  fixture(
+    async ({ manager, turn, audit, entries }) => {
+      await turn('first')
+      const before = await entries()
+      await expect(
+        manager.ask({ ...parent, prompt: 'ask' })
+      ).resolves.toMatchObject({ text: 'the reply' })
+      const sent = (await audit()).at(-1)?.command.text
+      expect(sent).toContain('T1 user: first')
+      expect(sent?.endsWith('\n\nask')).toBe(true)
+      expect(await entries()).toEqual(before)
+    },
+    { fork: false }
+  )
+)
+
+contractTest(
+  'a temporary session left behind is deleted at the next open',
+  () =>
+    fixture(async ({ manager, turn, audit, root, reopen }) => {
+      await turn('first')
+      const sessions = join(root, 'data', 'sessions')
+      const asked = manager.ask({ ...parent, prompt: 'hold this turn' })
+      asked.catch(() => undefined)
+      await vi.waitFor(async () =>
+        expect(
+          (await audit()).some(row => row.command.text === 'hold this turn')
+        ).toBe(true)
+      )
+      // A copy taken while it is open is what a crash leaves behind.
+      const left = (await readdir(sessions)).find(name => name !== 'parent')
+      expect(left).toBeDefined()
+      const kept = join(root, 'left-behind')
+      await cp(join(sessions, left!), kept, { recursive: true })
+      const next = await reopen(undefined, async () => {
+        await rm(join(sessions, left!), { recursive: true, force: true })
+        await cp(kept, join(sessions, left!), { recursive: true })
+      })
+      expect((await next.listSessions()).map(item => item.sessionId)).toEqual([
+        parent.sessionId
+      ])
+      await vi.waitFor(async () =>
+        expect(await readdir(sessions)).toEqual(['parent'])
+      )
+    })
 )
 
 contractTest('4.11 summarize', async () => {
@@ -2630,7 +2777,7 @@ contractTest(
           manager.switchSession({ ...request, fullHandoff: 'different' })
         ).rejects.toThrow('already used for a different request')
         const before = (await audit()).length
-        await manager.ask({ ...parent, prompt: 'next' })
+        await exchange(manager, { ...parent }, 'next')
         expect((await audit()).slice(before).map(row => row.command)).toEqual([
           { type: 'prompt', text: `${request.fullHandoff}\n\nnext` }
         ])

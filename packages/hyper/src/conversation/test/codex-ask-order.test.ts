@@ -10,7 +10,7 @@ import {
   testSocketRoot,
   testTempRoot
 } from '../../test/temp-root.js'
-import { ask } from '../ask.js'
+import { askTurn } from '../ask-turn.js'
 import { forkSession } from '../fork.js'
 
 // Use the real fold and Keeper, with an app-server stand-in that can move the
@@ -94,7 +94,7 @@ test.skipIf(keeperBinary === null)(
           })
           sessions.push(parent)
           await expect(
-            ask(host, { sessionId: parent, text: 'reply-first:seed' })
+            askTurn(host, { sessionId: parent, text: 'reply-first:seed' })
           ).resolves.toBe('seed')
           return parent
         })
@@ -132,7 +132,7 @@ test.skipIf(keeperBinary === null)(
               const order = orders[(round + index + turn) % orders.length]
               const text = `answer-${round}-${index}-${turn}`
               await expect(
-                ask(attached, { sessionId, text: `${order}:${text}` })
+                askTurn(attached, { sessionId, text: `${order}:${text}` })
               ).resolves.toBe(text)
               expect(attached.sessionSnapshot({ sessionId }).idle).toBe(true)
             }

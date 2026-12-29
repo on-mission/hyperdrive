@@ -267,13 +267,15 @@ export const conversations = async (
     assert.ok(first)
 
     assert.match(
-      await manager.ask({
-        ...session,
-        prompt: 'What was the first word? Reply with only that word.'
-      }),
+      (
+        await manager.ask({
+          ...session,
+          prompt: 'What was the first word? Reply with only that word.'
+        })
+      ).text,
       /MAPLE/i
     )
-    assert.equal((await manager.readConversation(session)).turns.length, 3)
+    assert.equal((await manager.readConversation(session)).turns.length, 2)
 
     // fork is its own result (D5): a provider may declare it has none.
     if (provider.support.fork.latest) {
@@ -296,7 +298,7 @@ export const conversations = async (
         (await manager.readConversation(child)).turns.length,
         childTurns + 1
       )
-      assert.equal((await manager.readConversation(session)).turns.length, 3)
+      assert.equal((await manager.readConversation(session)).turns.length, 2)
       part('fork', 'pass')
     } else {
       await assert.rejects(manager.forkSession(session), /fork/i)

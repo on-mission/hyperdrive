@@ -164,7 +164,12 @@ export const createSessionFactory = ({
       const store = DurableSessionStore.create<JsonValue>(directory, definition)
       let pumping = false
       try {
-        store.stageCreation(input, seed, scratchOwnership, forkHandoff)
+        store.stageCreation(
+          input,
+          seed,
+          scratchOwnership,
+          forkHandoff ?? input.handoff
+        )
         if (initialResume !== undefined) store.setInitialResume(initialResume)
         if (initialFork !== undefined)
           store.setInitialFork(

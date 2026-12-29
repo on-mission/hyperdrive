@@ -200,6 +200,8 @@ export type CreateSessionInput = ConversationTarget & {
     sourceSessionId?: SessionId
   }
   scratch?: { sourceSessionId: SessionId; operationId: string }
+  /** Text that goes with the first prompt. */
+  handoff?: string
   seedHistory?: {
     sourceSessionId: SessionId
     through: HistoryCursor | 'latest'
@@ -1382,17 +1384,25 @@ export class DurableSessionStore<Body extends JsonValue> {
       for (const [binding, resume] of seedResumes)
         saveResume.run(this.encode(resume), binding)
       this.advanceHistory(seed.length, seed, { seed: true })
-      this.updateView({ refresh: true })
+      // Before the view is refreshed: a scratch session is never listed.
       if (scratch !== undefined)
         this.db
           .prepare('INSERT INTO scratch_ownership VALUES (?)')
           .run(this.encode(scratch))
+      this.updateView({ refresh: true })
     })
   }
 
   scratchOwnership(): ScratchOwnership | undefined {
     const row = this.db.prepare('SELECT value FROM scratch_ownership').get()
     return row === undefined ? undefined : unpack(row)
+  }
+
+  /** The session a scratch works for, or undefined for any other session. */
+  scratchSource(): SessionId | undefined {
+    return this.scratchOwnership() === undefined
+      ? undefined
+      : this.creationInput()?.scratch?.sourceSessionId
   }
 
   saveScratchDeletion(

@@ -1590,7 +1590,7 @@ export const usageEventSchema = z.object({
   byModel: z.array(usageByModelEntrySchema).min(1).optional()
 })
 
-const summaryUsageSchema = z.object({
+export const summaryUsageSchema = z.object({
   provider: identifierSchema,
   records: z
     .array(

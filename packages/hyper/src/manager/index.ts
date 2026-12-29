@@ -12,6 +12,7 @@ import {
   stopOpenTool,
   withSessionSelection
 } from '../conversation/history.js'
+import { cleanupScratch } from '../conversation/scratch.js'
 import { assertIdentifier, createId, identifierSchema } from '../events/id.js'
 import { jsonValueSchema } from '../events/json.js'
 import type { NamedModel } from '../events/model-name.js'
@@ -2464,8 +2465,9 @@ export const createSessionManagerForKeeper = async (
       input.commandId
     )
   }
+  const scratches = new Set(opened.scratches.map(item => item.sessionId))
   for (const sessionId of await ids()) {
-    if (unmigrated(sessionId) !== undefined) {
+    if (unmigrated(sessionId) !== undefined || scratches.has(sessionId)) {
       atOpen.discard(sessionId)
       continue
     }
@@ -2498,6 +2500,12 @@ export const createSessionManagerForKeeper = async (
     }
   }
   openedSummaries.clear()
+  // Nothing waits for these: they are not listed, and one that can't be
+  // deleted now is tried again at the next open.
+  for (const { sessionId, operationId } of opened.scratches)
+    void host.cleanupWork(() =>
+      cleanupScratch(host, sessionId, operationId, options.report)
+    )
   const conversation = conversationMethods({
     host,
     reportRejectedEvent,
@@ -2523,6 +2531,8 @@ export const createSessionManagerForKeeper = async (
       resolveModelName(model, services.metadata(provider)?.parseModelId),
     canDeliverHandoff: provider =>
       services.metadata(provider)?.support?.handoff.deliver ?? true,
+    canFork: provider =>
+      services.metadata(provider)?.support.fork.latest ?? false,
     canDisableMemory: provider =>
       services
         .metadata(provider)

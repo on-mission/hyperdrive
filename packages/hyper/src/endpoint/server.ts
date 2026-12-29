@@ -951,7 +951,11 @@ const dispatch = async (
       )
       return
     case 'ask':
-      writeSuccess(response, body.operation, await manager.ask(body))
+      writeSuccess(
+        response,
+        body.operation,
+        await manager.ask({ ...omit(body, ['operation']), signal })
+      )
       return
     case 'switchSession':
       writeSuccess(

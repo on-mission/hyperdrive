@@ -18,7 +18,7 @@ import { catalogueSchema } from '../../providers/catalogue.js'
 import { ClaudeEnvironment } from '../../providers/claude/environment.js'
 import { fixtureProvider as claude } from '../../providers/claude/test/fixture-provider.js'
 import { fixtureProvider as codex } from '../../providers/codex/test/fixture-provider.js'
-import { ask } from '../ask.js'
+import { askTurn } from '../ask-turn.js'
 import { forkSession } from '../fork.js'
 import { projectHistory } from '../history.js'
 import { restoreTo } from '../restore.js'
@@ -309,7 +309,7 @@ for (const [vendor, operation] of [
             const { prompts, recalled } = await observeClaudePromptWrites(
               directory,
               question,
-              () => ask(host, { sessionId: id, text: question })
+              () => askTurn(host, { sessionId: id, text: question })
             )
             await writeFile(
               join(root, 'claude-down-evidence.json'),
@@ -335,7 +335,10 @@ for (const [vendor, operation] of [
             expect(recalled.toLowerCase()).toContain(fact)
           } else {
             expect(recall).not.toContain(fact)
-            const recalled = await ask(host, { sessionId: id, text: recall })
+            const recalled = await askTurn(host, {
+              sessionId: id,
+              text: recall
+            })
             expect(recalled.toLowerCase()).toContain(fact)
           }
           return
@@ -404,7 +407,7 @@ for (const [vendor, operation] of [
           )
         }
         expect(recall).not.toContain(words[2])
-        const recalled = await ask(host, { sessionId: id, text: recall })
+        const recalled = await askTurn(host, { sessionId: id, text: recall })
         const memory = snapshot()
         if (!nativePrefix) {
           const prompts = memory.entries.filter(
@@ -530,7 +533,7 @@ test.skipIf(
           () => expect(host.sessionSnapshot({ sessionId }).idle).toBe(true),
           { timeout: 25_000 }
         )
-      const invoke = (text: string) => ask(host, { sessionId, text })
+      const invoke = (text: string) => askTurn(host, { sessionId, text })
       const remember = (word: string) =>
         invoke(
           `Remember the code word ${word}. Reply with only OK; use no tools.`
@@ -654,7 +657,7 @@ for (const [vendor, feature, ephemeral] of [
       let host = openHost()
       const sessions: SessionId[] = []
       const remember = (sessionId: SessionId, word: string) =>
-        ask(host, {
+        askTurn(host, {
           sessionId,
           text: `Remember this code word: ${word}. Reply with only OK and use no tools.`
         })
@@ -670,7 +673,10 @@ for (const [vendor, feature, ephemeral] of [
           await remember(parent, words[0])
           const question =
             'Return only the exact code word from my previous message.'
-          const reply = await ask(host, { sessionId: parent, text: question })
+          const reply = await askTurn(host, {
+            sessionId: parent,
+            text: question
+          })
           expect(reply.trim().toLowerCase()).toBe(words[0])
           const history = host.readHistory({ sessionId: parent })
           const events = projectHistory(parent, history).entries
@@ -701,7 +707,7 @@ for (const [vendor, feature, ephemeral] of [
         // Advance the Keeper past the first two turn boundaries before
         // asking the vendor to fork at T2.
         for (let i = 0; i < 5; i++)
-          await ask(host, {
+          await askTurn(host, {
             sessionId: parent,
             text: 'Reply with only OK, and use no tools.'
           })
@@ -790,7 +796,7 @@ for (const [vendor, feature, ephemeral] of [
         const question =
           'List all exact code words from my earlier messages. Include every word you can find. Do not guess.'
         const childReply = (
-          await ask(host, { sessionId: child, text: question })
+          await askTurn(host, { sessionId: child, text: question })
         ).toLowerCase()
         for (const word of words) expect(childReply).toContain(word)
         const childHandle = host.sessionSnapshot({ sessionId: child }).resume
@@ -801,7 +807,7 @@ for (const [vendor, feature, ephemeral] of [
         const parentOnly = 'amberibis'
         await remember(parent, parentOnly)
         const parentReply = (
-          await ask(host, { sessionId: parent, text: question })
+          await askTurn(host, { sessionId: parent, text: question })
         ).toLowerCase()
         for (const word of [words[0], words[1], parentOnly])
           expect(parentReply).toContain(word)

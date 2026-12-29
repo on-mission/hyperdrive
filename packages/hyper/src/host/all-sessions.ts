@@ -21,6 +21,8 @@ export type AttachResult = {
   attached: readonly SessionId[]
   failed: readonly ({ sessionId: SessionId } & AttachFailure)[]
   restarting: readonly { sessionId: SessionId; step: RestartPlan['step'] }[]
+  /** Temporary sessions to delete. No agent was attached for them. */
+  scratches: readonly { sessionId: SessionId; operationId: string }[]
   lockHeldBy?: { pid: number | null }
 }
 /** Attach, stop and release the agents across all sessions. */
@@ -179,6 +181,11 @@ export const createAllSessions = ({
           result.state === 'restarting'
             ? [{ sessionId, step: result.step }]
             : []
+        ),
+        scratches: outcomes.flatMap(({ sessionId, result }) =>
+          result.state === 'scratch'
+            ? [{ sessionId, operationId: result.operationId }]
+            : []
         )
       }
     })
@@ -187,6 +194,7 @@ export const createAllSessions = ({
           attached: [],
           failed: [],
           restarting: [],
+          scratches: [],
           lockHeldBy: result.heldBy
         }
       : result
@@ -202,7 +210,8 @@ export const createAllSessions = ({
       failed:
         result.state === 'failed' ? [{ sessionId, ...result.detail }] : [],
       restarting:
-        result.state === 'restarting' ? [{ sessionId, step: result.step }] : []
+        result.state === 'restarting' ? [{ sessionId, step: result.step }] : [],
+      scratches: []
     }
   }
 

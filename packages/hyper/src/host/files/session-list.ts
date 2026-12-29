@@ -137,6 +137,10 @@ export const createSessionList = (
   const load = (id: SessionId) => {
     try {
       const saved = savedListSnapshot(files, id)
+      if (saved.scratch) {
+        forget(id)
+        return
+      }
       const entry: Entry = {
         ...factsFrom(saved.summary),
         base: saved.base,

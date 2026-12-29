@@ -2288,7 +2288,6 @@ test
   .each([
     'send',
     'start',
-    'ask',
     'queue release',
     'act-now releases queue',
     'mid-session loss',
@@ -2406,20 +2405,18 @@ test
         ).toEqual([])
       } else {
         const refused =
-          scenario === 'ask'
-            ? manager.ask({ ...session, prompt: 'absent text' })
-            : scenario === 'start'
-              ? manager.startSession({
-                  ...input,
-                  commandId: 'absent',
-                  prompt: 'absent text'
-                })
-              : manager.send({
-                  queue: false,
-                  ...session,
-                  commandId: 'absent',
-                  prompt: 'absent text'
-                })
+          scenario === 'start'
+            ? manager.startSession({
+                ...input,
+                commandId: 'absent',
+                prompt: 'absent text'
+              })
+            : manager.send({
+                queue: false,
+                ...session,
+                commandId: 'absent',
+                prompt: 'absent text'
+              })
         if (scenario === 'send') {
           await expect(refused).resolves.toBe('queued')
           await vi.waitFor(async () =>

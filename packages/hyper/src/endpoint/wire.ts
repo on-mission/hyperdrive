@@ -28,6 +28,7 @@ import {
   sendRouteSchema,
   stopResultSchema,
   summarizeResultSchema,
+  summaryUsageSchema,
   turnCompletedEntrySchema
 } from '../events/schema.js'
 import {
@@ -480,7 +481,7 @@ export const serveResponseSchemas = {
     items: z.array(conversationItemSchema),
     historyVersion: historyVersionSchema.exactOptional()
   }),
-  ask: z.string(),
+  ask: z.object({ text: z.string(), usage: summaryUsageSchema.optional() }),
   switchSession: Handoff.schema.switched,
   deleteSession: z.null(),
   changeSelection: resolvedSelectionSchema,
