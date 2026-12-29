@@ -76,7 +76,6 @@ export const createKeeperProcesses = (options: {
     descriptor: KeeperDescriptor,
     signal?: AbortSignal
   ): Promise<void> => {
-    const owner = processView(descriptor.keeper)
     let silent = false
     for (;;) {
       if (signal?.aborted)
@@ -88,6 +87,7 @@ export const createKeeperProcesses = (options: {
       if (silent) {
         // Reading a start time runs a program, so only a Keeper that has left
         // its address and is still not gone gets here.
+        const owner = processView(descriptor.keeper)
         if (owner !== null && (await identifyProcess(owner)) === 'dead') return
       } else {
         try {

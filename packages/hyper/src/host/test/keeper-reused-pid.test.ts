@@ -85,9 +85,10 @@ test.skipIf(keeperBinary === null)(
       again.close()
 
       // A stopped Keeper whose pid passed on before its exit was seen: to a
-      // process that is no Keeper, then to the newer Keeper.
+      // process that is no Keeper, then to the newer Keeper. Pid 1 is running
+      // and started in another second, the finest start macOS reports.
       for (const descriptor of [
-        { ...stale, keeper: { ...stale.keeper, pid: process.pid } },
+        { ...stale, keeper: { ...stale.keeper, pid: 1 } },
         {
           ...stale,
           socketPath: current.socketPath,
