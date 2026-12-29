@@ -27,6 +27,7 @@ import {
   makeEntry,
   subscribeEntries
 } from '../events/projection.js'
+import { recentEntryId } from '../events/read-from.js'
 import { readerCacheVersion } from '../events/reader-cache.js'
 import {
   readRecentWindow,
@@ -3071,7 +3072,7 @@ export const createSessionManagerForKeeper = async (
         head.view.tail.incarnation === tail.incarnation
           ? head
           : undefined
-      if (current === undefined && revision > 0) warmSequenceHead(id)
+      if (current === undefined) warmSequenceHead(id)
       if (current?.project.position().overflow) throw sequenceCapacity(id)
       let turn:
         | (NonNullable<ReturnType<KeeperHost['lastTurn']>> & { seq?: number })
@@ -3095,20 +3096,55 @@ export const createSessionManagerForKeeper = async (
           ? undefined
           : host.extendHistorySnapshot(current.view)?.version) ??
         host.historyVersion(id)
-      const position: { lastSeq?: number | null; lastEntryId?: string | null } =
-        current !== undefined
-          ? {
-              lastSeq: current.project.position().lastSeq,
-              lastEntryId: current.anchor?.id ?? null
-            }
-          : revision === 0
-            ? { lastSeq: null, lastEntryId: null }
-            : {}
+      let lastEntryId = current?.anchor?.id ?? null
+      if (lastEntryId === null) {
+        try {
+          const cached = host.readReaderCache(id)
+          if (
+            cached !== undefined &&
+            (cached.epoch === undefined || cached.epoch === epoch) &&
+            cached.tail.incarnation === tail.incarnation &&
+            cached.tail.entry <= revision &&
+            cached.tail.position <= tail.position &&
+            cached.tail.entry - cached.tail.position ===
+              tail.entry - tail.position
+          ) {
+            savedReaderTails.set(input.sessionId, cached.tail)
+            lastEntryId = cached.anchor.id
+          } else if (snapshot.summary.projection?.order.pending.length === 0) {
+            const rows = Math.min(pageRows, tail.position)
+            const history = host.readLiveHistoryNear(
+              id,
+              {
+                ...tail,
+                entry: tail.entry - rows,
+                position: tail.position - rows
+              },
+              pageRows,
+              true
+            )
+            if (history !== undefined)
+              lastEntryId = recentEntryId(id, {
+                ...history,
+                entries: history.entries.filter(
+                  row => row.cursor.entry <= revision
+                )
+              })
+          }
+        } catch (error) {
+          report(`Could not read the last entry: ${String(error)}`)
+        }
+      }
       return {
         ...view,
         historyVersion,
         epoch,
-        ...position,
+        ...(current !== undefined
+          ? { lastSeq: current.project.position().lastSeq }
+          : revision === 0
+            ? { lastSeq: null }
+            : {}),
+        lastEntryId,
         lastTurn: turn ?? null
       }
     },

@@ -51,7 +51,7 @@ export const sessionStateNameSchema = z.enum([
 
 export const sessionViewSchema = z.object({
   sessionId: identifierSchema,
-  lastEntryId: identifierSchema.nullable().exactOptional(),
+  lastEntryId: identifierSchema.nullable().optional(),
   forkedFrom: forkOriginSchema.optional(),
   folder: z.string().min(1),
   appendSystemPrompt: z.string().nullable(),

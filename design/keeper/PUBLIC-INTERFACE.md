@@ -663,7 +663,7 @@ A sequence subscriber can receive the same admission metadata before replay usin
 
 An epoch is opaque and compared for equality only. Appends and ordinary compaction, restore, switch, or promotion preserve it. Rewriting or deleting saved history, inserting into an old position, changing an existing replacement, losing a segment, or changing the projection logic can change it. A fork has its own epoch. Hyper refuses sequence requests that exceed safe-integer capacity with `sequence-capacity`. ID-based reads remain available. A served endpoint predating sequence positions may omit the new fields.
 
-`getSession().lastEntryId` is the exact id of the last released entry in the same snapshot as `lastSeq`. The field is absent when the exact id is unknown and null when no entry has been released. Resume from a known id with `after: id`. If the id is absent, a full read can establish the end before subscribing.
+`getSession().lastEntryId` is the id of a recent entry; `read` and `subscribe` with `after` deliver everything after it. To start at the exact current end without acting on older entries twice, take that id, call `read({ after: id, raw: true })`, and keep the last id returned (or the original id if none are returned); then `subscribe({ after: id })`. If the initial id is null, read from the beginning and use the last id returned, or subscribe with null if the history is empty. A late helper may require a read to go back to an earlier turn; a chain of helpers can make it go back further.
 
 Work still open at `session.forked` stays with the original conversation.
 

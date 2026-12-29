@@ -165,7 +165,12 @@ test('served session heads distinguish unknown, empty and known positions', asyn
     const remote = await connectSessionManager({ dataDirectory: root })
     const cold = await remote.getSession({ sessionId })
     expect(cold).not.toHaveProperty('lastSeq')
-    expect(cold).not.toHaveProperty('lastEntryId')
+    expect(cold.lastEntryId).toBe('third')
+    const suffix = await read(remote, {
+      after: cold.lastEntryId ?? null,
+      raw: true
+    })
+    expect(suffix.entries).toEqual([])
     expect(await remote.getSession({ sessionId: emptyId })).toMatchObject({
       lastSeq: null,
       lastEntryId: null
@@ -240,7 +245,7 @@ test('getSession retains the last turn sequence when the read snapshot falls beh
     const session = await manager.getSession({ sessionId })
     expect(session).toMatchObject({ lastTurn: last })
     expect(session).not.toHaveProperty('lastSeq')
-    expect(session).not.toHaveProperty('lastEntryId')
+    expect(session.lastEntryId).toBe('late')
 
     // Changes to saved history invalidate even a matching completion ID.
     const db = new DatabaseSync(join(path, 'session.sqlite'))
