@@ -26,6 +26,7 @@ import { stdio, stdioChannel } from '../../test/fake-keeper.js'
 import { fakeProvider } from '../../test/fake-provider.js'
 import { createTestSessionManager } from '../../test/session-manager.js'
 import { createSessionFiles } from '../files/session-files.js'
+import { chunkedRawHistory, RawHistoryCodec } from '../raw-history-codec.js'
 import { decodeSavedValue, encodeSavedValue } from '../saved-value.js'
 import { DurableSessionStore, sessionStoreVersion } from '../session-store.js'
 import { antigravityFinishedCalls } from '../store-migrations/6-antigravity-finished-calls.js'
@@ -2071,7 +2072,10 @@ test('a deferred Grok repair keeps summary changes written while it yields', asy
   }
 })
 
-test('step 11 closes a stuck Grok use_tool and a killed monitor, and leaves a start the record does not end', async () => {
+test.each([
+  false,
+  true
+])('step 11 closes finished Grok tools and leaves a running tool open (chunked raw: %s)', async chunked => {
   const dataDirectory = await copyOfFixture()
   const directory = join(dataDirectory, 'sessions', 'fixture-session')
   const file = join(directory, 'session.sqlite')
@@ -2087,6 +2091,30 @@ test('step 11 closes a stuck Grok use_tool and a killed monitor, and leaves a st
     expect(historyHex(stillSaved)).toEqual(before)
   } finally {
     stillSaved.close()
+  }
+  if (chunked) {
+    const writer = new DatabaseSync(file)
+    try {
+      const position = 3201
+      const value = writer
+        .prepare('SELECT value FROM history_raw WHERE position = ?')
+        .get(position)?.['value'] as Uint8Array
+      const frames = deserialize(value)
+      frames[0].frame.padding = '0'.repeat(100_000)
+      const bytes = serialize(frames)
+      writer.exec('BEGIN')
+      const manifest = new RawHistoryCodec(writer).encode(bytes)
+      if (manifest === undefined)
+        throw Error('expected the repair fixture to use chunks')
+      writer
+        .prepare(
+          'UPDATE history_raw SET value = ?, codec = ? WHERE position = ?'
+        )
+        .run(manifest, chunkedRawHistory, position)
+      writer.exec('COMMIT')
+    } finally {
+      writer.close()
+    }
   }
   await prepareHistory(dataDirectory)
   const store = DurableSessionStore.open(directory)
@@ -2162,6 +2190,66 @@ test('step 11 closes a stuck Grok use_tool and a killed monitor, and leaves a st
     expect(headHex(read)).toBe(head)
   } finally {
     read.close()
+  }
+})
+
+test.each([
+  0,
+  chunkedRawHistory
+])('unreadable raw evidence (codec %s) is reported without blocking reads or other repairs', async codec => {
+  const dataDirectory = await copyOfFixture()
+  const sessionId = 'fixture-session' as SessionId
+  const directory = join(dataDirectory, 'sessions', sessionId)
+  DurableSessionStore.open(directory, { migrate: true }).close()
+  const file = join(directory, 'session.sqlite')
+  const writer = new DatabaseSync(file)
+  try {
+    plantStuckTools(writer, grokProviderId)
+    writer
+      .prepare(
+        'UPDATE history_raw SET value = ?, codec = ? WHERE position = 3201'
+      )
+      .run(Buffer.from([0xff, 0x10]), codec)
+    writer.exec('PRAGMA user_version = 10')
+  } finally {
+    writer.close()
+  }
+  DurableSessionStore.open(directory, { migrate: true }).close()
+  const report = vi.fn()
+  const manager = await createTestSessionManager({
+    dataDirectory,
+    socketRoot: dirname(dataDirectory),
+    keeperBinary: 'unused',
+    providers: [],
+    report
+  })
+  try {
+    await expect(manager.getSession({ sessionId })).resolves.toBeDefined()
+    await expect(
+      manager.read({ sessionId, raw: false }, () => {})
+    ).resolves.toBeDefined()
+    expect(
+      report.mock.calls.filter(([entry]) =>
+        entry.message.includes('skipped unreadable raw history')
+      )
+    ).toEqual([
+      [
+        expect.objectContaining({
+          message: expect.stringContaining('row 3201')
+        })
+      ]
+    ])
+    const store = DurableSessionStore.open(directory)
+    try {
+      expect(store.pendingHistoryRepairs()).toEqual([])
+      expect(store.historySummary().openTools).toEqual(
+        new Set([stuckIds.wrapped, stuckIds.open])
+      )
+    } finally {
+      store.close()
+    }
+  } finally {
+    await manager.close()
   }
 })
 
