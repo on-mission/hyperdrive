@@ -24,6 +24,7 @@ import { pageRows } from '../../host/files/session-history.js'
 import * as keeperHost from '../../host/host.js'
 import {
   MessageTailStore,
+  releaseCoverageSlot,
   UnreadableMessageTail
 } from '../../host/message-tail-store.js'
 import { decodeSavedValue, encodeSavedValue } from '../../host/saved-value.js'
@@ -1348,6 +1349,83 @@ test('a large checkpoint publishes staged chunks and restores open tool output',
     expect(appended).toBe(true)
   } finally {
     concurrentWrite.mockRestore()
+  }
+})
+
+test('a parked typed build resumes without leaving abandoned checkpoint chunks', async () => {
+  const { append, reader, view, directory } = fixture()
+  append(
+    'large-release-point',
+    data([
+      item('open-tool', {
+        type: 'tool.started',
+        toolCallId: 'tool',
+        turnId: 'turn',
+        name: 'Shell',
+        kind: 'command',
+        input: 'example'
+      }),
+      item('tool-output', {
+        type: 'tool.output',
+        toolCallId: 'tool',
+        turnId: 'turn',
+        text: 'output'.repeat(100_000)
+      }),
+      ...Array.from({ length: pageRows * 2 }, (_, index) => message(index))
+    ])
+  )
+  const tail = reader()
+  const snapshot = view()
+  const parked = Promise.withResolvers<void>()
+  let unblock: (() => void) | undefined
+  let paused = false
+  const save = MessageTailStore.prototype.stagePayload
+  const stage = vi
+    .spyOn(MessageTailStore.prototype, 'stagePayload')
+    .mockImplementation(function (this: MessageTailStore, ...args) {
+      save.apply(this, args)
+      if (this.slot !== releaseCoverageSlot || paused) return
+      paused = true
+      unblock = tail.foreground(sessionId)
+      parked.resolve()
+    })
+  try {
+    tail.requestReleases(snapshot)
+    await parked.promise
+    await setImmediate()
+    expect(
+      await tail.readEntries(snapshot, 1, ['message.user'], undefined, false)
+    ).toBeUndefined()
+    unblock?.()
+    unblock = undefined
+    await expect
+      .poll(() =>
+        tail.readEntries(snapshot, 1, ['message.user'], undefined, false)
+      )
+      .toMatchObject({ entries: [{ id: 'm126' }] })
+
+    const db = new DatabaseSync(join(directory, 'session.sqlite'), {
+      readOnly: true
+    })
+    try {
+      expect(
+        db
+          .prepare(`
+        SELECT count(*) AS orphaned FROM message_tail_typed_payload AS part
+        WHERE NOT EXISTS (
+          SELECT 1 FROM message_tail_typed_payload_ref AS ref
+          WHERE ref.payload = part.payload
+        )
+      `)
+          .get()
+      ).toEqual({ orphaned: 0 })
+    } finally {
+      db.close()
+    }
+  } finally {
+    unblock?.()
+    stage.mockRestore()
+    await tail.close()
   }
 })
 

@@ -471,6 +471,8 @@ export const createMessageTail = (
     index(id, store => store.at(retired).finishRetirement())
   }
 
+  const staleReleaseCoverage = Symbol('stale typed release coverage')
+
   const build = async (
     view: HistorySnapshot,
     background = false,
@@ -491,7 +493,8 @@ export const createMessageTail = (
     const epoch = host.guardHistoryEpoch(id, view.epoch)
     const check = () => {
       assertOpen()
-      if (!epoch.check()) throw retryHistoryJob
+      if (!epoch.check())
+        throw indexReleases ? staleReleaseCoverage : retryHistoryJob
     }
     const pause = async () => {
       await wait()
@@ -542,7 +545,7 @@ export const createMessageTail = (
           const typed = store.at(releaseCoverageSlot)
           const saved = await readableHead(typed, pause)
           return {
-            slot: releaseCoverageSlot,
+            slot: typed.slot,
             saved:
               validHead(view, saved) &&
               (typed.releases().through(view.epoch) ?? -1) >=
@@ -981,6 +984,9 @@ export const createMessageTail = (
       if (retire !== undefined) published(head)
       finishLayouts()
       slice?.phase('saveTail')
+      return false
+    } catch (error) {
+      if (error !== staleReleaseCoverage) throw error
       return false
     } finally {
       slice?.end('tailBookkeeping')
