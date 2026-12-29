@@ -1,7 +1,8 @@
 # Contributing to Hyper
 
-Use the Node version in `.nvmrc`, the pnpm version in `package.json`, and
-Rust through rustup so `rust-toolchain.toml` selects the pinned compiler.
+Use the Node version in `.nvmrc` and the pnpm version in `package.json`.
+`pnpm run verify` requires Rust and Cargo. Install them through rustup,
+which uses `rust-toolchain.toml` to select the pinned toolchain.
 On Linux, install `procps` for `ps`. The test Keeper reaper and the
 standard suite's process listing use it.
 
@@ -13,10 +14,11 @@ pnpm run verify
 
 Verification checks the existing lockfile and installation, runs lint,
 type-checking and Keeper tests, builds the workspace and Keeper, then runs
-Hyper and CLI tests with the Keeper it just built. For an inner loop,
-`pnpm run verify --fast` reuses that release Keeper. Add `--report <file>`
-to write a JSON summary. On Linux, use `pnpm run verify --linux` as a non-root
-user to add the Linux skip guard and mutation checks. Commit tracked changes
+Hyper and CLI tests with the Keeper it just built. For a JS-only inner loop,
+run `pnpm run verify --fast`. It skips Cargo and reuses the existing release
+Keeper binary. Add `--report <file>` to write a JSON summary.
+On Linux, use `pnpm run verify --linux` as a non-root user to add the Linux
+skip guard and mutation checks. Commit tracked changes
 and keep untracked files out of `packages/hyper/src` first. Mutations run in
 a disposable checkout with dependencies installed from the local pnpm store.
 
