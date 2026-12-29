@@ -165,7 +165,7 @@ const observeEndWatch = () => {
       return {
         ...host,
         historyPages(...args) {
-          pages()
+          pages(...args)
           return host.historyPages(...args)
         },
         readLiveHistoryNear(...args) {
@@ -280,13 +280,43 @@ test('an end watch delivers held entries released after its admission row', asyn
       store.close()
     }
   })
+  const store = DurableSessionStore.open(path)
+  try {
+    await store.commit({
+      savedSeq: 1,
+      activeTurnId: null,
+      resume: undefined,
+      display: [],
+      raw: [
+        {
+          type: 'raw',
+          key: 'held-vendor' as SourceKey,
+          at: 5,
+          label: 'vendor output',
+          frame: { output: 'preserved' }
+        }
+      ],
+      ends: []
+    })
+  } finally {
+    store.close()
+  }
+  const decode = vi.spyOn(
+    DurableSessionStore.prototype as unknown as {
+      decodeRawHistory(): Uint8Array
+    },
+    'decodeRawHistory'
+  )
+  onTestFinished(() => decode.mockRestore())
   const entries: SharedEntry[] = []
   const stop = await manager.subscribe(
     {
       sessionId,
       after: 'end',
+      raw: true,
       onPosition(position) {
-        expect(position.through).toBe(rowEndSequence(8))
+        expect(position.through).toBe(rowEndSequence(9))
+        expect(decode).not.toHaveBeenCalled()
         const store = DurableSessionStore.open(path)
         try {
           store.appendHistory('release', [
@@ -313,7 +343,16 @@ test('an end watch delivers held entries released after its admission row', asyn
     }
   )
   try {
-    const full = await read(manager)
+    await expect
+      .poll(() => entries.find(entry => entry.type === 'raw'))
+      .toMatchObject({
+        at: 5,
+        label: 'vendor output',
+        frame: { output: 'preserved' }
+      })
+    // The old slot gets decoded once, only to deliver the released raw frame.
+    expect(decode).toHaveBeenCalledTimes(1)
+    const full = await read(manager, { raw: true })
     const suffix = full.entries.filter(
       entry => (entry.seq ?? 0) > stop.through!
     )
@@ -323,6 +362,46 @@ test('an end watch delivers held entries released after its admission row', asyn
     await expect.poll(() => entries).toEqual(suffix)
   } finally {
     stop()
+  }
+})
+
+test.each([
+  'reader',
+  'sequence'
+] as const)('end-watch priming starts from the newest compatible %s checkpoint', async newest => {
+  const { pages, publish } = observeEndWatch()
+  const { manager, path } = await fixture()
+  await read(manager, { after: 'first' })
+  const store = DurableSessionStore.open(path)
+  const append = (id: string) =>
+    store.appendHistory(id, [
+      makeEntry(sessionId, { type: 'notice', message: id }, id, 2) as JsonValue
+    ])
+  try {
+    expect(store.readerCache()?.tail.entry).toBe(4)
+    append('between')
+    if (newest === 'sequence') await read(manager)
+    pages.mockClear()
+    const received: string[] = []
+    const stop = await manager.subscribe({ sessionId, after: 'end' }, entry => {
+      received.push(entry.id)
+    })
+    try {
+      expect(pages).not.toHaveBeenCalled()
+      append('after-end')
+      publish()
+      await expect.poll(() => received).toEqual(['after-end'])
+      const priming = pages.mock.calls.filter(
+        ([view, options]) => view?.through === 5 && options?.raw === 'slots'
+      )
+      if (newest === 'reader')
+        expect(priming.map(([, options]) => options?.after.entry)).toEqual([4])
+      else expect(priming).toHaveLength(0)
+    } finally {
+      stop()
+    }
+  } finally {
+    store.close()
   }
 })
 

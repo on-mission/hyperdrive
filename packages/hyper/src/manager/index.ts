@@ -24,7 +24,9 @@ import type {
 import {
   createSharedProjection,
   eventId,
+  isRawSlot,
   makeEntry,
+  rawSlot,
   subscribeEntries
 } from '../events/projection.js'
 import { readerCacheVersion } from '../events/reader-cache.js'
@@ -434,7 +436,7 @@ export const createSessionManagerForKeeper = async (
     epoch: string,
     replaceInvalid = false
   ): void => {
-    if (anchor === undefined) return
+    if (anchor === undefined || isRawSlot(anchor)) return
     const previous = savedReaderTails.get(sessionId)
     if (
       !replaceInvalid &&
@@ -830,6 +832,106 @@ export const createSessionManagerForKeeper = async (
       ? { epoch: view.epoch, tail: view.tail, last: last ?? from.last, project }
       : undefined
   }
+  const primeEndWatch = async (
+    view: ReturnType<KeeperHost['historySnapshot']>,
+    through: number,
+    beforeProject: () => void
+  ) => {
+    const id = view.sessionId
+    const saved = host.readReaderCache(id)
+    const cached =
+      saved?.epoch === view.epoch &&
+      saved.tail.entry <= through &&
+      rememberReaderTail(id, saved.tail, view.tail)
+        ? saved
+        : undefined
+    const warm = sequenceHeads.get(id)
+    const checkpoint =
+      warm?.view.epoch === view.epoch &&
+      warm.view.historyRevision <= through &&
+      warm.view.historyRevision > (cached?.tail.entry ?? 0) &&
+      warm.anchor !== undefined
+        ? warm.project.readerCheckpoint(warm.anchor)
+        : undefined
+    const after =
+      checkpoint === undefined
+        ? (cached?.tail.entry ?? 0)
+        : warm!.view.historyRevision
+    const project = createSharedProjection(
+      id,
+      nameModel,
+      reportRejectedEvent,
+      undefined,
+      checkpoint ?? cached?.projection
+    )
+    if (after === through) return project
+    const canonical = createSequencedProjection(() => project)
+    const slice = timeSlice()
+    let needsRawSlots = false
+    for (const entries of host.historyPages(
+      { ...view, through },
+      { after: { entry: after, eventIndex: null }, raw: 'slots' }
+    )) {
+      if (phase === 'detached' || phase === 'closed')
+        throw new HyperFailure('cancelled', 'The data folder was released.')
+      beforeProject()
+      needsRawSlots ||= entries.some(row => row.missingRawSlots === true)
+      for (const _ of canonical.iterate({ ...view, entries })) {
+        // Older released entries have already been covered by admission.
+      }
+      await slice()
+    }
+    if (needsRawSlots) prepareReadSlots(view)
+    return project
+  }
+
+  const restoreRawSlot = (id: SessionId, entry: Entry): Entry => {
+    if (!isRawSlot(entry)) return entry
+    const {
+      [rawSlot]: { row, offset },
+      frame: _,
+      seq,
+      ...visible
+    } = entry
+    if (row.frames === undefined) {
+      const view = host.historySnapshot(id, row.position)
+      if (row.epoch !== undefined && row.epoch !== view.epoch)
+        throw new HyperFailure(
+          'other',
+          'A held raw entry changed before delivery.',
+          { sessionId: id }
+        )
+      const pages = host.historyPages(view, {
+        after: { entry: row.position - 1, eventIndex: null },
+        raw: true
+      })
+      for (const entries of pages) {
+        const source = entries.find(item => item.cursor.entry === row.position)
+        if (source?.type !== 'batch') continue
+        const current = source.batch.raw[offset]
+        if (
+          current === undefined ||
+          eventId(`${source.incarnation}/raw/${current.key}`) !== entry.id
+        )
+          break
+        row.frames = source.batch.raw
+        break
+      }
+    }
+    const frame = row.frames?.[offset]
+    if (frame === undefined)
+      throw new HyperFailure('other', 'A held raw entry could not be read.', {
+        sessionId: id
+      })
+    return {
+      ...visible,
+      at: frame.at,
+      ...(frame.label === undefined ? {} : { label: frame.label }),
+      frame: frame.frame,
+      ...(seq === undefined ? {} : { seq })
+    }
+  }
+
   /**
    * Brings the shared live state up to what is saved now a page at a time:
    * after a replacement with a fresh projection, handing listeners only what
@@ -864,15 +966,34 @@ export const createSessionManagerForKeeper = async (
     const run = Promise.resolve().then(async () => {
       if (state === undefined && listenersOf().size === 0) return
       const view = host.historySnapshot(asId(sessionId))
+      let admission: number | undefined
+      if (state === undefined) {
+        for (const listener of listenersOf()) {
+          const end = endAdmissions.get(listener)
+          if (end === undefined || end.epoch !== view.epoch) continue
+          const row = Math.floor(end.seq / sequenceStride)
+          admission = Math.min(admission ?? row, row)
+        }
+      }
       const reset =
         state === undefined ||
         view.epoch !== state.epoch ||
         view.tail.incarnation !== state.tail.incarnation
       const previous = reset ? undefined : state
+      const queue =
+        reset && admission === undefined ? initialObservedQueue() : undefined
+      const openedQueue =
+        admission === undefined
+          ? undefined
+          : host.sessionSnapshot({ sessionId: view.sessionId }).summary
+              .observedQueue
       const project =
-        previous?.project ??
-        createSharedProjection(sessionId, nameModel, reportRejectedEvent)
-      const queue = reset ? initialObservedQueue() : undefined
+        admission === undefined
+          ? (previous?.project ??
+            createSharedProjection(sessionId, nameModel, reportRejectedEvent))
+          : await primeEndWatch(view, admission, () => {
+              projected = true
+            })
       let completed = false
       const anchored = afterAnchor(
         reset ? (state?.anchor?.id ?? null) : null,
@@ -886,13 +1007,14 @@ export const createSessionManagerForKeeper = async (
         sessionId,
         view,
         project,
-        previous?.tail.entry,
+        admission ?? previous?.tail.entry,
         entries => {
           if (phase === 'detached' || phase === 'closed')
             throw new HyperFailure('cancelled', 'The data folder was released.')
           return anchored.handle(entries)
         },
         entries => {
+          if (admission !== undefined) return
           if (queue === undefined) routing.observe(sessionId, entries)
           else for (const entry of entries) observeQueueEntry(queue, entry)
         },
@@ -908,7 +1030,9 @@ export const createSessionManagerForKeeper = async (
         dropListeners()
         return
       }
-      if (queue !== undefined) routing.restoreObserved(sessionId, queue)
+      if (admission !== undefined)
+        routing.restoreObserved(sessionId, openedQueue)
+      else if (queue !== undefined) routing.restoreObserved(sessionId, queue)
       const anchor = last ?? previous?.anchor
       liveReads.set(sessionId, {
         epoch: view.epoch,
@@ -3521,7 +3645,8 @@ export const createSessionManagerForKeeper = async (
           : {}),
         after,
         async listener(entry) {
-          if (cursor === undefined) return listener(entry)
+          if (cursor === undefined)
+            return listener(raw ? restoreRawSlot(id, entry) : entry)
           if (host.historyEpoch(id) !== cursor.epoch) {
             subscription?.drop?.('epoch-changed')
             return
@@ -3531,7 +3656,7 @@ export const createSessionManagerForKeeper = async (
             return
           }
           if (entry.seq <= cursor.seq) return
-          await listener(entry)
+          await listener(raw ? restoreRawSlot(id, entry) : entry)
           lastCursor = { epoch: cursor.epoch, seq: entry.seq }
         },
         initial: [],
