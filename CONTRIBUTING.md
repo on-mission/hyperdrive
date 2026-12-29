@@ -50,6 +50,13 @@ Use the executable under `keeper/target/<rust-target>/release/` as
 `<keeper-binary>`. Its name is `hyper-keeper.exe` on Windows and
 `hyper-keeper` elsewhere.
 
+## Docs
+
+The guides are in `docs/`. `pnpm run docs:check` type-checks every TypeScript
+sample in them and in the READMEs, and checks their links to files.
+`docs/api` is generated from the types and their comments: after changing
+either, run `pnpm run docs:api` and commit the result.
+
 ## How CI runs here
 
 CI on this repository starts no runner until a maintainer has run the checks locally:

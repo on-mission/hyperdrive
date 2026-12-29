@@ -76,6 +76,7 @@ import type { HyperVersions } from '../versions.js'
 import type { SetHostToolsInput, SetHostToolsResult } from './tool-selection.js'
 import type { ListWorkResult, WorkOutputResult, WorkReply } from './work.js'
 
+/** What `subscribe()` takes. */
 export type SubscribeInput = {
   sessionId: string
   /** Use `'end'` to subscribe from the current head without replay. */
@@ -102,32 +103,56 @@ export type SubscribeInput = {
  */
 export type StopWait = { signal?: AbortSignal }
 
+/**
+ * Starts, controls and reads sessions. Get one from
+ * `createSessionManager()`.
+ */
 export type SessionManager = {
+  /**
+   * How to install and sign in to a provider, with the install offer for
+   * this machine. Changes nothing.
+   */
   setup: (input: {
     providerId: string
     signal?: AbortSignal
   }) => Promise<ResolvedProviderSetup>
+  /** Installs a provider. `run.result` says how it ended. */
   install: (input: {
     providerId: string
     signal?: AbortSignal
   }) => Promise<InstallStart>
+  /** Cancels a running install. */
   cancelInstall: (input: { providerId: string; runId: string }) => Promise<void>
+  /**
+   * Asks whether a newer version exists. Installs nothing. Null: the
+   * provider cannot say.
+   */
   checkForUpdate: (input: {
     providerId: string
     signal?: AbortSignal
   }) => Promise<ProviderUpdate | null>
+  /** Asks the provider now whether it is installed and signed in. */
   status: (input: {
     providerId: string
     signal?: AbortSignal
   }) => Promise<ProviderStatus>
+  /** Starts a sign-in and returns the link or code to show. */
   startSignIn: (
     input: SignInRequest & { providerId: string; signal?: AbortSignal }
   ) => Promise<SignIn>
+  /**
+   * Hands a running sign-in what its vendor asks for after the link, such as
+   * a code.
+   */
   submitSignIn: (input: {
     providerId: string
     inputs: Record<string, string>
     signal?: AbortSignal
   }) => Promise<void>
+  /**
+   * The provider's models and their options. `refresh` asks the provider
+   * again.
+   */
   listCatalogue: (input: {
     providerId: string
     refresh?: boolean
@@ -240,12 +265,21 @@ export type SessionManager = {
     workId: string
     signal?: AbortSignal
   }) => Promise<WorkReply>
+  /**
+   * Starts a session: one conversation with one agent in one folder. `text`
+   * is its first message.
+   */
   startSession: (input: StartSessionInput) => Promise<{ sessionId: string }>
+  /** What `switchSession()` to this provider would do. Changes nothing. */
   planSwitch: (input: {
     sessionId: string
     provider: string
     model?: string
   }) => Promise<SwitchPlan>
+  /**
+   * Builds the text that would carry the conversation to another provider.
+   * Changes nothing.
+   */
   handoff: (input: {
     sessionId: string
     provider: string
@@ -263,6 +297,11 @@ export type SessionManager = {
     { historyVersion?: HistoryVersion },
     undefined
   >
+  /**
+   * Reads a conversation, or the turns from `fromTurn` to `toTurn`, into
+   * memory. For a long conversation use `read()` with `messages`, or
+   * `readTurns()`.
+   */
   readConversation: (input: {
     sessionId: string
     fromTurn?: TurnId
@@ -274,6 +313,10 @@ export type SessionManager = {
     /** The history version taken when the read began (see readTurns). */
     historyVersion?: HistoryVersion
   }>
+  /**
+   * Asks a side question about the conversation and returns the answer. The
+   * conversation itself is not changed.
+   */
   ask: (input: { sessionId: string; text: string }) => Promise<string>
   /**
    * Moves the session to another provider. It is refused, with nothing
@@ -284,12 +327,28 @@ export type SessionManager = {
    * (`Handoff.through`); a different one now means it is stale.
    */
   switchSession: (input: SwitchSessionInput & StopWait) => Promise<SwitchResult>
+  /**
+   * Copies the conversation into a new session, through a finished turn or
+   * as it stands now.
+   */
   forkSession: (input: ForkSessionInput) => Promise<ForkSessionResult>
+  /**
+   * Writes a summary of part of the conversation and returns it. Changes
+   * nothing.
+   */
   summarizeRange: (input: SummarizeRangeInput) => Promise<SummarizeRangeResult>
+  /** Replaces part of the conversation with a summary. */
   summarize: (input: SummarizeInput) => Promise<SummarizeResult>
+  /** Takes the conversation back to an earlier turn. */
   restoreTo: (input: RestoreInput) => Promise<RestoreResult>
+  /**
+   * Changes which of the app's tools the session has, in the same
+   * conversation.
+   */
   setHostTools: (input: SetHostToolsInput) => Promise<SetHostToolsResult>
+  /** Stops the session's agent and deletes the session. */
   deleteSession: (input: DeleteSessionInput & StopWait) => Promise<void>
+  /** Changes the session's model, settings or harness options. */
   changeSelection: (input: ChangeSelectionInput) => Promise<ResolvedSelection>
   /**
    * Sends one message: it answers the open question, steers the running
@@ -447,6 +506,7 @@ export type SessionManager = {
    * A repeat of the same `commandId` returns the first result.
    */
   compact: (input: CompactInput) => Promise<CompactResult>
+  /** The session's current state. Reads no history. */
   getSession: (input: { sessionId: string }) => Promise<
     | (UnreadableSession & { lastTurn?: never })
     | (SessionView & {
@@ -458,7 +518,12 @@ export type SessionManager = {
         lastTurn: Extract<SharedEntry, { type: 'turn.completed' }> | null
       })
   >
+  /** Every session in the data folder. Reads no history. */
   listSessions: () => Promise<readonly SessionListEntry[]>
+  /**
+   * The versions this folder's sessions and running agents use. Compare with
+   * a new release's `takeoverCompatibility()` before you update.
+   */
   versionsInUse: () => Promise<HyperVersions>
   /**
    * Plays the session's log as it stood when the read began, in order.
@@ -496,12 +561,24 @@ export type SessionManager = {
       historyVersion?: HistoryVersion
     } & Partial<SequencePosition>
   >
+  /**
+   * Delivers a session's entries after `after`, then new ones as they
+   * happen. Returns a function that ends the subscription. An entry is
+   * delivered once the listener has finished with the one before.
+   */
   subscribe: (
     input: SubscribeInput,
     listener: (entry: SharedEntry) => void | Promise<void>
   ) => Promise<SubscriptionStop>
+  /** Stops every agent. The manager stays open. */
   stopEverything: (options?: StopWait) => Promise<void>
+  /** The data folder this manager holds. */
   readonly dataDirectory: string
+  /** Stops every agent and releases the data folder. */
   close: (options?: StopWait) => Promise<void>
+  /**
+   * Releases the data folder and leaves the agents running. Open the folder
+   * again to take them back.
+   */
   detach: () => Promise<void>
 }

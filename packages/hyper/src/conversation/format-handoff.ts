@@ -7,6 +7,7 @@ export const earlierConversationEnd =
 import type { ConversationPart } from './turns.js'
 import { finishWork } from './work.js'
 
+/** How much of a conversation `formatHandoff()` includes. */
 export type HandoffLimits = {
   messageChars?: number
   answerChars?: number

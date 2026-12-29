@@ -20,6 +20,11 @@ export const leftAtOpenSchema = z.object({
   })
 })
 
+/**
+ * When a session's last turn ran, as it stood once the data folder was open.
+ *
+ * @useDeclaredType
+ */
 export type LeftAtOpen = z.infer<typeof leftAtOpenSchema>
 
 type LastTurn = LeftAtOpen['lastTurn']

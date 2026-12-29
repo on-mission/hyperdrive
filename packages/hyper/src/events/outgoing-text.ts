@@ -9,6 +9,11 @@ export const imageInputSchema = z.union([
   }),
   z.strictObject({ data: z.string(), mediaType: z.string() })
 ])
+/**
+ * An image to send: a file path, or base64 data with its media type.
+ *
+ * @useDeclaredType
+ */
 export type ImageInput = z.infer<typeof imageInputSchema>
 
 /** What a message says, as the log and the queue keep it. */

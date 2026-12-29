@@ -1,24 +1,66 @@
-# Hyper
+# Hyperdrive
 
-Hyper runs coding-agent sessions across providers. The TypeScript manager uses the Rust Keeper to own agent processes and record their work. See the [Hyper package](packages/hyper/README.md) for the API and the `hyper` command in `apps/hyper-cli`, and [Provider support](packages/hyper/docs/providers.md) for what works with each harness.
+Hyperdrive (Hyper for short) is a TypeScript library for running coding agents: Claude Code, Codex, Cursor, Grok CLI and Antigravity. You start agents, send them messages, answer their questions and read everything they say through one API, whichever one you use. Agents keep running when your program exits, and you can pick them up again later.
 
-Install with `npm install @on-mission/hyperdrive`.
+## Install
 
-For a source checkout, follow the [locked setup in CONTRIBUTING.md](CONTRIBUTING.md)
-and run `pnpm run verify` before submitting a change.
+```sh
+npm install @on-mission/hyperdrive
+```
 
-## Hyper modules
+You need:
 
-Paths below are under `packages/hyper/src/`.
+- **Node.js 24 or later.**
+- **macOS** (Apple silicon or Intel), **Linux** (x64 or arm64) or **Windows** (x64). Some agents support [fewer systems](packages/hyper/docs/providers.md#platforms).
+- **At least one agent, installed and signed in.** Hyper runs the agents already on your machine, under your own account. For the quickstart, install the [Codex CLI](https://developers.openai.com/codex/cli) and sign in with `codex login`.
+- **For Claude and Cursor, their SDK too.** Hyper downloads it when you call `install()`; you don't add it to your project. Without it, calls fail with `Claude Agent SDK is not installed.` or `Cursor SDK is not installed.` See [Install the Claude or Cursor SDK](docs/getting-started.md#install-the-claude-or-cursor-sdk).
 
-- `events/` defines session events, identifiers, and shared schemas.
-- `platform/` handles processes, executables, filesystem access, and shell environments.
-- `keeper/` connects to the Rust Keeper and decodes its wire protocol and ordered record.
-- `providers/` contains the provider contract, shared services, built-in roster, and harness implementations.
-- `host/` owns agent attachment, replay, session storage, and the command ledger.
-- `conversation/` works with conversation history, forks, summaries, restores, and switches.
-- `usage/` reads and summarizes usage from session history and harness records.
-- `manager/` implements the public session manager, operation routing, and consumer tools.
-- `endpoint/` serves the session API and connects local clients.
-- `standard/` runs the shared provider suite through the public manager.
-- `test/` supplies workspace checks and shared test harnesses.
+## Quickstart
+
+```ts
+import { codex, createSessionManager } from '@on-mission/hyperdrive'
+
+const manager = await createSessionManager({
+  dataDirectory: './hyper-data',
+  providers: [codex({ clientName: 'my-app' })]
+})
+const { models } = await manager.listCatalogue({ providerId: 'codex' })
+const { sessionId } = await manager.startSession({
+  provider: 'codex',
+  folder: process.cwd(),
+  model: (models.find(model => model.recommended) ?? models[0]!).id,
+  text: 'What does this project do?'
+})
+
+const finished = Promise.withResolvers<void>()
+await manager.subscribe({ sessionId, after: null }, entry => {
+  if (entry.type === 'text.delta') process.stdout.write(entry.text)
+  if (entry.type === 'text.completed') console.log()
+  if (entry.type === 'turn.completed') finished.resolve()
+})
+await finished.promise
+await manager.close()
+```
+
+Save it as `quickstart.ts` in a project with `"type": "module"` and run `node quickstart.ts`.
+
+## Learn more
+
+- [Getting started](docs/getting-started.md): sessions, streaming, approvals, reattaching, history, usage and errors.
+- [API reference](docs/api/README.md): every exported function and type.
+- [Writing a provider](docs/writing-a-provider.md): add an agent Hyper doesn't know.
+- [Provider support](packages/hyper/docs/providers.md): what works with each agent.
+- [Manifesto](packages/hyper/MANIFESTO.md): what Hyper is for, and what it will never do.
+- [Changelog](packages/hyper/CHANGELOG.md)
+
+## What Hyper leaves to you and the agent
+
+Hyper passes on what the agent says, word for word, and what you send, unchanged. It adds no security layer: the agent decides what it may do and when to ask, and Hyper brings the question to you.
+
+## Contributing
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) for setup and checks. The library is in `packages/hyper`, the process that keeps agents running is in `keeper` (Rust), and a command-line tool is in `apps/hyper-cli`. The [public interface](design/keeper/PUBLIC-INTERFACE.md) records the detailed behavior of every call.
+
+## License
+
+[MIT](LICENSE)

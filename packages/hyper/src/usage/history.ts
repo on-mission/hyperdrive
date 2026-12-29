@@ -448,6 +448,11 @@ export const usageHistorySchema = z.object({
   durationMs: count
 })
 
+/**
+ * The user's usage, as the vendors' own history files hold it.
+ *
+ * @useDeclaredType
+ */
 export type UsageHistory = z.infer<typeof usageHistorySchema>
 
 // Files in flight at once. Most are a stat and a cache hit: the more there

@@ -10,6 +10,8 @@
   "scripts": {
     "lint": "biome check .",
     "type-check": "turbo run type-check",
+    "docs:check": "pnpm --filter @on-mission/hyperdrive run docs:check",
+    "docs:api": "pnpm --filter @on-mission/hyperdrive run docs:api",
     "test": "turbo run test",
     "build": "turbo run build",
     "verify": "node scripts/verify.mjs",

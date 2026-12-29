@@ -45,6 +45,7 @@ export type UsageCostSums = {
   unknown: number
 }
 
+/** Usage totals for one provider and model. */
 export type UsageSummaryGroup = {
   provider: string
   /**
