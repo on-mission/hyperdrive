@@ -62,7 +62,7 @@ export type CompactionTurnItem =
 
 export type CompactionSlice = {
   sessionId: string
-  direction: 'up' | 'down'
+  direction: 'above' | 'below'
   pivotTurn: TurnId
   collapsedTurns: { from: TurnId; to: TurnId }
   collapsedTurnIds: TurnId[]

@@ -226,8 +226,8 @@ export const serveRequestSchema = z.discriminatedUnion('operation', [
     operation: z.literal('summarize'),
     sessionId: identifierSchema,
     commandId: identifierSchema.optional(),
-    direction: z.enum(['up', 'down']),
-    at: commandTargetSchema,
+    above: commandTargetSchema.optional(),
+    below: commandTargetSchema.optional(),
     summary: z.string().optional(),
     instructions: z.string().optional(),
     includeUserMessages: z.boolean().optional(),
@@ -337,12 +337,12 @@ export const serveRequestSchema = z.discriminatedUnion('operation', [
   z.object({
     operation: z.literal('stop'),
     sessionId: identifierSchema,
-    commandId: identifierSchema
+    commandId: identifierSchema.optional()
   }),
   z.object({
     operation: z.literal('releaseQueue'),
     sessionId: identifierSchema,
-    commandId: identifierSchema
+    commandId: identifierSchema.optional()
   }),
   z.object({
     operation: z.literal('continueTurn'),
@@ -372,7 +372,7 @@ export const serveRequestSchema = z.discriminatedUnion('operation', [
       operation: z.literal('answerApproval'),
       sessionId: identifierSchema,
       approvalId: z.string().min(1),
-      commandId: identifierSchema,
+      commandId: identifierSchema.optional(),
       choiceId: z.string().min(1).optional(),
       note: z.string().optional(),
       response: jsonValueSchema.optional()

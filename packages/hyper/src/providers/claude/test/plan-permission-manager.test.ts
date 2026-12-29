@@ -1,7 +1,7 @@
 import { mkdtemp, readFile, rm } from 'node:fs/promises'
 import { join } from 'node:path'
 import { expect, inject, test, vi } from 'vitest'
-import type { SharedEntry } from '../../../events/schema.js'
+import type { PublicEntry } from '../../../events/schema.js'
 import { createTestSessionManager } from '../../../test/session-manager.js'
 import {
   testAgentEnvironment,
@@ -59,7 +59,7 @@ test.skipIf(keeperBinary === null)(
         settings: { permission: 'full', interaction: 'plan' }
       })
       await vi.waitFor(async () => {
-        const entries: SharedEntry[] = []
+        const entries: PublicEntry[] = []
         await manager.read(session, entry => {
           entries.push(entry)
         })
@@ -148,7 +148,7 @@ test.skipIf(keeperBinary === null)(
         settings: { permission: 'full', interaction: 'plan' }
       })
       await vi.waitFor(async () => {
-        const entries: SharedEntry[] = []
+        const entries: PublicEntry[] = []
         await manager.read(session, entry => {
           entries.push(entry)
         })

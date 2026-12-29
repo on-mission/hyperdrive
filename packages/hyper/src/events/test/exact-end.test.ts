@@ -11,7 +11,7 @@ import { codex } from '../../providers/codex/index.js'
 import type { AnyProvider as Provider } from '../../providers/contract.js'
 import { incarnation, sessionId, stdio } from '../../test/fake-keeper.js'
 import { fixtureDefinition } from '../../test/fake-provider.js'
-import type { SharedEntry } from '../schema.js'
+import type { PublicEntry } from '../schema.js'
 
 const session = { sessionId }
 
@@ -39,7 +39,7 @@ const historyFixture = async (provider: Provider) => {
 }
 
 const read = async (manager: SessionManager, after: string | null) => {
-  const entries: SharedEntry[] = []
+  const entries: PublicEntry[] = []
   await manager.read({ ...session, after, raw: true }, entry => {
     entries.push(entry)
   })

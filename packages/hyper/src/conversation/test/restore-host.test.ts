@@ -593,7 +593,7 @@ test('summarize publishes the transcript and marker together, and reuses its sav
     }
     const result = await summarize(host, compaction, options)
     expect(result).toMatchObject({
-      direction: 'up',
+      direction: 'above',
       collapsedTurnIds: ['T1'],
       summary: 'A summary'
     })

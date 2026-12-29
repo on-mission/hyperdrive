@@ -2,7 +2,7 @@ import { cp, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { expect, inject, test, vi } from 'vitest'
 import { createId } from '../../../events/id.js'
-import type { SharedEntry } from '../../../events/schema.js'
+import type { PublicEntry } from '../../../events/schema.js'
 import { createSessionManager } from '../../../index.js'
 import { testTempRoot } from '../../../test/temp-root.js'
 import { registerCursorKeeperLaunch, workerLaunch } from '../launch.js'
@@ -174,7 +174,7 @@ readline.createInterface({ input: process.stdin }).on('line', line => {
           manager.send({ queue: false, sessionId, commandId, prompt: 'run' })
         ).resolves.toBe('queued')
         await vi.waitFor(async () => {
-          const entries: SharedEntry[] = []
+          const entries: PublicEntry[] = []
           await manager.read({ sessionId }, entry => {
             entries.push(entry)
           })

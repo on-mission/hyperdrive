@@ -9,7 +9,7 @@ import { connectSessionManager } from '../../endpoint/client.js'
 import { serveSessionManager } from '../../endpoint/server.js'
 import { createSharedProjection, makeEntry } from '../../events/projection.js'
 import { readerCacheVersion } from '../../events/reader-cache.js'
-import type { SharedEntry } from '../../events/schema.js'
+import type { PublicEntry, SharedEntry } from '../../events/schema.js'
 import {
   entrySequence,
   rowEndSequence,
@@ -69,7 +69,7 @@ const read = async (
     'sessionId'
   > = {}
 ) => {
-  const entries: SharedEntry[] = []
+  const entries: PublicEntry[] = []
   const result = await manager.read({ sessionId, ...input }, entry => {
     entries.push(entry)
   })
@@ -186,7 +186,7 @@ test('position replay reads the checkpoint suffix and resets without loading pag
   }
   const open = vi.spyOn(DurableSessionStore, 'open')
   try {
-    const received: SharedEntry[] = []
+    const received: PublicEntry[] = []
     const stop = await manager.subscribe(
       { sessionId, after: cursor },
       entry => {
@@ -334,7 +334,7 @@ test('served reads and subscriptions preserve sequence positions and reset', asy
     if (local.epoch === undefined || local.through === undefined)
       throw Error('No sequence metadata')
     const after = { epoch: local.epoch, seq: local.entries[0]?.seq ?? 0 }
-    const observed: SharedEntry[] = []
+    const observed: PublicEntry[] = []
     const stop = await client.subscribe({ sessionId, after }, entry => {
       observed.push(entry)
     })
@@ -369,7 +369,7 @@ const readEntryPage = async (
     'sessionId'
   >
 ) => {
-  const entries: SharedEntry[] = []
+  const entries: PublicEntry[] = []
   const result = await manager.read({ sessionId, ...input }, entry => {
     entries.push(entry)
   })
@@ -724,7 +724,7 @@ test.each([
       server === undefined
         ? manager
         : await connectSessionManager({ dataDirectory: root })
-    const entries: SharedEntry[] = []
+    const entries: PublicEntry[] = []
     const onPosition = vi.fn()
     const stop = await client.subscribe(
       { sessionId, after: 'end', raw: true, onPosition },
@@ -842,7 +842,7 @@ test.each([
     'decodeRawHistory'
   )
   onTestFinished(() => decode.mockRestore())
-  const entries: SharedEntry[] = []
+  const entries: PublicEntry[] = []
   const stop = await manager.subscribe(
     {
       sessionId,
@@ -1123,7 +1123,7 @@ test('getSession retains the last turn sequence when the read snapshot falls beh
         3
       ) as JsonValue
     ])
-    let last: SharedEntry | undefined
+    let last: PublicEntry | undefined
     let anchor: string | undefined
     await manager.read({ sessionId }, entry => {
       anchor = entry.id
@@ -1428,7 +1428,7 @@ test.each([
     createSessionFiles({ sessionsRoot: join(root, 'sessions') })
   )
   const { epoch } = history.snapshot(sessionId)
-  const seen: SharedEntry[] = []
+  const seen: PublicEntry[] = []
   const range = vi.spyOn(DurableSessionStore.prototype, 'historyRange')
   try {
     await expect(
@@ -1500,7 +1500,7 @@ test('a subscription stops before the next delivery when its generation changes'
   const entered = Promise.withResolvers<void>()
   const release = Promise.withResolvers<void>()
   const dropped = Promise.withResolvers<SubscriberDrop>()
-  const received: SharedEntry[] = []
+  const received: PublicEntry[] = []
   const stop = await manager.subscribe(
     { sessionId, after: { epoch, seq: 0 }, onDrop: dropped.resolve },
     async entry => {
@@ -1708,7 +1708,7 @@ test('a new epoch subscriber cannot inherit an old live fold', async () => {
     throw Error('Missing rewritten sequence position')
   expect(nextView.epoch).not.toBe(firstView.epoch)
   expect(nextView.entries.at(-1)?.id).toBe('rewrite')
-  const received: SharedEntry[] = []
+  const received: PublicEntry[] = []
   const stopNew = await manager.subscribe(
     {
       sessionId,

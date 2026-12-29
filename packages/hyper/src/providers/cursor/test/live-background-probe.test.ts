@@ -9,13 +9,13 @@ import {
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { expect, inject, test, vi } from 'vitest'
-import type { SharedEntry } from '../../../events/schema.js'
+import type { PublicEntry } from '../../../events/schema.js'
 import { createSessionManager } from '../../../index.js'
 import { builtCursor, ensureCursorSdkInstalled } from './live-host.js'
 
 const keeperBinary = inject('hyperKeeperBinary')
 
-const workerFrame = (entry: SharedEntry): Record<string, unknown> | null => {
+const workerFrame = (entry: PublicEntry): Record<string, unknown> | null => {
   if (
     entry.type !== 'raw' ||
     entry.frame === null ||
@@ -95,7 +95,7 @@ test.skipIf(process.env['HYPER_CURSOR_LIVE'] !== '1' || keeperBinary === null)(
       keeperBinary: keeperBinary!,
       providers: [provider]
     })
-    const entries: SharedEntry[] = []
+    const entries: PublicEntry[] = []
     let afterTurn = false
     const afterTurnFinishedDeltas: string[] = []
     const afterTurnFinishedPublic: string[] = []

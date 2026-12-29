@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { expect, test, vi } from 'vitest'
 import { z } from 'zod'
-import type { SharedEntry } from '../../../events/schema.js'
+import type { PublicEntry } from '../../../events/schema.js'
 import { createSessionManager } from '../../../index.js'
 import { codex } from '../index.js'
 
@@ -56,7 +56,7 @@ test
         commandId: 'first'
       })
       const rows = async () => {
-        const out: SharedEntry[] = []
+        const out: PublicEntry[] = []
         await manager.read(session, e => {
           out.push(e)
         })
@@ -173,7 +173,7 @@ test.skipIf(process.env['HYPER_CODEX_LIVE'] !== '1')(
       release()
       await vi.waitFor(
         async () => {
-          const rows: SharedEntry[] = []
+          const rows: PublicEntry[] = []
           await manager.read(session, x => {
             rows.push(x)
           })

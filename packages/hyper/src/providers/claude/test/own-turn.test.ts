@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs'
 import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { expect, inject, test, vi } from 'vitest'
-import type { SharedEntry } from '../../../events/schema.js'
+import type { PublicEntry } from '../../../events/schema.js'
 import { createTestSessionManager as createSessionManager } from '../../../test/session-manager.js'
 import {
   testAgentEnvironment,
@@ -55,7 +55,7 @@ test.skipIf(keeperBinary === null)(
         prompt: 'hi'
       })
       const read = async () => {
-        const rows: SharedEntry[] = []
+        const rows: PublicEntry[] = []
         await manager.read(session, event => {
           rows.push(event)
         })
@@ -169,7 +169,7 @@ test.skipIf(keeperBinary === null).each(['stop'] as const)(
         prompt: 'hi'
       })
       const read = async () => {
-        const rows: SharedEntry[] = []
+        const rows: PublicEntry[] = []
         await manager.read(session, e => {
           rows.push(e)
         })

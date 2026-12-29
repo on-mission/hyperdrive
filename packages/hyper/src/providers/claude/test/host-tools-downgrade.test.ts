@@ -3,7 +3,7 @@ import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { expect, inject, test, vi } from 'vitest'
 import { z } from 'zod'
-import type { SharedEntry } from '../../../events/schema.js'
+import type { PublicEntry } from '../../../events/schema.js'
 import { createSessionManager } from '../../../manager/public.js'
 import { testAgentEnvironment, testTempRoot } from '../../../test/temp-root.js'
 import { claude } from '../index.js'
@@ -111,7 +111,7 @@ test
         commandId: 'first'
       })
       await vi.waitFor(async () => {
-        const entries: SharedEntry[] = []
+        const entries: PublicEntry[] = []
         await current?.read(session, e => {
           entries.push(e)
         })
@@ -149,7 +149,7 @@ test
       } else {
         await old!.send({ ...session, prompt: 'hello', commandId: 'second' })
         await vi.waitFor(async () => {
-          const entries: SharedEntry[] = []
+          const entries: PublicEntry[] = []
           await old!.read(session, entry => {
             entries.push(entry)
           })
@@ -203,7 +203,7 @@ test.skipIf(keeperBinary === null)(
         commandId: 'first'
       })
       await vi.waitFor(async () => {
-        const entries: SharedEntry[] = []
+        const entries: PublicEntry[] = []
         await manager?.read(session, e => {
           entries.push(e)
         })

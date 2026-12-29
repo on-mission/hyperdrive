@@ -11,7 +11,7 @@ import {
   summarizeRange,
   switchSession
 } from '../conversation/index.js'
-import { failedSummary } from '../conversation/summarize.js'
+import { failedSummary, summarizeRequestOf } from '../conversation/summarize.js'
 import { readTurns } from '../conversation/turns.js'
 import { type HarnessOptions, harnessOptionsSchema } from '../events/json.js'
 import type { NamedModel } from '../events/model-name.js'
@@ -329,7 +329,7 @@ export const conversationMethods = (options: {
     },
     summarize: input =>
       mutating(input.sessionId, signal =>
-        summarize(host, input, summaryOptions(signal))
+        summarize(host, summarizeRequestOf(input), summaryOptions(signal))
       ),
     summarizeRange: input =>
       mutating(

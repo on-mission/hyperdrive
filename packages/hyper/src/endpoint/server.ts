@@ -7,6 +7,7 @@ import {
 } from 'node:http'
 import { omit, tryit } from 'radash'
 import type { z } from 'zod'
+import { summaryPointOf } from '../conversation/summarize.js'
 import type { ConversationPart } from '../conversation/turns.js'
 import { parseJsonText } from '../events/json.js'
 import type { PublicEntry } from '../events/schema.js'
@@ -717,7 +718,7 @@ const dispatch = async (
         body.operation,
         await manager.stop({
           sessionId: body.sessionId,
-          commandId: body.commandId
+          ...(body.commandId === undefined ? {} : { commandId: body.commandId })
         })
       )
       return
@@ -727,7 +728,7 @@ const dispatch = async (
         body.operation,
         await manager.releaseQueue({
           sessionId: body.sessionId,
-          commandId: body.commandId
+          ...(body.commandId === undefined ? {} : { commandId: body.commandId })
         })
       )
       return
@@ -787,7 +788,7 @@ const dispatch = async (
                 choiceId: body.choiceId,
                 ...(body.note === undefined ? {} : { note: body.note })
               }),
-          commandId: body.commandId
+          ...(body.commandId === undefined ? {} : { commandId: body.commandId })
         })
       )
       return
@@ -859,8 +860,7 @@ const dispatch = async (
           ...(body.commandId === undefined
             ? {}
             : { commandId: body.commandId }),
-          direction: body.direction,
-          at: body.at,
+          ...summaryPointOf(body),
           ...(body.summary === undefined ? {} : { summary: body.summary }),
           ...(body.instructions === undefined
             ? {}

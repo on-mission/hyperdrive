@@ -9,6 +9,8 @@ Breaking changes to names. Saved sessions are unchanged and need no migration.
 - `startSession()`, `send()` and `ask()` take `prompt` instead of `text`.
 - Every call that took `providerId` takes `provider`.
 - A message's role is `role` everywhere: on `send()` and `startSession()` (was `kind`), on `message.user` and `message.queued` entries (was `kind`), on conversation messages (was `messageKind`), and on the prompts a provider receives (was `kind`). `support.messageKinds` is `support.messageRoles`, and `support.images.kinds` is `support.images.roles`.
+- `summarize()` takes the turn or message as `above` or `below`, as `summarizeRange()` and `readTurns()` do (was `direction: 'up' | 'down'` with `at`). `below` includes the named turn. The `direction` of a `summarize()` result, a `session.compacted` entry and the slice a summarizer function gets is `'above'` or `'below'`.
+- `commandId` is optional on `stop()`, `releaseQueue()` and `answerApproval()`, as on every other call that takes one.
 
 Breaking changes to exports.
 

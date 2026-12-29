@@ -1,7 +1,7 @@
 import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { expect, inject, test, vi } from 'vitest'
-import type { SharedEntry } from '../../../events/schema.js'
+import type { PublicEntry } from '../../../events/schema.js'
 import type { SessionId } from '../../../events/values.js'
 import type {
   ConnectionId,
@@ -240,7 +240,7 @@ const fs=require('node:fs');const rl=require('node:readline').createInterface({i
     })
     const session = { sessionId: 'outside' }
     const read = async () => {
-      const rows: SharedEntry[] = []
+      const rows: PublicEntry[] = []
       await manager.read(session, row => {
         rows.push(row)
       })

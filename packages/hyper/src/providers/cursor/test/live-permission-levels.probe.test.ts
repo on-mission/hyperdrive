@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { expect, inject, test, vi } from 'vitest'
 import { createId } from '../../../events/id.js'
-import type { SharedEntry } from '../../../events/schema.js'
+import type { PublicEntry } from '../../../events/schema.js'
 import { createSessionManager } from '../../../index.js'
 import { builtCursor, ensureCursorSdkInstalled } from './live-host.js'
 
@@ -18,9 +18,9 @@ const log = async (line: string): Promise<void> => {
     await appendFile(transcriptPath, `${row}\n`, 'utf8')
 }
 
-const shellApprovals = (entries: SharedEntry[]) =>
+const shellApprovals = (entries: PublicEntry[]) =>
   entries.filter(
-    (entry): entry is Extract<SharedEntry, { type: 'approval.requested' }> =>
+    (entry): entry is Extract<PublicEntry, { type: 'approval.requested' }> =>
       entry.type === 'approval.requested' &&
       entry.request !== null &&
       typeof entry.request === 'object' &&
@@ -53,8 +53,8 @@ test.skipIf(process.env['HYPER_CURSOR_LIVE'] !== '1' || keeperBinary === null)(
         catalogue?.models[0]?.id
       if (model === undefined) throw new Error('No Cursor model available.')
 
-      const readEntries = async (sessionId: string): Promise<SharedEntry[]> => {
-        const entries: SharedEntry[] = []
+      const readEntries = async (sessionId: string): Promise<PublicEntry[]> => {
+        const entries: PublicEntry[] = []
         await manager.read({ sessionId }, entry => {
           entries.push(entry)
         })

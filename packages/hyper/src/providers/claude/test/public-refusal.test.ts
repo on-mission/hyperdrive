@@ -1,7 +1,7 @@
 import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { expect, inject, test, vi } from 'vitest'
-import type { SharedEntry } from '../../../events/schema.js'
+import type { PublicEntry } from '../../../events/schema.js'
 import { createTestSessionManager as createSessionManager } from '../../../test/session-manager.js'
 import {
   testAgentEnvironment,
@@ -46,7 +46,7 @@ test.skipIf(keeperBinary === null)(
       }
       await manager.startSession({ ...input, commandId: 'first', prompt: 'hi' })
       await vi.waitFor(async () => {
-        const entries: SharedEntry[] = []
+        const entries: PublicEntry[] = []
         await manager.read({ sessionId: input.sessionId }, entry => {
           entries.push(entry)
         })
@@ -90,7 +90,7 @@ test.skipIf(keeperBinary === null)(
       providers: [provider]
     })
     const read = async () => {
-      const entries: SharedEntry[] = []
+      const entries: PublicEntry[] = []
       await manager.read({ sessionId: 'ready', raw: true }, entry => {
         entries.push(entry)
       })
@@ -115,7 +115,7 @@ test.skipIf(keeperBinary === null)(
       ).toBe('queued')
       // The queued message does not steer: the worker sees only the first
       // prompt while the first turn stays open.
-      const observed = (entries: SharedEntry[], route: string) =>
+      const observed = (entries: PublicEntry[], route: string) =>
         entries.filter(
           e =>
             e.type === 'raw' &&

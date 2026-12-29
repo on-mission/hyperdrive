@@ -328,10 +328,10 @@ export const conversations = async (
     await say('fourth', 'Remember ASPEN. Reply with only OK.')
     const down = await manager.summarize({
       ...session,
-      direction: 'down',
+
       instructions: 'Keep every remembered word verbatim.',
       // By message: a restore without a native fork adds a handoff turn.
-      at: { messageId: 'third' }
+      below: { messageId: 'third' }
     })
     assert.ok(down.collapsedTurnIds.length > 0)
     await say('fifth', 'Remember ORCHID. Reply with only OK.')
@@ -339,9 +339,9 @@ export const conversations = async (
     assert.ok(pivot)
     const up = await manager.summarize({
       ...session,
-      direction: 'up',
+
       instructions: 'Keep every remembered word verbatim.',
-      at: { turnId: pivot.id }
+      above: { turnId: pivot.id }
     })
     assert.ok(up.collapsedTurnIds.length > 0)
     const summarized = await say(

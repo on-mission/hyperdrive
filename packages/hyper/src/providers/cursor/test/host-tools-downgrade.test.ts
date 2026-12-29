@@ -3,7 +3,7 @@ import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { expect, inject, test, vi } from 'vitest'
 import { z } from 'zod'
-import type { SharedEntry } from '../../../events/schema.js'
+import type { PublicEntry } from '../../../events/schema.js'
 import { createSessionManager } from '../../../manager/public.js'
 import { testTempRoot } from '../../../test/temp-root.js'
 import { cursor } from '../index.js'
@@ -97,7 +97,7 @@ test.skipIf(archive === undefined || keeperBinary === null)(
       ).toEqual({ changed: true, applies: 'next-message' })
       await writeFile(join(root, 'finish'), 'yes')
       await vi.waitFor(async () => {
-        const entries: SharedEntry[] = []
+        const entries: PublicEntry[] = []
         await current?.read(session, entry => {
           entries.push(entry)
         })

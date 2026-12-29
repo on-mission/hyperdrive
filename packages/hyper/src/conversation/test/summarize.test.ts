@@ -7,7 +7,7 @@ import { formatHandoff } from '../format-handoff.js'
 import {
   formatSliceForPrompt,
   planSummary,
-  type SummarizeInput,
+  type SummarizeRequest,
   summaryHandoff
 } from '../summarize.js'
 import { writeSummaryTranscript } from '../transcript.js'
@@ -65,7 +65,7 @@ test('summary splits a steer-started third turn without losing the second turn a
 })
 
 const history = turns(['First', 'Second', 'Pivot', 'Fourth'])
-const input: SummarizeInput = {
+const input: SummarizeRequest = {
   sessionId: 'session-1',
   direction: 'up',
   at: { messageId: 'message-3' }
@@ -461,7 +461,7 @@ test('summary prompts and handoffs name image paths and URLs without embedding i
   ]
   const slice = {
     sessionId: 's',
-    direction: 'up' as const,
+    direction: 'above' as const,
     pivotTurn: id,
     collapsedTurns: { from: id, to: id },
     collapsedTurnIds: [id],

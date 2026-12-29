@@ -114,8 +114,8 @@ try {
   await waitTurns(2)
   await manager.summarize({
     ...session,
-    direction: 'up',
-    at: { turnId: TurnId.nth(2) },
+
+    above: { turnId: TurnId.nth(2) },
     summary: 'Remember hello.'
   })
   await manager.detach()

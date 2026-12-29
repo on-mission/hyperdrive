@@ -2,7 +2,7 @@ import { mkdir, mkdtemp, rm } from 'node:fs/promises'
 import { join } from 'node:path'
 import { expect, inject, test, vi } from 'vitest'
 import { createId } from '../../../events/id.js'
-import type { SharedEntry } from '../../../events/schema.js'
+import type { PublicEntry } from '../../../events/schema.js'
 import { createSessionManager } from '../../../index.js'
 import { testTempRoot } from '../../../test/temp-root.js'
 import { builtCursor } from './live-host.js'
@@ -11,9 +11,9 @@ import { writeSdkStandIn } from './sdk-stand-in.js'
 const keeperBinary =
   process.env['HYPER_KEEPER_BINARY'] ?? inject('hyperKeeperBinary')
 
-const shellApprovals = (entries: SharedEntry[]) =>
+const shellApprovals = (entries: PublicEntry[]) =>
   entries.filter(
-    (entry): entry is Extract<SharedEntry, { type: 'approval.requested' }> =>
+    (entry): entry is Extract<PublicEntry, { type: 'approval.requested' }> =>
       entry.type === 'approval.requested' &&
       entry.request !== null &&
       typeof entry.request === 'object' &&
@@ -114,7 +114,7 @@ test.skipIf(keeperBinary === null)(
         })
         await vi.waitFor(
           async () => {
-            const entries: SharedEntry[] = []
+            const entries: PublicEntry[] = []
             await manager.read({ sessionId }, entry => {
               entries.push(entry)
             })
@@ -124,7 +124,7 @@ test.skipIf(keeperBinary === null)(
           },
           { timeout: 120_000, interval: 500 }
         )
-        const entries: SharedEntry[] = []
+        const entries: PublicEntry[] = []
         await manager.read({ sessionId }, entry => {
           entries.push(entry)
         })

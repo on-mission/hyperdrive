@@ -15,7 +15,7 @@ import { z } from 'zod'
 import { connectSessionManager } from '../../endpoint/client.js'
 import { serveSessionManager } from '../../endpoint/server.js'
 import type { AskEvent } from '../../events/question-answers.js'
-import type { SharedEntry } from '../../events/schema.js'
+import type { PublicEntry } from '../../events/schema.js'
 import { TurnId } from '../../events/turn-id.js'
 import * as keeperHost from '../../host/host.js'
 import { decodeSavedValue, encodeSavedValue } from '../../host/saved-value.js'
@@ -999,7 +999,7 @@ test
         repair.resolve(false)
       }
       await vi.waitFor(async () => {
-        const entries: SharedEntry[] = []
+        const entries: PublicEntry[] = []
         await reopened.read(session, entry => {
           entries.push(entry)
         })
@@ -1074,7 +1074,7 @@ test.skipIf(keeperBinary === null)(
         })
       ).resolves.toBe('queued')
       await vi.waitFor(() => expect(attempts).toBeGreaterThan(0))
-      const entries: SharedEntry[] = []
+      const entries: PublicEntry[] = []
       await manager.read(other, entry => {
         entries.push(entry)
       })
@@ -1212,7 +1212,7 @@ test.skipIf(keeperBinary === null)(
         keeper.close()
       }
       manager = await createSessionManager(options)
-      const entries: SharedEntry[] = []
+      const entries: PublicEntry[] = []
       await manager.read(input, entry => {
         entries.push(entry)
       })
@@ -1316,7 +1316,7 @@ test.skipIf(keeperBinary === null)(
         commandId: 'initial'
       })
       const ends = async () => {
-        const result: Extract<SharedEntry, { type: 'turn.completed' }>[] = []
+        const result: Extract<PublicEntry, { type: 'turn.completed' }>[] = []
         await manager.read(input, entry => {
           if (entry.type === 'turn.completed') result.push(entry)
         })
@@ -1413,7 +1413,7 @@ test.skipIf(keeperBinary === null)(
         ])
       })
       await expect(manager.send(send)).resolves.toBe('handed-over')
-      const entries: SharedEntry[] = []
+      const entries: PublicEntry[] = []
       await manager.read(input, entry => {
         entries.push(entry)
       })
@@ -1441,7 +1441,7 @@ test.skipIf(keeperBinary === null)(
         prompt: ''
       })
       const entries = async () => {
-        const rows: SharedEntry[] = []
+        const rows: PublicEntry[] = []
         await manager.read(input, entry => {
           rows.push(entry)
         })
@@ -1511,7 +1511,7 @@ test.skipIf(keeperBinary === null)(
         prompt: '',
         role: 'system'
       })
-      const before: SharedEntry[] = []
+      const before: PublicEntry[] = []
       await manager.read(input, entry => {
         before.push(entry)
       })
@@ -1521,7 +1521,7 @@ test.skipIf(keeperBinary === null)(
         kind: 'unsupported-by-provider',
         capability: 'messageRoles'
       })
-      const after: SharedEntry[] = []
+      const after: PublicEntry[] = []
       await manager.read(input, entry => {
         after.push(entry)
       })
@@ -1576,7 +1576,7 @@ test.skipIf(keeperBinary === null)(
         })
       ).resolves.toBe('steered')
       await vi.waitFor(async () => {
-        const entries: SharedEntry[] = []
+        const entries: PublicEntry[] = []
         await manager.read(input, entry => {
           entries.push(entry)
         })
@@ -1633,7 +1633,7 @@ test.skipIf(keeperBinary === null)(
       await writeFile(join(base, 'finish-opening'), '')
       await expect(stopped).resolves.toBe('stopped')
       const reads = async () => {
-        const entries: SharedEntry[] = []
+        const entries: PublicEntry[] = []
         await manager.read(input, entry => {
           entries.push(entry)
         })
@@ -1684,7 +1684,7 @@ test.skipIf(keeperBinary === null)(
       const stopped = manager.stop({ ...input, commandId: 'stop-unsent' })
       await expect(sent).rejects.toMatchObject({ kind: 'cancelled' })
       await expect(stopped).resolves.toBe('stopped')
-      const entries: SharedEntry[] = []
+      const entries: PublicEntry[] = []
       await manager.read(input, entry => {
         entries.push(entry)
       })
@@ -1842,7 +1842,7 @@ test.skipIf(keeperBinary === null)(
       // An idle Stop leaves nothing held: the queued message goes on.
       expect(await manager.getSession(input)).toMatchObject({ queueHold: null })
       await vi.waitFor(async () => {
-        const entries: SharedEntry[] = []
+        const entries: PublicEntry[] = []
         await manager.read(input, entry => {
           entries.push(entry)
         })
@@ -2020,7 +2020,7 @@ test.skipIf(keeperBinary === null)(
         delivery: 'unknown',
         message: 'Stop ended the wait before the provider confirmed the steer.'
       })
-      const entries: SharedEntry[] = []
+      const entries: PublicEntry[] = []
       await manager.read(input, entry => {
         entries.push(entry)
       })
@@ -2055,7 +2055,7 @@ test.skipIf(keeperBinary === null)(
       await manager.stopEverything()
       refuse = true
       const entries = async () => {
-        const log: SharedEntry[] = []
+        const log: PublicEntry[] = []
         await manager.read(session, entry => {
           log.push(entry)
         })
@@ -2156,7 +2156,7 @@ test.skipIf(keeperBinary === null).each([
       await vi.waitFor(() => stat(join(base, 'agent-opening')))
       const child = (await manager.getSession(session)).process
       const read = async () => {
-        const entries: SharedEntry[] = []
+        const entries: PublicEntry[] = []
         await manager.read(session, entry => {
           entries.push(entry)
         })
@@ -2325,7 +2325,7 @@ test
       folder: base
     }
     const read = async () => {
-      const entries: SharedEntry[] = []
+      const entries: PublicEntry[] = []
       await manager.read(session, entry => {
         entries.push(entry)
       })
@@ -2583,7 +2583,7 @@ test.skipIf(keeperBinary === null)(
         })
       ).resolves.toBe('queued')
       await vi.waitFor(async () => {
-        const entries: SharedEntry[] = []
+        const entries: PublicEntry[] = []
         await manager.read(input, entry => {
           entries.push(entry)
         })
@@ -2657,8 +2657,8 @@ test.skipIf(keeperBinary === null)(
       )
       await manager.summarize({
         ...session,
-        direction: 'up',
-        at: { turnId: TurnId.nth(2) },
+
+        above: { turnId: TurnId.nth(2) },
         summary: 'Remember papaya.'
       })
       await manager.detach()
@@ -2863,8 +2863,8 @@ test
       }
       await manager.summarize({
         ...session,
-        direction: 'up',
-        at: { turnId: TurnId.nth(2) },
+
+        above: { turnId: TurnId.nth(2) },
         summary: 'Remember papaya.'
       })
       if (scenario === 'twice') {
@@ -2875,7 +2875,7 @@ test
           commandId: 'third'
         })
         await vi.waitFor(async () => {
-          const entries: SharedEntry[] = []
+          const entries: PublicEntry[] = []
           await manager.read(session, entry => {
             entries.push(entry)
           })
@@ -2888,8 +2888,8 @@ test
         })
         await manager.summarize({
           ...session,
-          direction: 'up',
-          at: { turnId: TurnId.nth(2) },
+
+          above: { turnId: TurnId.nth(2) },
           summary: 'Still remember papaya.'
         })
       }
@@ -3016,8 +3016,8 @@ test
       )
       await manager.summarize({
         ...session,
-        direction: 'up',
-        at: { turnId: TurnId.nth(2) },
+
+        above: { turnId: TurnId.nth(2) },
         summary: 'Remember papaya.'
       })
       await manager.send({
@@ -3027,7 +3027,7 @@ test
         commandId: 'third'
       })
       await vi.waitFor(async () => {
-        const entries: SharedEntry[] = []
+        const entries: PublicEntry[] = []
         await manager.read(session, entry => {
           entries.push(entry)
         })
@@ -3039,8 +3039,8 @@ test
       })
       await manager.summarize({
         ...session,
-        direction: 'up',
-        at: { turnId: TurnId.nth(2) },
+
+        above: { turnId: TurnId.nth(2) },
         summary: 'Still remember papaya.'
       })
       await manager.detach()
@@ -3187,7 +3187,7 @@ test.skipIf(keeperBinary === null).each([
         folder: base,
         prompt: 'hello'
       })
-      const old: SharedEntry[] = []
+      const old: PublicEntry[] = []
       await manager.read({ ...session, raw: true }, entry => {
         old.push(entry)
       })
@@ -3200,7 +3200,7 @@ test.skipIf(keeperBinary === null).each([
       const beforeAnchor = new Set(
         old.slice(0, anchorIndex + 1).map(entry => entry.id)
       )
-      const received: SharedEntry[] = []
+      const received: PublicEntry[] = []
       const prior = existing
         ? await manager.subscribe(
             { ...session, after: anchor, raw: true },
@@ -3649,8 +3649,8 @@ test.skipIf(keeperBinary === null)(
       watching.from = received.length
       await manager.summarize({
         ...session,
-        direction: 'up',
-        at: { turnId: TurnId.nth(2) },
+
+        above: { turnId: TurnId.nth(2) },
         summary: 'Earlier context'
       })
       await vi.waitFor(() => expect(watching.compacted).toBe(true))
@@ -3846,7 +3846,7 @@ test.skipIf(keeperBinary === null).each(['agent', 'act-now'] as const)(
         expect(result).toMatchObject({ error: { delivery: 'unknown' } })
       } else {
         await vi.waitFor(async () => {
-          const rows: SharedEntry[] = []
+          const rows: PublicEntry[] = []
           await manager.read(session, row => {
             rows.push(row)
           })
@@ -3901,7 +3901,7 @@ test.skipIf(keeperBinary === null)(
       await writeFile(join(base, 'exit-after-opening'), '')
       await writeFile(join(base, 'finish-opening'), '')
       await vi.waitFor(async () => {
-        const rows: SharedEntry[] = []
+        const rows: PublicEntry[] = []
         await manager.read(session, row => {
           rows.push(row)
         })
@@ -3971,7 +3971,7 @@ test.skipIf(keeperBinary === null)(
         prompt: 'queue report after reopening'
       })
       await vi.waitFor(async () => {
-        const rows: SharedEntry[] = []
+        const rows: PublicEntry[] = []
         await manager.read(session, row => {
           rows.push(row)
         })
@@ -4692,7 +4692,7 @@ test.skipIf(keeperBinary === null)(
         prompt: ''
       })
       const asked = Promise.withResolvers<string>()
-      const answered = Promise.withResolvers<SharedEntry>()
+      const answered = Promise.withResolvers<PublicEntry>()
       await manager.subscribe({ ...session, after: null }, entry => {
         if (entry.type === 'question') asked.resolve(entry.questionId)
         if (entry.type === 'question.answered') answered.resolve(entry)
@@ -4792,7 +4792,7 @@ test.skipIf(keeperBinary === null)(
         prompt: ''
       })
       const asked = Promise.withResolvers<string>()
-      const answered = Promise.withResolvers<SharedEntry>()
+      const answered = Promise.withResolvers<PublicEntry>()
       await manager.subscribe({ ...session, after: null }, entry => {
         if (entry.type === 'question') asked.resolve(entry.questionId)
         if (entry.type === 'question.answered') answered.resolve(entry)

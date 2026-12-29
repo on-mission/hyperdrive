@@ -40,7 +40,8 @@ import type {
   GoalAction,
   GoalResult,
   LogEntry,
-  MessageRole
+  MessageRole,
+  SharedEntry
 } from '../events/schema.js'
 import { logEntrySchema } from '../events/schema.js'
 import { type StoredSend, storedSendOf } from '../events/send-input.js'
@@ -3785,7 +3786,7 @@ export const createSessionManagerForKeeper = async (
           let path: 'prepared-index' | 'readRecent' | 'whole-walk' =
             'prepared-index'
           let part:
-            | (NonNullable<ReturnType<typeof recentPart>> & {
+            | (NonNullable<ReturnType<typeof recentPart<SharedEntry>>> & {
                 through?: number
               })
             | null
@@ -4419,7 +4420,8 @@ export const createSessionManagerForKeeper = async (
     },
     async answerApproval(input) {
       if (phase !== 'open') throw releasedFolder()
-      assertIdentifier(input.commandId, 'The command id is not valid.')
+      const commandId = input.commandId ?? createId()
+      assertIdentifier(commandId, 'The command id is not valid.')
       const sessionId = asId(input.sessionId)
       const response = input.response !== undefined
       if (response === (input.choiceId !== undefined))
@@ -4441,18 +4443,18 @@ export const createSessionManagerForKeeper = async (
       const id = input.approvalId as RequestId
       // A subscriber can see an approval before the pump has opened it.
       await host.requestExposed(sessionId, id)
-      const entries = commandLog(sessionId, input.commandId)
+      const entries = commandLog(sessionId, commandId)
       const approvalEntries = indexedEntries(
         sessionId,
         host.approvalEvents(sessionId, input.approvalId)
       )
-      checkCommandKind(entries, input.commandId, 'approve', sessionId)
+      checkCommandKind(entries, commandId, 'approve', sessionId)
       const intent = entries.find(
         entry =>
           entry.type === 'command' &&
           entry.command === 'approve' &&
           entry.state === 'intent' &&
-          entry.commandId === input.commandId
+          entry.commandId === commandId
       )
       if (
         intent?.type === 'command' &&
@@ -4478,7 +4480,7 @@ export const createSessionManagerForKeeper = async (
           entry.type === 'command' &&
           entry.command === 'approve' &&
           entry.state === 'settled' &&
-          entry.commandId === input.commandId
+          entry.commandId === commandId
       )
       if (
         cached?.type === 'command' &&
@@ -4493,7 +4495,7 @@ export const createSessionManagerForKeeper = async (
       if (approvals.has(id)) throw closedApproval(sessionId)
       if (prior?.type === 'approval.resolved') {
         if (intent !== undefined) {
-          const receipt = await host.answerReceipt(sessionId, input.commandId)
+          const receipt = await host.answerReceipt(sessionId, commandId)
           if (
             receipt?.disposition === 'rejected' &&
             receipt.refused !== undefined
@@ -4537,7 +4539,7 @@ export const createSessionManagerForKeeper = async (
           { sessionId }
         )
       const attempt: ApprovalAttempt = {
-        commandId: input.commandId,
+        commandId,
         sessionId,
         ...(choice === undefined ? {} : { choice }),
         ...(input.note === undefined ? {} : { note: input.note }),
@@ -4556,7 +4558,7 @@ export const createSessionManagerForKeeper = async (
                 type: 'command',
                 command: 'approve',
                 state: 'intent',
-                commandId: input.commandId,
+                commandId,
                 approvalId: id,
                 ...(input.response === undefined
                   ? {
@@ -4565,12 +4567,12 @@ export const createSessionManagerForKeeper = async (
                     }
                   : { response: input.response })
               },
-              eventId(`approval/intent/${sessionId}/${input.commandId}`)
+              eventId(`approval/intent/${sessionId}/${commandId}`)
             )
           )
         const sent = await host.send({
           sessionId,
-          id: input.commandId,
+          id: commandId,
           command: {
             type: 'answer',
             request: id,
@@ -4614,7 +4616,7 @@ export const createSessionManagerForKeeper = async (
               type: 'command',
               command: 'approve',
               state: 'settled',
-              commandId: input.commandId,
+              commandId,
               result: {
                 ...result,
                 result:
@@ -4625,7 +4627,7 @@ export const createSessionManagerForKeeper = async (
                     : result.outcome
               }
             },
-            eventId(`approval/result/${sessionId}/${input.commandId}`)
+            eventId(`approval/result/${sessionId}/${commandId}`)
           )
         )
         return result
@@ -4639,14 +4641,14 @@ export const createSessionManagerForKeeper = async (
                 type: 'command',
                 command: 'approve',
                 state: 'settled',
-                commandId: input.commandId,
+                commandId,
                 outcome: 'failed',
                 failure: {
                   ...failureFields(attempt.failure),
                   cause: savedFailureCause(attempt.failure.cause)
                 }
               },
-              eventId(`approval/result/${sessionId}/${input.commandId}`)
+              eventId(`approval/result/${sessionId}/${commandId}`)
             )
           )
         throw error
@@ -4657,7 +4659,7 @@ export const createSessionManagerForKeeper = async (
 
     async stop(input) {
       if (phase === 'detached' || phase === 'closed') throw releasedFolder()
-      const { sessionId, commandId } = input
+      const { sessionId, commandId = createId() } = input
       assertIdentifier(commandId, 'The command id is not valid.')
       const entries = commandLog(sessionId, commandId)
       checkCommandKind(entries, commandId, 'stop', sessionId)

@@ -308,7 +308,10 @@ export type SessionManager = {
    * Interrupts the open turn and returns `stopped`, or `idle` when there
    * was none. A repeat of the same `commandId` returns the first result.
    */
-  stop: (input: { sessionId: string; commandId: string }) => Promise<StopResult>
+  stop: (input: {
+    sessionId: string
+    commandId?: string
+  }) => Promise<StopResult>
   /**
    * Clears Stop and reopen/failure holds so waiting queued messages can
    * deliver again, returning `released` or `idle` when nothing was held.
@@ -316,7 +319,7 @@ export type SessionManager = {
    */
   releaseQueue: (input: {
     sessionId: string
-    commandId: string
+    commandId?: string
   }) => Promise<ReleaseQueueResult>
   /**
    * Asks the harness to carry on the session's last turn with no new
@@ -413,7 +416,7 @@ export type SessionManager = {
     input: {
       sessionId: string
       approvalId: string
-      commandId: string
+      commandId?: string
     } & (
       | { choiceId: string; note?: string; response?: never }
       | { response: JsonValue; choiceId?: never; note?: never }

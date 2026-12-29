@@ -1,7 +1,7 @@
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { expect, inject, test, vi } from 'vitest'
-import type { SharedEntry } from '../../../events/schema.js'
+import type { PublicEntry } from '../../../events/schema.js'
 import { createSessionManagerForKeeper } from '../../../manager/index.js'
 import {
   testAgentEnvironment,
@@ -71,7 +71,7 @@ const fs=require('node:fs'),rl=require('node:readline').createInterface({input:p
     let manager = await createSessionManagerForKeeper(options)
     const session = { sessionId: 'session' }
     const read = async () => {
-      const rows: SharedEntry[] = []
+      const rows: PublicEntry[] = []
       await manager.read(session, row => {
         rows.push(row)
       })

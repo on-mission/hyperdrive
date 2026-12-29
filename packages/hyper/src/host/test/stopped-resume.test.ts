@@ -1,7 +1,7 @@
 import { mkdtemp, readFile, rm } from 'node:fs/promises'
 import { join } from 'node:path'
 import { expect, inject, test, vi } from 'vitest'
-import type { SharedEntry } from '../../events/schema.js'
+import type { PublicEntry } from '../../events/schema.js'
 import { createSessionManager, cursor } from '../../index.js'
 import { stdioChannel } from '../../test/fake-keeper.js'
 import { testAgentEnvironment, testTempRoot } from '../../test/temp-root.js'
@@ -122,7 +122,7 @@ test.skipIf(keeperBinary === null).each([false, true])(
       if (missing) {
         await expect(sent).resolves.toBe('queued')
         await vi.waitFor(async () => {
-          const entries: SharedEntry[] = []
+          const entries: PublicEntry[] = []
           await manager.read(session, entry => {
             entries.push(entry)
           })

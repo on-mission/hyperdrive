@@ -1019,8 +1019,9 @@ export const connectSessionManager = async (options: {
           ...(input.commandId === undefined
             ? {}
             : { commandId: input.commandId }),
-          direction: input.direction,
-          at: input.at,
+          ...(input.above === undefined
+            ? { below: input.below }
+            : { above: input.above }),
           ...(input.summary === undefined ? {} : { summary: input.summary }),
           ...(input.instructions === undefined
             ? {}
@@ -1208,7 +1209,9 @@ export const connectSessionManager = async (options: {
         {
           operation: 'stop',
           sessionId: input.sessionId,
-          commandId: input.commandId
+          ...(input.commandId === undefined
+            ? {}
+            : { commandId: input.commandId })
         },
         serveResponseSchemas.stop
       )
@@ -1218,7 +1221,9 @@ export const connectSessionManager = async (options: {
         {
           operation: 'releaseQueue',
           sessionId: input.sessionId,
-          commandId: input.commandId
+          ...(input.commandId === undefined
+            ? {}
+            : { commandId: input.commandId })
         },
         serveResponseSchemas.releaseQueue
       )
@@ -1273,7 +1278,9 @@ export const connectSessionManager = async (options: {
                 choiceId: input.choiceId,
                 ...(input.note === undefined ? {} : { note: input.note })
               }),
-          commandId: input.commandId
+          ...(input.commandId === undefined
+            ? {}
+            : { commandId: input.commandId })
         },
         serveResponseSchemas.answerApproval
       )

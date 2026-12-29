@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { expect, test, vi } from 'vitest'
 import { z } from 'zod'
-import type { SharedEntry } from '../../../events/schema.js'
+import type { PublicEntry } from '../../../events/schema.js'
 import { createSessionManager } from '../../../manager/public.js'
 import { claude } from '../index.js'
 import { useBuiltWorker } from './built-worker.js'
@@ -55,7 +55,7 @@ test.skipIf(process.env['HYPER_CLAUDE_LIVE'] !== '1')(
         hostTools: ['echo'],
         prompt: 'Call the echo tool with word papaya and then say its result.'
       })
-      const entries: SharedEntry[] = []
+      const entries: PublicEntry[] = []
       await vi.waitFor(
         async () => {
           entries.length = 0

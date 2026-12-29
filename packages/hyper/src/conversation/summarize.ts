@@ -4,6 +4,7 @@ import { createId } from '../events/id.js'
 import type { JsonValue } from '../events/json.js'
 import { unreadModelName } from '../events/model-name.js'
 import { sharedEntries } from '../events/projection.js'
+import { summarySide } from '../events/public-entry.js'
 import type {
   CommandRequestData,
   LogEntry,
@@ -74,7 +75,12 @@ export type SummarizerHook =
   | Exclude<NonNullable<SummarizeData['summarizer']>, { hook: true }>
   | ((slice: CompactionSlice) => Promise<string>)
 
-export type SummarizeInput = Omit<SummarizeData, 'target' | 'summarizer'> & {
+type SummaryPoint = SummarizeData['target']
+
+export type SummarizeInput = Omit<
+  SummarizeData,
+  'direction' | 'target' | 'summarizer'
+> & {
   sessionId: string
   /**
    * Optional, as on `send`. A repeat with the same id and the same input
@@ -82,8 +88,49 @@ export type SummarizeInput = Omit<SummarizeData, 'target' | 'summarizer'> & {
    * and cannot be retried.
    */
   commandId?: string
-  at: SummarizeData['target']
   summarizer?: SummarizerHook
+} & (
+    | {
+        /** Summarize the turns before this one. */
+        above: SummaryPoint
+        below?: undefined
+      }
+    | {
+        /** Summarize this turn and the turns after it. */
+        below: SummaryPoint
+        above?: undefined
+      }
+  )
+
+/** A summarize as the log records it and its digest is taken over. */
+export type SummarizeRequest = Omit<SummarizeData, 'target' | 'summarizer'> & {
+  sessionId: string
+  commandId?: string
+  at: SummaryPoint
+  summarizer?: SummarizerHook
+}
+
+/** The one point a caller named, refusing none and two. */
+export const summaryPointOf = (input: {
+  sessionId: string
+  above?: SummaryPoint | undefined
+  below?: SummaryPoint | undefined
+}): { above: SummaryPoint } | { below: SummaryPoint } => {
+  if (input.above !== undefined && input.below === undefined)
+    return { above: input.above }
+  if (input.below !== undefined && input.above === undefined)
+    return { below: input.below }
+  throw new HyperFailure('invalid-request', 'Choose above or below.', {
+    sessionId: input.sessionId
+  })
+}
+
+export const summarizeRequestOf = (input: SummarizeInput): SummarizeRequest => {
+  const point = summaryPointOf(input)
+  const { above: _above, below: _below, ...rest } = input
+  return 'above' in point
+    ? { ...rest, direction: 'up', at: point.above }
+    : { ...rest, direction: 'down', at: point.below }
 }
 
 export const formatSliceForPrompt = (slice: CompactionSlice): string => {
@@ -158,7 +205,7 @@ type CompactedEntry = Extract<LogEntry, { type: 'session.compacted' }>
  */
 export const summarizeResultOf = (entry: CompactedEntry): SummarizeResult => ({
   compactionId: entry.compactionId,
-  direction: entry.direction,
+  direction: summarySide(entry.direction),
   pivotTurn: entry.pivotTurn,
   collapsedTurns: entry.collapsedTurns,
   collapsedTurnIds: entry.collapsedTurnIds,
@@ -174,7 +221,7 @@ export const summarizeResultOf = (entry: CompactedEntry): SummarizeResult => ({
 
 /** Select the visible span and freeze the transcript inputs at one history revision. */
 export const planSummary = (
-  input: SummarizeInput,
+  input: SummarizeRequest,
   log: readonly LogEntry[],
   initialBindingId: string | null,
   includePrefix = false,
@@ -303,7 +350,7 @@ export const planSummary = (
   }
   const slice: CompactionSlice = {
     sessionId: input.sessionId,
-    direction: input.direction,
+    direction: summarySide(input.direction),
     pivotTurn,
     collapsedTurns,
     collapsedTurnIds,
@@ -357,7 +404,9 @@ export const planSummary = (
   }
 }
 
-export const summaryOverride = (input: SummarizeInput): string | undefined => {
+export const summaryOverride = (
+  input: SummarizeRequest
+): string | undefined => {
   if (input.summary === undefined) return undefined
   if (input.summary.trim().length === 0)
     throw new HyperFailure(
@@ -369,7 +418,7 @@ export const summaryOverride = (input: SummarizeInput): string | undefined => {
 }
 
 export const summaryHandoff = (
-  input: SummarizeInput,
+  input: SummarizeRequest,
   plan: ReturnType<typeof planSummary>,
   summary: string,
   transcriptPath: string | null,
@@ -500,7 +549,7 @@ const cleanupScratch = async (
 
 const generateSummary = async (
   host: SummaryHost,
-  input: SummarizeInput,
+  input: SummarizeRequest,
   options: SummaryOptions,
   view: ReturnType<typeof projectHistory>,
   plan: Pick<
@@ -1002,7 +1051,7 @@ export const summarizeRange = async (
       'There are no turns to summarize.',
       { sessionId }
     )
-  const summaryInput: SummarizeInput = {
+  const summaryInput: SummarizeRequest = {
     sessionId,
     direction: input.above === undefined ? 'down' : 'up',
     at: target,
@@ -1021,7 +1070,7 @@ export const summarizeRange = async (
         collapsedLastItem: active.at(-1),
         slice: {
           sessionId,
-          direction: 'down',
+          direction: 'below',
           pivotTurn: summaryIds[0]!,
           collapsedTurns: { from: summaryIds[0]!, to: summaryIds.at(-1)! },
           collapsedTurnIds: summaryIds,
@@ -1068,7 +1117,7 @@ export const summarizeRange = async (
 
 export const summarize = async (
   host: SummaryHost,
-  input: SummarizeInput,
+  input: SummarizeRequest,
   options: SummaryOptions
 ): Promise<SummarizeResult> => {
   const sessionId = input.sessionId as SessionId

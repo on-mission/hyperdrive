@@ -1,7 +1,7 @@
 import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { expect, inject, test, vi } from 'vitest'
-import type { SharedEntry } from '../../../events/schema.js'
+import type { PublicEntry } from '../../../events/schema.js'
 import { createTestSessionManager as createSessionManager } from '../../../test/session-manager.js'
 import {
   testAgentEnvironment,
@@ -80,7 +80,7 @@ rl.on('line',line=>{const x=JSON.parse(line);
       const writes = (await readFile(join(root, 'writes'), 'utf8'))
         .trim()
         .split('\n')
-      const entries: SharedEntry[] = []
+      const entries: PublicEntry[] = []
       await manager.read({ ...session, raw: true }, e => {
         entries.push(e)
       })

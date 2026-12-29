@@ -1732,7 +1732,7 @@ export const createRouting = (options: {
 
   const releaseQueue: PublicManager['releaseQueue'] = input =>
     serializeSession(input.sessionId, async () => {
-      const { sessionId, commandId } = input
+      const { sessionId, commandId = createId() } = input
       assertIdentifier(commandId, 'The command id is not valid.')
       const entries = options.commandLog(sessionId, commandId)
       checkCommandKind(entries, commandId, 'release-queue', sessionId)

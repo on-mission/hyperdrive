@@ -11,7 +11,7 @@ import { constants, DatabaseSync } from 'node:sqlite'
 import { fileURLToPath } from 'node:url'
 import { deserialize, serialize } from 'node:v8'
 import { expect, inject, onTestFinished, test, vi } from 'vitest'
-import type { SharedEntry } from '../../events/schema.js'
+import type { PublicEntry } from '../../events/schema.js'
 import type { SessionId } from '../../events/values.js'
 import * as keeperClient from '../../keeper/client.js'
 import type {
@@ -125,7 +125,7 @@ test('a store saved by the previous release is brought up to date at open, witho
     expect(storesToMigrate(dataDirectory)).toEqual([])
 
     const session = { sessionId: 'fixture-session' }
-    const users: Extract<SharedEntry, { type: 'message.user' }>[] = []
+    const users: Extract<PublicEntry, { type: 'message.user' }>[] = []
     await manager.read(session, entry => {
       if (entry.type === 'message.user') users.push(entry)
     })
@@ -647,7 +647,7 @@ test.skipIf(keeperBinary === null)(
         })
       ).resolves.toBe('released')
       await vi.waitFor(async () => {
-        const events: SharedEntry[] = []
+        const events: PublicEntry[] = []
         await reopened.read(session, entry => {
           events.push(entry)
         })

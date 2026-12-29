@@ -388,11 +388,15 @@ const compactedUserMessageSchema = z.object({
   truncated: z.boolean()
 })
 
+/** Which side of the chosen turn a summary covers; `below` takes that turn too. */
+export const summarySideSchema = z.enum(['above', 'below'])
+
 const sessionCompactedSchema = z.object({
   ...envelope,
   type: z.literal('session.compacted'),
   summaryUsage: z.lazy(() => summaryUsageSchema).optional(),
   compactionId: identifierSchema,
+  // The public API says `above` and `below` (see `public-entry.ts`).
   direction: z.enum(['up', 'down']),
   pivotTurn: TurnId.schema,
   collapsedTurns: z.object({
@@ -1917,7 +1921,6 @@ export const approvalAnswerSchema = z.object({
 export const summarizeResultSchema = sessionCompactedSchema
   .pick({
     compactionId: true,
-    direction: true,
     pivotTurn: true,
     collapsedTurns: true,
     collapsedTurnIds: true,
@@ -1929,7 +1932,7 @@ export const summarizeResultSchema = sessionCompactedSchema
     transcriptPath: true,
     nativePrefix: true
   })
-  .extend({ bindingId: identifierSchema })
+  .extend({ direction: summarySideSchema, bindingId: identifierSchema })
 
 export type SummarizeResult = z.infer<typeof summarizeResultSchema>
 
@@ -2517,12 +2520,17 @@ const publicMessageUserSchema = messageUserSchema
 const publicMessageQueuedSchema = messageQueuedSchema
   .omit({ kind: true })
   .extend({ role: writtenRoleSchema.exactOptional() })
+const publicCompactedSchema = sessionCompactedSchema.extend({
+  direction: summarySideSchema
+})
 const publicSchemaFor = (schema: (typeof entrySchemas)[number]) =>
   schema === messageUserSchema
     ? publicMessageUserSchema
     : schema === messageQueuedSchema
       ? publicMessageQueuedSchema
-      : schema
+      : schema === sessionCompactedSchema
+        ? publicCompactedSchema
+        : schema
 const [firstEntrySchema, ...remainingEntrySchemas] = entrySchemas
 
 /** An entry as `read()` and `subscribe()` give it, and the endpoint sends it. */
@@ -2570,13 +2578,15 @@ export const isEvent = (entry: LogEntry) =>
 export type RawEntry = z.infer<typeof rawEntrySchema>
 /** An entry inside Hyper, under the keys the store writes. */
 export type SharedEntry = z.infer<typeof sharedEntrySchema>
-type WithRole<Entry> = Entry extends {
+type AsPublic<Entry> = Entry extends {
   type: 'message.user' | 'message.queued'
 }
   ? Omit<Entry, 'kind'> & { role?: Exclude<MessageRole, 'user'> }
-  : Entry
-/** An entry as consumers get it: a message's stored `kind` is its `role`. */
-export type PublicEntry = WithRole<SharedEntry>
+  : Entry extends { type: 'session.compacted' }
+    ? Omit<Entry, 'direction'> & { direction: 'above' | 'below' }
+    : Entry
+/** An entry as consumers get it: some stored keys have other public names. */
+export type PublicEntry = AsPublic<SharedEntry>
 export type LogEntry = z.infer<typeof logEntrySchema>
 
 /** `Omit` applied to each member of a union, so the arms stay apart. */

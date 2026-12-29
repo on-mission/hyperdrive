@@ -6,7 +6,7 @@ import { expect, inject, test, vi } from 'vitest'
 import { z } from 'zod'
 import { connectSessionManager } from '../../endpoint/client.js'
 import { serveSessionManager } from '../../endpoint/server.js'
-import type { LogEntry, SharedEntry } from '../../events/schema.js'
+import type { LogEntry, PublicEntry } from '../../events/schema.js'
 import { TurnId } from '../../events/turn-id.js'
 import { HyperFailure } from '../../failure.js'
 import * as endedOrWait from '../../host/agent/ended-or-wait.js'
@@ -824,8 +824,8 @@ contractTest(
         await turn('second')
         const original = manager.summarize({
           ...parent,
-          direction: 'up',
-          at: { turnId: TurnId.nth(2) },
+
+          above: { turnId: TurnId.nth(2) },
           summarizer: async () => {
             entered.resolve()
             await release.promise
@@ -1239,8 +1239,8 @@ contractTest(
       await queueBehindStop(manager)
       await manager.summarize({
         ...parent,
-        direction: 'up',
-        at: { turnId: T2 },
+
+        above: { turnId: T2 },
         summary: 'Earlier context'
       })
       expect((await manager.getSession(parent)).queueHold).toBe('stopped')
@@ -1446,8 +1446,8 @@ contractTest.each(['summary', 'restore', 'caller text'] as const)(
         if (kind === 'summary') {
           await manager.summarize({
             ...parent,
-            direction: 'up',
-            at: { turnId: T2 },
+
+            above: { turnId: T2 },
             summary: 'Earlier context'
           })
         } else if (kind === 'restore') {
@@ -1498,8 +1498,8 @@ contractTest(
         beginTarget()
         await manager.summarize({
           ...parent,
-          direction: 'up',
-          at: { turnId: T2 },
+
+          above: { turnId: T2 },
           summary
         })
         expect((await manager.getSession(parent)).vendorSessionId).toBeNull()
@@ -1633,17 +1633,23 @@ contractTest('4.11 summarize', async () => {
   await fixture(async ({ manager, turn, audit }) => {
     for (const text of ['first', 'second', 'third']) await turn(text)
     await expect(
-      manager.summarize({ ...parent, direction: 'up', at: { turnId: T1 } })
+      manager.summarize({ ...parent, above: { turnId: T1 } })
     ).rejects.toMatchObject({
       kind: 'invalid-request',
       message: 'There are no earlier turns above that message to summarize.'
     })
     const result = await manager.summarize({
       ...parent,
-      direction: 'up',
-      at: { turnId: T3 }
+
+      above: { turnId: T3 }
     })
     expect(result.collapsedTurnIds).toEqual(['T1', 'T2'])
+    expect(result.direction).toBe('above')
+    const compacted: PublicEntry[] = []
+    await manager.read({ ...parent, types: ['session.compacted'] }, entry => {
+      compacted.push(entry)
+    })
+    expect(compacted).toMatchObject([{ direction: 'above' }])
     expect(result.transcriptPath).toBeTruthy()
     expect(await readFile(result.transcriptPath ?? '', 'utf8')).toContain(
       'second'
@@ -1664,8 +1670,8 @@ contractTest('4.11 summarize', async () => {
     })
     const request = {
       ...parent,
-      direction: 'up' as const,
-      at: { turnId: T2 },
+
+      above: { turnId: T2 },
       commandId: 'failed-summary',
       summarizer: failure
     }
@@ -1844,8 +1850,8 @@ contractTest('4.13 The same command id on summarize, restore, and switch', () =>
     const hook = vi.fn(async () => 'Exact override for T1')
     const summary = {
       ...parent,
-      direction: 'up' as const,
-      at: { turnId: T2 },
+
+      above: { turnId: T2 },
       commandId: 'summary',
       summarizer: hook
     }
@@ -1949,20 +1955,20 @@ contractTest.each(
           )
           expect(boundary).toBeGreaterThan(0)
           if (i === 0 || i === 3) {
-            const full: SharedEntry[] = []
+            const full: PublicEntry[] = []
             const { epoch } = await next.read({ ...child, raw: true }, e => {
               full.push(e)
             })
             if (epoch === undefined) throw Error('Missing conversation epoch')
             for (const [index, anchor] of full.entries()) {
-              const suffix: SharedEntry[] = []
+              const suffix: PublicEntry[] = []
               await next.read({ ...child, after: anchor.id, raw: true }, e => {
                 suffix.push(e)
               })
               const expected = full.slice(index + 1)
               expect(suffix).toEqual(expected)
               if (anchor.seq === undefined) throw Error('Missing sequence')
-              const resumed: SharedEntry[] = []
+              const resumed: PublicEntry[] = []
               await next.read(
                 { ...child, after: { epoch, seq: anchor.seq }, raw: true },
                 e => {
@@ -2044,8 +2050,8 @@ contractTest.each(
         await expect(
           next.summarize({
             ...children[0]!,
-            direction: 'up',
-            at: { turnId: T2 },
+
+            above: { turnId: T2 },
             summary: 'brief'
           })
         ).resolves.toBeDefined()
@@ -2238,7 +2244,7 @@ contractTest(
       expect(await reopened.getSession(parent)).toMatchObject({
         openApprovalIds: ['unreadable-approval']
       })
-      const read: SharedEntry[] = []
+      const read: PublicEntry[] = []
       await reopened.read(parent, entry => {
         read.push(entry)
       })
@@ -2257,7 +2263,7 @@ contractTest(
     fixture(async ({ manager, turn }) => {
       await turn('first')
       await turn('second')
-      const before: SharedEntry[] = []
+      const before: PublicEntry[] = []
       await manager.read({ ...parent, raw: true }, entry => {
         before.push(entry)
       })
@@ -2265,7 +2271,7 @@ contractTest(
       if (anchor === undefined) throw new Error('Missing retired-store anchor')
       await move(manager, 'other')
       await turn('after replacement')
-      const canonical: SharedEntry[] = []
+      const canonical: PublicEntry[] = []
       const { epoch } = await manager.read({ ...parent, raw: true }, entry => {
         canonical.push(entry)
       })
@@ -2279,16 +2285,16 @@ contractTest(
         })
         const readers = await Promise.all(
           [true, false].map(async raw => {
-            const expected: SharedEntry[] = []
+            const expected: PublicEntry[] = []
             await manager.read({ ...parent, after: anchor, raw }, entry => {
               expected.push(entry)
             })
-            const read: SharedEntry[] = []
+            const read: PublicEntry[] = []
             await remote.read({ ...parent, after: anchor, raw }, entry => {
               read.push(entry)
             })
             expect(read).toEqual(expected)
-            const seen: SharedEntry[] = []
+            const seen: PublicEntry[] = []
             const stop = await remote.subscribe(
               { ...parent, after: anchor, raw },
               entry => {
@@ -2304,7 +2310,7 @@ contractTest(
             return { raw, seen, stop }
           })
         )
-        const sequenced: SharedEntry[] = []
+        const sequenced: PublicEntry[] = []
         const stopSequenced = await remote.subscribe(
           { ...parent, raw: true, after: { epoch, seq } },
           entry => {
@@ -2313,7 +2319,7 @@ contractTest(
         )
         try {
           await turn('live after subscribe')
-          const suffix: SharedEntry[] = []
+          const suffix: PublicEntry[] = []
           await manager.read(
             { ...parent, raw: true, after: { epoch, seq } },
             entry => {
@@ -2322,7 +2328,7 @@ contractTest(
           )
           await vi.waitFor(() => expect(sequenced).toEqual(suffix))
           for (const { raw, seen } of readers) {
-            const expected: SharedEntry[] = []
+            const expected: PublicEntry[] = []
             await manager.read({ ...parent, after: anchor, raw }, entry => {
               expected.push(entry)
             })

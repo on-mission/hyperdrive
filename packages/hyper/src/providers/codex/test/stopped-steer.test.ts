@@ -1,7 +1,7 @@
 import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { expect, inject, test, vi } from 'vitest'
-import type { SharedEntry } from '../../../events/schema.js'
+import type { PublicEntry } from '../../../events/schema.js'
 import { createSessionManagerForKeeper } from '../../../manager/index.js'
 import {
   testAgentEnvironment,
@@ -78,7 +78,7 @@ test.skipIf(binary === null)(
     let manager = await createSessionManagerForKeeper(options)
     const session = { sessionId: 'session' }
     const read = async () => {
-      const entries: SharedEntry[] = []
+      const entries: PublicEntry[] = []
       await manager.read(session, e => {
         entries.push(e)
       })
@@ -131,7 +131,7 @@ test.skipIf(binary === null)(
           e => e.type === 'message.resolved' && e.messageId === 'steer'
         )
       ).toEqual([expect.objectContaining({ outcome: 'unknown' })])
-      const live: SharedEntry[] = []
+      const live: PublicEntry[] = []
       const unsubscribe = await manager.subscribe(
         { ...session, after: null },
         entry => {
