@@ -1008,6 +1008,18 @@ export const createRouting = (options: {
         const ready = await options.host.ensureAgent(session)
         if ('refused' in ready) {
           if (
+            options.phase() !== 'open' ||
+            generation !== generationForSend(sessionId)
+          )
+            return
+          if (message.actNow) {
+            record(sessionId, {
+              type: 'message.resolved',
+              messageId: message.messageId,
+              outcome: 'failed',
+              reason: ready.refused.message || 'The agent could not resume.'
+            })
+          } else if (
             ready.resumeMissing ||
             ready.refused.code === 'resume-target-missing'
           )
@@ -1236,9 +1248,11 @@ export const createRouting = (options: {
   const sendsStarted = new Map<string, InFlightSend[]>()
   const send = async (
     input: Input,
-    generation = generationForSend(input.sessionId)
+    generation = generationForSend(input.sessionId),
+    waitForRecovery = false
   ): Promise<SendRoute> => {
-    if (input.queue !== false) return routeSend(input, generation)
+    if (input.queue !== false)
+      return routeSend(input, generation, waitForRecovery)
     const { sessionId } = input
     const started: InFlightSend = { ended: undefined }
     sendsStarted.set(sessionId, [
@@ -1246,7 +1260,7 @@ export const createRouting = (options: {
       started
     ])
     try {
-      const route = await routeSend(input, generation)
+      const route = await routeSend(input, generation, waitForRecovery)
       started.ended = 'other'
       return route
     } catch (error) {
@@ -1263,7 +1277,8 @@ export const createRouting = (options: {
   }
   const routeSend = async (
     input: Input,
-    generation: number
+    generation: number,
+    waitForRecovery: boolean
   ): Promise<SendRoute> => {
     if (options.phase() === 'detached' || options.phase() === 'closed')
       throw new HyperFailure(
@@ -1276,6 +1291,7 @@ export const createRouting = (options: {
     const queueSend = input.queue ?? true
     const session = sessionId as SessionId
     const recoveryPending =
+      !waitForRecovery &&
       !queueSend &&
       options.phase() === 'open' &&
       options.host.sessionSnapshot({ sessionId: session }).agentGone
@@ -1322,12 +1338,6 @@ export const createRouting = (options: {
       const queuedInLog = log.some(
         entry => entry.type === 'message.queued' && entry.messageId === id
       )
-      const durableQueue =
-        queueSend ||
-        queuedInLog ||
-        (options.phase() === 'open' &&
-          (recoveryPending ||
-            options.host.sessionSnapshot({ sessionId: session }).agentGone))
       const settled = log.findLast(
         entry =>
           entry.type === 'command' &&
@@ -1335,6 +1345,24 @@ export const createRouting = (options: {
           entry.state === 'settled' &&
           entry.commandId === id
       )
+      const recovering =
+        !queueSend &&
+        !waitForRecovery &&
+        options.phase() === 'open' &&
+        (recoveryPending ||
+          options.host.sessionSnapshot({ sessionId: session }).agentGone)
+      // A retry must consult the earlier delivery before it can enter the queue.
+      const durableQueue =
+        queueSend ||
+        queuedInLog ||
+        (recovering &&
+          (previous === undefined ||
+            (settled === undefined &&
+              (await options.host.wasNotSubmitted(session, id)) &&
+              (await options.host.wasNotSubmitted(
+                session,
+                privateCommandId(id, 'steer')
+              )))))
       if (
         settled?.type === 'command' &&
         settled.command === 'send' &&
@@ -1360,7 +1388,7 @@ export const createRouting = (options: {
           isHeld(queue(sessionId)) &&
           retryMayRelease(queue(sessionId), id, true)
         )
-          await releaseStopHold(sessionId, id, options.host.releaseHeldQueue)
+          releaseForQueuedSend(sessionId, id)
         return settled.result
       }
       if (
@@ -1379,7 +1407,7 @@ export const createRouting = (options: {
         requireUserAnswer(input)
         textReply(sessionId, input.text)
       }
-      if (!queueSend && durableQueue && previous === undefined)
+      if (!queueSend && durableQueue && !queuedInLog)
         checkSendGeneration(sessionId, generation)
       if (previous === undefined)
         record(
@@ -1396,17 +1424,14 @@ export const createRouting = (options: {
       // A send lets go of the hold without starting an agent for it: the
       // send's own path starts one if it needs one. A queued send asked
       // again after a crash before it settled lets go only as a retry may.
-      if (
+      const release =
         options.phase() === 'open' &&
         isHeld(queue(sessionId)) &&
         (previous === undefined ||
           !durableQueue ||
           retryMayRelease(queue(sessionId), id, queuedInLog))
-      )
-        await releaseStopHold(sessionId, id, options.host.releaseHeldQueue)
       let result: SendRoute
       if (durableQueue) {
-        const queued = queue(sessionId)
         if (!queuedInLog) {
           const entry = makeEntry(
             sessionId,
@@ -1421,10 +1446,11 @@ export const createRouting = (options: {
           options.append(sessionId, entry)
         }
 
-        if (options.phase() === 'open' && !queued.stopped)
-          options.host.releaseHeldQueue(sessionId as SessionId)
+        if (release) releaseForQueuedSend(sessionId, id)
         result = 'queued'
       } else {
+        if (release)
+          await releaseStopHold(sessionId, id, options.host.releaseHeldQueue)
         try {
           checkSendGeneration(sessionId, generation)
           result = await routeActNow(
@@ -1573,12 +1599,25 @@ export const createRouting = (options: {
     // reopen, a park.
     const ordinal = held.releaseCount
     await release(sessionId as SessionId)
+    const current = queue(sessionId)
+    if (current.stopCount !== held.stopCount) {
+      options.host.holdQueue(sessionId as SessionId, 'stop')
+      return false
+    }
+    if (current.releaseCount !== ordinal) return true
+    recordRelease(sessionId, id, ordinal)
+    return true
+  }
+  const recordRelease = (sessionId: string, id: string, ordinal: number) =>
     record(
       sessionId,
       { type: 'message.released' },
       `queue/released/${sessionId}/${id}/${ordinal}`
     )
-    return true
+  const releaseForQueuedSend = (sessionId: string, id: string): void => {
+    const { releaseCount } = queue(sessionId)
+    options.host.releaseHeldQueue(sessionId as SessionId)
+    recordRelease(sessionId, id, releaseCount)
   }
 
   const releaseQueue: PublicManager['releaseQueue'] = input =>
@@ -2108,7 +2147,7 @@ export const createRouting = (options: {
     },
     foldAdvanced,
     requestClosed(sessionId: string) {
-      const handover = queue(sessionId).queued[0]?.handover
+      const handover = nextQueuedMessage(queue(sessionId))?.handover
       if (
         handover?.state === 'missed' &&
         handover.refusalCode === 'question-open'

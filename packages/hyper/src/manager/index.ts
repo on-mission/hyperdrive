@@ -2012,7 +2012,8 @@ export const createSessionManagerForKeeper = async (
   }
   const send = async (
     input: Parameters<SessionManager['send']>[0],
-    generation?: number
+    generation?: number,
+    waitForRecovery = false
   ) => {
     const providerId = host.sessionSnapshot({
       sessionId: asId(input.sessionId)
@@ -2026,8 +2027,13 @@ export const createSessionManagerForKeeper = async (
         kind: input.kind ?? 'user',
         sessionId: input.sessionId
       })
-    return slowWork(options.report, 'routing-admission', input.sessionId, () =>
-      host.duringWork(() => routing.send(input, generation))
+    return slowWork(
+      options.report,
+      'routing-admission',
+      input.sessionId,
+      () =>
+        host.duringWork(() => routing.send(input, generation, waitForRecovery)),
+      input.commandId
     )
   }
   for (const sessionId of await ids()) {
@@ -2470,7 +2476,8 @@ export const createSessionManagerForKeeper = async (
                 : { metadata: input.metadata }),
               ...(input.kind === undefined ? {} : { kind: input.kind })
             },
-            generation
+            generation,
+            true
           )
         return { sessionId }
       })

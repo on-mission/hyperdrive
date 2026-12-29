@@ -2364,13 +2364,27 @@ test
                   commandId: 'absent',
                   text: 'absent text'
                 })
-        await expect(refused).rejects.toMatchObject({
-          kind: 'conversation-missing',
-          sessionId: session.sessionId,
-          provider: bundle.id,
-          message: missingMessage,
-          cause: { code: 'fixture-conversation-gone' }
-        })
+        if (scenario === 'send') {
+          await expect(refused).resolves.toBe('queued')
+          await vi.waitFor(async () =>
+            expect(await read()).toContainEqual(
+              expect.objectContaining({
+                type: 'message.resolved',
+                messageId: 'absent',
+                outcome: 'failed',
+                reason: missingMessage
+              })
+            )
+          )
+        } else {
+          await expect(refused).rejects.toMatchObject({
+            kind: 'conversation-missing',
+            sessionId: session.sessionId,
+            provider: bundle.id,
+            message: missingMessage,
+            cause: { code: 'fixture-conversation-gone' }
+          })
+        }
       }
       expect((await manager.getSession(session)).vendorSessionId).toBe(original)
       expect(
@@ -2510,10 +2524,20 @@ test.skipIf(keeperBinary === null)(
           commandId: 'second',
           text: 'later'
         })
-      ).rejects.toMatchObject({
-        kind: 'conversation-missing',
-        message,
-        raw: undefined
+      ).resolves.toBe('queued')
+      await vi.waitFor(async () => {
+        const entries: SharedEntry[] = []
+        await manager.read(input, entry => {
+          entries.push(entry)
+        })
+        expect(entries).toContainEqual(
+          expect.objectContaining({
+            type: 'message.resolved',
+            messageId: 'second',
+            outcome: 'failed',
+            reason: message
+          })
+        )
       })
       expect(launches).toHaveBeenCalledTimes(1)
       expect(await manager.getSession(input)).toMatchObject({
