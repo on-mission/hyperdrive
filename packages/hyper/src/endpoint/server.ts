@@ -75,6 +75,7 @@ const statusFor = (kind: FailureKind): number => {
       return 503
     case 'model-unavailable':
     case 'context-too-long':
+    case 'sequence-capacity':
       return 422
     case 'other':
       return 500
@@ -1209,5 +1210,6 @@ const writeRead = async (
 const dropLine = (drop: SubscriberDrop): z.infer<typeof streamDropSchema> => ({
   stream: 'drop',
   reason: drop.reason,
-  lastEventId: drop.lastEventId
+  lastEventId: drop.lastEventId,
+  ...(drop.lastCursor === undefined ? {} : { lastCursor: drop.lastCursor })
 })

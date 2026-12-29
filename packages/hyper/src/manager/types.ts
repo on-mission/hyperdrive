@@ -264,15 +264,13 @@ export type SessionManager = {
     sessionId: string
     fromTurn?: TurnId
     toTurn?: TurnId
-  }) => Promise<
-    {
-      /** Use items for the conversation. turns is a short overview. */
-      turns: ConversationTurn[]
-      items: ConversationItem[]
-      /** The history version taken when the read began (see readTurns). */
-      historyVersion?: HistoryVersion
-    } & Partial<SequencePosition>
-  >
+  }) => Promise<{
+    /** Use items for the conversation. turns is a short overview. */
+    turns: ConversationTurn[]
+    items: ConversationItem[]
+    /** The history version taken when the read began (see readTurns). */
+    historyVersion?: HistoryVersion
+  }>
   ask: (input: { sessionId: string; text: string }) => Promise<string>
   /**
    * Moves the session to another provider. It is refused, with nothing
@@ -451,6 +449,8 @@ export type SessionManager = {
     | (SessionView & {
         /** The session's history version now (see readTurns). */
         historyVersion?: HistoryVersion
+        lastSeq?: number | null
+        epoch?: string
         lastEntryId: string | null
         lastTurn: Extract<SharedEntry, { type: 'turn.completed' }> | null
       })

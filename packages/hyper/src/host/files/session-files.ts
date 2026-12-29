@@ -404,7 +404,16 @@ export const createSessionFiles = (options: {
       historyBase: number,
       hasUserMessages: boolean
     ) {
-      index.promoteReplacement(plan, historyBase, hasUserMessages)
+      const candidate = open(plan.input.sessionId, plan.result.to)
+      try {
+        index.promoteReplacement(
+          { ...plan, sequenceBaseline: candidate.historyGeneration() },
+          historyBase,
+          hasUserMessages
+        )
+      } finally {
+        candidate.close()
+      }
       clearPastViews(plan.input.sessionId)
     },
     reportPreviousError(id: string, value: Incarnation, error: unknown) {

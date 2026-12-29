@@ -19,11 +19,11 @@ export const historyGenerationSchema = `
       )
     )
     .join('\n  ')}
-  CREATE TRIGGER IF NOT EXISTS history_generation_history_insert AFTER INSERT ON history
-    WHEN NEW.position < (SELECT max(position) FROM history) ${bump}
-  CREATE TRIGGER IF NOT EXISTS history_generation_raw_insert AFTER INSERT ON history_raw
+  CREATE TRIGGER IF NOT EXISTS history_generation_history_insert BEFORE INSERT ON history
+    WHEN NEW.position >= 0 AND NEW.position <= (SELECT max(position) FROM history) ${bump}
+  CREATE TRIGGER IF NOT EXISTS history_generation_raw_insert BEFORE INSERT ON history_raw
     WHEN NEW.position <= (SELECT max(position) FROM history)
-      OR NEW.position < (SELECT max(position) FROM history_raw) ${bump}
+      OR NEW.position <= (SELECT max(position) FROM history_raw) ${bump}
 `
 
 export const historyGeneration: StoreStep = {

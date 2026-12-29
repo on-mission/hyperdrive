@@ -37,7 +37,12 @@ import type {
   MessageKind
 } from '../events/schema.js'
 import { logEntrySchema } from '../events/schema.js'
-import { conversationCursorSchema, rowEndSequence } from '../events/sequence.js'
+import {
+  type ConversationCursor,
+  conversationCursorSchema,
+  rowEndSequence,
+  sequenceStride
+} from '../events/sequence.js'
 import { createSequencedProjection } from '../events/sequenced-projection.js'
 import {
   sessionViewSchema,
@@ -496,6 +501,12 @@ export const createSessionManagerForKeeper = async (
    */
   type Entry = import('../events/schema.js').SharedEntry
   type Tail = ReturnType<KeeperHost['readLiveHistory']>['tail']
+  const sequenceCapacity = (sessionId: string) =>
+    new HyperFailure(
+      'sequence-capacity',
+      'This conversation exceeds the available sequence positions.',
+      { sessionId }
+    )
   const unreadable = (sessionId: string, cause: unknown) =>
     cause instanceof HyperFailure && cause.kind === 'session-not-found'
       ? cause
@@ -2864,9 +2875,23 @@ export const createSessionManagerForKeeper = async (
       const unreadable = unreadableView(id)
       if (unreadable !== undefined) return unreadable
       const view = await getSession(input)
-      const historyVersion = host.historyVersion(id)
       const snapshot = host.sessionSnapshot({ sessionId: id })
-      let turn: ReturnType<KeeperHost['lastTurn']>
+      const sequenceView = host.historySnapshot(
+        id,
+        snapshot.expected.historyRevision
+      )
+      if (
+        rowEndSequence(
+          Math.min(
+            sequenceView.historyRevision,
+            snapshot.expected.historyRevision
+          )
+        ) === undefined
+      )
+        throw sequenceCapacity(id)
+      let turn:
+        | (NonNullable<ReturnType<KeeperHost['lastTurn']>> & { seq?: number })
+        | undefined
       if (snapshot.summary.lastCompletedTurn !== undefined) {
         try {
           turn = host.lastTurn(id, snapshot.summary.lastCompletedTurn)
@@ -2874,6 +2899,27 @@ export const createSessionManagerForKeeper = async (
           report(`Could not read the last turn: ${String(error)}`)
         }
       }
+      const sequence = createSequencedProjection(() =>
+        createSharedProjection(id, nameModel, reportRejectedEvent)
+      )
+      const sequenceSlice = timeSlice()
+      let lastSeq: number | null | undefined
+      try {
+        for (const entries of host.historyPages(sequenceView, { raw: true })) {
+          for (const entry of sequence.iterate({ ...sequenceView, entries })) {
+            if (entry.seq === undefined) throw sequenceCapacity(id)
+            if (turn !== undefined && entry.id === turn.id)
+              turn = { ...turn, seq: entry.seq }
+          }
+          await sequenceSlice()
+        }
+        lastSeq = sequence.position().lastSeq
+      } catch (error) {
+        if (error instanceof HyperFailure && error.kind === 'sequence-capacity')
+          throw error
+        report(`Could not read the last sequence position: ${String(error)}`)
+      }
+      const historyVersion = sequenceView.version
       let lastEntryId: string | null = null
       try {
         const cached = host.readReaderCache(id)
@@ -2922,6 +2968,8 @@ export const createSessionManagerForKeeper = async (
       return {
         ...view,
         historyVersion,
+        epoch: sequenceView.epoch,
+        ...(lastSeq === undefined ? {} : { lastSeq }),
         lastEntryId,
         lastTurn: turn ?? null
       }
@@ -2993,7 +3041,8 @@ export const createSessionManagerForKeeper = async (
       const id = asId(input.sessionId)
       if (!hasSession(id)) history(input.sessionId)
       await host.prepareHistory(id)
-      const view = host.historySnapshot(id)
+      const { expected } = host.sessionSnapshot({ sessionId: id })
+      const view = host.historySnapshot(id, expected.historyRevision)
       const historyVersion = view.version
       const epoch = view.epoch
       const cursor =
@@ -3003,18 +3052,25 @@ export const createSessionManagerForKeeper = async (
       const project = createSequencedProjection(() =>
         createSharedProjection(id, nameModel, reportRejectedEvent)
       )
-      const head = rowEndSequence(view.historyRevision) ?? 0
-      if (cursor !== undefined && (cursor.epoch !== epoch || cursor.seq > head))
+      const head = rowEndSequence(
+        Math.min(view.historyRevision, expected.historyRevision)
+      )
+      if (cursor !== undefined && head === undefined) throw sequenceCapacity(id)
+      if (
+        cursor !== undefined &&
+        (cursor.epoch !== epoch || cursor.seq > (head ?? 0))
+      )
         return {
           older: false,
           newer: false,
           historyVersion,
           epoch,
-          through: head,
+          through: head ?? 0,
           reset: true as const
         }
 
       const window: Entry[] = []
+      const lastInRow = new Map<number, number>()
       const after = typeof input.after === 'string' ? input.after : undefined
       let found = after === undefined || input.messages !== undefined
       const pages = host.historyPages(view, { raw: true })
@@ -3022,15 +3078,16 @@ export const createSessionManagerForKeeper = async (
       try {
         for (const entries of pages) {
           for (const entry of project.iterate({ ...view, entries })) {
+            if (input.messages !== undefined && entry.seq !== undefined)
+              lastInRow.set(Math.floor(entry.seq / sequenceStride), entry.seq)
             if (!found) {
               if (entry.id === after) found = true
               continue
             }
-            if (
-              cursor !== undefined &&
-              (entry.seq === undefined || entry.seq <= cursor.seq)
-            )
-              continue
+            if (cursor !== undefined) {
+              if (entry.seq === undefined) throw sequenceCapacity(id)
+              if (entry.seq <= cursor.seq) continue
+            }
             if (!deliversEntry(entry, input)) continue
             if (input.messages === undefined) await onEntry(entry)
             else window.push(entry)
@@ -3059,14 +3116,19 @@ export const createSessionManagerForKeeper = async (
             { sessionId: input.sessionId }
           )
         for (const entry of part.entries) await onEntry(entry)
+        const last = part.entries.at(-1)?.seq
+        const row =
+          last === undefined ? undefined : Math.floor(last / sequenceStride)
+        const pageThrough =
+          row !== undefined && lastInRow.get(row) === last
+            ? rowEndSequence(row)
+            : last
         return {
           older: part.older || (cursor?.seq ?? 0) > 0,
           newer: part.newer,
           historyVersion,
           epoch,
-          through: part.newer
-            ? (part.entries.at(-1)?.seq ?? cursor?.seq ?? 0)
-            : through
+          through: part.newer ? (pageThrough ?? cursor?.seq ?? 0) : through
         }
       }
       if (!found)
@@ -3093,12 +3155,16 @@ export const createSessionManagerForKeeper = async (
           ? conversationCursorSchema.parse(input.after)
           : undefined
       const view = cursor === undefined ? undefined : host.historySnapshot(id)
+      const through =
+        view === undefined ? undefined : rowEndSequence(view.historyRevision)
+      if (view !== undefined && through === undefined)
+        throw sequenceCapacity(id)
       const position =
         view === undefined
           ? undefined
           : {
               epoch: view.epoch,
-              through: rowEndSequence(view.historyRevision) ?? 0
+              through: through ?? 0
             }
       if (
         cursor !== undefined &&
@@ -3113,21 +3179,30 @@ export const createSessionManagerForKeeper = async (
       let joined: Set<Subscription> | undefined
       let removed = false
       let subscription: Subscription | undefined
+      let lastCursor: ConversationCursor | null = null
       subscription = subscribeEntries({
         raw,
         ...(input.types === undefined ? {} : { types: input.types }),
         after,
-        listener: entry => {
-          if (
-            cursor !== undefined &&
-            (entry.seq === undefined || entry.seq <= cursor.seq)
-          )
+        async listener(entry) {
+          if (cursor === undefined) return listener(entry)
+          if (host.historyEpoch(id) !== cursor.epoch) {
+            subscription?.drop?.('epoch-changed')
             return
-          return listener(entry)
+          }
+          if (entry.seq === undefined) {
+            subscription?.drop?.('sequence-capacity')
+            return
+          }
+          if (entry.seq <= cursor.seq) return
+          await listener(entry)
+          lastCursor = { epoch: cursor.epoch, seq: entry.seq }
         },
         initial: [],
         more: true,
-        ...(input.onDrop === undefined ? {} : { onDrop: input.onDrop }),
+        onDrop(drop) {
+          input.onDrop?.(cursor === undefined ? drop : { ...drop, lastCursor })
+        },
         onError(error) {
           options.report?.({
             message: error instanceof Error ? error.message : String(error),
@@ -3184,13 +3259,13 @@ export const createSessionManagerForKeeper = async (
           state = await catchUp(input.sessionId, state, deliver)
           if (state === undefined) {
             sub.protocolError()
-            return sub.close
+            return Object.assign(sub.close, position)
           }
           if (removed || phase !== 'open') {
             // Leaving the replaying set closes it too, so a later sweep has
             // nothing to miss and its listener gets nothing more.
             sub.close()
-            return sub.close
+            return Object.assign(sub.close, position)
           }
           // In one tick from here: the remainder since the last page, the
           // shared live state brought to the same tail, then the join. Rows
@@ -3260,7 +3335,7 @@ export const createSessionManagerForKeeper = async (
         // it already closed, so it ends quietly as a joined one would.
         const ended = removed
         sub.close()
-        if (ended) return sub.close
+        if (ended) return Object.assign(sub.close, position)
         throw error
       } finally {
         waiting.delete(sub)

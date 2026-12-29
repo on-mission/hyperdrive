@@ -496,8 +496,12 @@ export const serveResponseSchemas = {
   getSession: z.union([
     sessionViewSchema.extend({
       historyVersion: historyVersionSchema.exactOptional(),
+      epoch: z.string().exactOptional(),
+      lastSeq: sequenceNumberSchema.nullable().exactOptional(),
       lastEntryId: identifierSchema.nullable(),
-      lastTurn: turnCompletedEntrySchema.nullable()
+      lastTurn: turnCompletedEntrySchema
+        .and(z.object({ seq: sequenceNumberSchema.exactOptional() }))
+        .nullable()
     }),
     unreadableSessionSchema
   ]),

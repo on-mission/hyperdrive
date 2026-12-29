@@ -571,6 +571,7 @@ test('the message index follows a fork seed and then a replacement', async () =>
       )
   }
   await verify()
+  const seedEpoch = view().epoch
   const resumed = DurableSessionStore.open<JsonValue>(directory)
   try {
     await resumed.commit({
@@ -591,6 +592,8 @@ test('the message index follows a fork seed and then a replacement', async () =>
     })
   )
   await verify()
+  expect(view().epoch).not.toBe(seedEpoch)
+  const previousEpoch = view().epoch
   const next = 'next-incarnation' as Incarnation
   const destination = files.incarnation(sessionId, next)
   const nextDefinition = { ...definition, incarnation: next }
@@ -623,4 +626,25 @@ test('the message index follows a fork seed and then a replacement', async () =>
     )
   )
   await verify()
+  expect(view().epoch).toBe(previousEpoch)
+  files.withIndex(sessionId, index => {
+    const plan = index.replacements()[0]
+    if (plan === undefined) throw Error('No committed replacement')
+    index.saveReplacement({
+      ...plan,
+      result: { ...plan.result, firstPrompt: 'pending' }
+    })
+    expect(view().epoch).toBe(previousEpoch)
+    index.saveReplacement({
+      ...plan,
+      input: {
+        ...plan.input,
+        historyChange: item('replacement', {
+          type: 'notice',
+          message: 'corrected marker'
+        }) as JsonValue
+      }
+    })
+  })
+  expect(view().epoch).not.toBe(previousEpoch)
 })

@@ -7,6 +7,7 @@ import {
   jsonObjectSchema,
   jsonValueSchema
 } from './json.js'
+import { conversationCursorSchema } from './sequence.js'
 
 export type { HarnessOptions } from './json.js'
 export { harnessOptionsSchema } from './json.js'
@@ -198,8 +199,16 @@ export const startFields = (
 
 /** Why a subscriber stopped receiving entries, and the last one it got. */
 export const subscriberDropSchema = z.object({
-  reason: z.enum(['buffer-full', 'listener-failed', 'protocol', 'closed']),
-  lastEventId: identifierSchema.nullable()
+  reason: z.enum([
+    'buffer-full',
+    'listener-failed',
+    'protocol',
+    'closed',
+    'epoch-changed',
+    'sequence-capacity'
+  ]),
+  lastEventId: identifierSchema.nullable(),
+  lastCursor: conversationCursorSchema.nullable().exactOptional()
 })
 
 export type SubscriberDrop = z.infer<typeof subscriberDropSchema>

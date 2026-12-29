@@ -1429,11 +1429,16 @@ export const connectSessionManager = async (options: {
       }
       const fail = (
         reason: SubscriberDrop['reason'],
-        lastEventId: string | null
+        lastEventId: string | null,
+        lastCursor?: SubscriberDrop['lastCursor']
       ): void => {
         if (cursor.dropped) return
         cursor.dropped = true
-        input.onDrop?.({ reason, lastEventId })
+        input.onDrop?.({
+          reason,
+          lastEventId,
+          ...(lastCursor === undefined ? {} : { lastCursor })
+        })
       }
       const sequenced = input.after !== null && typeof input.after === 'object'
       const position = Promise.withResolvers<SequencePosition | undefined>()
@@ -1460,7 +1465,11 @@ export const connectSessionManager = async (options: {
           const drop = streamDropSchema.safeParse(value)
           if (drop.success) {
             position.resolve(undefined)
-            fail(drop.data.reason, drop.data.lastEventId ?? cursor.lastEventId)
+            fail(
+              drop.data.reason,
+              drop.data.lastEventId ?? cursor.lastEventId,
+              drop.data.lastCursor
+            )
             stop()
             return
           }

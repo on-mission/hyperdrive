@@ -18,6 +18,7 @@ import type {
   HistoryCursor,
   HistoryEntry,
   HistoryTail,
+  ReplacementPlan,
   SessionDefinition
 } from '../session-store.js'
 import { storeWork } from '../store-work.js'
@@ -95,6 +96,20 @@ const historyEpoch = (generation: readonly unknown[]): string =>
     )
     .digest('hex')
     .slice(0, 32)
+
+const addSegmentGeneration = (
+  generation: unknown[],
+  plan: ReplacementPlan,
+  local: ReturnType<DurableSessionStore<JsonValue>['historyGeneration']>
+): void => {
+  const baseline = plan.sequenceBaseline
+  if (
+    baseline === undefined
+      ? local.rewrite !== null
+      : local.id !== baseline.id || local.rewrite !== baseline.rewrite
+  )
+    generation.push([plan.result.to, local.id, local.rewrite])
+}
 
 export const createSessionHistory = (
   files: SessionFiles,
@@ -189,9 +204,7 @@ export const createSessionHistory = (
         const store = files.open(sessionId, plan.result.to)
         try {
           counters.push(plan.result.to, store.historyVersion())
-          const local = store.historyGeneration()
-          if (local.rewrite !== null)
-            generation.push([plan.result.to, local.id, local.rewrite])
+          addSegmentGeneration(generation, plan, store.historyGeneration())
           revision++
           segments.push({
             incarnation: plan.result.to,
@@ -239,6 +252,33 @@ export const createSessionHistory = (
       } finally {
         if (active !== first) active.close()
       }
+    } finally {
+      first.close()
+    }
+  }
+
+  /** Check a subscription's generation without opening a projection or reading rows. */
+  const epoch = (sessionId: SessionId): string => {
+    const first = files.open(sessionId)
+    try {
+      const root = first.historyGeneration()
+      const generation: unknown[] = [root.id, root.rewrite]
+      const active = first.promotion()?.incarnation
+      for (const plan of first.replacements()) {
+        if (plan.step !== 'committed') continue
+        const incarnation = plan.result.to
+        if (incarnation !== active && !files.has(sessionId, incarnation)) {
+          generation.push([incarnation, 'missing'])
+          continue
+        }
+        const store = files.open(sessionId, incarnation)
+        try {
+          addSegmentGeneration(generation, plan, store.historyGeneration())
+        } finally {
+          store.close()
+        }
+      }
+      return historyEpoch(generation)
     } finally {
       first.close()
     }
@@ -360,12 +400,13 @@ export const createSessionHistory = (
           let rows = 0
           while (from < end && rows < pageRows && events < pageEvents) {
             const to = Math.min(from + chunkRows, end)
-            for (const row of store.historyRange(
-              from,
-              to,
-              raw,
-              segment.bindings
-            )) {
+            const chunk = store.historyRange(from, to, raw, segment.bindings)
+            if (chunk.length === 0 && to < end) {
+              const next = store.nextHistoryPosition(to, end)
+              from = next === undefined ? end : next - 1
+              continue
+            }
+            for (const row of chunk) {
               // A freshly decoded row: its cursor becomes the entry number.
               const entry = row as HistoryEntry<JsonValue>
               if (segment.seeds.has(row.cursor.entry))
@@ -581,6 +622,7 @@ export const createSessionHistory = (
     readLive,
     readLiveNear,
     snapshot,
+    epoch,
     extendSnapshot,
     pages,
     typedPages,

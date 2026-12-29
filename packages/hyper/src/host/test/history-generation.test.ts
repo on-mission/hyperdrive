@@ -1,5 +1,14 @@
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
-import { expect, test } from 'vitest'
+import { expect, onTestFinished, test } from 'vitest'
+import type { Incarnation } from '../../keeper/record.js'
+import { incarnation, sessionId } from '../../test/fake-keeper.js'
+import { fixtureDefinition } from '../../test/fake-provider.js'
+import { createSessionFiles } from '../files/session-files.js'
+import { createSessionHistory } from '../files/session-history.js'
+import { DurableSessionStore } from '../session-store.js'
 import { historyGeneration } from '../store-migrations/14-history-generation.js'
 
 test('a history generation changes on rewrites and stays stable on appends', () => {
@@ -23,6 +32,7 @@ test('a history generation changes on rewrites and stays stable on appends', () 
     expect(generation()).toEqual(initial)
     for (const write of [
       "INSERT INTO history VALUES (2, 'two')",
+      "INSERT OR REPLACE INTO history VALUES (5, 'replaced head')",
       "INSERT INTO history_raw VALUES (5, 'late raw')",
       "INSERT INTO history_raw VALUES (1, 'old raw')",
       "UPDATE history SET value = 'changed' WHERE position = 2",
@@ -41,4 +51,72 @@ test('a history generation changes on rewrites and stays stable on appends', () 
   } finally {
     db.close()
   }
+})
+
+test('ordinary promotions preserve the epoch, and an archived rewrite or loss changes it', () => {
+  const root = mkdtempSync(join(tmpdir(), 'hyper-history-generation-'))
+  onTestFinished(() => rmSync(root, { recursive: true, force: true }))
+  const files = createSessionFiles({ sessionsRoot: root })
+  const history = createSessionHistory(files)
+  const definition = fixtureDefinition(
+    sessionId,
+    incarnation,
+    {},
+    { hash: '', tools: [] }
+  )
+  DurableSessionStore.create(files.root(sessionId), definition).close()
+  const initial = history.epoch(sessionId)
+  const promote = (from: Incarnation, to: Incarnation) => {
+    const current = history.snapshot(sessionId)
+    const definition = { ...current.definition, incarnation: to }
+    DurableSessionStore.create(
+      files.incarnation(sessionId, to),
+      definition
+    ).close()
+    files.withIndex(sessionId, index =>
+      files.promoteReplacement(
+        index,
+        {
+          input: {
+            sessionId,
+            operationId: to,
+            expected: {
+              incarnation: from,
+              historyRevision: current.historyRevision
+            },
+            mode: { kind: 'fresh' },
+            historyChange: { kind: 'replacement' }
+          },
+          definition,
+          result: { from, to, status: 'confirmed' },
+          step: 'committed'
+        },
+        current.historyRevision + 1,
+        false
+      )
+    )
+    expect(history.epoch(sessionId)).toBe(initial)
+  }
+  const archived = 'archived' as Incarnation
+  promote(incarnation, archived)
+  promote(archived, 'active' as Incarnation)
+  expect(history.snapshot(sessionId).epoch).toBe(initial)
+
+  const folder = files.incarnation(sessionId, archived)
+  const db = new DatabaseSync(join(folder, 'session.sqlite'))
+  try {
+    db.exec(
+      "INSERT INTO history_raw VALUES (1, X'00', 0); UPDATE history_raw SET value = X'01'"
+    )
+  } finally {
+    db.close()
+  }
+  const rewritten = history.snapshot(sessionId).epoch
+  expect(rewritten).not.toBe(initial)
+  expect(history.epoch(sessionId)).toBe(rewritten)
+  rmSync(folder, { recursive: true })
+  const missing = history.snapshot(sessionId).epoch
+  expect(missing).not.toBe(rewritten)
+  expect(missing).not.toBe(initial)
+  expect(history.epoch(sessionId)).toBe(missing)
 })

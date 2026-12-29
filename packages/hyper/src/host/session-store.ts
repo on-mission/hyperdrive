@@ -170,6 +170,7 @@ export type ReplacementPlan = {
   }
   resume?: ResumeHandle
   result: ReplacementOutcome
+  sequenceBaseline?: { id: string; rewrite: string | null }
   refusal?: Failure
   step:
     | 'planned'
@@ -1497,7 +1498,14 @@ export class DurableSessionStore<Body extends JsonValue> {
         .prepare(`
         INSERT INTO replacements VALUES (?, ?) ON CONFLICT(id) DO UPDATE SET value = excluded.value
       `)
-        .run(plan.input.operationId, this.encode(plan))
+        .run(
+          plan.input.operationId,
+          this.encode(
+            prior?.sequenceBaseline === undefined
+              ? plan
+              : { ...plan, sequenceBaseline: prior.sequenceBaseline }
+          )
+        )
     }
     if (this.db.isTransaction) save()
     else this.transaction(save)
@@ -1705,6 +1713,15 @@ export class DurableSessionStore<Body extends JsonValue> {
       this.finishTransaction('ROLLBACK')
       throw error
     }
+  }
+
+  nextHistoryPosition(after: number, through: number): number | undefined {
+    const row = this.db
+      .prepare(
+        'SELECT position FROM history WHERE position > ? AND position <= ? ORDER BY position LIMIT 1'
+      )
+      .get(after, through)
+    return row === undefined ? undefined : Number(row['position'])
   }
 
   historyRevision(): number {
