@@ -265,7 +265,12 @@ export const createMessageTail = (
     step: string,
     id: SessionId,
     incarnation: string | (() => string | undefined)
-  ) => StoreWork
+  ) => StoreWork,
+  checkpointPublished?: (
+    id: SessionId,
+    epoch: string,
+    canResume: (seq: number) => boolean
+  ) => void
 ) => {
   let closed = false
   let activeSaver: ReturnType<typeof createMessageTailSaver> | undefined
@@ -529,6 +534,24 @@ export const createMessageTail = (
         check()
         if (background) jobs.check(id)
         return index(id, store => use(store.at(slot)))
+      }
+      const published = (point: MessageTailHead) => {
+        checkpointPublished?.(id, view.epoch, seq => {
+          const row = Math.floor(seq / sequenceStride)
+          const limit = rowEndSequence(row) === seq ? row : row - 1
+          if (
+            point.sequence?.overflow === false &&
+            point.cursor > 0 &&
+            point.cursor <= limit
+          )
+            return true
+          return index(id, store => {
+            const cursor = store.seekCheckpointCursor(limit)
+            const facts =
+              cursor === undefined ? undefined : store.seekMetadata(cursor)
+            return facts?.epoch === view.epoch && facts.complete
+          })
+        })
       }
       if (indexReleases) write(store => store.releases().ensure())
       const covered =
@@ -859,6 +882,7 @@ export const createMessageTail = (
           )
           slice?.end('publishCheckpoint')
           slice = undefined
+          if (retire === undefined) published(saved)
           if (retired !== undefined) {
             for (;;) {
               assertOpen()
@@ -908,6 +932,7 @@ export const createMessageTail = (
           publication(tail.cursor)
         )
       )
+      if (retire !== undefined) published(head)
       finishLayouts()
       slice?.phase('saveTail')
       return false

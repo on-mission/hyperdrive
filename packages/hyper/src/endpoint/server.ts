@@ -637,6 +637,7 @@ const dispatch = async (
       return
     case 'read':
     case 'readEntries':
+    case 'readAfterEntries':
     case 'readTurns':
       await writeRead(manager, body, response)
       return
@@ -1159,7 +1160,7 @@ const writeRead = async (
   manager: SessionManager,
   body: Extract<
     ReturnType<typeof serveRequestSchema.parse>,
-    { operation: 'read' | 'readEntries' | 'readTurns' }
+    { operation: 'read' | 'readEntries' | 'readAfterEntries' | 'readTurns' }
   >,
   response: ServerResponse
 ): Promise<void> => {
@@ -1198,6 +1199,19 @@ const writeRead = async (
           ],
           ...(body.before === undefined ? {} : { before: body.before }),
           ...(body.raw === undefined ? {} : { raw: body.raw })
+        },
+        push
+      )
+    if (body.operation === 'readAfterEntries')
+      return manager.read(
+        {
+          sessionId: body.sessionId,
+          after: body.after,
+          entries: body.entries,
+          ...(body.raw === undefined ? {} : { raw: body.raw }),
+          ...(body.types === undefined
+            ? {}
+            : { types: body.types as readonly SharedEntry['type'][] })
         },
         push
       )

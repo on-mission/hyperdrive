@@ -617,7 +617,7 @@ const createClaude = (input: {
       : createInstallRegistry(sdkOnlyRecipe, claudeProviderId, {
           runInProcess: installSdk(directory)
         })
-  const installed = (): boolean => directory === null || sdkInstalled(directory)
+  const installed = (): boolean => directory !== null && sdkInstalled(directory)
   const signIns = new Set<Promise<void>>()
   const checks = new AbortController()
   const observed: Observed = {
@@ -1287,8 +1287,10 @@ const createClaude = (input: {
   }
 
   const install: Provider['install'] = async options => {
+    // Without a data folder there is nowhere to put the SDK, so only the CLI
+    // counts here: installing it again would not help.
     const state = async () =>
-      typeof locate() !== 'string' || !installed()
+      typeof locate() !== 'string' || (directory !== null && !installed())
         ? ('missing' as const)
         : ('current' as const)
     if (installs.isRunning()) {

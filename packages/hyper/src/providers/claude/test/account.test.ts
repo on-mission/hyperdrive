@@ -61,7 +61,8 @@ vi.mock('../sdk-install.js', async importOriginal => {
   const sdk = await import('@anthropic-ai/claude-agent-sdk')
   return {
     ...original,
-    loadClaudeSdk: async () => sdk
+    loadClaudeSdk: async () => sdk,
+    sdkInstalled: () => true
   }
 })
 
@@ -170,7 +171,8 @@ test('the sign-in link is the one claude printed, byte for byte', async () => {
     'Opening browser to sign in…\nhttps://claude.ai/oauth/authorize?code=true&client_id=c&state=S0meState&code_challenge=Ch4ll&code_challenge_method=S256\n'
   const provider = createClaudeServices({
     clientName: 'test',
-    executable: fake.path
+    executable: fake.path,
+    dataDirectory: temp.folder
   })
   const signIn = await provider.account.signIn!.start({
     signal: new AbortController().signal
@@ -191,7 +193,8 @@ test('a terminal hyperlink gives the link without its control characters', async
   fake.loginOutput = `If the browser didn't open, visit:\n\u001b]8;;${link}\u0007${link}\u001b]8;;\u0007\n`
   const provider = createClaudeServices({
     clientName: 'test',
-    executable: fake.path
+    executable: fake.path,
+    dataDirectory: temp.folder
   })
   const signIn = await provider.account.signIn!.start({
     signal: new AbortController().signal
@@ -205,7 +208,8 @@ test('a terminal hyperlink gives the link without its control characters', async
 test('a probe from before sign-in cannot refill the catalogue cache', async () => {
   const provider = createClaudeServices({
     clientName: 'test',
-    executable: fake.path
+    executable: fake.path,
+    dataDirectory: temp.folder
   })
   const gate = Promise.withResolvers<void>()
   try {
