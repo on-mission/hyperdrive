@@ -227,3 +227,105 @@ test('commit, local diagnostics and seeding append their raw companions without 
     store.close()
   }
 })
+
+test('a legacy journal preserves the committed root suffix when its next archive is missing', async () => {
+  const { encodeSavedValue, decodeSavedValue } = await import(
+    '../saved-value.js'
+  )
+  const root = mkdtempSync(join(tmpdir(), 'hyper-gen-old-journal-'))
+  onTestFinished(() => rmSync(root, { recursive: true, force: true }))
+  const files = createSessionFiles({ sessionsRoot: root })
+  const source = fixtureDefinition(
+    sessionId,
+    incarnation,
+    {},
+    { hash: '', tools: [] }
+  )
+  const append = (store: DurableSessionStore<JsonValue>, id: string) =>
+    store.appendHistory(id, [
+      makeEntry(sessionId, { type: 'notice', message: id }, id, 1) as JsonValue
+    ])
+  const index = DurableSessionStore.create(files.root(sessionId), source)
+  const archived = 'old-child' as Incarnation
+  const active = 'active' as Incarnation
+  const promote = (
+    from: Incarnation,
+    to: Incarnation,
+    admittedAt: number,
+    base: number
+  ) => {
+    const definition = { ...source, incarnation: to }
+    const child = DurableSessionStore.create(
+      files.incarnation(sessionId, to),
+      definition
+    )
+    try {
+      append(child, to)
+    } finally {
+      child.close()
+    }
+    files.promoteReplacement(
+      index,
+      {
+        input: {
+          sessionId,
+          operationId: to,
+          expected: { incarnation: from, historyRevision: admittedAt },
+          mode: { kind: 'fresh' },
+          historyChange: { kind: 'replacement' }
+        },
+        definition,
+        result: { from, to, status: 'confirmed' },
+        step: 'committed'
+      },
+      base,
+      false
+    )
+  }
+  try {
+    append(index, 'root-prompt')
+    append(index, 'root-flush-after-admission')
+    promote(incarnation, archived, 1, 3)
+    promote(archived, active, 4, 5)
+  } finally {
+    index.close()
+  }
+  const db = new DatabaseSync(join(files.root(sessionId), 'session.sqlite'))
+  try {
+    const row = db
+      .prepare('SELECT value FROM replacements WHERE id = ?')
+      .get(archived)
+    if (row === undefined) throw Error('Missing archived replacement')
+    const {
+      historyBase: _base,
+      sequenceBaseline: _seq,
+      ...legacy
+    } = decodeSavedValue(row['value'] as Uint8Array) as {
+      historyBase: number
+      sequenceBaseline: unknown
+    }
+    db.prepare('UPDATE replacements SET value = ? WHERE id = ?').run(
+      encodeSavedValue(legacy),
+      archived
+    )
+  } finally {
+    db.close()
+  }
+  const intact = createSessionHistory(files).snapshot(sessionId)
+  expect(intact.segments.map(({ base, last }) => [base, last])).toEqual([
+    [0, 2],
+    [3, 1],
+    [5, 1]
+  ])
+  rmSync(files.incarnation(sessionId, archived), { recursive: true })
+  const reopened = createSessionHistory(
+    createSessionFiles({ sessionsRoot: root })
+  )
+  const reduced = reopened.snapshot(sessionId)
+  expect(reduced.epoch).not.toBe(intact.epoch)
+  expect(reopened.sequenceHead(sessionId).tail).toEqual(reduced.tail)
+  expect(reduced.segments.map(({ base, last }) => [base, last])).toEqual([
+    [0, 2],
+    [3, 1]
+  ])
+})

@@ -190,9 +190,9 @@ export const createSessionHistory = (
         ? promotion.historyBase
         : plan.historyBase
     )
-    // An intact old chain can recover an intermediate base from its physical
-    // lengths when they still agree with every recorded promotion boundary.
-    // Otherwise its journal only has the source revision at admission.
+    // Recover old bases from the surviving prefix. A missing store prevents
+    // carrying its length forward, but does not erase the preceding bases.
+    // Admission can predate a final flush and supplies no committed cutoff.
     const fromLengths = (): number[] | undefined => {
       let next = index.historyRevision() + 1
       const bases: number[] = []
@@ -201,7 +201,7 @@ export const createSessionHistory = (
         if (bound !== undefined && bound !== next) return undefined
         bases.push(next)
         if (plan.result.to === promotion?.incarnation) return bases
-        if (!files.has(sessionId, plan.result.to)) return undefined
+        if (!files.has(sessionId, plan.result.to)) return bases
         const retired = files.open(sessionId, plan.result.to)
         try {
           next += retired.historyRevision() + 1
@@ -214,14 +214,11 @@ export const createSessionHistory = (
     const inferred = recorded.some(base => base === undefined)
       ? fromLengths()
       : undefined
-    const bases = plans.map(
-      (plan, i) =>
-        recorded[i] ?? inferred?.[i] ?? plan.input.expected.historyRevision + 1
-    )
+    const bases = recorded.map((base, i) => base ?? inferred?.[i])
     let base = 0
     const visit = (
       store: DurableSessionStore<JsonValue>,
-      originalBase: number,
+      originalBase: number | undefined,
       nextBase: number | undefined,
       plan: ReplacementPlan | undefined
     ) => {
@@ -231,7 +228,7 @@ export const createSessionHistory = (
       }
       const position = store.historyRevision()
       const last =
-        nextBase === undefined
+        nextBase === undefined || originalBase === undefined
           ? position
           : Math.min(position, Math.max(0, nextBase - originalBase - 1))
       onSegment?.(store, base, last, plan)
@@ -241,7 +238,7 @@ export const createSessionHistory = (
     for (const [i, plan] of plans.entries()) {
       const incarnation = plan.result.to
       if (incarnation === promotion?.incarnation) {
-        visit(active, bases[i] ?? 0, bases[i + 1], plan)
+        visit(active, bases[i], bases[i + 1], plan)
         continue
       }
       if (!files.has(sessionId, incarnation)) {
@@ -250,7 +247,7 @@ export const createSessionHistory = (
       }
       const store = files.open(sessionId, incarnation)
       try {
-        visit(store, bases[i] ?? 0, bases[i + 1], plan)
+        visit(store, bases[i], bases[i + 1], plan)
       } finally {
         store.close()
       }
