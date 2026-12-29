@@ -281,3 +281,60 @@ test.skipIf(keeperBinary === null)(
     ),
   30_000
 )
+
+// A close waits for launches to settle, then stops whatever Keepers it finds.
+test.skipIf(keeperBinary === null)(
+  'a launch cancelled as its Keeper starts settles only once that Keeper is gone',
+  () =>
+    withAgent(
+      'setInterval(() => {}, 1 << 30)',
+      async ({ directory, processes, stop }) => {
+        await stop(AbortSignal.abort())
+        const cancelled = join(directory, 'cancelled')
+        const store = DurableSessionStore.create(
+          cancelled,
+          fixtureDefinition(
+            sessionId,
+            'cancelled' as Incarnation,
+            { folder: directory },
+            { tools: [], hash: 'none' }
+          )
+        )
+        const controller = new AbortController()
+        const spawning = Promise.withResolvers<void>()
+        const record = store.recordAgentLaunch.bind(store)
+        vi.spyOn(store, 'recordAgentLaunch').mockImplementation(version => {
+          record(version)
+          controller.abort()
+          spawning.resolve()
+        })
+        try {
+          const launch = processes.launch({
+            directory: cancelled,
+            store,
+            provider: fakeProvider(),
+            signal: controller.signal,
+            spec: {
+              command: process.execPath,
+              // Outlasts the request to end, so the stop is still under way.
+              args: [
+                '-e',
+                `process.on('SIGTERM', () => {}); setInterval(() => {}, 1 << 30)`
+              ],
+              cwd: directory,
+              env: testAgentEnvironment(),
+              channels: [{ type: 'stdio', id: stdioChannel }]
+            }
+          })
+          const refused = expect(launch).rejects.toThrow()
+          await spawning.promise
+          await processes.launchesSettled()
+          await expect(processes.connect(cancelled)).resolves.toBeNull()
+          await refused
+        } finally {
+          store.close()
+        }
+      }
+    ),
+  30_000
+)

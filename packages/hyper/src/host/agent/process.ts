@@ -214,16 +214,19 @@ export const createKeeperProcesses = (options: {
       socketRoot: options.socketRoot,
       diagnosticLog: join(directory, 'keeper.log'),
       recordCapBytes: null
-    })
-    spawning.add(startup)
-    try {
-      const keeper = await startup
+    }).then(async keeper => {
+      // Part of the launch: until this stop is over the launch has not
+      // settled, and nothing else may stop the same Keeper.
       if (signal.aborted) {
         await stop(keeper).catch(() => undefined)
         keeper.close()
         signal.throwIfAborted()
       }
       return keeper
+    })
+    spawning.add(startup)
+    try {
+      return await startup
     } catch (error) {
       if (
         error instanceof KeeperSpawnError &&
