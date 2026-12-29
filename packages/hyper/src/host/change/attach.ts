@@ -2,6 +2,7 @@ import type { JsonValue, SessionId } from '../../events/values.js'
 import { type Failed, failure } from '../failed.js'
 import { DurableSessionStore, type RestartPlan } from '../session-store.js'
 import { storeOpenFailure } from '../store-migrations/stores.js'
+import { slowWork } from '../store-work.js'
 import type { AbandonReplacement } from './abandon-replacement.js'
 import type { ChangeContext } from './context.js'
 import type { TakeAway } from './take-away.js'
@@ -57,7 +58,12 @@ export const createAttach = (
           ),
           provider: definition.providerId
         }
-      const keeper = await processes.connect(directory, signal)
+      const keeper = await slowWork(
+        hooks.report,
+        'connect',
+        definition.sessionId,
+        () => processes.connect(directory, signal)
+      )
       if (keeper === null) {
         await agentGone(store)
         return failure(
@@ -66,7 +72,12 @@ export const createAttach = (
         )
       }
       handedOff = true
-      const result = await run(store, keeper, provider, true, signal)
+      const result = await slowWork(
+        hooks.report,
+        'run-ready',
+        definition.sessionId,
+        () => run(store, keeper, provider, true, signal)
+      )
       return result === null ? null : { ...result, provider: provider.id }
     } catch (error) {
       return {
@@ -99,7 +110,9 @@ export const createAttach = (
       }
       signal?.throwIfAborted()
       if (lifecycle.phase() !== 'attaching')
-        await files.prepareHistory(sessionId, lifecycle.hostSignal())
+        await slowWork(hooks.report, 'prepareHistory', sessionId, () =>
+          files.prepareHistory(sessionId, lifecycle.hostSignal())
+        )
       const directory = files.root(sessionId)
       let root: DurableSessionStore<JsonValue> | undefined
       let store: DurableSessionStore<JsonValue> | undefined

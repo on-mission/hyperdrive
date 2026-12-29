@@ -57,3 +57,34 @@ export const storeWork = (
 
 export type StoreWork = ReturnType<typeof storeWork>
 export type StoreSlice = ReturnType<NonNullable<StoreWork>['start']>
+
+/** Reports a slow phase's elapsed time, including time spent awaiting work. */
+export const slowWork = async <T>(
+  report: ((diagnostic: Diagnostic) => void) | undefined,
+  phase: string,
+  sessionId: string,
+  work: () => Promise<T>,
+  commandId?: string
+): Promise<T> => {
+  if (report === undefined) return work()
+  const startedAt = Date.now()
+  const began = performance.now()
+  try {
+    return await work()
+  } finally {
+    const elapsed = performance.now() - began
+    if (elapsed >= 500) {
+      try {
+        report({
+          sessionId,
+          message:
+            `Slow store work ${phase} session=${sessionId}` +
+            (commandId === undefined ? '' : ` commandId=${commandId}`) +
+            ` startedAt=${new Date(startedAt).toISOString()} endedAt=${new Date().toISOString()} elapsedMs=${elapsed.toFixed(1)}`
+        })
+      } catch {
+        // A report observer cannot change the result of store work.
+      }
+    }
+  }
+}

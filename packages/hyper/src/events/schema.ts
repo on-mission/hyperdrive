@@ -818,6 +818,7 @@ const messageUserSchema = z.object({
 const messageQueuedSchema = z.object({
   ...envelope,
   type: z.literal('message.queued'),
+  actNow: z.literal(true).exactOptional(),
   messageId: identifierSchema,
   text: z.string(),
   images: z.array(imageInputSchema).exactOptional(),

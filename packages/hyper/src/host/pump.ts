@@ -258,6 +258,10 @@ export const pump = async <
   readonly signal?: AbortSignal
   readonly ledger?: SessionLedger
   readonly commands?: CommandInbox
+  readonly writeCommandBytes?: (
+    id: string,
+    write: () => ReturnType<KeeperPort['write']>
+  ) => ReturnType<KeeperPort['write']>
   readonly deferredCommands?: {
     next(
       idle: boolean,
@@ -1414,11 +1418,14 @@ export const pump = async <
           if (isPrompt(entry.command)) effects.promptSubmitted?.(entry.id)
           if (entry.command.type === 'steer')
             effects.steerSubmitted?.(entry.id, entry.owningTurnId)
-          receipt = await keeper.write(lease, {
-            opId: id,
-            connection: write.connection,
-            bytes: write.bytes
-          })
+          const writeBytes = () =>
+            keeper.write(lease, {
+              opId: id,
+              connection: write.connection,
+              bytes: write.bytes
+            })
+          receipt = await (input.writeCommandBytes?.(entry.id, writeBytes) ??
+            writeBytes())
         } catch (error) {
           if (error instanceof KeeperRefusal) {
             // The fold has read this command's earlier notes and will see

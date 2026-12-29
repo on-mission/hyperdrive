@@ -20,6 +20,7 @@ import { TurnId } from '../../events/turn-id.js'
 import * as keeperHost from '../../host/host.js'
 import { decodeSavedValue, encodeSavedValue } from '../../host/saved-value.js'
 import { DurableSessionStore } from '../../host/session-store.js'
+import { deferHistoryRepair } from '../../host/store-migrations/deferred-repair.js'
 import { connectKeeper } from '../../keeper/client.js'
 import {
   type MessageAnchor,
@@ -872,6 +873,104 @@ const appTools = {
   helpers: 'allow' as const,
   call: async () => ({ text: 'ok' })
 }
+
+test.skipIf(keeperBinary === null).each([false, true])(
+  'a send is durable while attachment waits for repair (stop during recovery: %s)',
+  async stopDuringRecovery => {
+    const { base, dataDirectory, options, bundle } = await fixture()
+    const manager = await createSessionManager(options)
+    const session = await manager.startSession({
+      sessionId: 'repair-before-send',
+      provider: bundle.id,
+      model: 'fake-model',
+      folder: base,
+      commandId: 'start-repair-fixture',
+      text: ''
+    })
+    await manager.detach()
+    const directory = join(dataDirectory, 'sessions', session.sessionId)
+    const db = new DatabaseSync(join(directory, 'session.sqlite'))
+    try {
+      deferHistoryRepair(db, 'grok-finished-tools')
+    } finally {
+      db.close()
+    }
+    const repair = Promise.withResolvers<boolean>()
+    const repairStarted = Promise.withResolvers<void>()
+    const runRepair = vi
+      .spyOn(DurableSessionStore.prototype, 'repairSavedHistory')
+      .mockImplementation(() => {
+        repairStarted.resolve()
+        return repair.promise
+      })
+    const writes = vi.spyOn(bundle.agent.driver, 'encode')
+    const reopened = await createSessionManager(options)
+    const send = {
+      ...session,
+      commandId: 'send-during-repair',
+      text: 'after repair',
+      queue: false
+    }
+    const promptWrites = () =>
+      writes.mock.calls.filter(([, command]) => command.type === 'prompt')
+    try {
+      const sending = reopened.send(send)
+      await expect(sending).resolves.toBe('queued')
+      await repairStarted.promise
+      const store = DurableSessionStore.open(directory)
+      try {
+        expect(store.commandEvents(send.commandId)).toEqual(
+          expect.arrayContaining([
+            expect.objectContaining({
+              type: 'command',
+              command: 'send',
+              state: 'intent'
+            }),
+            expect.objectContaining({ type: 'message.queued', actNow: true })
+          ])
+        )
+      } finally {
+        store.close()
+      }
+      expect(promptWrites()).toHaveLength(0)
+      if (stopDuringRecovery) {
+        const stopping = reopened.stop({
+          ...session,
+          commandId: 'stop-during-repair'
+        })
+        repair.resolve(false)
+        await expect(stopping).resolves.toBe('stopped')
+        expect(promptWrites()).toHaveLength(0)
+        await reopened.releaseQueue({
+          ...session,
+          commandId: 'release-after-repair'
+        })
+      } else {
+        repair.resolve(false)
+      }
+      await vi.waitFor(async () => {
+        const entries: SharedEntry[] = []
+        await reopened.read(session, entry => {
+          entries.push(entry)
+        })
+        expect(entries).toContainEqual(
+          expect.objectContaining({
+            type: 'message.resolved',
+            messageId: send.commandId,
+            outcome: 'delivered'
+          })
+        )
+      })
+      await expect(reopened.send(send)).resolves.toBe('queued')
+      expect(promptWrites()).toHaveLength(1)
+    } finally {
+      repair.resolve(false)
+      await reopened.close()
+      runRepair.mockRestore()
+      writes.mockRestore()
+    }
+  }
+)
 
 test.skipIf(keeperBinary === null)(
   'another session can read while a queued send keeps refusing',
