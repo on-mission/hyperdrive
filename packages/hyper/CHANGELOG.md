@@ -2,6 +2,10 @@
 
 All notable changes to `@on-mission/hyperdrive` and its Keeper packages. The project follows [Semantic Versioning](https://semver.org); while on 0.x, a breaking change raises the minor version.
 
+## Unreleased
+
+- `status()` for Claude reports `not-installed` when the provider has no `dataDirectory`, instead of ready. Starting a session already failed then, because Hyper runs the Claude Agent SDK from that folder.
+
 ## 0.1.1
 
 - Restoring a long conversation no longer blocks the host: history is read once, in time-sliced pages, and the handoff text is built only when a fresh restore needs it.
