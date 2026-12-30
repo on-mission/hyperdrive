@@ -1816,7 +1816,11 @@ test('a 256-entry typed page slices release fetches and large payload restores',
 
 test.each([
   { mode: 'ordinary', slot: 0, prefix: 'message_tail_' },
-  { mode: 'typed', slot: releaseCoverageSlot, prefix: 'message_tail_typed_' }
+  {
+    mode: 'typed',
+    slot: releaseCoverageSlot,
+    prefix: 'message_tail_packed_v1_'
+  }
 ])('a parked $mode build resumes without leaving abandoned checkpoint chunks', async ({
   mode,
   slot,
@@ -1962,7 +1966,7 @@ test('a reopened tail resumes clearing an invalid typed slot without a typed reb
     })
     try {
       return db
-        .prepare('SELECT count(*) AS total FROM message_tail_typed_payload')
+        .prepare('SELECT count(*) AS total FROM message_tail_packed_v1_payload')
         .get()?.['total']
     } finally {
       db.close()

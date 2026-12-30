@@ -275,6 +275,7 @@ export type HistoryEntry<Body extends JsonValue> = {
   decodeIssues?: readonly HistoryDecodeIssue[]
   missingRawSlots?: true
   rawSlots?: true
+  releaseBytes?: { display: number; raw: number }
   incarnation: Incarnation
   definition: SessionDefinition
   resume: ResumeHandle | undefined
@@ -3284,6 +3285,10 @@ export class DurableSessionStore<Body extends JsonValue> {
   }
 
   private historyRows(raw: HistoryRaw, where: string) {
+    const releaseSizes =
+      raw === 'prepare-slots'
+        ? ', length(history_raw.value) AS raw_length, history_raw.codec AS source_codec'
+        : ''
     const columns =
       raw === true
         ? ', history_raw.value AS raw, history_raw.codec AS raw_codec'
@@ -3297,7 +3302,7 @@ export class DurableSessionStore<Body extends JsonValue> {
           ? 'LEFT JOIN history_raw USING (position)'
           : 'LEFT JOIN history_raw USING (position) LEFT JOIN history_raw_slots USING (position)'
     return this.db.prepare(
-      `SELECT history.position, history.binding, history.source, history.seq, history.value${columns}
+      `SELECT history.position, history.binding, history.source, history.seq, history.value${columns}${releaseSizes}
        FROM history ${joins} ${where}`
     )
   }
@@ -3431,7 +3436,27 @@ export class DurableSessionStore<Body extends JsonValue> {
         saved.issue,
         raw?.issue
       ].filter(issue => issue !== undefined)
+      const releaseBytes =
+        mode === 'prepare-slots'
+          ? {
+              display:
+                value.byteLength +
+                (row['raw_keys'] instanceof Uint8Array
+                  ? row['raw_keys'].byteLength
+                  : 0) +
+                // Legacy raw has to be materialized during replay until keys are saved.
+                (row['raw_position'] != null && keys === undefined
+                  ? Number.POSITIVE_INFINITY
+                  : 0),
+              raw:
+                row['raw_position'] == null ||
+                row['source_codec'] === literalRawHistory
+                  ? Number(row['raw_length'] ?? 0)
+                  : Number.POSITIVE_INFINITY
+            }
+          : undefined
       const head = {
+        ...(releaseBytes === undefined ? {} : { releaseBytes }),
         incarnation,
         definition: binding.definition,
         cursor: { entry: Number(row['position']), eventIndex: null },

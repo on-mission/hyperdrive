@@ -44,6 +44,7 @@ import type {
   TailRawSlot
 } from '../host/message-tail-store.js'
 import {
+  legacyReleaseCoverageSlot,
   releaseCoverageSlot,
   UnreadableMessageTail
 } from '../host/message-tail-store.js'
@@ -81,7 +82,11 @@ const checkpointRows = 256
 const freshnessRows = 2 * checkpointRows
 export const maxEntrySeekRows = 2 * checkpointRows + pageRows
 const entryChunk = 128
-const inlineReleaseBytes = 4 * 1024
+const packedWriteEntries = 64
+const rawReleaseBytes = 256 * 1024
+const packedRangeBytes = 512 * 1024
+const packedRangeEntries = 1024
+const packedPageBytes = 1024 * 1024
 const releaseWriteBytes = 128 * 1024
 const maxReleaseRetryMs = 60_000
 const legacyIndexLogic = `${projectionVersion}:2`
@@ -312,7 +317,7 @@ export const createMessageTail = (
   const queueSweep = (id: SessionId) => {
     if (closed || sweeps.has(id)) return
     sweeps.set(id, { slot: 0, after: undefined })
-    queueCleanup(id, 0, 1, releaseCoverageSlot)
+    queueCleanup(id, 0, 1, legacyReleaseCoverageSlot, releaseCoverageSlot)
   }
   const tailRequested = new Map<SessionId, symbol>()
   const jobs = createHistoryJobScheduler({
@@ -508,6 +513,7 @@ export const createMessageTail = (
   }
 
   const staleReleaseCoverage = Symbol('stale typed release coverage')
+  const deprioritizeReleases = Symbol('defer typed release coverage')
 
   const build = async (
     view: HistorySnapshot,
@@ -534,6 +540,8 @@ export const createMessageTail = (
     }
     const pause = async () => {
       await wait()
+      if (indexReleases && (!jobs.isQuiet(id) || jobs.hasUrgentWork()))
+        throw deprioritizeReleases
       check()
     }
     const yieldPage = async () => {
@@ -643,8 +651,14 @@ export const createMessageTail = (
         indexReleases && selection.saved !== undefined
           ? (write(store => store.releases().through(view.epoch)) ?? 0)
           : 0
+      if (indexReleases) {
+        slice?.end('loadHead')
+        slice = undefined
+        while (write(store => store.trimUnpublishedReleases()))
+          await yieldPage()
+        slice = timing?.start()
+      }
       const releases: TailRelease[] = []
-      let releaseBytes = 0
       const publication = (cursor: number): ReleasePublication | undefined => {
         if (!indexReleases) return undefined
         const through = rowEndSequence(cursor)
@@ -790,15 +804,28 @@ export const createMessageTail = (
         if (staged.length > 0 || releases.length > 0)
           write(store => store.stage(staged, releases))
         releases.length = 0
-        releaseBytes = 0
       }
       slice?.phase('restoreProjection')
-      for (const page of pages(
-        view,
-        head.cursor,
-        foldThrough,
-        'prepare-slots'
-      )) {
+      let replayBytes = fitsProjectionBytes(head.checkpoint, 128 * 1024)
+        ? 128 * 1024
+        : Infinity
+      let replayWork = 0
+      const sourcePages = indexReleases
+        ? wholePages(
+            host.messageTailPages(
+              view,
+              head.cursor,
+              foldThrough,
+              'prepare-slots',
+              {
+                parts: true,
+                rowsPerPage: 8
+              }
+            ),
+            yieldPage
+          )
+        : pages(view, head.cursor, foldThrough, 'prepare-slots')
+      for await (const page of sourcePages) {
         slice?.phase('loadPage')
         for (const row of page) {
           const layout = rawLayout(view, row)
@@ -826,6 +853,13 @@ export const createMessageTail = (
             slice = timing?.start()
           }
         }
+        if (indexReleases) {
+          for (const row of page) {
+            replayBytes += row.releaseBytes?.display ?? 0
+            if (row.type === 'batch')
+              replayWork += row.batch.display.length + row.batch.raw.length
+          }
+        }
         const cursor = page.at(-1)?.cursor.entry
         if (cursor === undefined) continue
         tail.cursor = cursor
@@ -850,34 +884,59 @@ export const createMessageTail = (
               value: null,
               provider: providers?.get(entry.id) ?? null
             }
-            if (isRawSlot(entry)) {
-              const {
-                [rawSlot]: { row, offset },
-                ...frame
-              } = entry
-              release.mode = 'raw'
-              release.value = serialize({
-                frame,
-                position: row.position,
-                offset
-              })
-            } else if (fitsProjectionBytes(entry, inlineReleaseBytes)) {
-              const value = serialize(entry)
-              if (value.byteLength <= inlineReleaseBytes) {
-                release.mode = 'inline'
-                release.value = value
-              }
-            }
+            const slotRef = isRawSlot(entry) ? entry[rawSlot] : undefined
+            const releaseRow = Math.floor(entry.seq / sequenceStride)
+            replayWork++
             if (
-              release.mode === 'replay' &&
-              Math.floor(entry.seq / sequenceStride) - head.savedCheckpoint >
-                releaseReplayRows
+              slotRef !== undefined &&
+              (slotRef.bytes ?? Infinity) <= rawReleaseBytes
             ) {
+              release.mode = 'raw'
+              release.source = slotRef.row.position
+              release.offset = slotRef.offset
+            } else if (
+              slotRef === undefined &&
+              head.savedCheckpoint < releaseRow &&
+              releaseRow - head.savedCheckpoint <= releaseReplayRows &&
+              replayBytes <= packedRangeBytes &&
+              replayWork <= packedRangeEntries
+            ) {
+              release.checkpoint = head.savedCheckpoint
+            } else {
               slice?.end('spillRelease')
               slice = undefined
               saver ??= createMessageTailSaver()
               activeSaver = saver
-              const bytes = await saver.encode(entry, pause)
+              let bytes: Uint8Array
+              if (slotRef === undefined) {
+                bytes = fitsProjectionBytes(entry, 16 * 1024)
+                  ? serialize(entry)
+                  : await saver.encode(entry, pause)
+              } else {
+                const rawPosition = slotRef.row.position
+                const source = view.segments.findLast(
+                  segment => segment.base < rawPosition
+                )
+                if (source === undefined)
+                  throw new UnreadableMessageTail(
+                    'A raw release has no source store.'
+                  )
+                const { [rawSlot]: _, ...frame } = entry as Extract<
+                  SharedEntry,
+                  { type: 'raw' }
+                > & {
+                  [rawSlot]: unknown
+                }
+                // An oversized source is decoded once by the worker and is never
+                // decoded by a typed read just to recover a small frame.
+                bytes = await saver.encodeRaw(
+                  host.messageTailSourcePath(id, source.incarnation),
+                  rawPosition - source.base,
+                  slotRef.offset,
+                  slotRef.incarnation,
+                  frame
+                )
+              }
               await pause()
               for (
                 let offset = 0;
@@ -898,19 +957,17 @@ export const createMessageTail = (
                 await yieldPage()
               }
               release.mode = 'payload'
-              release.value = serialize(bytes.byteLength)
+              release.size = bytes.byteLength
               slice = timing?.start()
             }
             releases.push(release)
-            releaseBytes += 64 + (release.value?.byteLength ?? 0)
           }
           providers?.delete(entry.id)
-          if (++work === entryChunk || releaseBytes >= releaseWriteBytes) {
+          if (++work === entryChunk || releases.length >= packedWriteEntries) {
             slice?.phase('fold')
             if (
               messages.length >= stageLimit ||
-              releases.length >= stageLimit ||
-              releaseBytes >= releaseWriteBytes
+              releases.length >= packedWriteEntries
             )
               flush(stageLimit)
             work = 0
@@ -998,10 +1055,13 @@ export const createMessageTail = (
           head = saved
           messages.length = 0
           releases.length = 0
-          releaseBytes = 0
+          if (saved.savedCheckpoint === cursor) {
+            replayBytes = bytes.byteLength
+            replayWork = 0
+          }
         } else if (
           messages.length >= stageLimit ||
-          releases.length >= stageLimit
+          releases.length >= packedWriteEntries
         )
           flush(stageLimit)
         if (cursor < view.historyRevision) {
@@ -1140,12 +1200,15 @@ export const createMessageTail = (
     )
       releaseRequests.delete(id)
     if (wanted?.state === 'queued' && wanted.epoch === view.epoch) {
+      if (!jobs.isQuiet(id)) return 'idle'
+      if (jobs.hasUrgentWork()) return 'again'
       if (wanted.version !== view.version) {
         wanted.version = view.version
         wanted.revision = view.historyRevision
         wanted.failures = 0
       }
       wanted.state = 'running'
+      const started = performance.now()
       try {
         const through = rowEndSequence(wanted.revision)
         if (through === undefined) throw sequenceCapacity(id)
@@ -1159,14 +1222,25 @@ export const createMessageTail = (
         }
         wanted.state = coverage() >= through ? 'complete' : 'failed'
         if (wanted.state === 'failed') failRelease(wanted)
+        else queueCleanup(id, releaseCoverageSlot)
       } catch (error) {
         if (isParkedHistoryJob(error)) {
           wanted.state = 'queued'
           throw error
         }
+        if (error === deprioritizeReleases) {
+          wanted.state = 'queued'
+          return jobs.isQuiet(id) ? 'again' : 'idle'
+        }
         failRelease(wanted)
         if (!closed)
           report(`Could not update typed entry coverage: ${String(error)}`, id)
+      } finally {
+        if (!closed)
+          report(
+            `typed-release-coverage build ms=${(performance.now() - started).toFixed(1)} queued=${[...releaseRequests.values()].filter(request => request.state === 'queued').length} state=${wanted.state}`,
+            id
+          )
       }
     }
     if (retryOrdinary) throw retryHistoryJob
@@ -1187,6 +1261,8 @@ export const createMessageTail = (
     if (pending !== undefined) {
       const more = index(id, store => {
         const slot = store.at(pending)
+        if (pending === releaseCoverageSlot && store.retireLegacyReleases())
+          return true
         if (slot.hasPendingClear()) return slot.clearRows()
         const payload = slot.stagedPayload()
         return payload !== undefined && slot.discardPayload(payload)
@@ -1349,7 +1425,7 @@ export const createMessageTail = (
       failures: same ? previous.failures : 0,
       retryAt: 0
     })
-    jobs.request(id, true)
+    jobs.request(id)
   }
 
   const decodeRelease = <Value>(bytes: Uint8Array): Value => {
@@ -1376,10 +1452,12 @@ export const createMessageTail = (
     queueSweep(view.sessionId)
     const reading = host.withRecentReader(view.sessionId, async active => {
       const typed = active.at(releaseCoverageSlot)
-      const store =
-        (typed.releases().through(view.epoch) ?? -1) >= through ? typed : active
+      const store = [typed, active.at(legacyReleaseCoverageSlot), active].find(
+        candidate => (candidate.releases().through(view.epoch) ?? -1) >= through
+      )
+      if (store === undefined) return undefined
+      const packed = store.slot === releaseCoverageSlot
       const index = store.releases()
-      if ((index.through(view.epoch) ?? -1) < through) return undefined
 
       const bound = before ?? through + 1
       const slice = timeSlice()
@@ -1402,6 +1480,10 @@ export const createMessageTail = (
         more: true
       }))
       const selected: ReleaseKey[] = []
+      const plannedRanges = new Set<number>()
+      const plannedRaw = new Set<number>()
+      let budget = packedPageBytes
+      let shortened = false
       for (;;) {
         for (const source of streams) {
           if (source.more && source.entries.length === 0) {
@@ -1416,12 +1498,36 @@ export const createMessageTail = (
           if ((stream.entries[0]?.seq ?? -1) > (latest?.entries[0]?.seq ?? -1))
             latest = stream
         if (latest === undefined) break
-        selected.push(latest.entries.shift()!)
+        const next = latest.entries.shift()!
+        if (packed) {
+          const range = next.checkpoint
+          const source = next.source
+          const newRange = range !== undefined && !plannedRanges.has(range)
+          const newSource = source !== undefined && !plannedRaw.has(source)
+          const bytes = newRange
+            ? packedRangeBytes
+            : newSource
+              ? rawReleaseBytes
+              : (next.size ?? 0)
+          if (
+            selected.length > 0 &&
+            ((newRange && plannedRanges.size >= 2) ||
+              (newSource && plannedRaw.size >= 4) ||
+              bytes > budget)
+          ) {
+            shortened = true
+            break
+          }
+          if (range !== undefined) plannedRanges.add(range)
+          if (source !== undefined) plannedRaw.add(source)
+          budget -= bytes
+        }
+        selected.push(next)
         await pause()
         if (selected.length > count) break
       }
-      const older = selected.length > count
-      if (older) selected.pop()
+      const older = shortened || selected.length > count
+      if (selected.length > count) selected.pop()
       const newer =
         before !== undefined &&
         streams.some(source =>
@@ -1432,9 +1538,18 @@ export const createMessageTail = (
       const replayed = new Map<number, SharedEntry>()
       const needed = new Set<number>()
       let lastReplayRow = 0
+      const ends = new Map<number, number>()
       for (const release of selected) {
         if (release.mode === 'replay') {
           needed.add(release.seq)
+          if (release.checkpoint !== undefined)
+            ends.set(
+              release.checkpoint,
+              Math.max(
+                ends.get(release.checkpoint) ?? 0,
+                Math.floor(release.seq / sequenceStride)
+              )
+            )
           lastReplayRow = Math.max(
             lastReplayRow,
             Math.floor(release.seq / sequenceStride)
@@ -1442,23 +1557,40 @@ export const createMessageTail = (
         }
         await pause()
       }
-      const restoreReplay = async (seq: number) => {
-        const row = Math.floor(seq / sequenceStride)
-        const point = await store.checkpointAtOrBefore(
-          row - 1,
-          view.epoch,
-          Math.max(0, row - releaseReplayRows - 1),
-          assertOpen
+      const restoreReplay = async (release: ReleaseKey) => {
+        const row = Math.floor(release.seq / sequenceStride)
+        const cursor = release.checkpoint
+        const point =
+          cursor === 0
+            ? undefined
+            : await store.checkpointAtOrBefore(
+                cursor ?? row - 1,
+                view.epoch,
+                cursor === undefined
+                  ? Math.max(0, row - releaseReplayRows - 1)
+                  : cursor - 1,
+                assertOpen
+              )
+        if (
+          cursor === undefined
+            ? point === undefined && row > releaseReplayRows
+            : cursor > 0 && point?.cursor !== cursor
         )
-        if (point === undefined && row > releaseReplayRows)
           throw new UnreadableMessageTail(
             'A typed entry has no compatible replay checkpoint.'
           )
         const project = projection(view.sessionId, point)
         const start = point?.cursor ?? 0
-        const end = Math.min(start + releaseReplayRows, lastReplayRow)
+        const end =
+          cursor === undefined
+            ? Math.min(start + releaseReplayRows, lastReplayRow)
+            : ends.get(cursor)!
         let work = 0
-        for (const page of pages(view, start, end, raw ? true : 'slots', 8)) {
+        const sourcePages =
+          cursor === undefined
+            ? pages(view, start, end, raw ? true : 'slots', 8)
+            : readPages(view, start, end, 'slots')
+        for (const page of sourcePages) {
           for (const entry of projectPage(project, view, page)) {
             if (entry.seq !== undefined && needed.has(entry.seq))
               replayed.set(entry.seq, entry)
@@ -1472,20 +1604,35 @@ export const createMessageTail = (
       }
       const rawByRow = new Map<
         number,
-        { frame: Extract<SharedEntry, { type: 'raw' }>; offset: number }[]
+        {
+          seq: number
+          frame?: Extract<SharedEntry, { type: 'raw' }>
+          offset: number
+        }[]
       >()
       for (const release of selected) {
         if (release.mode !== 'raw') continue
-        const value = index.value(release.seq)
-        if (value === undefined) continue
-        const { frame, position, offset } = decodeRelease<{
-          frame: Extract<SharedEntry, { type: 'raw' }>
-          position: number
-          offset: number
-        }>(value)
+        const reference =
+          release.source !== undefined
+            ? {
+                position: release.source,
+                offset: release.offset!,
+                frame: undefined
+              }
+            : decodeRelease<{
+                frame: Extract<SharedEntry, { type: 'raw' }>
+                position: number
+                offset: number
+              }>(index.value(release.seq) ?? new Uint8Array())
+        const { frame, position, offset } = reference
+        const item = {
+          seq: release.seq,
+          ...(frame === undefined ? {} : { frame }),
+          offset
+        }
         const group = rawByRow.get(position)
-        if (group === undefined) rawByRow.set(position, [{ frame, offset }])
-        else group.push({ frame, offset })
+        if (group === undefined) rawByRow.set(position, [item])
+        else group.push(item)
         await pause()
       }
       const rawEntries = new Map<number, SharedEntry>()
@@ -1497,22 +1644,26 @@ export const createMessageTail = (
         const source = [...pages(view, position - 1, position, true)]
           .flat()
           .find(row => row.cursor.entry === position && row.type === 'batch')
-        for (const { frame, offset } of references) {
+        for (const { seq, frame, offset } of references) {
           const saved =
             source?.type === 'batch' ? source.batch.raw[offset] : undefined
           if (
             source === undefined ||
             saved === undefined ||
-            frame.seq === undefined ||
-            eventId(`${source.incarnation}/raw/${saved.key}`) !== frame.id
+            (frame !== undefined &&
+              eventId(`${source.incarnation}/raw/${saved.key}`) !== frame.id)
           )
             throw new HyperFailure(
               'other',
               'An indexed raw entry could not be read.',
               { sessionId: view.sessionId }
             )
-          rawEntries.set(frame.seq, {
-            ...frame,
+          rawEntries.set(seq, {
+            formatVersion: 1,
+            id: eventId(`${source.incarnation}/raw/${saved.key}`),
+            sessionId: view.sessionId,
+            type: 'raw',
+            seq,
             at: saved.at,
             ...(saved.label === undefined ? {} : { label: saved.label }),
             frame: saved.frame
@@ -1520,55 +1671,60 @@ export const createMessageTail = (
           await pause()
         }
       }
-      for (let i = selected.length - 1; i >= 0; i--) {
-        const release = selected[i]!
-        let entry: SharedEntry | undefined
-        if (release.mode === 'replay') {
-          if (!replayed.has(release.seq)) await restoreReplay(release.seq)
-          entry = replayed.get(release.seq)
-        } else if (release.mode === 'raw') {
-          entry = rawEntries.get(release.seq)
-        } else {
-          const value = index.value(release.seq)
-          if (value !== undefined && release.mode === 'inline')
-            entry = decodeRelease<SharedEntry>(value)
-          else if (value !== undefined) {
-            const size = decodeRelease<number>(value)
-            const bytes = await index.payload(
-              release.seq,
-              size,
-              assertOpen,
-              pause
-            )
-            // Give a multi-chunk value a fresh turn for its final decode.
-            if (bytes !== undefined) {
-              if (bytes.byteLength > releasePayloadChunk) {
-                await setImmediate()
-                steps = 0
-                assertOpen()
-              } else await pause()
-              entry = decodeRelease<SharedEntry>(bytes)
+      let decoder: ReturnType<typeof createMessageTailSaver> | undefined
+      try {
+        for (let i = selected.length - 1; i >= 0; i--) {
+          const release = selected[i]!
+          let entry: SharedEntry | undefined
+          if (release.mode === 'replay') {
+            if (!replayed.has(release.seq)) await restoreReplay(release)
+            entry = replayed.get(release.seq)
+          } else if (release.mode === 'raw') {
+            entry = rawEntries.get(release.seq)
+          } else {
+            const value = index.value(release.seq)
+            if (value !== undefined && release.mode === 'inline')
+              entry = decodeRelease<SharedEntry>(value)
+            else if (release.size !== undefined || value !== undefined) {
+              const size = release.size ?? decodeRelease<number>(value!)
+              const bytes = await index.payload(
+                release.seq,
+                size,
+                assertOpen,
+                pause
+              )
+              // Give a multi-chunk value a fresh turn for its final decode.
+              if (bytes !== undefined) {
+                if (bytes.byteLength > releasePayloadChunk) {
+                  await setImmediate()
+                  steps = 0
+                  assertOpen()
+                } else await pause()
+                entry = decodeRelease<SharedEntry>(bytes)
+              }
             }
+            if (
+              entry?.type === 'usage' &&
+              nameModel !== undefined &&
+              release.provider !== null
+            )
+              entry = nameUsage(entry, release.provider, nameModel)
           }
           if (
-            entry?.type === 'usage' &&
-            nameModel !== undefined &&
-            release.provider !== null
+            entry === undefined ||
+            entry.seq !== release.seq ||
+            entry.type !== release.type
           )
-            entry = nameUsage(entry, release.provider, nameModel)
+            throw new UnreadableMessageTail(
+              'Could not reconstruct an indexed typed entry.'
+            )
+          entries.push(entry)
+          await pause()
         }
-        if (
-          entry === undefined ||
-          entry.seq !== release.seq ||
-          entry.type !== release.type
-        )
-          throw new UnreadableMessageTail(
-            'Could not reconstruct an indexed typed entry.'
-          )
-        entries.push(entry)
-        await pause()
+        return { entries, older, newer }
+      } finally {
+        await decoder?.close()
       }
-      return { entries, older, newer }
     })
     return reading
       .catch(error => {

@@ -155,12 +155,16 @@ export const createHistoryJobScheduler = ({
       assertOpen()
       if (busy.has(id)) throw parked
     },
+    hasUrgentWork: () =>
+      [...priority].some(
+        id => !busy.has(id) && !pending.has(id) && !retryTimers.has(id)
+      ),
     isRunning: (id: SessionId) => pending.has(id),
     isQuiet: (id: SessionId) => Date.now() >= (quietAt.get(id) ?? 0),
     committed(id: SessionId) {
       if (closed) return
       quietAt.set(id, Date.now() + idlePublishMs)
-      request(id)
+      request(id, true)
     },
     forget(id: SessionId) {
       quietAt.delete(id)

@@ -34,7 +34,12 @@ type SlotRow = {
   frames?: Batch['batch']['raw']
 }
 type ProjectedRawSlot = Extract<SharedEntry, { type: 'raw' }> & {
-  [rawSlot]: { row: SlotRow; offset: number }
+  [rawSlot]: {
+    row: SlotRow
+    offset: number
+    bytes: number
+    incarnation: string
+  }
 }
 export const isRawSlot = (entry: SharedEntry): entry is ProjectedRawSlot =>
   rawSlot in entry
@@ -519,7 +524,17 @@ export const createSharedProjection = (
             frame: frame.frame
           }
           if (slotRow !== undefined)
-            Object.assign(entry, { [rawSlot]: { row: slotRow, offset } })
+            Object.assign(entry, {
+              [rawSlot]: {
+                row: slotRow,
+                offset,
+                incarnation: row.incarnation,
+                bytes:
+                  row.releaseBytes === undefined
+                    ? Infinity
+                    : row.releaseBytes.raw + row.releaseBytes.display
+              }
+            })
           const position = sourceKeyPosition(frame.key)
           let before = prefixes.length
           if (position !== null) {
