@@ -1,6 +1,10 @@
+<img src="docs/assets/hyperdrive-title-small.gif" width="100%" alt="Hyperdrive">
+
 # Hyperdrive
 
 Hyperdrive (Hyper for short) is a TypeScript library for running coding agents: Claude Code, Codex, Cursor, Grok CLI and Antigravity. You start agents, send them messages, answer their questions and read everything they say through one API, whichever one you use. Agents keep running when your program exits, and you can pick them up again later.
+
+[Still image](docs/assets/hyperdrive-title.png)
 
 ## Install
 
@@ -52,6 +56,8 @@ await manager.close()
 Save it as `quickstart.mts` and run `node quickstart.mts`. The package is ESM only: to use a `.ts` or `.js` file instead, set `"type": "module"` in your `package.json`, which `npm init -y` doesn't do.
 
 If Codex is `not-installed` or `not-signed-in`, install or sign in to it first. [Hyper can do both for you](docs/getting-started.md#check-that-it-is-ready).
+
+<img src="docs/assets/hyperdrive-plugged-in.png" width="100%" alt="Four coding harnesses plugged into Hyperdrive">
 
 ## The API
 
