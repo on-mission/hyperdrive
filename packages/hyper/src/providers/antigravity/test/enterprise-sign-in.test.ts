@@ -14,6 +14,31 @@ import { writeEnterpriseSettings } from '../enterprise-sign-in.js'
 import { createAntigravityServices } from '../services.js'
 import { antigravitySetup } from '../setup.js'
 
+vi.mock('../history.js', () => ({
+  readAntigravityHistory: async () => ({
+    records: [],
+    sources: [
+      {
+        provider: 'antigravity',
+        folders: ['Antigravity local history'],
+        found: true,
+        unlistedFolders: 0,
+        files: 1,
+        filesSkipped: 0,
+        filesFromCache: 0,
+        unreadableFiles: 0,
+        failedFiles: 0,
+        records: 0,
+        duplicates: 0,
+        malformed: 0,
+        pending: 0,
+        earliestAt: null,
+        durationMs: 0
+      }
+    ]
+  })
+}))
+
 const temporary = async () => {
   const dir = await mkdtemp(join(tmpdir(), 'hyper-agy-enterprise-'))
   onTestFinished(() => rm(dir, { recursive: true, force: true }))
@@ -103,6 +128,13 @@ const path = require('node:path');
 const readline = require('node:readline');
 const args = process.argv.slice(2);
 if (args.includes('--version')) { console.log('1.6.2'); process.exit(0); }
+if (args[0] === 'conversations' && args[1] === 'clean') {
+  const id = args.at(-1);
+  if (args.includes('--help')) { console.log('Usage: conversations clean [id...]'); process.exit(0); }
+  if (args.includes('--dry-run')) { console.log(['Matched 1 conversation(s) to delete (416.0 KB on disk):','  ID                                    SIZE      MODIFIED    ROLE  TITLE','  ' + id + '  416.0 KB  2026-12-29  main  (untitled)','','Dry run only; no changes made.'].join('\\n')); process.exit(0); }
+  if (args.includes('--yes')) process.exit(0);
+  process.exit(1);
+}
 if (args[0] === 'login' && args[1] === '--no-browser') {
   const settings = fs.readFileSync(path.join(process.env.HOME, '.gemini', 'antigravity-cli', 'settings.json'), 'utf8');
   const { project, location } = JSON.parse(settings).gcp;
@@ -121,7 +153,7 @@ if (args[0] === 'login' && args[1] === '--no-browser') {
   readline.createInterface({ input: process.stdin }).on('line', line => {
     const { id, method } = JSON.parse(line);
     if (method === 'initialize') send(id, { authMethods: [{ id: 'oauth-personal' }] });
-    if (method === 'session/new') send(id, { sessionId: 'test-session' });
+    if (method === 'session/new') send(id, { sessionId: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa' });
   });
 }
 `
