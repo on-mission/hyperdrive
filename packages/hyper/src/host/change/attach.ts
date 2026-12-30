@@ -34,6 +34,7 @@ export const createAttach = (
 ) => {
   const { files, lifecycle, roster, providerFor, processes, runner, hooks } =
     context
+  const openOptions = hooks.report === undefined ? undefined : { measure: true }
   const { run, gone: agentGone } = runner
   const { abandonReplacement } = abandonment
   const deferred = new Set<SessionId>()
@@ -123,7 +124,7 @@ export const createAttach = (
           await slowWork(hooks.report, 'prepareHistory', sessionId, () =>
             files.prepareHistory(sessionId, lifecycle.hostSignal())
           )
-        root = DurableSessionStore.open<JsonValue>(directory)
+        root = DurableSessionStore.open<JsonValue>(directory, openOptions)
         const scratch =
           lifecycle.phase() === 'attaching'
             ? root.scratchOwnership()
@@ -154,7 +155,7 @@ export const createAttach = (
         store =
           active === directory
             ? root
-            : DurableSessionStore.open<JsonValue>(active)
+            : DurableSessionStore.open<JsonValue>(active, openOptions)
         if (store.pendingHistoryRepairs().includes('grok-finished-tools')) {
           // The Keeper can keep running. Restore its saved tool memory on
           // first use, after the repair has made the history and state agree.

@@ -170,7 +170,11 @@ export const createSessionFactory = ({
                 (sourceHistory ?? savedSnapshot(files, scratch.sourceSessionId))
                   .resume?.vendorSessionId ?? null
             }
-      const store = DurableSessionStore.create<JsonValue>(directory, definition)
+      const store = DurableSessionStore.create<JsonValue>(
+        directory,
+        definition,
+        hooks.report !== undefined
+      )
       let pumping = false
       try {
         store.stageCreation(

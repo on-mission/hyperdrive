@@ -55,7 +55,8 @@ export const storeWork = (
     start,
     finish(
       details?: string,
-      wall?: { startedAt: number; endedAt: number; elapsedMs: number }
+      wall?: { startedAt: number; endedAt: number; elapsedMs: number },
+      writer?: { writeDiagnostics(): string }
     ) {
       if ((wall?.elapsedMs ?? total) < 500) return
       const times = [...phases]
@@ -68,7 +69,8 @@ export const storeWork = (
             `Slow store work ${step} session=${sessionId} incarnation=${(typeof incarnation === 'function' ? incarnation() : incarnation) ?? 'unknown'} ` +
             `startedAt=${new Date(wall?.startedAt ?? startedAt!).toISOString()} endedAt=${new Date(wall?.endedAt ?? endedAt).toISOString()} ` +
             `syncMs=${total.toFixed(1)} cpuMs=${totalCpu.toFixed(1)} maxSliceMs=${maxSlice.toFixed(1)} maxSliceCpuMs=${maxSliceCpu.toFixed(1)} ${times}` +
-            (details === undefined ? '' : ` ${details}`)
+            (details === undefined ? '' : ` ${details}`) +
+            (writer === undefined ? '' : ` ${writer.writeDiagnostics()}`)
         })
       } catch {
         // A report observer cannot change the result of store work.
