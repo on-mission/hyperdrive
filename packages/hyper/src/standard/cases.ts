@@ -697,7 +697,7 @@ export const cases: Record<string, Case> = {
       const manager = await open(root, [id], '')
       try {
         const list = await manager.listCommands({
-          providerId: id,
+          provider: id,
           folder: root
         })
         const skill = list.commands.find(
@@ -711,7 +711,7 @@ export const cases: Record<string, Case> = {
           folder: root,
           ...(await lowestSelection(manager, id)),
           commandId: 'skill',
-          text: noTools(`For this reply, use ${skill.invoke} please.`)
+          prompt: noTools(`For this reply, use ${skill.invoke} please.`)
         })
         await processes(manager, sessionId)
         const entries = await turns(manager, sessionId, 1)
