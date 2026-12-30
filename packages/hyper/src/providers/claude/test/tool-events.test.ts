@@ -13,7 +13,7 @@ const fixture = JSON.parse(
 ) as { cases: { name: string; frames: unknown[]; events: unknown[] }[] }
 
 const replay = () => {
-  const bundle = claude()
+  const bundle = claude({ clientName: 'Hyper' })
   const state = bundle.agent.fold.initial({
     nodeBinary: process.execPath,
     mode: 'new',

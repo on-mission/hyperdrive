@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { expect, inject, test, vi } from 'vitest'
 import { createId } from '../../../events/id.js'
-import type { SharedEntry } from '../../../events/schema.js'
+import type { PublicEntry } from '../../../events/schema.js'
 import { createSessionManager } from '../../../index.js'
 import { builtCursor, ensureCursorSdkInstalled } from './live-host.js'
 
@@ -19,7 +19,7 @@ const log = async (line: string): Promise<void> => {
 }
 
 const assertShellRanForMarker = (
-  entries: SharedEntry[],
+  entries: PublicEntry[],
   marker: string
 ): void => {
   const proof = `${marker}.proof.txt`
@@ -59,9 +59,9 @@ const assertShellRanForMarker = (
   }
 }
 
-const shellApprovals = (entries: SharedEntry[]) =>
+const shellApprovals = (entries: PublicEntry[]) =>
   entries.filter(
-    (entry): entry is Extract<SharedEntry, { type: 'approval.requested' }> =>
+    (entry): entry is Extract<PublicEntry, { type: 'approval.requested' }> =>
       entry.type === 'approval.requested' &&
       entry.request !== null &&
       typeof entry.request === 'object' &&
@@ -94,13 +94,13 @@ const runPrintfTurn = async (
   sessionId: string,
   marker: string,
   folder: string
-): Promise<SharedEntry[]> => {
+): Promise<PublicEntry[]> => {
   const proofFile = join(folder, `${marker}.proof.txt`)
-  const entries: SharedEntry[] = []
+  const entries: PublicEntry[] = []
   await manager.send({
     queue: false,
     sessionId,
-    text: `Run exactly one shell command that writes ${marker} into ${proofFile} (use printf). Reply ${marker}_ONLY.`,
+    prompt: `Run exactly one shell command that writes ${marker} into ${proofFile} (use printf). Reply ${marker}_ONLY.`,
     commandId: createId()
   })
   await vi.waitFor(
@@ -154,7 +154,7 @@ test.skipIf(process.env['HYPER_CURSOR_LIVE'] !== '1' || keeperBinary === null)(
         model,
         settings: { permission: 'full' },
         commandId: createId(),
-        text: 'Reply READY_ONLY.'
+        prompt: 'Reply READY_ONLY.'
       })
       await waitIdle(manager, sessionId)
       const pidAfterStart = await agentPid(manager, sessionId)
@@ -184,11 +184,11 @@ test.skipIf(process.env['HYPER_CURSOR_LIVE'] !== '1' || keeperBinary === null)(
         expect(pidAfterAcceptEdits).not.toBe(pidAfterStart)
 
       const askProof = join(folder, 'PERM_ASK_B.proof.txt')
-      const askEntries: SharedEntry[] = []
+      const askEntries: PublicEntry[] = []
       await manager.send({
         queue: false,
         sessionId,
-        text: `Run exactly one shell command that writes PERM_ASK_B into ${askProof} (use printf). Reply PERM_ASK_B_ONLY.`,
+        prompt: `Run exactly one shell command that writes PERM_ASK_B into ${askProof} (use printf). Reply PERM_ASK_B_ONLY.`,
         commandId: createId()
       })
       await vi.waitFor(
@@ -232,7 +232,7 @@ test.skipIf(process.env['HYPER_CURSOR_LIVE'] !== '1' || keeperBinary === null)(
         expect(pidAfterFullAgain).not.toBe(pidAfterAcceptEdits)
 
       await runPrintfTurn(manager, sessionId, 'PERM_FULL_C', folder)
-      const allAfterC: SharedEntry[] = []
+      const allAfterC: PublicEntry[] = []
       await manager.read({ sessionId }, entry => {
         allAfterC.push(entry)
       })

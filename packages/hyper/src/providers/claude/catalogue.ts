@@ -46,8 +46,7 @@ const rowSchema = z.object({
   supportsEffort: z.boolean().optional(),
   supportedEffortLevels: z.array(z.string().min(1)).optional(),
   supportsFastMode: z.boolean().optional(),
-  supportsAutoMode: z.boolean().optional(),
-  overflow: z.boolean().optional()
+  supportsAutoMode: z.boolean().optional()
 })
 
 type Row = z.infer<typeof rowSchema>
@@ -113,28 +112,6 @@ const effortLabel = (id: string): string => {
 // A level Claude lists that the SDK's `effort` start option cannot carry.
 const unsendableEffort = (level: string): string =>
   `Claude listed effort "${level}", and this SDK cannot send it.`
-
-/** The aliases Hyper recommends, best first. */
-const recommendedAliases = ['opus', 'fable'] as const
-
-// The recommended aliases lead, in their own order.
-const rankedAliases: readonly string[] = [
-  ...recommendedAliases,
-  'sonnet',
-  'haiku'
-]
-
-const aliasRank = (value: string): number | null => {
-  const index = rankedAliases.indexOf(value)
-  return index === -1 ? null : index
-}
-
-const rank = (row: Row, id: string): number => {
-  const alias = aliasRank(row.value)
-  if (alias !== null) return alias
-  if (row.value === id) return rankedAliases.length
-  return rankedAliases.length + 1
-}
 
 const effortOption = (row: Row): SelectOption | null => {
   if (row.supportsEffort !== true) return null
@@ -285,35 +262,20 @@ const interactionOption = (): SelectOption => ({
   ]
 })
 
-const modelFrom = (
-  id: string,
-  rows: readonly [Row, ...Row[]],
-  pace: FastMode
-): CatalogueModel => {
-  const [first, ...rest] = rows
-  const winner = rest.reduce(
-    (left, right) => (rank(left, id) <= rank(right, id) ? left : right),
-    first
-  )
+const modelFrom = (id: string, row: Row, pace: FastMode): CatalogueModel => {
   const description =
-    winner.description !== undefined && winner.description.length > 0
-      ? winner.description
+    row.description !== undefined && row.description.length > 0
+      ? row.description
       : undefined
-  const recommended = rows.some(
-    row =>
-      recommendedAliases.some(alias => alias === row.value) &&
-      row.overflow !== true
-  )
   return {
     id,
     ...pick(ClaudeModelId.parse(id), ['maker', 'family', 'version']),
     contextWindow: ContextWindow.fromTable(claudeContextWindows, id),
-    displayName: winner.displayName,
+    displayName: row.displayName,
     ...(description === undefined ? {} : { description }),
-    recommended,
     options: sift([
-      effortOption(winner),
-      winner.supportsFastMode === true ? speedOption(pace) : null,
+      effortOption(row),
+      row.supportsFastMode === true ? speedOption(pace) : null,
       permissionOption(),
       interactionOption()
     ])
@@ -371,10 +333,9 @@ const fromInit = (init: unknown, fetchedAt: number): ClaudeCatalogueResult => {
   )
   const models = sift(
     listify(grouped, (id, groupedRows) => {
-      const [first, ...rest] = groupedRows ?? []
-      return first === undefined
-        ? null
-        : modelFrom(id, [first, ...rest], pace.data)
+      // Rows that name the same model: Claude's first one describes it.
+      const first = groupedRows?.[0]
+      return first === undefined ? null : modelFrom(id, first, pace.data)
     })
   )
   const listedIds = new Set(models.map(model => model.id))
@@ -382,11 +343,6 @@ const fromInit = (init: unknown, fetchedAt: number): ClaudeCatalogueResult => {
     namedDefault.kind === 'named' && listedIds.has(namedDefault.id)
       ? namedDefault.id
       : null
-  const fallback =
-    namedDefault.kind === 'absent'
-      ? models.find(model => model.recommended)?.id
-      : undefined
-  const defaultModelId = named ?? fallback
   const stamped = models.map(model =>
     named !== null && model.id === named
       ? { ...model, vendorDefault: true }
@@ -396,7 +352,7 @@ const fromInit = (init: unknown, fetchedAt: number): ClaudeCatalogueResult => {
     provider: 'claude',
     plan: status.account.plan,
     fetchedAt,
-    ...(defaultModelId === undefined ? {} : { defaultModelId }),
+    ...(named === null ? {} : { defaultModelId: named }),
     models: stamped
   })
   if (!parsed.success) {

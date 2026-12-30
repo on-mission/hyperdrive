@@ -3,15 +3,17 @@ import type { HostCommand, HostPromptMessage } from './commands.js'
 
 const promptMessageOf = ({
   metadata: _metadata,
+  kind,
   ...message
-}: HostPromptMessage): PromptMessage => message
+}: HostPromptMessage): PromptMessage =>
+  kind === undefined ? message : { ...message, role: kind }
 
 const inFront = (handoff: string, text: string): string =>
   [handoff, text].filter(part => part !== '').join('\n\n')
 
 /**
  * A host command as the provider receives it: plain text, and the message's
- * role (`kind`). `metadata` is the log's own and stays out. A pending handoff
+ * role, which the store calls `kind`. `metadata` is the log's own and stays out. A pending handoff
  * goes beside the text as `context` for a driver that takes it as an item,
  * and in front of the text (a batch's first message) for one that does not,
  * so it is never dropped.
@@ -37,13 +39,13 @@ export const providerCommandOf = (
       ]
     }
   }
-  if (
-    command.type === 'answer' ||
-    command.type === 'reply' ||
-    command.type === 'prompt' ||
-    command.type === 'steer'
-  ) {
+  if (command.type === 'answer' || command.type === 'reply') {
     const { metadata: _metadata, ...rest } = command
+    return rest
+  }
+  if (command.type === 'prompt' || command.type === 'steer') {
+    const { metadata: _metadata, kind, ...message } = command
+    const rest = kind === undefined ? message : { ...message, role: kind }
     if (handoff === undefined || rest.type !== 'prompt') return rest
     return asItem
       ? { ...rest, context: handoff }

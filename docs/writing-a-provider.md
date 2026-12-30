@@ -65,7 +65,7 @@ import {
   type Provider,
   type ProviderSupport,
   type SessionEventInput
-} from '@on-mission/hyperdrive'
+} from '@on-mission/hyperdrive/provider'
 
 /** What the harness says. */
 type Frame =
@@ -98,7 +98,7 @@ const toLine = (message: JsonValue): Uint8Array =>
 
 ```ts
 const support: ProviderSupport = {
-  messageKinds: ['user'],
+  messageRoles: ['user'],
   changeModel: false,
   handoff: { deliver: true, inlineContext: false },
   fork: { latest: false, throughTurn: false, ephemeral: false },
@@ -329,25 +329,25 @@ What each part of `agent` does:
 ```ts
 import { createSessionManager } from '@on-mission/hyperdrive'
 
-const manager = await createSessionManager({
+const hyper = await createSessionManager({
   dataDirectory: './echo-data',
   providers: [echo()]
 })
 
-const { sessionId } = await manager.startSession({
+const { sessionId } = await hyper.startSession({
   provider: 'echo',
   folder: process.cwd(),
   model: 'echo-1',
-  text: 'Hello'
+  prompt: 'Hello'
 })
 
 const finished = Promise.withResolvers<void>()
-await manager.subscribe({ sessionId, after: null }, entry => {
+await hyper.subscribe({ sessionId, after: null }, entry => {
   if (entry.type === 'text.completed') console.log(entry.text)
   if (entry.type === 'turn.completed') finished.resolve()
 })
 await finished.promise
-await manager.close()
+await hyper.close()
 ```
 
 Run it with `node echo-provider.ts`. It prints `You said: Hello`.
@@ -367,7 +367,7 @@ Add what your harness can do, one piece at a time. For each piece, set the `supp
 | refuse a message | | `prompt-rejected` |
 | fail beyond recovery | | `problem` |
 
-Optional parts of the provider object add more: `setup` (install steps), `models` (a model list), `commands` (slash commands and skills), `usageHistory`, and `close` (release what your provider holds). A sign-in goes in `account.signIn`, and plan limits in `account.limits`.
+Optional parts of the provider object add more: `configure` (the Node.js to run helper programs with, and a `report` function for problems no call returns: a provider never prints), `setup` (install steps), `models` (a model list), `commands` (slash commands and skills), `usageHistory`, and `close` (release what your provider holds). A sign-in goes in `account.signIn`, and plan limits in `account.limits`.
 
 ## What Hyper does with a broken provider
 

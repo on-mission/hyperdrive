@@ -1,5 +1,6 @@
 import type { BuiltInProvider, ProviderAgent } from '../contract.js'
 import type { ProviderOptions } from '../index.js'
+import { providerReport } from '../report.js'
 import { ToolSocket } from '../tool-socket.js'
 import { codexApplied } from './catalogue.js'
 import { createDriver } from './driver.js'
@@ -59,12 +60,13 @@ const createAgent = (
 
 /** Configure the Codex harness and its optional setup and account services. */
 export const codex = (
-  options: ProviderOptions = { clientName: 'Hyper' }
+  options: ProviderOptions
 ): BuiltInProvider<State, Body> => {
-  const metadata = createCodexServices(options)
+  const reports = providerReport('codex')
+  const metadata = createCodexServices(options, reports.line)
   let services: typeof metadata | undefined = metadata
   const current = () => {
-    services ??= createCodexServices(options)
+    services ??= createCodexServices(options, reports.line)
     return services
   }
   return {
@@ -73,6 +75,7 @@ export const codex = (
     company: metadata.company,
     support: codexSupport,
     queuedPromptFormat: 'content-blocks',
+    configure: ({ report }) => reports.use(report),
     agent: createAgent(async input => {
       const launch = await current().launch()
       return codexLaunch({
@@ -109,8 +112,6 @@ export const codex = (
   }
 }
 
-export const createCodexProvider = codex
-
 export const codexProvider = {
   versions,
   id: 'codex',
@@ -123,5 +124,3 @@ export const codexProvider = {
   },
   create: codex
 }
-
-export { codexLaunch } from './launch.js'

@@ -31,7 +31,7 @@ it.each([['1.6.0', 'steered']])(
         model: 'gemini-4-carbon',
         settings: { effort: 'medium' },
         commandId: 'held',
-        text: 'HOLD this'
+        prompt: 'HOLD this'
       })
       await vi.waitFor(async () =>
         expect(
@@ -43,7 +43,7 @@ it.each([['1.6.0', 'steered']])(
           queue: false,
           sessionId,
           commandId: 'more',
-          text: 'and this'
+          prompt: 'and this'
         })
       ).toBe(expected)
     } finally {

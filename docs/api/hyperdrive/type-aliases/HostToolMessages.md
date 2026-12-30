@@ -8,16 +8,18 @@
 
 > **HostToolMessages** = `object`
 
-Optional overrides for any of `ResolvedHostToolMessages`.
+Your own words for the two messages Hyper has to write for the model:
+`thrown` when a handler throws an error without a message, and `timeout`
+when a call runs past its deadline.
 
 ## Properties
-
-### cutoff?
-
-> `optional` **cutoff?**: `{ [K in HostToolCutoff]?: Partial<ResolvedHostToolMessages["cutoff"][K]> }`
-
-***
 
 ### thrown?
 
 > `optional` **thrown?**: `string`
+
+***
+
+### timeout?
+
+> `optional` **timeout?**: `string`

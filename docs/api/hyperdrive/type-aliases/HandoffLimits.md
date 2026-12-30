@@ -8,7 +8,8 @@
 
 > **HandoffLimits** = `object`
 
-How much of a conversation `formatHandoff()` includes.
+How to shorten a handoff. With none of these, every turn and message is
+whole. Naming any of the three turn counts keeps only the turns they name.
 
 ## Properties
 

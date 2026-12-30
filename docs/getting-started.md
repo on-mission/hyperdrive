@@ -54,7 +54,6 @@ Create a **session manager** with the providers you want:
 import {
   claude,
   codex,
-  createId,
   createSessionManager,
   HyperFailure
 } from '@on-mission/hyperdrive'
@@ -64,7 +63,7 @@ const providers = [
   codex({ clientName: 'my-app' }),
   claude({ clientName: 'my-app', dataDirectory })
 ]
-const manager = await createSessionManager({ dataDirectory, providers })
+const hyper = await createSessionManager({ dataDirectory, providers })
 ```
 
 The data folder holds your sessions and their history. One manager at a time can use it. `clientName` is the name your app gives the agent's vendor.
@@ -76,12 +75,12 @@ Providers differ in what they can do. [Provider support](../packages/hyper/docs/
 Do this before you list models or start a session. On a machine without the agent, those calls throw `not-installed`.
 
 ```ts
-const { status } = await manager.status({ providerId: 'codex' })
+const { status } = await hyper.status({ provider: 'codex' })
 if (status === 'not-installed') {
-  const { offer } = await manager.setup({ providerId: 'codex' })
+  const { offer } = await hyper.setup({ provider: 'codex' })
   console.log(offer.offered ? offer.method.command : offer.reason)
 
-  const install = await manager.install({ providerId: 'codex' })
+  const install = await hyper.install({ provider: 'codex' })
   if (install.outcome === 'started') console.log(await install.run.result)
 }
 if (status === 'not-signed-in') console.log('Run: codex login')
@@ -101,9 +100,9 @@ Hyper runs these two through their vendor's SDK, an extra npm package. The other
 Don't add the package to your own project: Hyper doesn't look there. Instead, pass `dataDirectory` to the provider, as in the first sample, and call `install()`. It downloads the version Hyper needs from the npm registry into that folder:
 
 ```ts
-const claudeStatus = await manager.status({ providerId: 'claude' })
+const claudeStatus = await hyper.status({ provider: 'claude' })
 if (claudeStatus.status === 'not-installed') {
-  const install = await manager.install({ providerId: 'claude' })
+  const install = await hyper.install({ provider: 'claude' })
   if (install.outcome === 'started') console.log(await install.run.result)
 }
 ```
@@ -119,21 +118,23 @@ Without the SDK, calls such as `listCatalogue()` throw a `HyperFailure` with the
 A **session** is one conversation with one agent, in one folder. Starting it sends the first message.
 
 ```ts
-const { models } = await manager.listCatalogue({ providerId: 'codex' })
-const model = models.find(item => item.recommended) ?? models[0]
+const { models, defaultModelId } = await hyper.listCatalogue({
+  provider: 'codex'
+})
+const model = defaultModelId ?? models[0]?.id
 if (model === undefined) throw new Error('Codex listed no models.')
 
-const { sessionId } = await manager.startSession({
+const { sessionId } = await hyper.startSession({
   provider: 'codex',
   folder: process.cwd(),
-  model: model.id,
-  text: 'Summarize this project in one paragraph.'
+  model,
+  prompt: 'Summarize this project in one paragraph.'
 })
 ```
 
 Keep the `sessionId`. It's how you refer to the session from now on, also after a restart. `listSessions()` returns every session in the data folder.
 
-A model that isn't in the list still works if the agent accepts it. `model.options` lists settings such as reasoning effort and permission level. Pass your choices as `settings`, by option id.
+A model that isn't in the list still works if the agent accepts it. `defaultModelId` is the model the agent itself starts with, when it names one. Each model's `options` list settings such as reasoning effort and permission level. Pass your choices as `settings`, by option id.
 
 ## Stream the reply
 
@@ -142,7 +143,7 @@ A model that isn't in the list still works if the agent accepts it. `model.optio
 ```ts
 let lastEntryId: string | null = null
 
-const unsubscribe = await manager.subscribe({ sessionId, after: null }, entry => {
+const unsubscribe = await hyper.subscribe({ sessionId, after: null }, entry => {
   lastEntryId = entry.id
   switch (entry.type) {
     case 'text.delta':
@@ -180,7 +181,7 @@ Don't wait inside the listener for something the agent has yet to do, such as an
 ## Send more messages
 
 ```ts
-await manager.send({ sessionId, text: 'Now list the main modules.' })
+await hyper.send({ sessionId, prompt: 'Now list the main modules.' })
 ```
 
 By default a message is **queued**: it starts a turn now if the agent is idle, and otherwise waits for the running turn to end.
@@ -188,11 +189,11 @@ By default a message is **queued**: it starts a turn now if the agent is idle, a
 To reach the agent while it works, set `queue: false`:
 
 ```ts
-const route = await manager.send({
+const route = await hyper.send({
   sessionId,
-  text: 'Skip the tests folder.',
+  prompt: 'Skip the tests folder.',
   queue: false,
-  commandId: createId()
+  commandId: crypto.randomUUID()
 })
 console.log(route) // 'steered' if the running turn took it
 ```
@@ -204,7 +205,7 @@ To send pictures, add `images: [{ path: '/path/to/picture.png' }]`.
 ## Stop a turn
 
 ```ts
-await manager.stop({ sessionId, commandId: createId() })
+await hyper.stop({ sessionId, commandId: crypto.randomUUID() })
 ```
 
 This interrupts the running turn. The session stays usable. Messages that were waiting stay held until you send another one or call `releaseQueue()`.
@@ -215,14 +216,14 @@ The agent decides when it needs permission. Hyper passes you the request with ev
 
 ```ts
 const approve = (approvalId: string, choiceId: string) =>
-  manager.answerApproval({
+  hyper.answerApproval({
     sessionId,
     approvalId,
     choiceId,
-    commandId: createId()
+    commandId: crypto.randomUUID()
   })
 
-await manager.subscribe({ sessionId, after: 'end' }, entry => {
+await hyper.subscribe({ sessionId, after: 'end' }, entry => {
   if (entry.type !== 'approval.requested') return
   console.log(entry.subject, entry.choices)
 
@@ -242,7 +243,7 @@ This sample approves everything once. A real app shows `subject` and `choices` t
 An agent can also ask questions, several at a time. Answer them together, by question id.
 
 ```ts
-await manager.subscribe({ sessionId, after: 'end' }, entry => {
+await hyper.subscribe({ sessionId, after: 'end' }, entry => {
   if (entry.type !== 'question') return
 
   const answers = Object.fromEntries(
@@ -253,7 +254,7 @@ await manager.subscribe({ sessionId, after: 'end' }, entry => {
         : [question.id, { options: [first.label] as [string] }]
     })
   )
-  manager
+  hyper
     .answerQuestion({ sessionId, questionId: entry.questionId, answers })
     .catch(console.error)
 })
@@ -270,7 +271,7 @@ There are two ways to finish with a manager:
 
 ```ts
 unsubscribe()
-await manager.detach()
+await hyper.detach()
 ```
 
 Your program can now exit. To take the agents back, open the same data folder, in the same program or a new one:
@@ -318,14 +319,14 @@ if (page.older && oldestMessageId !== undefined)
 
 `read()` without `messages`, `readTurns()` and `readConversation()` can go through the whole conversation. Use them when you want all of it, such as for an export.
 
-Hyper can also `forkSession()`, `restoreTo()` an earlier turn, `summarize()`, `ask()` for an answer as text, and `switchSession()` to another provider. See the [API reference](api/hyperdrive/type-aliases/SessionManager.md).
+Hyper can also `forkSession()`, `restoreTo()` an earlier turn, `summarize()`, `ask()` a side question that leaves the conversation unchanged, and `switchSession()` to another provider. See the [API reference](api/hyperdrive/type-aliases/SessionManager.md).
 
 ## Check usage
 
 `planLimits()` asks how much of the account's plan is used:
 
 ```ts
-const limits = await reopened.planLimits({ providerId: 'codex' })
+const limits = await reopened.planLimits({ provider: 'codex' })
 if (limits === null) console.log('No plan limits reported.')
 for (const window of limits?.windows ?? [])
   console.log(window.name, window.usedPercent, window.resetsAt)
@@ -364,7 +365,7 @@ Calls throw a `HyperFailure`. Its `kind` means the same thing for every provider
 
 ```ts
 try {
-  await reopened.send({ sessionId, text: 'Continue.' })
+  await reopened.send({ sessionId, prompt: 'Continue.' })
 } catch (error) {
   if (!(error instanceof HyperFailure)) throw error
   switch (error.kind) {

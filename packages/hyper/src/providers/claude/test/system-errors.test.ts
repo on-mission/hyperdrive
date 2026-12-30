@@ -31,7 +31,7 @@ const cases = [
 ] as const
 
 const harness = () => {
-  const bundle = claude(),
+  const bundle = claude({ clientName: 'Hyper' }),
     keeper = new FakeKeeper()
   const state = bundle.agent.fold.initial({
     nodeBinary: process.execPath,

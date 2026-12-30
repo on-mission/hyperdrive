@@ -1,7 +1,7 @@
 import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { expect, inject, test, vi } from 'vitest'
-import type { SharedEntry } from '../../../events/schema.js'
+import type { PublicEntry } from '../../../events/schema.js'
 import { createTestSessionManager as createSessionManager } from '../../../test/session-manager.js'
 import {
   testAgentEnvironment,
@@ -38,7 +38,7 @@ rl.on('line',line=>{const x=JSON.parse(line);
    }
  }
 })`
-    const provider = claude()
+    const provider = claude({ clientName: 'Hyper' })
     provider.agent.launchSpec = () => ({
       command: process.execPath,
       args: ['-e', script],
@@ -60,7 +60,7 @@ rl.on('line',line=>{const x=JSON.parse(line);
         model: 'claude-haiku-5-5',
         folder: root,
         commandId: 'first',
-        text: 'first'
+        prompt: 'first'
       })
       await vi.waitFor(async () =>
         expect((await manager.getSession(session)).activeTurnId).not.toBeNull()
@@ -68,7 +68,7 @@ rl.on('line',line=>{const x=JSON.parse(line);
       const sending = manager.send({
         ...session,
         commandId: 'report',
-        text: 'report',
+        prompt: 'report',
         queue: false
       })
       void sending.catch(() => undefined)
@@ -80,7 +80,7 @@ rl.on('line',line=>{const x=JSON.parse(line);
       const writes = (await readFile(join(root, 'writes'), 'utf8'))
         .trim()
         .split('\n')
-      const entries: SharedEntry[] = []
+      const entries: PublicEntry[] = []
       await manager.read({ ...session, raw: true }, e => {
         entries.push(e)
       })
@@ -129,7 +129,7 @@ rl.on('line',line=>{const x=JSON.parse(line);
    else {const gate=setInterval(()=>{if(!fs.existsSync('finish'))return;clearInterval(gate);msg({type:'result',subtype:'error_during_execution',is_error:true,errors:['interrupted']})},10)}
  }
 })`
-    const provider = claude()
+    const provider = claude({ clientName: 'Hyper' })
     provider.agent.launchSpec = () => ({
       command: process.execPath,
       args: ['-e', script],
@@ -152,7 +152,7 @@ rl.on('line',line=>{const x=JSON.parse(line);
         model: 'claude-haiku-5-5',
         folder: root,
         commandId: 'first',
-        text: 'first'
+        prompt: 'first'
       })
       await vi.waitFor(async () =>
         expect((await manager.getSession(session)).activeTurnId).not.toBeNull()
@@ -160,7 +160,7 @@ rl.on('line',line=>{const x=JSON.parse(line);
       const sending = manager.send({
         ...session,
         commandId: 'report',
-        text: 'report',
+        prompt: 'report',
         queue: false
       })
       void sending.catch(() => undefined)

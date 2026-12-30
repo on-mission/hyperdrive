@@ -5,7 +5,7 @@ import { incarnation, stdio } from '../../../test/fake-keeper.js'
 import { cursor } from '../index.js'
 
 test('replayed worker deltas emit the tool turn in order', () => {
-  const fold = cursor().agent.fold
+  const fold = cursor({ clientName: 'Hyper' }).agent.fold
   const start = {
     nodeBinary: process.execPath,
     mode: 'new' as const,

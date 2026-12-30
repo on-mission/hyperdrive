@@ -4,6 +4,7 @@ import { createId } from '../events/id.js'
 import type { JsonValue } from '../events/json.js'
 import { unreadModelName } from '../events/model-name.js'
 import { sharedEntries } from '../events/projection.js'
+import { summarySide } from '../events/public-entry.js'
 import type {
   CommandRequestData,
   LogEntry,
@@ -21,9 +22,12 @@ import {
   unsupportedByProvider
 } from '../failure.js'
 import type { createKeeperHost } from '../host/host.js'
-import type { ConversationTarget, HistoryEntry } from '../host/session-store.js'
+import type {
+  ConversationTarget,
+  CreateSessionInput,
+  HistoryEntry
+} from '../host/session-store.js'
 import type { Diagnostic } from '../manager/public.js'
-import { ask } from './ask.js'
 import { formatHandoff } from './format-handoff.js'
 import {
   earlierConversationEnd,
@@ -42,6 +46,7 @@ import {
   prefixReplacement,
   unfinishedWork
 } from './replacement.js'
+import { openScratch, reportScratch } from './scratch.js'
 import {
   type CompactionSlice,
   conversationRow,
@@ -65,13 +70,6 @@ export type { CompactionSlice, CompactionTurnItem } from './slice.js'
 type SummarizeData = CommandRequestData['summarize']
 
 /**
- * The prompt given to the summarizer.
- *
- * @useDeclaredType
- */
-export type CompactionPrompt = NonNullable<SummarizeData['prompt']>
-
-/**
  * Who writes the summary: a provider and model to ask, or a function. A
  * function is logged only as `{ hook: true }`.
  */
@@ -79,12 +77,17 @@ export type SummarizerHook =
   | Exclude<NonNullable<SummarizeData['summarizer']>, { hook: true }>
   | ((slice: CompactionSlice) => Promise<string>)
 
+type SummaryPoint = SummarizeData['target']
+
 /**
  * What `summarize()` takes.
  *
  * @useDeclaredType
  */
-export type SummarizeInput = Omit<SummarizeData, 'target' | 'summarizer'> & {
+export type SummarizeInput = Omit<
+  SummarizeData,
+  'direction' | 'target' | 'summarizer' | 'prompt'
+> & {
   sessionId: string
   /**
    * Optional, as on `send`. A repeat with the same id and the same input
@@ -92,8 +95,55 @@ export type SummarizeInput = Omit<SummarizeData, 'target' | 'summarizer'> & {
    * and cannot be retried.
    */
   commandId?: string
-  at: SummarizeData['target']
   summarizer?: SummarizerHook
+  /** Asked in place of Hyper's own request for a summary. */
+  prompt?: string
+} & (
+    | {
+        /** Summarize the turns before this one. */
+        above: SummaryPoint
+        below?: undefined
+      }
+    | {
+        /** Summarize this turn and the turns after it. */
+        below: SummaryPoint
+        above?: undefined
+      }
+  )
+
+/** A summarize as the log records it and its digest is taken over. */
+export type SummarizeRequest = Omit<SummarizeData, 'target' | 'summarizer'> & {
+  sessionId: string
+  commandId?: string
+  at: SummaryPoint
+  summarizer?: SummarizerHook
+}
+
+/** The one point a caller named, refusing none and two. */
+export const summaryPointOf = (input: {
+  sessionId: string
+  above?: SummaryPoint | undefined
+  below?: SummaryPoint | undefined
+}): { above: SummaryPoint } | { below: SummaryPoint } => {
+  if (input.above !== undefined && input.below === undefined)
+    return { above: input.above }
+  if (input.below !== undefined && input.above === undefined)
+    return { below: input.below }
+  throw new HyperFailure('invalid-request', 'Choose above or below.', {
+    sessionId: input.sessionId
+  })
+}
+
+export const summarizeRequestOf = (input: SummarizeInput): SummarizeRequest => {
+  const point = summaryPointOf(input)
+  const { above: _above, below: _below, prompt, ...given } = input
+  const rest = {
+    ...given,
+    ...(prompt === undefined ? {} : { prompt: { template: prompt } })
+  }
+  return 'above' in point
+    ? { ...rest, direction: 'up', at: point.above }
+    : { ...rest, direction: 'down', at: point.below }
 }
 
 export const formatSliceForPrompt = (slice: CompactionSlice): string => {
@@ -122,41 +172,32 @@ export const formatSliceForPrompt = (slice: CompactionSlice): string => {
   return chunks.join('\n\n')
 }
 
+/** The request sent to the summarizer. The caller's text is sent as given. */
 export const buildSummarizerPrompt = (input: {
   /** Null for everything so far; otherwise the message the summary starts from. */
   startsAt: string | null
   instructions?: string
-  prompt?: CompactionPrompt
+  /** Asked in place of Hyper's own request. */
+  prompt?: string
   sliceText?: string
 }): string => {
-  if (input.prompt?.template !== undefined) {
-    const base = input.prompt.template
-    return input.sliceText === undefined
-      ? base
-      : `${base}\n\n${input.sliceText}`
-  }
-  const headingGuide = [
-    'Organize your summary under these exact four markdown headings:',
-    '## Intent & Context',
-    '## Key Decisions & Findings',
-    '## What Changed / What Was Tried',
-    '## Carry-Forward'
-  ].join('\n')
-  const focus =
-    input.startsAt === null
-      ? 'Summarize the whole conversation so far, up to and including its last message, concisely and accurately.'
-      : `Summarize what happened from this message on, up to and including the last message: "${input.startsAt}". Anything earlier is background.`
-  const extra =
-    input.instructions !== undefined && input.instructions.trim().length > 0
-      ? `\nAdditional instructions: ${input.instructions}`
-      : ''
-  const systemPrefix =
-    input.prompt?.system !== undefined ? `${input.prompt.system}\n\n` : ''
-  const body =
-    input.sliceText === undefined
-      ? ''
-      : `\n\nConversation turns to summarize:\n\n${input.sliceText}`
-  return `${systemPrefix}${focus}\n\n${headingGuide}${extra}${body}`
+  const request =
+    input.prompt ??
+    (input.startsAt === null
+      ? 'Summarize the whole conversation so far, up to and including its last message.'
+      : `Summarize what happened from this message on, up to and including the last message: "${input.startsAt}". Anything earlier is background.`)
+  return [
+    request,
+    ...(input.instructions === undefined ? [] : [input.instructions]),
+    ...(input.sliceText === undefined
+      ? []
+      : [
+          ...(input.prompt === undefined
+            ? ['Conversation turns to summarize:']
+            : []),
+          input.sliceText
+        ])
+  ].join('\n\n')
 }
 
 type CompactedEntry = Extract<LogEntry, { type: 'session.compacted' }>
@@ -168,7 +209,7 @@ type CompactedEntry = Extract<LogEntry, { type: 'session.compacted' }>
  */
 export const summarizeResultOf = (entry: CompactedEntry): SummarizeResult => ({
   compactionId: entry.compactionId,
-  direction: entry.direction,
+  direction: summarySide(entry.direction),
   pivotTurn: entry.pivotTurn,
   collapsedTurns: entry.collapsedTurns,
   collapsedTurnIds: entry.collapsedTurnIds,
@@ -184,7 +225,7 @@ export const summarizeResultOf = (entry: CompactedEntry): SummarizeResult => ({
 
 /** Select the visible span and freeze the transcript inputs at one history revision. */
 export const planSummary = (
-  input: SummarizeInput,
+  input: SummarizeRequest,
   log: readonly LogEntry[],
   initialBindingId: string | null,
   includePrefix = false,
@@ -313,7 +354,7 @@ export const planSummary = (
   }
   const slice: CompactionSlice = {
     sessionId: input.sessionId,
-    direction: input.direction,
+    direction: summarySide(input.direction),
     pivotTurn,
     collapsedTurns,
     collapsedTurnIds,
@@ -367,7 +408,9 @@ export const planSummary = (
   }
 }
 
-export const summaryOverride = (input: SummarizeInput): string | undefined => {
+export const summaryOverride = (
+  input: SummarizeRequest
+): string | undefined => {
   if (input.summary === undefined) return undefined
   if (input.summary.trim().length === 0)
     throw new HyperFailure(
@@ -379,7 +422,7 @@ export const summaryOverride = (input: SummarizeInput): string | undefined => {
 }
 
 export const summaryHandoff = (
-  input: SummarizeInput,
+  input: SummarizeRequest,
   plan: ReturnType<typeof planSummary>,
   summary: string,
   transcriptPath: string | null,
@@ -424,7 +467,7 @@ type SummaryHost = Pick<
   | 'send'
   | 'interactiveRequest'
   | 'createSession'
-  | 'ensureAgent'
+  | 'forksAsItIs'
   | 'deleteSession'
   | 'deleteScratch'
   | 'cleanupWork'
@@ -454,63 +497,9 @@ type SummaryOptions = {
   report?: (diagnostic: Diagnostic) => void
 }
 
-const reportScratch = (
-  report: SummaryOptions['report'],
-  diagnostic: Diagnostic
-): void => {
-  try {
-    report?.(diagnostic)
-  } catch {
-    // A cleanup observer cannot change whether the summary succeeds.
-  }
-}
-
-const cleanupScratch = async (
-  host: SummaryHost,
-  scratchId: SessionId,
-  operationId: string,
-  report: SummaryOptions['report'],
-  readSummaryUsage?: () => CompactedEntry['summaryUsage']
-): Promise<CompactedEntry['summaryUsage']> => {
-  try {
-    const deletion = await host.deleteScratch({ scratchId, operationId })
-    if ('refused' in deletion) throw new Error(deletion.refused.message)
-    if (deletion.status === 'unknown')
-      throw new Error('The vendor deletion outcome is unknown.')
-  } catch (error) {
-    reportScratch(report, {
-      message: `Summarizer vendor scratch ${scratchId} could not be deleted: ${failureText(error)}`,
-      sessionId: scratchId,
-      error
-    })
-  }
-  let usage: CompactedEntry['summaryUsage']
-  try {
-    usage = readSummaryUsage?.()
-  } catch (error) {
-    reportScratch(report, {
-      message: `Summarizer usage could not be read: ${failureText(error)}`,
-      sessionId: scratchId,
-      error
-    })
-  }
-  try {
-    const result = await host.deleteSession({ sessionId: scratchId })
-    if ('refused' in result) throw new Error(result.refused.message)
-    return usage
-  } catch (error) {
-    reportScratch(report, {
-      message: `Temporary summarizer session ${scratchId} could not be deleted: ${failureText(error)}`,
-      sessionId: scratchId,
-      error
-    })
-    return undefined
-  }
-}
-
 const generateSummary = async (
   host: SummaryHost,
-  input: SummarizeInput,
+  input: SummarizeRequest,
   options: SummaryOptions,
   view: ReturnType<typeof projectHistory>,
   plan: Pick<
@@ -518,8 +507,8 @@ const generateSummary = async (
     'slice' | 'throughEventId' | 'pivotUserPreview' | 'collapsedLastItem'
   >,
   operationId: string,
-  /** Set for summarizeRange, which never starts the source agent. */
-  range?: { words: number; whole: boolean; fallback?: false; pinned?: true }
+  /** Set for summarizeRange. */
+  range?: { words?: number; whole: boolean; fallback?: false; pinned?: true }
 ): Promise<{
   summary: string
   expected: typeof view.expected
@@ -534,83 +523,36 @@ const generateSummary = async (
         input.direction === 'up' || range?.whole === true
           ? null
           : plan.pivotUserPreview,
-      ...(range !== undefined
+      ...(range?.words !== undefined
         ? {
             instructions: `Use at most ${range.words} words.`
           }
         : input.instructions === undefined
           ? {}
           : { instructions: input.instructions }),
-      ...(input.prompt === undefined ? {} : { prompt: input.prompt }),
+      ...(input.prompt === undefined ? {} : { prompt: input.prompt.template }),
       ...(sliceText === undefined ? {} : { sliceText })
     })
   let summaryUsage: CompactedEntry['summaryUsage']
   const scratch = async (
     target: ConversationTarget,
     text: string,
-    start?: NonNullable<Parameters<SummaryHost['createSession']>[0]['start']>
+    start?: CreateSessionInput['start']
   ) => {
-    const id = createId() as SessionId
-    let created = false
+    const { answer, close } = await openScratch(host, {
+      sourceSessionId: sessionId,
+      operationId,
+      target,
+      start,
+      report: options.report,
+      signal: options.signal
+    })
     let reply = ''
-    const readUsage = () => {
-      const events = sharedEntries(
-        id,
-        host.readHistory({ sessionId: id, raw: false }),
-        false
-      )
-      const byTurn = new Map<string, Extract<LogEntry, { type: 'usage' }>>()
-      for (const event of events)
-        if (event.type === 'usage') byTurn.set(event.turnId, event)
-      const records = [...byTurn.values()].map(event => ({
-        model: event.model,
-        ...(event.modelName === undefined
-          ? {}
-          : { modelName: event.modelName }),
-        tokens: event.tokens,
-        cost: event.cost?.source === 'vendor' ? event.cost : null,
-        ...(event.byModel === undefined
-          ? {}
-          : {
-              byModel: event.byModel.map(share => ({
-                ...share,
-                cost: share.cost?.source === 'vendor' ? share.cost : null
-              }))
-            })
-      }))
-      if (records.length > 0) return { provider: target.providerId, records }
-      return undefined
-    }
     try {
-      await host.createSession(
-        {
-          ...target,
-          sessionId: id,
-          scratch: { sourceSessionId: sessionId, operationId },
-          ...(start === undefined ? {} : { start })
-        },
-        range !== undefined
-      )
-      created = true
-      reply = await ask(host, { sessionId: id, text }, options.signal, true)
+      reply = await answer(text)
       return reply
     } finally {
-      if (created)
-        summaryUsage = await host.cleanupWork(() =>
-          cleanupScratch(
-            host,
-            id,
-            operationId,
-            options.report === undefined
-              ? undefined
-              : diagnostic =>
-                  options.report?.({
-                    ...diagnostic,
-                    provider: target.providerId
-                  }),
-            reply.length === 0 ? undefined : readUsage
-          )
-        )
+      summaryUsage = await close(reply.length > 0)
     }
   }
 
@@ -622,11 +564,11 @@ const generateSummary = async (
     const custom = input.summarizer
     if (
       view.resume !== undefined &&
-      (range === undefined || !host.sessionSnapshot({ sessionId }).agentGone) &&
       host.sessionSnapshot({ sessionId, view: true }).pendingHandoff == null &&
       custom?.provider === undefined &&
       custom?.model === undefined &&
-      custom?.settings === undefined
+      custom?.settings === undefined &&
+      (await host.forksAsItIs(sessionId))
     ) {
       const last = plan.collapsedLastItem
       const point =
@@ -639,20 +581,10 @@ const generateSummary = async (
             : undefined
       if (point !== undefined) {
         try {
-          // The fork needs a running agent, and starting one gives the session
-          // a new incarnation. The history must still be the one planned from.
-          if (
-            range !== undefined &&
-            host.sessionSnapshot({ sessionId }).agentGone
-          )
-            throw new Error('The source agent is no longer running.')
-          const available =
-            range === undefined
-              ? await host.cleanupWork(() => host.ensureAgent(sessionId))
-              : { ok: true as const }
-          // Starting the source agent can give it a new incarnation. A window
-          // already pinned its expected revision to one snapshot, and reading
-          // the whole log again would replace that with a later one.
+          // Connecting again to a running agent reads what it did meanwhile,
+          // which moves the revision without changing what was planned from. A
+          // window already pinned its expected revision to one snapshot, and
+          // reading the whole log again would replace that with a later one.
           if (range?.pinned !== true) {
             const latest = projectHistory(
               sessionId,
@@ -661,11 +593,6 @@ const generateSummary = async (
             if (Handoff.through(latest.entries) === plan.throughEventId)
               expected = latest.expected
           }
-          if ('refused' in available)
-            throw operationFailure(available.refused, {
-              sessionId,
-              cause: available.refused
-            })
           options.signal?.throwIfAborted()
           const reply = await scratch(definition, prompt(), {
             kind: 'fork',
@@ -719,8 +646,9 @@ export type SummarizeRangeInput = {
   signal?: AbortSignal
   above?: { messageId: string } | undefined
   below?: { messageId: string } | undefined
+  /** Ask for at most this many words. No length is asked for without it. */
   words?: number | undefined
-  /** Replace the complete request sent to the summarizer. */
+  /** Asked in place of Hyper's own request for a summary. */
   prompt?: string | undefined
   /** Do not start a fresh summarizer if the source cannot be forked. */
   fallback?: false | undefined
@@ -925,7 +853,6 @@ export const summarizeRange = async (
       'invalid-request',
       'Choose above or below, not both.'
     )
-  const words = input.words ?? 300
   const sessionId = input.sessionId as SessionId
   if (!host.sessionSnapshot({ sessionId }).idle)
     throw new HyperFailure(
@@ -1018,7 +945,7 @@ export const summarizeRange = async (
       'There are no turns to summarize.',
       { sessionId }
     )
-  const summaryInput: SummarizeInput = {
+  const summaryInput: SummarizeRequest = {
     sessionId,
     direction: input.above === undefined ? 'down' : 'up',
     at: target,
@@ -1037,7 +964,7 @@ export const summarizeRange = async (
         collapsedLastItem: active.at(-1),
         slice: {
           sessionId,
-          direction: 'down',
+          direction: 'below',
           pivotTurn: summaryIds[0]!,
           collapsedTurns: { from: summaryIds[0]!, to: summaryIds.at(-1)! },
           collapsedTurnIds: summaryIds,
@@ -1069,7 +996,7 @@ export const summarizeRange = async (
       plan,
       createId(),
       {
-        words,
+        ...(input.words === undefined ? {} : { words: input.words }),
         whole,
         ...(input.fallback === false ? { fallback: false } : {}),
         ...(viewed === undefined ? {} : { pinned: true as const })
@@ -1084,7 +1011,7 @@ export const summarizeRange = async (
 
 export const summarize = async (
   host: SummaryHost,
-  input: SummarizeInput,
+  input: SummarizeRequest,
   options: SummaryOptions
 ): Promise<SummarizeResult> => {
   const sessionId = input.sessionId as SessionId
@@ -1149,14 +1076,14 @@ export const summarize = async (
       : undefined
   const compactionId = createId()
   const transcriptPath =
-    input.writeTranscriptFile === false
-      ? null
-      : await writeSummaryTranscript({
+    input.writeTranscriptFile === true
+      ? await writeSummaryTranscript({
           sessionDirectory: options.sessionDirectory(sessionId),
           compactionId,
           collapsedTurns: plan.slice.collapsedTurns,
           lines: plan.transcriptLines
         })
+      : null
   const compacted = await replacement.apply(point, (id, mode) => {
     const nativePrefix = mode.kind === 'fork'
     const { composedText, handoff } = summaryHandoff(

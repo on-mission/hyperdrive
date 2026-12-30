@@ -1,10 +1,9 @@
+import { randomUUID } from 'node:crypto'
 import { readFile } from 'node:fs/promises'
 import {
   connectSessionManager,
-  createId,
   HyperFailure,
   type McpServer,
-  mcpServerSchema,
   type Selection,
   type ServedSessionManager,
   type SharedEntry,
@@ -180,7 +179,7 @@ const streamSession = async (input: {
       sessionId: record.sessionId
     })
   const providerName = requireProvider(record.provider).displayName
-  const pen = createPen(record)
+  const pen = createPen()
   // The part already in the log is read back first and shown as a log:
   // each completed reply once. The live stream picks up after it.
   const caughtUp = input.json
@@ -332,6 +331,11 @@ const readSettings = (
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === 'object' && value !== null && !Array.isArray(value)
 
+const isText = (value: unknown): value is string => typeof value === 'string'
+
+const isTextRecord = (value: unknown): value is Record<string, string> =>
+  isRecord(value) && Object.values(value).every(isText)
+
 // JSON from the command line, or null when it is not JSON at all.
 const parseJson = (text: string): { value: unknown } | null => {
   try {
@@ -361,22 +365,21 @@ const readMcpServers = (values: readonly string[] | undefined): McpServer[] => {
         'The MCP server does not match the expected shape.'
       )
     }
-    const checked = mcpServerSchema.safeParse({
-      name,
-      command: parsed['command'],
-      args: parsed['args'] === undefined ? [] : parsed['args'],
-      env: parsed['env'] === undefined ? null : parsed['env']
-    })
-    if (!checked.success) {
+    const { command, args = [], env = null } = parsed
+    if (
+      typeof command !== 'string' ||
+      !(Array.isArray(args) && args.every(isText)) ||
+      !(env === null || isTextRecord(env))
+    ) {
       throw new ArgumentError(
         'The MCP server does not match the expected shape.'
       )
     }
-    if (seen.has(checked.data.name)) {
+    if (seen.has(name)) {
       throw new ArgumentError('That MCP server was given twice.')
     }
-    seen.add(checked.data.name)
-    servers.push(checked.data)
+    seen.add(name)
+    servers.push({ name, command, args, env })
   }
   return servers
 }
@@ -473,7 +476,7 @@ export const runStart = async (args: readonly string[]): Promise<void> => {
   const manager = await connectSessionManager({
     dataDirectory: dataDirectoryArg(values.data)
   })
-  const catalogue = await manager.listCatalogue({ providerId: provider })
+  const catalogue = await manager.listCatalogue({ provider })
   const model =
     values.model ??
     catalogue.defaultModelId ??
@@ -492,7 +495,7 @@ export const runStart = async (args: readonly string[]): Promise<void> => {
     provider,
     folder: expandHome(folder),
     model,
-    text,
+    prompt: text,
     ...(appendSystemPrompt === undefined ? {} : { appendSystemPrompt }),
     ...(mcpServers.length === 0 ? {} : { mcpServers })
   }
@@ -543,8 +546,8 @@ export const runSend = async (args: readonly string[]): Promise<void> => {
   })
   const message = {
     sessionId,
-    text,
-    commandId: createId(),
+    prompt: text,
+    commandId: randomUUID(),
     ...(values.now === true ? { queue: false } : {})
   }
   // The manager decides the route; the CLI only reports the one it took.
@@ -572,7 +575,7 @@ export const runSend = async (args: readonly string[]): Promise<void> => {
     json: values.json === true,
     until: 'any',
     providerName: requireProvider(record.provider).displayName,
-    pen: createPen(record)
+    pen: createPen()
   })
   const settled = stream.done.then(
     () => undefined,
@@ -610,7 +613,7 @@ export const runStop = async (args: readonly string[]): Promise<void> => {
   const manager = await connectSessionManager({
     dataDirectory: dataDirectoryArg(values.data)
   })
-  const result = await manager.stop({ sessionId, commandId: createId() })
+  const result = await manager.stop({ sessionId, commandId: randomUUID() })
   process.stdout.write(
     values.json === true
       ? `${JSON.stringify({ action: result })}\n`
@@ -642,7 +645,7 @@ export const runApprove = async (args: readonly string[]): Promise<void> => {
     sessionId,
     approvalId,
     choiceId,
-    commandId: createId()
+    commandId: randomUUID()
   })
   process.stdout.write(
     values.json === true ? `${JSON.stringify(answer)}\n` : `${answer.outcome}\n`
@@ -717,7 +720,7 @@ export const runHistory = async (args: readonly string[]): Promise<void> => {
     })
     return
   }
-  const pen = createPen(record)
+  const pen = createPen()
   const entries: SharedEntry[] = []
   await manager.read({ sessionId }, entry => {
     entries.push(entry)

@@ -13,6 +13,8 @@ export type AttachOne =
   | { state: 'attached' | 'skipped' }
   | { state: 'failed'; detail: AttachFailure }
   | { state: 'restarting'; step: RestartPlan['step'] }
+  /** A temporary session an earlier manager did not get to delete. */
+  | { state: 'scratch'; operationId: string }
 /** Attach to the Keeper and agent for one session. */
 export const createAttach = (
   context: Pick<
@@ -120,6 +122,12 @@ export const createAttach = (
             files.prepareHistory(sessionId, lifecycle.hostSignal())
           )
         root = DurableSessionStore.open<JsonValue>(directory)
+        const scratch =
+          lifecycle.phase() === 'attaching'
+            ? root.scratchOwnership()
+            : undefined
+        if (scratch !== undefined)
+          return { state: 'scratch', operationId: scratch.operationId }
         const replacement = root
           .replacements()
           .find(plan => plan.step !== 'committed' && plan.step !== 'abandoned')

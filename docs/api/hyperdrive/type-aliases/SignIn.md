@@ -6,6 +6,6 @@
 
 # Type Alias: SignIn
 
-> **SignIn** = `Extract`\<[`SignInLink`](../../referenced-types/type-aliases/SignInLink.md), \{ `url`: `string`; \}\> & `object` \| `Extract`\<[`SignInLink`](../../referenced-types/type-aliases/SignInLink.md), \{ `next`: `"in-browser"`; \}\> & `object`
+> **SignIn** = `Extract`\<[`SignInLink`](../../hyperdrive-provider/type-aliases/SignInLink.md), \{ `url`: `string`; \}\> & `object` \| `Extract`\<[`SignInLink`](../../hyperdrive-provider/type-aliases/SignInLink.md), \{ `next`: `"in-browser"`; \}\> & `object`
 
 A sign-in that has started. `finished` resolves when it ends.

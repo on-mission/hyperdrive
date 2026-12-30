@@ -14,7 +14,7 @@ Why the harness started a turn by itself.
 
 ### what
 
-> **what**: `"other"` \| `"queued"` \| `"goal"` \| `"monitor"` \| `"schedule"` \| `"task-done"` \| `"helper-done"`
+> **what**: `"other"` \| `"schedule"` \| `"task-done"` \| `"monitor"` \| `"queued"` \| `"helper-done"` \| `"goal"`
 
 ***
 

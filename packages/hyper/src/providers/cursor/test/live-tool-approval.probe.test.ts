@@ -10,7 +10,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { expect, inject, test, vi } from 'vitest'
 import { createId } from '../../../events/id.js'
-import type { SharedEntry } from '../../../events/schema.js'
+import type { PublicEntry } from '../../../events/schema.js'
 import { createSessionManager } from '../../../index.js'
 import { builtCursor, ensureCursorSdkInstalled } from './live-host.js'
 
@@ -52,7 +52,7 @@ const waitForTurn = async (
 ): Promise<void> => {
   await vi.waitFor(
     async () => {
-      const entries: SharedEntry[] = []
+      const entries: PublicEntry[] = []
       await manager.read({ sessionId }, entry => {
         entries.push(entry)
       })
@@ -70,7 +70,7 @@ const waitForShellApproval = async (
   let approvalId: string | undefined
   await vi.waitFor(
     async () => {
-      const entries: SharedEntry[] = []
+      const entries: PublicEntry[] = []
       await manager.read({ sessionId }, entry => {
         entries.push(entry)
       })
@@ -79,7 +79,7 @@ const waitForShellApproval = async (
           .filter(
             (
               entry
-            ): entry is Extract<SharedEntry, { type: 'approval.resolved' }> =>
+            ): entry is Extract<PublicEntry, { type: 'approval.resolved' }> =>
               entry.type === 'approval.resolved'
           )
           .map(entry => entry.approvalId)
@@ -87,7 +87,7 @@ const waitForShellApproval = async (
       const pending = entries.filter(
         (
           entry
-        ): entry is Extract<SharedEntry, { type: 'approval.requested' }> =>
+        ): entry is Extract<PublicEntry, { type: 'approval.requested' }> =>
           entry.type === 'approval.requested' && !resolved.has(entry.approvalId)
       )
       const match = pending.find(entry => {
@@ -157,7 +157,7 @@ test.skipIf(process.env['HYPER_CURSOR_LIVE'] !== '1' || keeperBinary === null)(
         model,
         settings: { permission: 'accept-edits' },
         commandId: createId(),
-        text: `Run exactly one shell command that writes ${allowMarker} into ${allowFile} (use printf). Reply ALLOW_DONE only.`
+        prompt: `Run exactly one shell command that writes ${allowMarker} into ${allowFile} (use printf). Reply ALLOW_DONE only.`
       })
       const allowApprovalId = await waitForShellApproval(
         manager,
@@ -182,7 +182,7 @@ test.skipIf(process.env['HYPER_CURSOR_LIVE'] !== '1' || keeperBinary === null)(
         model,
         settings: { permission: 'accept-edits' },
         commandId: createId(),
-        text: `Run exactly one shell command that writes ${denyMarker} into ${denyFile}. Reply DENY_DONE only.`
+        prompt: `Run exactly one shell command that writes ${denyMarker} into ${denyFile}. Reply DENY_DONE only.`
       })
       const denyApprovalId = await waitForShellApproval(
         manager,
@@ -206,7 +206,7 @@ test.skipIf(process.env['HYPER_CURSOR_LIVE'] !== '1' || keeperBinary === null)(
         model,
         settings: { permission: 'accept-edits' },
         commandId: createId(),
-        text: `Run exactly one shell command that writes ${stopMarker} into ${stopFile} (use printf). Reply STOP_PENDING only.`
+        prompt: `Run exactly one shell command that writes ${stopMarker} into ${stopFile} (use printf). Reply STOP_PENDING only.`
       })
       const stopApprovalId = await waitForShellApproval(
         manager,
@@ -225,12 +225,12 @@ test.skipIf(process.env['HYPER_CURSOR_LIVE'] !== '1' || keeperBinary === null)(
       ).toBe('stopped')
       await waitForTurn(manager, stopSession.sessionId)
       await expect(access(stopFile)).rejects.toThrow()
-      const stopEntries: SharedEntry[] = []
+      const stopEntries: PublicEntry[] = []
       await manager.read({ sessionId: stopSession.sessionId }, entry => {
         stopEntries.push(entry)
       })
       const stopResolved = stopEntries.find(
-        (entry): entry is Extract<SharedEntry, { type: 'approval.resolved' }> =>
+        (entry): entry is Extract<PublicEntry, { type: 'approval.resolved' }> =>
           entry.type === 'approval.resolved' &&
           entry.approvalId === stopApprovalId
       )
@@ -247,7 +247,7 @@ test.skipIf(process.env['HYPER_CURSOR_LIVE'] !== '1' || keeperBinary === null)(
         model,
         settings: { permission: 'accept-edits' },
         commandId: createId(),
-        text: `Run exactly one shell command that writes ${detachMarker} into ${detachFile} (use printf). Reply DETACH_PENDING only.`
+        prompt: `Run exactly one shell command that writes ${detachMarker} into ${detachFile} (use printf). Reply DETACH_PENDING only.`
       })
       const detachApprovalId = await waitForShellApproval(
         manager,

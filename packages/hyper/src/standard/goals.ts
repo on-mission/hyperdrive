@@ -87,7 +87,7 @@ export const goals = async (root: string, id: string) => {
         permission === undefined || level === undefined
           ? {}
           : { [permission.id]: level },
-      text: ''
+      prompt: ''
     })
     await processes(manager, sessionId)
     if (support === false) {
@@ -227,7 +227,7 @@ export const goals = async (root: string, id: string) => {
       await manager.send({
         sessionId,
         commandId: 'after',
-        text: noTools('Reply with only OK.'),
+        prompt: noTools('Reply with only OK.'),
         queue: false
       })
       await until(

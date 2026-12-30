@@ -3,7 +3,7 @@ import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { expect, inject, test, vi } from 'vitest'
 import { z } from 'zod'
-import type { SharedEntry } from '../../../events/schema.js'
+import type { PublicEntry } from '../../../events/schema.js'
 import { createSessionManager } from '../../../manager/public.js'
 import { testTempRoot } from '../../../test/temp-root.js'
 import { cursor } from '../index.js'
@@ -17,7 +17,7 @@ if(x.kind==='open')say({kind:'opened',agentId:'vendor'});
 if(x.kind==='prompt'){fs.writeFileSync(process.env.ROOT+'/'+x.commandId,JSON.stringify(x.host?.tools??[]));if(x.commandId==='first'){const p=process.env.ROOT+'/finish';const t=setInterval(()=>{if(fs.existsSync(p)){clearInterval(t);say({kind:'turn-finished',status:'finished'});}},10)}else say({kind:'turn-finished',status:'finished'});}
 });`
 const provider = (factory: typeof cursor, root: string) => {
-  const p = factory()
+  const p = factory({ clientName: 'Hyper' })
   return {
     ...p,
     models: {
@@ -84,7 +84,7 @@ test.skipIf(archive === undefined || keeperBinary === null)(
         model: 'composer-2.5',
         folder: root,
         hostTools: ['old'],
-        text: 'first',
+        prompt: 'first',
         commandId: 'first'
       })
       await vi.waitFor(async () =>
@@ -97,7 +97,7 @@ test.skipIf(archive === undefined || keeperBinary === null)(
       ).toEqual({ changed: true, applies: 'next-message' })
       await writeFile(join(root, 'finish'), 'yes')
       await vi.waitFor(async () => {
-        const entries: SharedEntry[] = []
+        const entries: PublicEntry[] = []
         await current?.read(session, entry => {
           entries.push(entry)
         })
@@ -114,7 +114,7 @@ test.skipIf(archive === undefined || keeperBinary === null)(
         providers: [provider(oldCursor.cursor, root)]
       })
       expect((await old!.getSession(session)).hostTools).toEqual(['new'])
-      await old!.send({ ...session, commandId: 'next', text: 'next' })
+      await old!.send({ ...session, commandId: 'next', prompt: 'next' })
       await vi.waitFor(async () =>
         expect(
           JSON.parse(await readFile(join(root, 'next'), 'utf8'))[0].name

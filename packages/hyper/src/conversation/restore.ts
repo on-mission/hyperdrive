@@ -252,6 +252,7 @@ const recheckRestore = async (
   if (current.version !== source.version) {
     if (current.definition.incarnation !== source.definition.incarnation)
       throw new HyperFailure('invalid-request', Handoff.staleMessage, {
+        refusal: 'stale-handoff',
         sessionId
       })
     const projection = createHistoryProjection()
@@ -270,6 +271,7 @@ const recheckRestore = async (
     signal?.throwIfAborted()
     if (through !== throughEventId)
       throw new HyperFailure('invalid-request', Handoff.staleMessage, {
+        refusal: 'stale-handoff',
         sessionId
       })
   }
