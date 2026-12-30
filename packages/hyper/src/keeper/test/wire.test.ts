@@ -75,9 +75,9 @@ test('dedicated spawn encoding exceeds 64 KiB while ordinary frames remain cappe
   const spawnFrame = Buffer.concat(encodeKeeperSpawnFrame(spawn))
   const spawnHeaderLength = spawnFrame.readUInt32BE(4)
   expect(spawnHeaderLength).toBeGreaterThan(65_536)
-  expect(JSON.parse(spawnFrame.toString('utf8', 8, 8 + spawnHeaderLength))).toEqual(
-    spawn
-  )
+  expect(
+    JSON.parse(spawnFrame.toString('utf8', 8, 8 + spawnHeaderLength))
+  ).toEqual(spawn)
 
   const ordinary: Request = {
     type: 'note',

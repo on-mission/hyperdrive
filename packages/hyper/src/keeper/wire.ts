@@ -72,11 +72,7 @@ export const encodeKeeperSpawnFrame = (
 
 const parseBody = (body: Buffer): JsonObject => {
   const length = body.readUInt32BE(0)
-  if (
-    length === 0 ||
-    length > MAX_HEADER_BYTES ||
-    length > body.length - 4
-  ) {
+  if (length === 0 || length > MAX_HEADER_BYTES || length > body.length - 4) {
     throw new Error('Invalid Keeper header length.')
   }
   const raw = body.subarray(4 + length)

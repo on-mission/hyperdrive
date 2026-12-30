@@ -379,7 +379,10 @@ const bootstrapExchange = async (
       expectType<SpawnResult, 'ready'>(reply.value, 'ready').descriptor
     )
   } catch (error) {
-    if (headerBytes > MAX_HEADER_BYTES && !(error instanceof KeeperSpawnError)) {
+    if (
+      headerBytes > MAX_HEADER_BYTES &&
+      !(error instanceof KeeperSpawnError)
+    ) {
       const detail = error instanceof Error ? error.message : String(error)
       throw new Error(
         `${detail} The launch header was ${headerBytes} bytes; Keeper builds before this spawn-header change accept up to ${MAX_HEADER_BYTES.toLocaleString('en-US')} bytes.`,
