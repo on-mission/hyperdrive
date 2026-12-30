@@ -1846,6 +1846,7 @@ test.each([
   const tail = reader()
   const snapshot = view()
   const parked = Promise.withResolvers<void>()
+  const published = Promise.withResolvers<void>()
   let unblock: (() => void) | undefined
   let paused = false
   let abandoned: string | undefined
@@ -1860,18 +1861,38 @@ test.each([
       unblock = tail.foreground(sessionId)
       parked.resolve()
     })
+  const saveOpen = MessageTailStore.prototype.saveOpen
+  const publish = vi
+    .spyOn(MessageTailStore.prototype, 'saveOpen')
+    .mockImplementation(function (this: MessageTailStore, ...args) {
+      saveOpen.apply(this, args)
+      if (this.slot === slot && args[0] === snapshot.version)
+        published.resolve()
+    })
   const ready = () =>
     mode === 'typed'
       ? tail.readEntries(snapshot, 1, ['message.user'], undefined, false)
-      : tail.readPrepared(snapshot, 2, { types: ['message.user'] })
+      : tail.readPrepared(snapshot, 1, { types: ['message.user'] })
   try {
     if (mode === 'typed') tail.requestReleases(snapshot)
     else tail.firstUse(sessionId)
     await parked.promise
     await setImmediate()
-    expect(await ready()).toBeFalsy()
+    const parkedStore = new DatabaseSync(join(directory, 'session.sqlite'), {
+      readOnly: true
+    })
+    try {
+      expect(
+        parkedStore
+          .prepare(`SELECT payload FROM ${prefix}payload_ref WHERE cursor = -2`)
+          .get()
+      ).toEqual({ payload: abandoned })
+    } finally {
+      parkedStore.close()
+    }
     unblock?.()
     unblock = undefined
+    await published.promise
     await expect.poll(ready).toMatchObject({ entries: [{ id: 'm126' }] })
 
     const db = new DatabaseSync(join(directory, 'session.sqlite'), {
@@ -1900,6 +1921,7 @@ test.each([
   } finally {
     unblock?.()
     stage.mockRestore()
+    publish.mockRestore()
     await tail.close()
   }
 })

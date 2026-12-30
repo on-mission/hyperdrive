@@ -84,6 +84,7 @@ test('continuing work goes behind another session already waiting', async () => 
         return 'again'
       }
       if (visits.length === 3) complete.resolve()
+      return undefined
     }
   })
   try {
