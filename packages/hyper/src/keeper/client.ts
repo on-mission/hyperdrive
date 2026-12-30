@@ -27,6 +27,7 @@ import type {
 } from './protocol.gen.js'
 import {
   DESCRIPTOR_FORMAT_VERSION,
+  MAX_HEADER_BYTES,
   MAX_SOCKET_PATH_BYTES,
   MAX_SPAWN_HEADER_BYTES,
   SPAWN_FORMAT_VERSION
@@ -35,7 +36,11 @@ import type { ConnectionId, Seq } from './record.js'
 import { KeeperRefusal } from './refusal.js'
 import { startWindowsKeeper } from './windows-launch.js'
 import type { KeeperMessage } from './wire.js'
-import { decodeKeeperFrames, encodeKeeperFrame } from './wire.js'
+import {
+  decodeKeeperFrames,
+  encodeKeeperFrame,
+  encodeKeeperSpawnFrame
+} from './wire.js'
 
 type Frame = Record<string, unknown>
 
@@ -351,7 +356,8 @@ const startUnixKeeper = async (
 
 const bootstrapExchange = async (
   started: StartedKeeper,
-  frame: readonly Buffer[]
+  frame: readonly Buffer[],
+  headerBytes: number
 ): Promise<KeeperDescriptor> => {
   const { bootstrap, release } = started
   try {
@@ -372,6 +378,15 @@ const bootstrapExchange = async (
     return descriptorOf(
       expectType<SpawnResult, 'ready'>(reply.value, 'ready').descriptor
     )
+  } catch (error) {
+    if (headerBytes > MAX_HEADER_BYTES && !(error instanceof KeeperSpawnError)) {
+      const detail = error instanceof Error ? error.message : String(error)
+      throw new Error(
+        `${detail} The launch header was ${headerBytes} bytes; Keeper builds before this spawn-header change accept up to ${MAX_HEADER_BYTES.toLocaleString('en-US')} bytes.`,
+        { cause: error }
+      )
+    }
+    throw error
   } finally {
     bootstrap.destroy()
     release()
@@ -406,10 +421,10 @@ export const spawnKeeper = async (
       `The launch header is ${headerBytes} bytes (environment ${environmentBytes} bytes, arguments ${argumentBytes} bytes); this build of Keeper accepts up to ${MAX_SPAWN_HEADER_BYTES.toLocaleString('en-US')} bytes.`
     )
   }
-  const frame = encodeKeeperFrame(request)
+  const frame = encodeKeeperSpawnFrame(request)
   const started = await startKeeper(keeperBinary)
   return openClient(
-    await bootstrapExchange(started, frame),
+    await bootstrapExchange(started, frame, headerBytes),
     undefined,
     startupSessionDirectoryId(input.sessionDirectory)
   )

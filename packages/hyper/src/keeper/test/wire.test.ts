@@ -1,7 +1,11 @@
 import { Readable } from 'node:stream'
 import { expect, test } from 'vitest'
 import type { Reply, Request, SpawnInput } from '../protocol.gen.js'
-import { decodeKeeperFrames, encodeKeeperFrame } from '../wire.js'
+import {
+  decodeKeeperFrames,
+  encodeKeeperFrame,
+  encodeKeeperSpawnFrame
+} from '../wire.js'
 
 test('wire framing preserves raw bytes across fragmented and coalesced frames', async () => {
   const write: Request = {
@@ -52,7 +56,7 @@ test('wire EOF rejects a truncated frame', async () => {
   await expect(reader.next()).rejects.toThrow('Truncated Keeper frame.')
 })
 
-test('spawn headers can exceed 64 KiB while ordinary headers remain capped', async () => {
+test('dedicated spawn encoding exceeds 64 KiB while ordinary frames remain capped', async () => {
   const spawn: SpawnInput = {
     formatVersion: 1,
     launch: {
@@ -68,10 +72,12 @@ test('spawn headers can exceed 64 KiB while ordinary headers remain capped', asy
     diagnosticLog: '/diagnostic.log',
     recordCapBytes: null
   }
-  const spawnFrame = Buffer.concat(encodeKeeperFrame(spawn))
-  await expect(
-    decodeKeeperFrames(Readable.from([spawnFrame])).next()
-  ).resolves.toMatchObject({ value: spawn, done: false })
+  const spawnFrame = Buffer.concat(encodeKeeperSpawnFrame(spawn))
+  const spawnHeaderLength = spawnFrame.readUInt32BE(4)
+  expect(spawnHeaderLength).toBeGreaterThan(65_536)
+  expect(JSON.parse(spawnFrame.toString('utf8', 8, 8 + spawnHeaderLength))).toEqual(
+    spawn
+  )
 
   const ordinary: Request = {
     type: 'note',
