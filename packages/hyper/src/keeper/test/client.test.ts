@@ -18,8 +18,41 @@ import { fakeProvider } from '../../test/fake-provider.js'
 import { testAgentEnvironment } from '../../test/temp-root.js'
 import type { KeeperClient } from '../client.js'
 import { connectKeeper, spawnKeeper } from '../client.js'
+import { MAX_SPAWN_HEADER_BYTES } from '../protocol.gen.js'
 
 const keeperBinary = inject('hyperKeeperBinary')
+
+test('reports this build’s spawn header limit without exposing environment values', async () => {
+  const secret = 'environment-value-must-not-appear'
+  let error: unknown
+  try {
+    await spawnKeeper({
+      keeperBinary: '/keeper-must-not-start',
+      incarnation,
+      sessionDirectory: '/session',
+      socketRoot: '/socket',
+      diagnosticLog: '/diagnostic.log',
+      recordCapBytes: null,
+      launch: {
+        command: 'agent',
+        args: [],
+        cwd: '/',
+        env: { LARGE: secret + 'x'.repeat(MAX_SPAWN_HEADER_BYTES) },
+        channels: [{ type: 'stdio', id: stdioChannel }]
+      }
+    })
+  } catch (caught) {
+    error = caught
+  }
+  expect(error).toBeInstanceOf(Error)
+  if (!(error instanceof Error)) throw new Error('Expected an error.')
+  expect(error.message).toMatch(
+    new RegExp(
+      `^The launch header is \\d+ bytes \\(environment \\d+ bytes, arguments 2 bytes\\); this build of Keeper accepts up to ${MAX_SPAWN_HEADER_BYTES.toLocaleString('en-US')} bytes\\.$`
+    )
+  )
+  expect(error.message).not.toContain(secret)
+})
 
 test.skipIf(keeperBinary === null || process.platform === 'win32')(
   'the real Keeper starts an agent with a 200 KB environment',
