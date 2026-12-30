@@ -1,6 +1,6 @@
 import { Readable } from 'node:stream'
 import { expect, test } from 'vitest'
-import type { Reply, Request } from '../protocol.gen.js'
+import type { Reply, Request, SpawnInput } from '../protocol.gen.js'
 import { decodeKeeperFrames, encodeKeeperFrame } from '../wire.js'
 
 test('wire framing preserves raw bytes across fragmented and coalesced frames', async () => {
@@ -50,4 +50,34 @@ test('wire EOF rejects a truncated frame', async () => {
   const frame = Buffer.concat(encodeKeeperFrame({ type: 'ok' }))
   const reader = decodeKeeperFrames(Readable.from([frame.subarray(0, -1)]))
   await expect(reader.next()).rejects.toThrow('Truncated Keeper frame.')
+})
+
+test('spawn headers can exceed 64 KiB while ordinary headers remain capped', async () => {
+  const spawn: SpawnInput = {
+    formatVersion: 1,
+    launch: {
+      command: '/agent',
+      args: [],
+      env: { LARGE: 'x'.repeat(200_000) },
+      cwd: '/',
+      channels: [{ type: 'stdio', id: 'stdio' }]
+    },
+    incarnation: 'case',
+    sessionDirectory: '/session',
+    socketRoot: '/socket',
+    diagnosticLog: '/diagnostic.log',
+    recordCapBytes: null
+  }
+  const spawnFrame = Buffer.concat(encodeKeeperFrame(spawn))
+  await expect(
+    decodeKeeperFrames(Readable.from([spawnFrame])).next()
+  ).resolves.toMatchObject({ value: spawn, done: false })
+
+  const ordinary: Request = {
+    type: 'note',
+    epoch: 1,
+    opId: 'x'.repeat(65_536),
+    bytes: Buffer.alloc(0)
+  }
+  expect(() => encodeKeeperFrame(ordinary)).toThrow('Keeper header is too large.')
 })

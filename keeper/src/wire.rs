@@ -7,8 +7,8 @@ use std::io::{self, Read, Write};
 use serde::{de::DeserializeOwned, Serialize};
 
 use crate::protocol::{
-    Entry, Reply, Request, SpawnInput, SpawnResult, WatchItem, MAX_FRAME_BYTES, MAX_HEADER_BYTES,
-    MAX_MESSAGE_BYTES,
+    Entry, Reply, Request, SpawnInput, SpawnResult, WatchItem, MAX_FRAME_BYTES,
+    MAX_HEADER_BYTES as MAX_WIRE_HEADER_BYTES, MAX_MESSAGE_BYTES, MAX_SPAWN_HEADER_BYTES,
 };
 
 /// The JSON component of a byte-bearing value contains a null placeholder. These
@@ -33,11 +33,15 @@ pub(crate) mod raw {
 
 /// Implementations move raw bytes between the logical value and its frame.
 pub trait Message: Serialize + DeserializeOwned {
+    const MAX_HEADER_BYTES: usize = MAX_WIRE_HEADER_BYTES;
+
     #[doc(hidden)]
     fn payload_mut(&mut self) -> Option<&mut Vec<u8>>;
 }
 
 impl Message for SpawnInput {
+    const MAX_HEADER_BYTES: usize = MAX_SPAWN_HEADER_BYTES;
+
     fn payload_mut(&mut self) -> Option<&mut Vec<u8>> {
         None
     }
@@ -97,19 +101,29 @@ pub fn encode<W: Write, M: Message>(mut writer: W, message: &mut M) -> io::Resul
         .payload_mut()
         .map(std::mem::take)
         .unwrap_or_default();
-    let result = write_frame(&mut writer, message, &raw);
+    let result = write_frame_with_limit(&mut writer, message, &raw, M::MAX_HEADER_BYTES);
     if let Some(slot) = message.payload_mut() {
         *slot = raw;
     }
     result
 }
 
+#[cfg(test)]
 fn write_frame(writer: &mut impl Write, header: &impl Serialize, raw: &[u8]) -> io::Result<()> {
+    write_frame_with_limit(writer, header, raw, MAX_WIRE_HEADER_BYTES)
+}
+
+fn write_frame_with_limit(
+    writer: &mut impl Write,
+    header: &impl Serialize,
+    raw: &[u8],
+    max_header_bytes: usize,
+) -> io::Result<()> {
     if raw.len() > MAX_MESSAGE_BYTES {
         return Err(invalid("frame payload exceeds maximum message size"));
     }
     let json = serde_json::to_vec(header)?;
-    if json.len() > MAX_HEADER_BYTES {
+    if json.len() > max_header_bytes {
         return Err(invalid("frame header exceeds maximum header size"));
     }
     let body = 4 + json.len() + raw.len();
@@ -132,7 +146,7 @@ pub fn decode<R: Read, M: Message>(mut reader: R) -> io::Result<Option<M>> {
     }
     reader.read_exact(&mut length)?;
     let header_len = size(&length);
-    if header_len == 0 || header_len > MAX_HEADER_BYTES || header_len > frame_len - 4 {
+    if header_len == 0 || header_len > M::MAX_HEADER_BYTES || header_len > frame_len - 4 {
         return Err(invalid("invalid frame header size"));
     }
     let payload_len = frame_len - 4 - header_len;
@@ -169,7 +183,7 @@ pub(crate) fn read_prefix(reader: &mut impl Read, prefix: &mut [u8; 4]) -> io::R
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::protocol::{Counter, Refusal};
+    use crate::protocol::{ChannelSpec, Counter, LaunchSpec, Refusal, SPAWN_FORMAT_VERSION};
 
     #[test]
     fn accepts_a_full_64_mib_payload() {
@@ -245,6 +259,40 @@ mod tests {
         assert!(encode(&mut frame, &mut note).is_err());
         assert!(frame.is_empty());
         assert_eq!(note.payload_mut().unwrap().len(), MAX_MESSAGE_BYTES + 1);
+    }
+
+    #[test]
+    fn accepts_large_spawn_headers_and_keeps_ordinary_headers_capped() {
+        let mut spawn = SpawnInput {
+            format_version: SPAWN_FORMAT_VERSION,
+            launch: LaunchSpec {
+                command: "/agent".into(),
+                args: vec![],
+                env: [("LARGE".into(), "x".repeat(200_000))].into(),
+                cwd: "/".into(),
+                channels: vec![ChannelSpec::Stdio { id: "stdio".into() }],
+            },
+            incarnation: "case".into(),
+            session_directory: "/session".into(),
+            socket_root: "/socket".into(),
+            diagnostic_log: "/diagnostic.log".into(),
+            record_cap_bytes: None,
+        };
+        let mut frame = Vec::new();
+        encode(&mut frame, &mut spawn).unwrap();
+        assert_eq!(
+            decode::<_, SpawnInput>(frame.as_slice()).unwrap(),
+            Some(spawn)
+        );
+
+        let mut note = Request::Note {
+            epoch: Counter::default(),
+            op_id: "x".repeat(MAX_WIRE_HEADER_BYTES),
+            bytes: vec![],
+        };
+        frame.clear();
+        assert!(encode(&mut frame, &mut note).is_err());
+        assert!(frame.is_empty());
     }
 
     #[test]

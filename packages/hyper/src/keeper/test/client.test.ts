@@ -1,5 +1,5 @@
 import { randomBytes } from 'node:crypto'
-import { mkdir, mkdtemp, rm } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { expect, inject, test, vi } from 'vitest'
@@ -20,6 +20,73 @@ import type { KeeperClient } from '../client.js'
 import { connectKeeper, spawnKeeper } from '../client.js'
 
 const keeperBinary = inject('hyperKeeperBinary')
+
+test.skipIf(keeperBinary === null)(
+  'the real Keeper starts an agent with a 200 KB environment',
+  async () => {
+    if (keeperBinary === null)
+      throw new Error('Keeper test binary is unavailable.')
+    const directory = await mkdtemp(join(tmpdir(), 'hyper-large-spawn-'))
+    const socketRoot = localSocketRoot(randomBytes(8).toString('hex'))
+    const sessionDirectory = join(directory, 'session')
+    const expected = 'x'.repeat(200_000)
+    const output = join(directory, 'agent-environment.txt')
+    const env = {
+      ...testAgentEnvironment(),
+      HYPER_ENV_PROOF: output,
+      ...Object.fromEntries(
+        Array.from({ length: 10 }, (_, index) => [
+          `HYPER_LARGE_${index}`,
+          expected.slice(index * 20_000, (index + 1) * 20_000)
+        ])
+      )
+    }
+    let client: KeeperClient | undefined
+    try {
+      await prepareSocketRoot(socketRoot)
+      await mkdir(sessionDirectory, { mode: 0o700 })
+      client = await spawnKeeper({
+        keeperBinary,
+        incarnation,
+        sessionDirectory,
+        socketRoot,
+        diagnosticLog: join(directory, 'diagnostic.log'),
+        recordCapBytes: null,
+        launch: {
+          command: process.execPath,
+          args: [
+            '-e',
+            `const fs = require('node:fs'); fs.writeFileSync(process.env.HYPER_ENV_PROOF, Array.from({ length: 10 }, (_, i) => process.env['HYPER_LARGE_' + i]).join(''))`
+          ],
+          cwd: directory,
+          env,
+          channels: [{ type: 'stdio', id: stdioChannel }]
+        }
+      })
+      await vi.waitFor(async () => {
+        expect(await readFile(output, 'utf8')).toBe(expected)
+      })
+    } finally {
+      if (client !== undefined) {
+        try {
+          const identity = await client.identify()
+          const lease = await client.acquire(
+            identity.maxEpochSeen + 1,
+            identity.protocolVersion
+          )
+          await client.stop(lease, 0)
+        } catch {
+          // The agent can exit after writing its environment proof.
+        } finally {
+          client.close()
+        }
+      }
+      await rm(directory, { force: true, recursive: true })
+      await rm(socketRoot, { force: true, recursive: true }).catch(() => {})
+    }
+  },
+  30_000
+)
 
 const echo = `
   const input = require('node:readline').createInterface({ input: process.stdin });

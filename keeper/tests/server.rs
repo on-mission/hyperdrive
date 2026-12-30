@@ -43,6 +43,15 @@ fn start_with_fd(program: &str, args: &[&str], inherited: Option<i32>) -> Runnin
     start_config(program, args, inherited, false)
 }
 fn start_config(program: &str, args: &[&str], inherited: Option<i32>, tools: bool) -> Running {
+    start_config_with_env(program, args, inherited, tools, BTreeMap::new())
+}
+fn start_config_with_env(
+    program: &str,
+    args: &[&str],
+    inherited: Option<i32>,
+    tools: bool,
+    env: BTreeMap<String, String>,
+) -> Running {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let root = std::env::temp_dir().join(format!(
         "hkeeper-test-{}-{}",
@@ -82,7 +91,7 @@ fn start_config(program: &str, args: &[&str], inherited: Option<i32>, tools: boo
         launch: LaunchSpec {
             command: program.into(),
             args: args.iter().map(|v| (*v).to_string()).collect(),
-            env: BTreeMap::new(),
+            env,
             cwd: root.to_string_lossy().into(),
             channels: vec![ChannelSpec::Stdio { id: "stdio".into() }],
         },
@@ -108,6 +117,37 @@ fn start_config(program: &str, args: &[&str], inherited: Option<i32>, tools: boo
         root,
         descriptor,
     }
+}
+
+#[test]
+fn bootstrap_starts_an_agent_with_a_200_kb_environment_value() {
+    let proof = "agent-environment.txt";
+    let value = "large-env-".repeat(20_000);
+    let env = BTreeMap::from([
+        ("HYPER_LARGE".into(), value.clone()),
+        ("HYPER_PROOF".into(), proof.into()),
+    ]);
+    let run = start_config_with_env(
+        "/bin/sh",
+        &[
+            "-c",
+            r#"printf %s "$HYPER_LARGE" > "$HYPER_PROOF"; sleep 5"#,
+        ],
+        None,
+        false,
+        env,
+    );
+    let proof = run.root.join(proof);
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let contents = loop {
+        if let Ok(contents) = fs::read_to_string(&proof) {
+            break contents;
+        }
+        assert!(std::time::Instant::now() < deadline, "agent did not write its environment");
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    assert_eq!(contents, value);
+    drop(run);
 }
 fn connect(run: &Running) -> UnixStream {
     let stream = UnixStream::connect(&run.descriptor.socket_path).unwrap();

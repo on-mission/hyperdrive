@@ -2,7 +2,8 @@ import type { Reply, Request, SpawnInput, SpawnResult } from './protocol.gen.js'
 import {
   MAX_FRAME_BYTES,
   MAX_HEADER_BYTES,
-  MAX_MESSAGE_BYTES
+  MAX_MESSAGE_BYTES,
+  MAX_SPAWN_HEADER_BYTES
 } from './protocol.gen.js'
 
 export type KeeperMessage = Request | Reply | SpawnInput | SpawnResult
@@ -12,6 +13,10 @@ const object = (value: unknown): JsonObject | undefined =>
   typeof value === 'object' && value !== null && !Array.isArray(value)
     ? (value as JsonObject)
     : undefined
+
+const isSpawnInput = (header: JsonObject): boolean =>
+  Number.isSafeInteger(header['formatVersion']) &&
+  object(header['launch']) !== undefined
 
 /** Only the Rust protocol's byte-bearing variants carry a raw payload. */
 const payloadSlot = (header: JsonObject): JsonObject | undefined => {
@@ -48,7 +53,10 @@ export const encodeKeeperFrame = (
     }
   }
   const json = Buffer.from(JSON.stringify(header), 'utf8')
-  if (json.length > MAX_HEADER_BYTES)
+  const maxHeaderBytes = isSpawnInput(header)
+    ? MAX_SPAWN_HEADER_BYTES
+    : MAX_HEADER_BYTES
+  if (json.length > maxHeaderBytes)
     throw new Error('Keeper header is too large.')
   const prefix = Buffer.alloc(8)
   prefix.writeUInt32BE(4 + json.length + raw.length, 0)
@@ -58,7 +66,7 @@ export const encodeKeeperFrame = (
 
 const parseBody = (body: Buffer): JsonObject => {
   const length = body.readUInt32BE(0)
-  if (length === 0 || length > MAX_HEADER_BYTES || length > body.length - 4) {
+  if (length === 0 || length > body.length - 4) {
     throw new Error('Invalid Keeper header length.')
   }
   const raw = body.subarray(4 + length)
@@ -68,6 +76,10 @@ const parseBody = (body: Buffer): JsonObject => {
     JSON.parse(body.toString('utf8', 4, 4 + length)) as unknown
   )
   if (header === undefined) throw new Error('Invalid Keeper header.')
+  const maxHeaderBytes = isSpawnInput(header)
+    ? MAX_SPAWN_HEADER_BYTES
+    : MAX_HEADER_BYTES
+  if (length > maxHeaderBytes) throw new Error('Invalid Keeper header length.')
   const slot = payloadSlot(header)
   if (slot !== undefined) {
     if (slot['bytes'] !== null)

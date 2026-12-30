@@ -6,6 +6,7 @@ export const RECORD_FORMAT_VERSION = 1
 export const SPAWN_FORMAT_VERSION = 1
 export const MAX_MESSAGE_BYTES = 67108864
 export const MAX_HEADER_BYTES = 65536
+export const MAX_SPAWN_HEADER_BYTES = 67108864
 export const MAX_FRAME_BYTES = 67174404
 export const MAX_SOCKET_PATH_BYTES = 103
 

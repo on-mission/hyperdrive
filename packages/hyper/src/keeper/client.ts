@@ -28,6 +28,7 @@ import type {
 import {
   DESCRIPTOR_FORMAT_VERSION,
   MAX_SOCKET_PATH_BYTES,
+  MAX_SPAWN_HEADER_BYTES,
   SPAWN_FORMAT_VERSION
 } from './protocol.gen.js'
 import type { ConnectionId, Seq } from './record.js'
@@ -39,7 +40,14 @@ import { decodeKeeperFrames, encodeKeeperFrame } from './wire.js'
 type Frame = Record<string, unknown>
 
 const send = async (stream: Duplex, message: KeeperMessage): Promise<void> => {
-  for (const bytes of encodeKeeperFrame(message)) {
+  await sendFrame(stream, encodeKeeperFrame(message))
+}
+
+const sendFrame = async (
+  stream: Duplex,
+  frame: readonly Buffer[]
+): Promise<void> => {
+  for (const bytes of frame) {
     await new Promise<void>((resolve, reject) => {
       stream.write(bytes, error => (error ? reject(error) : resolve()))
     })
@@ -343,11 +351,11 @@ const startUnixKeeper = async (
 
 const bootstrapExchange = async (
   started: StartedKeeper,
-  input: Omit<SpawnInput, 'formatVersion'>
+  frame: readonly Buffer[]
 ): Promise<KeeperDescriptor> => {
   const { bootstrap, release } = started
   try {
-    await send(bootstrap, { ...input, formatVersion: SPAWN_FORMAT_VERSION })
+    await sendFrame(bootstrap, frame)
     const reply = await decodeKeeperFrames(bootstrap).next()
     if (reply.done) throw new Error('Keeper exited before bootstrap completed.')
     if (
@@ -383,9 +391,25 @@ export const spawnKeeper = async (
   }
 ): Promise<KeeperClient> => {
   const { keeperBinary, ...input } = options
+  const request: SpawnInput = { ...input, formatVersion: SPAWN_FORMAT_VERSION }
+  const headerBytes = Buffer.byteLength(JSON.stringify(request), 'utf8')
+  if (headerBytes > MAX_SPAWN_HEADER_BYTES) {
+    const environmentBytes = Buffer.byteLength(
+      JSON.stringify(input.launch.env),
+      'utf8'
+    )
+    const argumentBytes = Buffer.byteLength(
+      JSON.stringify(input.launch.args),
+      'utf8'
+    )
+    throw new Error(
+      `The launch header is ${headerBytes} bytes (environment ${environmentBytes} bytes, arguments ${argumentBytes} bytes); this build of Keeper accepts up to ${MAX_SPAWN_HEADER_BYTES.toLocaleString('en-US')} bytes.`
+    )
+  }
+  const frame = encodeKeeperFrame(request)
   const started = await startKeeper(keeperBinary)
   return openClient(
-    await bootstrapExchange(started, input),
+    await bootstrapExchange(started, frame),
     undefined,
     startupSessionDirectoryId(input.sessionDirectory)
   )

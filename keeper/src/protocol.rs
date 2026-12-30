@@ -16,6 +16,7 @@ pub const CHECKPOINT_FILE: &str = "checkpoint.bin";
 pub const DIAGNOSTIC_LOG_MAX_BYTES: u64 = 1024 * 1024;
 pub const MAX_MESSAGE_BYTES: usize = 64 * 1024 * 1024;
 pub const MAX_HEADER_BYTES: usize = 64 * 1024;
+pub const MAX_SPAWN_HEADER_BYTES: usize = MAX_MESSAGE_BYTES;
 /// Body limit, excluding the outer four-byte length.
 pub const MAX_FRAME_BYTES: usize = 4 + MAX_HEADER_BYTES + MAX_MESSAGE_BYTES;
 /// Darwin's sun_path has 104 bytes including the terminating NUL.
@@ -439,6 +440,7 @@ pub fn typescript() -> String {
          export const SPAWN_FORMAT_VERSION = {SPAWN_FORMAT_VERSION}\n\
          export const MAX_MESSAGE_BYTES = {MAX_MESSAGE_BYTES}\n\
          export const MAX_HEADER_BYTES = {MAX_HEADER_BYTES}\n\
+         export const MAX_SPAWN_HEADER_BYTES = {MAX_SPAWN_HEADER_BYTES}\n\
          export const MAX_FRAME_BYTES = {MAX_FRAME_BYTES}\n\
          export const MAX_SOCKET_PATH_BYTES = {MAX_SOCKET_PATH_BYTES}\n\n"
     );
