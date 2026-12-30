@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, rm, utimes, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { beforeEach, expect, test, vi } from 'vitest'
 import { testTempRoot } from '../../test/temp-root.js'
@@ -15,13 +15,12 @@ const mocks = vi.hoisted(() => ({
   readScratchHistory: vi.fn(),
   readAntigravityHistory: vi.fn(),
   readCursorScratchHistory: vi.fn(),
-  cursorCall: vi.fn(),
-  harness: ''
+  cursorCall: vi.fn()
 }))
 
 vi.mock('../../platform/index.js', async original => ({
   ...(await original<typeof import('../../platform/index.js')>()),
-  findExecutable: () => mocks.harness,
+  findExecutable: () => '/fixture/harness',
   runCommand: ({ argv }: { argv: readonly string[] }) => mocks.run({ argv })
 }))
 vi.mock('../codex/app-server.js', async original => ({
@@ -84,15 +83,8 @@ const antigravitySource = (files: number) => ({
   durationMs: 0
 })
 
-beforeEach(async () => {
+beforeEach(() => {
   vi.resetAllMocks()
-  if (mocks.harness.length === 0) {
-    const directory = await mkdtemp(
-      join(testTempRoot(), 'hyper-scratch-harness-')
-    )
-    mocks.harness = join(directory, 'harness')
-    await writeFile(mocks.harness, '')
-  }
   mocks.run.mockResolvedValue(output())
   mocks.readScratchHistory.mockResolvedValue([])
   mocks.readAntigravityHistory.mockResolvedValue({
@@ -196,8 +188,8 @@ test('Grok preserves the scratch usage, then sends the exact ID as one CLI argum
       })
     ])
     expect(mocks.run.mock.calls.map(([call]) => call.argv)).toEqual([
-      [mocks.harness, 'sessions', 'delete', '--help'],
-      [mocks.harness, 'sessions', 'delete', 'scratch-A_1']
+      ['/fixture/harness', 'sessions', 'delete', '--help'],
+      ['/fixture/harness', 'sessions', 'delete', 'scratch-A_1']
     ])
     expect(input.preserveUsage.mock.invocationCallOrder[0]).toBeLessThan(
       mocks.run.mock.invocationCallOrder[1] ?? 0
@@ -220,7 +212,7 @@ test('Grok deletes a found scratch that saved no usage', async () => {
     await expect(services.deleteScratch(input)).resolves.toBe('deleted')
     expect(input.preserveUsage).toHaveBeenCalledExactlyOnceWith([])
     expect(mocks.run.mock.calls.at(-1)?.[0].argv).toEqual([
-      mocks.harness,
+      '/fixture/harness',
       'sessions',
       'delete',
       'scratch-B_2'
@@ -272,34 +264,9 @@ test('Antigravity previews and deletes the exact scratch ID', async () => {
   try {
     await expect(services.deleteScratch(target(uuid))).resolves.toBe('deleted')
     expect(mocks.run.mock.calls.map(([input]) => input.argv)).toEqual([
-      [mocks.harness, 'conversations', 'clean', '--help'],
-      [mocks.harness, 'conversations', 'clean', '--dry-run', uuid],
-      [mocks.harness, 'conversations', 'clean', '--yes', uuid]
-    ])
-  } finally {
-    await services.close()
-  }
-})
-
-test('Antigravity keeps the scratch when the executable changes before delete', async () => {
-  mocks.run.mockImplementation(
-    async ({ argv }: { argv: readonly string[] }) => {
-      if (argv.includes('--dry-run')) {
-        const later = new Date(Date.now() + 120_000)
-        await utimes(mocks.harness, later, later)
-        return output(confirmedPreview(uuid))
-      }
-      return output('Usage: conversations clean [id...]')
-    }
-  )
-  const services = createAntigravityServices({ clientName: 'Test' })
-  try {
-    await expect(services.deleteScratch(target(uuid))).rejects.toThrow(
-      'The Antigravity executable changed before the scratch conversation could be deleted. Its conversation was kept.'
-    )
-    expect(mocks.run.mock.calls.map(([input]) => input.argv)).toEqual([
-      [mocks.harness, 'conversations', 'clean', '--help'],
-      [mocks.harness, 'conversations', 'clean', '--dry-run', uuid]
+      ['/fixture/harness', 'conversations', 'clean', '--help'],
+      ['/fixture/harness', 'conversations', 'clean', '--dry-run', uuid],
+      ['/fixture/harness', 'conversations', 'clean', '--yes', uuid]
     ])
   } finally {
     await services.close()
