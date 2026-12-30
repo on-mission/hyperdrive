@@ -122,17 +122,21 @@ fn start_config_with_env(
 #[test]
 fn bootstrap_starts_an_agent_with_a_200_kb_environment_value() {
     let proof = "agent-environment.txt";
-    let value = "large-env-".repeat(20_000);
-    let env = BTreeMap::from([
-        ("HYPER_LARGE".into(), value.clone()),
-        ("HYPER_PROOF".into(), proof.into()),
-    ]);
+    let value = "x".repeat(200_000);
+    let mut env = BTreeMap::from([("HYPER_PROOF".into(), proof.into())]);
+    for index in 0..10 {
+        env.insert(
+            format!("HYPER_LARGE_{index}"),
+            value[index * 20_000..(index + 1) * 20_000].into(),
+        );
+    }
+    let joined = (0..10)
+        .map(|index| format!("\"$HYPER_LARGE_{index}\""))
+        .collect::<String>();
+    let script = format!("printf %s {joined} > \"$HYPER_PROOF\"; sleep 5");
     let run = start_config_with_env(
         "/bin/sh",
-        &[
-            "-c",
-            r#"printf %s "$HYPER_LARGE" > "$HYPER_PROOF"; sleep 5"#,
-        ],
+        &["-c", &script],
         None,
         false,
         env,

@@ -79,5 +79,7 @@ test('spawn headers can exceed 64 KiB while ordinary headers remain capped', asy
     opId: 'x'.repeat(65_536),
     bytes: Buffer.alloc(0)
   }
-  expect(() => encodeKeeperFrame(ordinary)).toThrow('Keeper header is too large.')
+  expect(() => encodeKeeperFrame(ordinary)).toThrow(
+    'Keeper header is too large.'
+  )
 })
