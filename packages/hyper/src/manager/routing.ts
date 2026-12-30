@@ -340,8 +340,7 @@ export const createRouting = (options: {
   ): Promise<T> | undefined =>
     inFlight.has(sessionId) ||
     workers.has(sessionId) ||
-    actNowSending.has(sessionId) ||
-    actNowCalls.has(sessionId)
+    actNowSending.has(sessionId)
       ? undefined
       : serializeSession(sessionId, action)
   const checkSendGeneration = (
