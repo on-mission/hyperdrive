@@ -4,7 +4,7 @@ import type { AnyProvider as Provider } from '../../providers/contract.js'
 import type { Failed } from '../failed.js'
 import { type PumpEffects, pump } from '../pump.js'
 import type { PendingHandoff } from '../session-store.js'
-import { timeStartupAsync } from '../startup-phases.js'
+import { beginStartup } from '../startup-phases.js'
 import { slowWork, storeWork } from '../store-work.js'
 import type { LiveAgent } from './live.js'
 import { startInput } from './start-input.js'
@@ -47,11 +47,16 @@ export const drive = async (
   const start = startInput({ provider, store, socketRoot, nodeBinary })
   if ('failure' in start) return start
   // Reattaching within one host tenure still requires a new Keeper lease.
-  const identity = await timeStartupAsync(
+  const endIdentify = beginStartup(
     'keeper-reattach',
-    store.definition.sessionId,
-    () => keeper.identify()
+    store.definition.sessionId
   )
+  let identity: Awaited<ReturnType<typeof keeper.identify>>
+  try {
+    identity = await keeper.identify()
+  } finally {
+    endIdentify?.()
+  }
   const recoverPromptStarts = (state: unknown) => {
     for (const { commandId, turnId } of agent.recoveredPromptStarts?.(state) ??
       []) {

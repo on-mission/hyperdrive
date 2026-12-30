@@ -6,8 +6,10 @@ import type { SessionId } from '../../events/values.js'
 import { DurableSessionStore } from '../../host/session-store.js'
 import {
   createStartupPhases,
+  inheritedStartup,
   recordStartup,
   startupPhaseNames,
+  timeStartup,
   withStartupPhases
 } from '../../host/startup-phases.js'
 import { incarnation } from '../../test/fake-keeper.js'
@@ -24,7 +26,7 @@ const clause = (message: string, phase: string): string => {
   return message.slice(start, end).trim()
 }
 
-test('startup phases sum per session and name the slowest', () => {
+test('startup phases sum per session and name the slowest', async () => {
   const phases = createStartupPhases()
   phases.add('store-open', 2, 'slow')
   phases.add('store-open', 2, 'slow')
@@ -58,6 +60,24 @@ test('startup phases sum per session and name the slowest', () => {
   expect(phases.format(1)).toContain('folder-lease totalMs=4.0')
   withStartupPhases(phases, () => recordStartup('folder-lease', undefined, 9))
   expect(phases.format(1)).toContain('folder-lease totalMs=13.0 maxMs=9.0')
+  let ran = false
+  withStartupPhases(phases, () => {
+    setImmediate(() => {
+      recordStartup('store-open', 'after-open', 80)
+      timeStartup('index-metadata', 'after-open', () => undefined)
+      ran = true
+    })
+  })
+  phases.close()
+  await new Promise<void>(resolve => setImmediate(resolve))
+  expect(ran).toBe(true)
+  expect(phases.closed).toBe(true)
+  expect(clause(phases.format(1), 'store-open')).toBe(
+    'store-open totalMs=0.0 maxMs=0.0'
+  )
+  expect(clause(phases.format(1), 'index-metadata')).toBe(
+    'index-metadata totalMs=0.0 maxMs=0.0'
+  )
 })
 
 const sessionStore = (dataDirectory: string, sessionId: string) => {
@@ -123,5 +143,85 @@ test('createSessionManager reports startup phases only through report', async ()
   } finally {
     write.mockRestore()
     await bare.close()
+  }
+})
+
+test('a task spawned under attach does not time work after open', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'hyper-startup-after-'))
+  onTestFinished(() => rm(root, { recursive: true, force: true }))
+  sessionStore(join(root, 'data'), 'startup-session')
+  const startup = await import('../../host/startup-phases.js')
+  const realCreate = startup.createStartupPhases
+  const adds: string[] = []
+  const create = vi
+    .spyOn(startup, 'createStartupPhases')
+    .mockImplementation(() => {
+      const phases = realCreate()
+      const add = phases.add.bind(phases)
+      phases.add = (phase, ms, sessionId) => {
+        adds.push(phase)
+        add(phase, ms, sessionId)
+      }
+      return phases
+    })
+  let releaseLate: (() => void) | undefined
+  const gate = new Promise<void>(resolve => {
+    releaseLate = resolve
+  })
+  let finishLate: (() => void) | undefined
+  const lateFinished = new Promise<void>(resolve => {
+    finishLate = resolve
+  })
+  let scheduled = false
+  let inherited: { readonly closed: boolean } | undefined
+  const originalOpen = DurableSessionStore.open
+  const open = vi
+    .spyOn(DurableSessionStore, 'open')
+    .mockImplementation((directory, options) => {
+      const store = originalOpen(directory, options)
+      if (!scheduled) {
+        scheduled = true
+        setImmediate(() => {
+          void gate.then(() => {
+            inherited = inheritedStartup()
+            recordStartup('store-open', 'after-open', 40)
+            timeStartup('index-metadata', 'after-open', () => undefined)
+            finishLate?.()
+          })
+        })
+      }
+      return store
+    })
+  const reports: Diagnostic[] = []
+  try {
+    const manager = await createSessionManager({
+      dataDirectory: join(root, 'data'),
+      providers: [],
+      keeperBinary: 'unused',
+      report: diagnostic => reports.push(diagnostic)
+    })
+    try {
+      expect(scheduled).toBe(true)
+      expect(adds.length).toBeGreaterThan(0)
+      const timed = adds.length
+      const startupReports = reports.filter(diagnostic =>
+        diagnostic.message.startsWith('Startup phases ')
+      )
+      expect(startupReports).toHaveLength(1)
+      releaseLate?.()
+      await lateFinished
+      expect(inherited).toEqual({ closed: true })
+      expect(adds).toHaveLength(timed)
+      expect(
+        reports.filter(diagnostic =>
+          diagnostic.message.startsWith('Startup phases ')
+        )
+      ).toHaveLength(1)
+    } finally {
+      await manager.close()
+    }
+  } finally {
+    create.mockRestore()
+    open.mockRestore()
   }
 })

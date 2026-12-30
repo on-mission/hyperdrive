@@ -27,8 +27,11 @@ type PhaseTotals = {
 }
 
 export type StartupPhases = {
+  readonly closed: boolean
   add(phase: StartupPhase, ms: number, sessionId?: string): void
   format(wallMs: number): string
+  /** Drops every sample. Later calls, including from inherited tasks, do nothing. */
+  close(): void
 }
 
 const storage = new AsyncLocalStorage<StartupPhases>()
@@ -54,7 +57,8 @@ const summarize = (current: PhaseTotals | undefined) => {
 }
 
 export const createStartupPhases = (): StartupPhases => {
-  const phases = new Map<StartupPhase, PhaseTotals>()
+  let open = true
+  let phases = new Map<StartupPhase, PhaseTotals>()
   const bucket = (phase: StartupPhase): PhaseTotals => {
     const existing = phases.get(phase)
     if (existing !== undefined) return existing
@@ -67,7 +71,11 @@ export const createStartupPhases = (): StartupPhases => {
     return created
   }
   return {
+    get closed() {
+      return !open
+    },
     add(phase, ms, sessionId) {
+      if (!open) return
       const current = bucket(phase)
       current.total += ms
       const id =
@@ -84,15 +92,39 @@ export const createStartupPhases = (): StartupPhases => {
     format(wallMs) {
       const parts = [`Startup phases wallMs=${wallMs.toFixed(1)}`]
       for (const name of startupPhaseNames) {
-        const { total, max, slowest } = summarize(phases.get(name))
+        const { total, max, slowest } = summarize(
+          open ? phases.get(name) : undefined
+        )
         parts.push(
           `${name} totalMs=${total.toFixed(1)} maxMs=${max.toFixed(1)}` +
             (slowest === undefined ? '' : ` slowest=${slowest}`)
         )
       }
       return parts.join(' ')
+    },
+    close() {
+      if (!open) return
+      open = false
+      for (const totals of phases.values()) totals.sessions.clear()
+      phases.clear()
+      phases = new Map()
     }
   }
+}
+
+const currentStartup = (): StartupPhases | undefined => {
+  const phases = storage.getStore()
+  if (phases === undefined || phases.closed) return undefined
+  return phases
+}
+
+/** The collector inherited by this task, when startup recording was turned on. */
+export const inheritedStartup = ():
+  | { readonly closed: boolean }
+  | undefined => {
+  const phases = storage.getStore()
+  if (phases === undefined) return undefined
+  return { closed: phases.closed }
 }
 
 /** Runs `run` with startup samples recorded on `phases`. */
@@ -107,7 +139,7 @@ export const recordStartup = (
   sessionId: string | undefined,
   ms: number
 ): void => {
-  storage.getStore()?.add(phase, ms, sessionId)
+  currentStartup()?.add(phase, ms, sessionId)
 }
 
 /** Times one existing step. No-op outside startup, and it adds no I/O. */
@@ -116,28 +148,30 @@ export const timeStartup = <T>(
   sessionId: string | undefined,
   run: () => T
 ): T => {
-  const phases = storage.getStore()
+  const phases = currentStartup()
   if (phases === undefined) return run()
   const started = performance.now()
   try {
     return run()
   } finally {
-    phases.add(phase, performance.now() - started, sessionId)
+    if (!phases.closed)
+      phases.add(phase, performance.now() - started, sessionId)
   }
 }
 
-/** Times one existing async step. No-op outside startup. */
-export const timeStartupAsync = async <T>(
+/**
+ * Starts a span for an await that stays at the call site. Returns undefined
+ * when startup is not being recorded, so the await is not wrapped.
+ */
+export const beginStartup = (
   phase: StartupPhase,
-  sessionId: string | undefined,
-  run: () => Promise<T>
-): Promise<T> => {
-  const phases = storage.getStore()
-  if (phases === undefined) return run()
+  sessionId?: string
+): (() => void) | undefined => {
+  const phases = currentStartup()
+  if (phases === undefined) return undefined
   const started = performance.now()
-  try {
-    return await run()
-  } finally {
+  return () => {
+    if (phases.closed) return
     phases.add(phase, performance.now() - started, sessionId)
   }
 }

@@ -48,7 +48,7 @@ import type {
 } from './ledger.js'
 import { hasImages, prepareImages } from './prepare-images.js'
 import { providerCommandOf } from './provider-command.js'
-import { recordStartup, timeStartupAsync } from './startup-phases.js'
+import { beginStartup, recordStartup } from './startup-phases.js'
 
 type Display<Body extends JsonValue> = Extract<
   FoldOutput<Body>,
@@ -313,11 +313,13 @@ export const pump = async <
   if ((commands === undefined) !== (ledger === undefined))
     throw new Error('Commands and ledger must be supplied together.')
   const incarnation: Incarnation = start.incarnation
-  const before = await timeStartupAsync(
-    'keeper-reattach',
-    start.sessionId,
-    () => keeper.identify()
-  )
+  const endBefore = beginStartup('keeper-reattach', start.sessionId)
+  let before: Awaited<ReturnType<typeof keeper.identify>>
+  try {
+    before = await keeper.identify()
+  } finally {
+    endBefore?.()
+  }
   if (
     before.protocolVersion !== PROTOCOL_VERSION ||
     before.incarnation !== incarnation
@@ -331,10 +333,9 @@ export const pump = async <
     }
   }
   let lease: Awaited<ReturnType<KeeperPort['acquire']>>
+  const endLease = beginStartup('keeper-reattach', start.sessionId)
   try {
-    lease = await timeStartupAsync('keeper-reattach', start.sessionId, () =>
-      keeper.acquire(input.epoch, before.protocolVersion)
-    )
+    lease = await keeper.acquire(input.epoch, before.protocolVersion)
   } catch (error) {
     if (error instanceof KeeperRefusal)
       return {
@@ -345,6 +346,8 @@ export const pump = async <
         options: ['restart-agent']
       }
     throw error
+  } finally {
+    endLease?.()
   }
   let watch: AsyncIterator<WatchItem> | undefined
   let onEof: (() => Promise<void>) | undefined
@@ -365,11 +368,13 @@ export const pump = async <
     catchUpStarted = undefined
   }
   try {
-    const head = await timeStartupAsync(
-      'keeper-reattach',
-      start.sessionId,
-      () => keeper.identify()
-    )
+    const endHead = beginStartup('keeper-reattach', start.sessionId)
+    let head: Awaited<ReturnType<typeof keeper.identify>>
+    try {
+      head = await keeper.identify()
+    } finally {
+      endHead?.()
+    }
     if (store.replayFrom.seq < head.firstSeq) throw gap(head.firstSeq)
     if (
       store.savedSeq !== null &&

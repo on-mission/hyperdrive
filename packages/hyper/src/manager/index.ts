@@ -98,8 +98,8 @@ import { UnreadableMessageTail } from '../host/message-tail-store.js'
 import type { SendResult } from '../host/send/types.js'
 import type { HistoryRaw } from '../host/session-store.js'
 import {
+  beginStartup,
   createStartupPhases,
-  timeStartupAsync,
   withStartupPhases
 } from '../host/startup-phases.js'
 import type { StoreMigrationProgress } from '../host/store-migrations/stores.js'
@@ -221,6 +221,8 @@ export const createSessionManagerForKeeper = async (
       })
     } catch {
       // A report observer cannot change startup.
+    } finally {
+      startupPhases.close()
     }
   }
   const inStartup = <T>(run: () => Promise<T>): Promise<T> =>
@@ -2166,9 +2168,13 @@ export const createSessionManagerForKeeper = async (
 
   const ids = async (): Promise<SessionId[]> => {
     const directory = join(dataDirectory, 'sessions')
-    const entries = await timeStartupAsync('store-enumeration', undefined, () =>
-      readdir(directory, { withFileTypes: true })
-    )
+    const endEntries = beginStartup('store-enumeration')
+    let entries: Awaited<ReturnType<typeof readdir>>
+    try {
+      entries = await readdir(directory, { withFileTypes: true })
+    } finally {
+      endEntries?.()
+    }
     const diagnosticSession = (name: string) =>
       identifierSchema.safeParse(name).success ? { sessionId: name } : {}
     const sessions = await Promise.all(
@@ -2180,21 +2186,22 @@ export const createSessionManagerForKeeper = async (
         .map(async entry => {
           if (unmigrated(entry.name as SessionId) !== undefined)
             return asId(entry.name)
-          const file = await timeStartupAsync(
-            'store-enumeration',
-            entry.name,
-            () =>
-              stat(join(directory, entry.name, 'session.sqlite')).catch(
-                error => {
-                  if (options.report !== undefined && !isErrno(error, 'ENOENT'))
-                    report(
-                      `${entry.name}: The session file could not be read. ${String(error)}`,
-                      { ...diagnosticSession(entry.name), error }
-                    )
-                  return null
-                }
-              )
-          )
+          const endFile = beginStartup('store-enumeration', entry.name)
+          let file: Awaited<ReturnType<typeof stat>> | null
+          try {
+            file = await stat(
+              join(directory, entry.name, 'session.sqlite')
+            ).catch(error => {
+              if (options.report !== undefined && !isErrno(error, 'ENOENT'))
+                report(
+                  `${entry.name}: The session file could not be read. ${String(error)}`,
+                  { ...diagnosticSession(entry.name), error }
+                )
+              return null
+            })
+          } finally {
+            endFile?.()
+          }
           if (options.report !== undefined && file !== null && !file.isFile())
             report(
               `${entry.name}: The session store is not a file.`,
