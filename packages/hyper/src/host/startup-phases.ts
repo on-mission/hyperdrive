@@ -131,6 +131,14 @@ export const inheritedStartup = ():
   return { closed: phases.closed }
 }
 
+/**
+ * Records later awaits in this task on `phases`. It does not wrap the await.
+ * A closed collector still ignores them.
+ */
+export const enterStartupPhases = (phases: StartupPhases): void => {
+  storage.enterWith(phases)
+}
+
 /** Runs `run` with startup samples recorded on `phases`. */
 export const withStartupPhases = <T>(
   phases: StartupPhases | undefined,

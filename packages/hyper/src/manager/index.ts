@@ -100,7 +100,7 @@ import type { HistoryRaw } from '../host/session-store.js'
 import {
   beginStartup,
   createStartupPhases,
-  withStartupPhases
+  enterStartupPhases
 } from '../host/startup-phases.js'
 import type { StoreMigrationProgress } from '../host/store-migrations/stores.js'
 import { storeOpenFailure } from '../host/store-migrations/stores.js'
@@ -225,8 +225,7 @@ export const createSessionManagerForKeeper = async (
       startupPhases.close()
     }
   }
-  const inStartup = <T>(run: () => Promise<T>): Promise<T> =>
-    startupPhases === undefined ? run() : withStartupPhases(startupPhases, run)
+  if (startupPhases !== undefined) enterStartupPhases(startupPhases)
   const nodeBinary = resolve(options.nodeBinary)
   for (const provider of options.providers)
     provider.configure?.({
@@ -2585,59 +2584,54 @@ export const createSessionManagerForKeeper = async (
   })
   let listSeedFailure: { error: unknown } | undefined
   let startupAttachFinished = false
-  const opened = await (async () => {
-    try {
-      const result = await inStartup(() =>
-        host.attach({
-          lockTimeoutMs: options.lockTimeoutMs ?? 5_000,
-          ...(options.onStoreMigration === undefined
-            ? {}
-            : { onStoreMigration: options.onStoreMigration })
-        })
+  let scratchSessions: Awaited<ReturnType<typeof host.attach>>['scratches'] = []
+  try {
+    const opened = await host.attach({
+      lockTimeoutMs: options.lockTimeoutMs ?? 5_000,
+      ...(options.onStoreMigration === undefined
+        ? {}
+        : { onStoreMigration: options.onStoreMigration })
+    })
+    if (opened.lockHeldBy !== undefined) {
+      releaseShell()
+      await services.close({ providers: false })
+      throw new HyperFailure(
+        'already-running',
+        'A session manager is already running for this data folder.'
       )
-      if (result.lockHeldBy !== undefined) {
-        releaseShell()
-        await services.close({ providers: false })
-        throw new HyperFailure(
-          'already-running',
-          'A session manager is already running for this data folder.'
-        )
-      }
-      await sweepDeletedSessions(dataDirectory, (name, error) => {
-        try {
-          options.report?.({
-            message: `Could not remove deleted session folder ${name}: ${error.message}`,
-            error
-          })
-        } catch {
-          // A report observer cannot prevent opening the folder.
-        }
-      })
-      await inStartup(async () => {
-        for (const id of result.attached) {
-          known.add(id)
-          await recoverApprovals(id)
-          publishLater(id)
-        }
-        for (const detail of result.failed)
-          recordFailure(detail.sessionId, detail.failure, detail)
-        host.startSessionList()
-        try {
-          host.seedSessionList(await ids())
-        } catch (error) {
-          // Match an enumeration failure without preventing the manager from
-          // opening other entry points.
-          listSeedFailure = { error }
-        }
-      })
-      startupAttachFinished = true
-      return result
-    } finally {
-      // A thrown attach still reports. The success path reports once the
-      // manager is about to be returned, after the opening session pass.
-      if (!startupAttachFinished) reportStartup()
     }
-  })()
+    await sweepDeletedSessions(dataDirectory, (name, error) => {
+      try {
+        options.report?.({
+          message: `Could not remove deleted session folder ${name}: ${error.message}`,
+          error
+        })
+      } catch {
+        // A report observer cannot prevent opening the folder.
+      }
+    })
+    for (const id of opened.attached) {
+      known.add(id)
+      await recoverApprovals(id)
+      publishLater(id)
+    }
+    for (const detail of opened.failed)
+      recordFailure(detail.sessionId, detail.failure, detail)
+    host.startSessionList()
+    try {
+      host.seedSessionList(await ids())
+    } catch (error) {
+      // Match an enumeration failure without preventing the manager from
+      // opening other entry points.
+      listSeedFailure = { error }
+    }
+    scratchSessions = opened.scratches
+    startupAttachFinished = true
+  } finally {
+    // A thrown attach still reports. The success path reports once the
+    // manager is about to be returned, after the opening session pass.
+    if (!startupAttachFinished) reportStartup()
+  }
   let retryListSeed: Promise<void> | undefined
   const scheduleListSeed = () => {
     if (retryListSeed !== undefined) return
@@ -2701,47 +2695,45 @@ export const createSessionManagerForKeeper = async (
       routing.send(input, generation, waitForRecovery, started, snapshotMs)
     )
   }
-  const scratches = new Set(opened.scratches.map(item => item.sessionId))
+  const scratches = new Set(scratchSessions.map(item => item.sessionId))
   try {
-    await inStartup(async () => {
-      for (const sessionId of await ids()) {
-        if (unmigrated(sessionId) !== undefined || scratches.has(sessionId)) {
+    for (const sessionId of await ids()) {
+      if (unmigrated(sessionId) !== undefined || scratches.has(sessionId)) {
+        atOpen.discard(sessionId)
+        continue
+      }
+      try {
+        const saved = openedSummaries.get(sessionId)
+        let summary: HistorySummary
+        try {
+          summary = saved ?? host.sessionSnapshot({ sessionId }).summary
+        } catch (error) {
+          const detail = storeOpenFailure(error)
+          failed.set(sessionId, {
+            failure: detail.failure,
+            options: detail.options
+          })
           atOpen.discard(sessionId)
+          options.report?.({
+            message: detail.failure.message,
+            sessionId,
+            error
+          })
           continue
         }
-        try {
-          const saved = openedSummaries.get(sessionId)
-          let summary: HistorySummary
-          try {
-            summary = saved ?? host.sessionSnapshot({ sessionId }).summary
-          } catch (error) {
-            const detail = storeOpenFailure(error)
-            failed.set(sessionId, {
-              failure: detail.failure,
-              options: detail.options
-            })
-            atOpen.discard(sessionId)
-            options.report?.({
-              message: detail.failure.message,
-              sessionId,
-              error
-            })
-            continue
-          }
-          routing.restoreObserved(sessionId, summary.observedQueue)
-          await routing.reopen(sessionId)
-          atOpen.remember(sessionId, summary.leftAtOpen)
-          // A stopped session can be replaced without its own agent going live.
-          known.add(sessionId)
-          routing.wake(sessionId)
-        } catch (error) {
-          if (!(error instanceof HyperFailure) || !unreadableHistory.has(error))
-            throw error
-          atOpen.discard(sessionId)
-          options.report?.({ message: error.message })
-        }
+        routing.restoreObserved(sessionId, summary.observedQueue)
+        await routing.reopen(sessionId)
+        atOpen.remember(sessionId, summary.leftAtOpen)
+        // A stopped session can be replaced without its own agent going live.
+        known.add(sessionId)
+        routing.wake(sessionId)
+      } catch (error) {
+        if (!(error instanceof HyperFailure) || !unreadableHistory.has(error))
+          throw error
+        atOpen.discard(sessionId)
+        options.report?.({ message: error.message })
       }
-    })
+    }
   } catch (error) {
     reportStartup()
     throw error
@@ -2749,7 +2741,7 @@ export const createSessionManagerForKeeper = async (
   openedSummaries.clear()
   // Nothing waits for these: they are not listed, and one that can't be
   // deleted now is tried again at the next open.
-  for (const { sessionId, operationId } of opened.scratches)
+  for (const { sessionId, operationId } of scratchSessions)
     void host.cleanupWork(() =>
       cleanupScratch(host, sessionId, operationId, options.report)
     )

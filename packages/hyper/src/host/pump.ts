@@ -952,7 +952,13 @@ export const pump = async <
     }
 
     const refresh = async (): Promise<void> => {
-      const current = await keeper.identify()
+      const endIdentify = beginStartup('keeper-identify', start.sessionId)
+      let current: Awaited<ReturnType<typeof keeper.identify>>
+      try {
+        current = await keeper.identify()
+      } finally {
+        endIdentify?.()
+      }
       monoNow = Math.max(monoNow, current.monoNowMs)
       durable = Math.max(durable, current.durableSeq ?? -1)
       await through(durable)
