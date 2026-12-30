@@ -1132,12 +1132,15 @@ export const queuedCommand = async (root: string, id: string) => {
   const command = providers[id]?.command
   const provider = providers[id]?.create(root)
   const runs = command !== undefined && provider?.startsCommand?.(command)
+  const fromText = provider?.support.commandsFromText === true
   await provider?.close?.()
   if (command === undefined || runs !== true) {
     process.send?.({
       type: 'outcome',
       outcome: 'not-supported',
-      reason: 'the harness runs no commands from text'
+      reason: fromText
+        ? 'the provider has no command that needs its own turn'
+        : 'the harness runs no commands from text'
     })
     return
   }

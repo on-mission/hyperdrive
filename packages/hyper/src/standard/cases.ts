@@ -14,6 +14,7 @@ import {
 } from '../index.js'
 import {
   assertHistory,
+  count,
   hostServerOf,
   lowestSelection,
   noTools,
@@ -273,6 +274,33 @@ const modelRefusal = async (
   assert.equal(turn.failure?.kind, 'model-unavailable', diagnostic)
   assert.equal(turn.failure.provider, provider, diagnostic)
   assert.ok(turn.failure.raw !== undefined, diagnostic)
+}
+
+/** Lets each harness read a new project's own skills. */
+const readProjectSkills = () => {
+  // Grok leaves project skills out of an untrusted folder, and a case's is
+  // new. A standard Claude session reads no settings; these read the project's.
+  process.env['GROK_FOLDER_TRUST'] = '0'
+  process.env['HYPER_STANDARD_CLAUDE_SOURCES'] = 'project'
+}
+
+/** Writes a project skill that replies with only `reply`; gives its name. */
+const writeProjectSkill = async (root: string, id: string, reply: string) => {
+  // Each harness's own project folder.
+  const home: Readonly<Record<string, string>> = {
+    claude: '.claude',
+    codex: '.codex',
+    'grok-cli': '.grok',
+    antigravity: '.agents'
+  }
+  const name = `standard-${word().slice(0, 8)}`
+  const skill = join(root, home[id] ?? '.agents', 'skills', name)
+  await mkdir(skill, { recursive: true })
+  await writeFile(
+    join(skill, 'SKILL.md'),
+    `---\nname: ${name}\ndescription: A skill for the standard suite.\n---\n\nReply with only ${reply}.\n`
+  )
+  return name
 }
 
 export const cases: Record<string, Case> = {
@@ -543,30 +571,11 @@ export const cases: Record<string, Case> = {
   async commands({ root, id }) {
     const entry = providers[id]
     assert.ok(entry)
-    // Each harness's own project folder. Grok leaves project skills out of an
-    // untrusted folder, and this one is new. A standard Claude session reads
-    // no settings; this one reads the project's, where its skills are.
-    const home: Readonly<Record<string, string>> = {
-      claude: '.claude',
-      codex: '.codex',
-      'grok-cli': '.grok',
-      antigravity: '.agents'
-    }
-    process.env['GROK_FOLDER_TRUST'] = '0'
-    process.env['HYPER_STANDARD_CLAUDE_SOURCES'] = 'project'
+    readProjectSkills()
     const support = entry.create(root).support.commands
     const part = (name: string, outcome: string, reason?: string) =>
       process.send?.({ type: 'part', name, outcome, reason })
-    const write = async () => {
-      const name = `standard-${word().slice(0, 8)}`
-      const skill = join(root, home[id] ?? '.agents', 'skills', name)
-      await mkdir(skill, { recursive: true })
-      await writeFile(
-        join(skill, 'SKILL.md'),
-        `---\nname: ${name}\ndescription: A skill for the standard suite.\n---\n\nReply with only MAPLE.\n`
-      )
-      return name
-    }
+    const write = () => writeProjectSkill(root, id, 'MAPLE')
     const refusal = async (
       call: Promise<unknown>,
       capability: string
@@ -660,6 +669,48 @@ export const cases: Record<string, Case> = {
         await new Promise(resolve => setTimeout(resolve, 1_000))
       }
       part('late-skill', 'pass')
+    } finally {
+      await manager.close()
+    }
+  },
+
+  // A6: a skill the harness runs from `$name` in a message's text runs from
+  // the middle of a sentence. The marker is only in the skill's own file, and
+  // the turn uses no tool, so the harness itself gave the skill to the model.
+  async 'skill-from-text'({ root, id }) {
+    const entry = providers[id]
+    assert.ok(entry)
+    readProjectSkills()
+    const notSupported = (reason: string): void => {
+      process.send?.({ type: 'outcome', outcome: 'not-supported', reason })
+    }
+    const provider = entry.create(root)
+    const commands = provider.support.commands
+    await provider.close?.()
+    if (commands === false) return notSupported('provider declares no commands')
+    if (!commands.withoutSession)
+      return notSupported('provider declares no commands without a session')
+    const marker = `SKILL${word().slice(0, 10).toUpperCase()}`
+    const name = await writeProjectSkill(root, id, marker)
+    const manager = await open(root, [id], '')
+    try {
+      const list = await manager.listCommands({ providerId: id, folder: root })
+      const skill = list.commands.find(command => command.name === name)
+      assert.ok(skill, `The project skill ${name} is not listed`)
+      if (!skill.invoke?.startsWith('$'))
+        return notSupported('the harness runs no skill from $name')
+      const { sessionId } = await manager.startSession({
+        provider: id,
+        folder: root,
+        ...(await lowestSelection(manager, id)),
+        commandId: 'skill',
+        text: noTools(`For this reply, use ${skill.invoke} please.`)
+      })
+      await processes(manager, sessionId)
+      const entries = await turns(manager, sessionId, 1)
+      const diagnostic = JSON.stringify(entries, null, 2)
+      assert.ok(replies(entries).includes(marker), diagnostic)
+      assert.equal(count(entries, 'tool.started'), 0, diagnostic)
     } finally {
       await manager.close()
     }
