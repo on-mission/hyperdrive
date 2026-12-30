@@ -1535,8 +1535,8 @@ export const createMessageTail = (
     covered: number
     /** Passed by a read's byte limit. Zero when none was. */
     bytes: number
-    /** Holds a raw frame whose source only the builder's worker decodes. */
-    largeRaw: boolean
+    /** The first raw frame whose source only the builder's worker decodes. */
+    largeRaw: number
   }
   const declinedSuffixes = new Map<SessionId, DeclinedSuffix>()
   const declinedSuffix = (
@@ -1548,7 +1548,7 @@ export const createMessageTail = (
       saved.cursor === cursor &&
       saved.covered === covered
       ? saved
-      : { epoch: view.epoch, cursor, covered, bytes: 0, largeRaw: false }
+      : { epoch: view.epoch, cursor, covered, bytes: 0, largeRaw: Infinity }
   }
 
   /** The typed coverage and saved head a read can fold a short suffix onto. */
@@ -1637,7 +1637,7 @@ export const createMessageTail = (
           if (slot !== undefined && slot.bytes > rawReleaseBytes) {
             declinedSuffixes.set(view.sessionId, {
               ...declinedSuffix(view, { covered, cursor }),
-              largeRaw: true
+              largeRaw: seq
             })
             return undefined
           }
@@ -1712,7 +1712,7 @@ export const createMessageTail = (
         const { bytes, largeRaw } = declinedSuffix(view, partial)
         if (
           bytes > (maxDecodeBytes ?? Infinity) ||
-          (largeRaw && raw && types.includes('raw'))
+          (raw && types.includes('raw') && largeRaw < (before ?? Infinity))
         )
           return undefined
       }

@@ -4061,10 +4061,14 @@ test('a typed raw read leaves an oversized uncovered source row to the build', a
   const { append, commit, cover, expected, host, tail, view } = typedFixture()
   await commit(1, [], ['small'])
   await cover()
-  await commit(2, [], ['x'.repeat(300 * 1024), 'beside it'])
+  await commit(2, [], ['appended'])
+  await commit(3, [], ['x'.repeat(300 * 1024), 'beside it'])
   append('new', data([item('new', { type: 'notice', message: 'new' })]))
-  const read = (types: readonly SharedEntry['type'][]) =>
-    tail.readEntries(view(), 1, types, undefined, true)
+  const read = (
+    types: readonly SharedEntry['type'][],
+    before?: number,
+    count = 1
+  ) => tail.readEntries(view(), count, types, before, true)
   const pages = vi.spyOn(host, 'messageTailPages')
   onTestFinished(() => pages.mockRestore())
   expect(await read(['raw'])).toBeUndefined()
@@ -4075,8 +4079,14 @@ test('a typed raw read leaves an oversized uncovered source row to the build', a
   expect(await read(['notice'])).toEqual(
     expected(1, ['notice'], undefined, true)
   )
+  // An older page above the coverage that ends before the row needs none of it.
+  const [oversized, beside] = expected(2, ['raw'], undefined, true).entries
+  const older = expected(5, ['raw'], oversized!.seq, true)
+  expect(older.entries).toHaveLength(2)
+  expect(await read(['raw'], oversized!.seq, 5)).toEqual(older)
+  expect(await read(['raw'], beside!.seq)).toBeUndefined()
   await cover()
-  await commit(3, [], ['small again'])
+  await commit(4, [], ['small again'])
   // The oversized row is covered now, so later small frames are served.
   expect(await read(['raw'])).toEqual(expected(1, ['raw'], undefined, true))
 })
