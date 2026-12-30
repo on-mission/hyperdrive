@@ -300,6 +300,8 @@ export const pump = async <
   readonly lastKeeper?: () => Promise<KeeperPort | null> | undefined
   /** Everything Keeper had recorded when `lastKeeper` was sampled is saved. */
   readonly onRecordSaved?: () => void
+  /** The agent exited, and the rest of Keeper's record could not be read. */
+  readonly onRecordUnread?: () => void
   readonly hasPendingHostOperations?: () => boolean
   readonly onExited?: (
     exit: Extract<RecordEntry, { kind: 'exit' }>,
@@ -2197,6 +2199,7 @@ export const pump = async <
           } catch (error) {
             // Whoever asked for the abort saves the rest, or leaves it.
             if (signal?.aborted) break
+            input.onRecordUnread?.()
             throw error
           }
           recordUnread = false

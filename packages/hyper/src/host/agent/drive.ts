@@ -83,6 +83,9 @@ export const drive = async (
     onRecordSaved: () => {
       live.recordSaved = true
     },
+    onRecordUnread: () => {
+      live.recordUnread = true
+    },
     hasPendingHostOperations: () =>
       live.tools.any() || store.hasPendingDeferredCommands(),
     onReady,

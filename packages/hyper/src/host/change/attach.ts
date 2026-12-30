@@ -5,6 +5,7 @@ import { storeOpenFailure } from '../store-migrations/stores.js'
 import { slowWork } from '../store-work.js'
 import type { AbandonReplacement } from './abandon-replacement.js'
 import type { ChangeContext } from './context.js'
+import type { ExitRetries } from './exit-retries.js'
 import type { TakeAway } from './take-away.js'
 
 export type AttachFailure = Failed & { error?: unknown; provider?: string }
@@ -26,7 +27,8 @@ export const createAttach = (
     | 'runner'
   >,
   takeAway: TakeAway,
-  abandonment: AbandonReplacement
+  abandonment: AbandonReplacement,
+  exitRetries: Pick<ExitRetries, 'cancel'>
 ) => {
   const { files, lifecycle, roster, providerFor, processes, runner, hooks } =
     context
@@ -193,6 +195,8 @@ export const createAttach = (
         })
       )
       .then(result => {
+        // Whoever asked for it, nothing is left for the retries to do.
+        if (result.state !== 'failed') exitRetries.cancel(sessionId)
         if (!wasDeferred) return result
         if (result.state === 'failed') {
           try {

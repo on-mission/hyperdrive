@@ -21,6 +21,7 @@ import type {
   SettingsResult,
   WorkResult
 } from '../../providers/contract.js'
+import type { ExitRetries } from '../change/exit-retries.js'
 import { CommandInbox } from '../commands.js'
 import { type Failed, failure } from '../failed.js'
 import {
@@ -133,6 +134,8 @@ export type LiveAgent = {
   lastKeeper?: Promise<KeeperClient | null>
   /** The pump saved all of it. Otherwise `saveRest` still has to. */
   recordSaved?: true
+  /** It exited, and Keeper still holds rows that are not saved. */
+  recordUnread?: true
   readonly tools: ReturnType<typeof createAppTools>
   readonly requests: Map<RequestId, OpenRequest>
   /** Requests the fold has opened and not closed, before the pump exposes them. */
@@ -175,7 +178,8 @@ export const createAgentRunner = ({
   processes,
   socketRoot,
   nodeBinary,
-  goalReplies
+  goalReplies,
+  exitRetries
 }: {
   hooks: HostHooks
   files: SessionFiles
@@ -186,6 +190,7 @@ export const createAgentRunner = ({
   socketRoot: string
   nodeBinary: string
   goalReplies: GoalReplies
+  exitRetries: Pick<ExitRetries, 'isNews' | 'start'>
 }) => {
   const createLive = ({
     store,
@@ -366,16 +371,16 @@ export const createAgentRunner = ({
         try {
           if (publish && result?.failure.code === 'watch-closed') {
             const identity = await keeper.identify().catch(() => null)
-            // With rows still unsaved, Keeper stays: the next attachment or
-            // stop reads them.
-            if (
-              identity !== null &&
-              identity.child === null &&
-              (identity.durableSeq ?? -1) <= (store.state().savedSeq ?? -1)
-            ) {
-              await gone(store)
-              await processes.stop(keeper).catch(() => undefined)
-              result = null
+            if (identity !== null && identity.child === null) {
+              // With rows still unsaved, Keeper stays until they are read.
+              if ((identity.durableSeq ?? -1) > (store.state().savedSeq ?? -1))
+                live.recordUnread = true
+              else {
+                await gone(store)
+                await processes.stop(keeper).catch(() => undefined)
+                result = null
+                delete live.recordUnread
+              }
             }
           }
           live.ready = false
@@ -396,7 +401,7 @@ export const createAgentRunner = ({
           if (result !== null) {
             live.failure = result.failure
             try {
-              if (live.visible)
+              if (live.visible && exitRetries.isNews(sessionId, result.failure))
                 hooks.onFailure?.(sessionId, result.failure, {
                   provider: provider.id,
                   options: result.options,
@@ -405,6 +410,8 @@ export const createAgentRunner = ({
             } catch {
               /* Observer only. */
             }
+            if (publish && live.recordUnread && !live.controller.signal.aborted)
+              exitRetries.start(sessionId, result.failure)
           }
           return (
             result ??

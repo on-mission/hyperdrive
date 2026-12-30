@@ -568,8 +568,11 @@ test('the last save reads only the rows not saved yet, however long the open tur
   expect(texts(session).slice(-2)).toEqual(['49', 'late'])
 })
 
-/** Sends a prompt, then exits. Its write ends only after the watch has. */
-const exitBeforeOutcome = async (lastWatchFails: boolean) => {
+/**
+ * Sends a prompt, then exits. Its write ends only after the watch has. While
+ * `lost`, no other watch works, over this connection or a later one.
+ */
+const exitBeforeOutcome = async (lost: boolean) => {
   const { keeper, attach, session, stopKeeper } = await fixture()
   const saved = async () => {
     const store = DurableSessionStore.open<JsonValue>(session)
@@ -586,18 +589,18 @@ const exitBeforeOutcome = async (lastWatchFails: boolean) => {
   stopKeeper.mockImplementation(async () => {
     atStop.push(await saved())
   })
-  let watches = 0
+  const watch = { lost, count: 0 }
   const onFailure = vi.fn()
   const { host } = await attach(
     port => ({
       async *watch(from: number) {
-        watches += 1
-        if (watches > 1 && lastWatchFails) throw new Error('it was lost')
+        watch.count += 1
+        if (watch.count > 1 && lost) throw new Error('it was lost')
         let exited = false
         for await (const item of port.watch(from)) {
           yield item
           if (item.type === 'entry' && item.entry.kind === 'exit') exited = true
-          if (exited && item.type === 'durable' && watches === 1) {
+          if (exited && item.type === 'durable' && watch.count === 1) {
             keeper.completeNext('written')
             return
           }
@@ -606,27 +609,52 @@ const exitBeforeOutcome = async (lastWatchFails: boolean) => {
     }),
     onFailure
   )
+  const connect = connectKeeper.getMockImplementation()!
+  connectKeeper.mockImplementation(async () => {
+    // A stopped Keeper has removed its socket.
+    if (atStop.length > 0)
+      throw Object.assign(new Error('gone'), { code: 'ENOENT' })
+    const port = await connect()
+    return {
+      ...port,
+      watch: (from: number) => {
+        watch.count += 1
+        if (watch.lost) throw new Error('it was lost')
+        return port.watch(from)
+      }
+    }
+  })
+  // A restart needs a conversation to resume.
+  keeper.inbound(line({ type: 'vendor-session', handle: 'conversation' }))
   await host.send({
     sessionId,
     id: 'prompt',
     command: { type: 'prompt', text: 'once' }
   })
-  const exit = keeper.exit()
-  await vi.waitFor(() => expect(watches).toBe(2))
-  return { host, keeper, stopKeeper, atStop, exit, onFailure }
+  const outcome = { seq: keeper.exit() + 1, delivery: 'written' }
+  await vi.waitFor(() => expect(watch.count).toBeGreaterThan(1))
+  return { host, keeper, stopKeeper, atStop, outcome, onFailure, watch, saved }
 }
 
 test('how a write ended is saved when Keeper records it after the exit', async () => {
-  const { stopKeeper, atStop, exit } = await exitBeforeOutcome(false)
-  await vi.waitFor(() => expect(stopKeeper).toHaveBeenCalledOnce())
-  await vi.waitFor(() =>
-    expect(atStop).toEqual([{ seq: exit + 1, delivery: 'written' }])
-  )
+  const { atStop, outcome, onFailure } = await exitBeforeOutcome(false)
+  await vi.waitFor(() => expect(atStop).toEqual([outcome]))
+  expect(onFailure).not.toHaveBeenCalled()
 })
 
-test('an exit whose record cannot be read to its end leaves the Keeper for the next stop', async () => {
-  const { host, keeper, stopKeeper, atStop, exit, onFailure } =
+test('a last save that fails once is retried with no call from the consumer', async () => {
+  const { atStop, outcome, onFailure, watch, keeper } =
     await exitBeforeOutcome(true)
+  await vi.waitFor(() => expect(onFailure).toHaveBeenCalled())
+  watch.lost = false
+  await vi.waitFor(() => expect(atStop).toEqual([outcome]), { timeout: 3000 })
+  expect(writes(keeper)).toHaveLength(1)
+})
+
+test('a stop takes over from the retries of a last save', async () => {
+  const { host, keeper, stopKeeper, atStop, outcome, onFailure, watch } =
+    await exitBeforeOutcome(true)
+  await vi.waitFor(() => expect(watch.count).toBeGreaterThan(2))
   await vi.waitFor(() =>
     expect(onFailure).toHaveBeenCalledWith(
       sessionId,
@@ -635,7 +663,41 @@ test('an exit whose record cannot be read to its end leaves the Keeper for the n
     )
   )
   expect(stopKeeper).not.toHaveBeenCalled()
+  watch.lost = false
   await expect(host.stopAgent({ sessionId })).resolves.toEqual({ ok: true })
-  expect(atStop).toEqual([{ seq: exit + 1, delivery: 'written' }])
+  expect(atStop).toEqual([outcome])
   expect(writes(keeper)).toHaveLength(1)
+})
+
+test('a new message after a failed last save settles the old one and is written once', async () => {
+  const { host, keeper, atStop, outcome, watch, saved } =
+    await exitBeforeOutcome(true)
+  await vi.waitFor(() => expect(watch.count).toBeGreaterThan(2))
+  watch.lost = false
+  const next = new FakeKeeper()
+  vi.mocked(spawnKeeper).mockImplementation(async input => {
+    const port = next.connect()
+    next.inbound(line({ type: 'vendor-session', handle: 'conversation' }))
+    next.inbound(line({ type: 'resume-status', status: 'confirmed' }))
+    return {
+      ...port,
+      identify: async () => ({
+        ...(await port.identify()),
+        incarnation: input.incarnation
+      }),
+      stop: async () => {},
+      close() {}
+    } as never
+  })
+  await expect(
+    host.send({
+      sessionId,
+      id: 'new',
+      command: { type: 'prompt', text: 'twice' }
+    })
+  ).resolves.toMatchObject({ delivery: 'queued' })
+  expect(atStop).toEqual([outcome])
+  expect((await saved()).delivery).toBe('written')
+  expect(writes(keeper)).toHaveLength(1)
+  expect(writes(next)).toHaveLength(1)
 })
