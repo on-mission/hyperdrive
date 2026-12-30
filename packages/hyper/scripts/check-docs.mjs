@@ -27,7 +27,8 @@ const pages = {
   'writing-a-provider': 'docs/writing-a-provider.md'
 }
 const relativeLink = /\]\((?!https?:|#)([^)#]+)/g
-const relativeImageSource = /(<img\b[^>]*?\ssrc\s*=\s*["'])(?!https?:|\/\/|#)([^"']+)/gi
+const relativeImageSource =
+  /(<img\b[^>]*?\ssrc\s*=\s*["'])(?!https?:|\/\/|#)([^"']+)/gi
 const imageFile = /\.(?:avif|gif|jpe?g|png|svg|webp)$/i
 const blobRoot = 'https://github.com/on-mission/hyperdrive/blob/main'
 const rawRoot = 'https://raw.githubusercontent.com/on-mission/hyperdrive/main'
@@ -89,11 +90,13 @@ const outdated = write
 
 const npmReadme = join(hyper, 'README.md')
 const npmText = read(join(root, 'README.md'))
-  .replaceAll(relativeLink, (_, link) =>
-    `](${imageFile.test(link) ? rawRoot : blobRoot}/${link}`
+  .replaceAll(
+    relativeLink,
+    (_, link) => `](${imageFile.test(link) ? rawRoot : blobRoot}/${link}`
   )
-  .replaceAll(relativeImageSource, (_, prefix, source) =>
-    `${prefix}${rawRoot}/${source}`
+  .replaceAll(
+    relativeImageSource,
+    (_, prefix, source) => `${prefix}${rawRoot}/${source}`
   )
 if (write) writeFileSync(npmReadme, npmText)
 else if (read(npmReadme) !== npmText) outdated.push('packages/hyper/README.md')
