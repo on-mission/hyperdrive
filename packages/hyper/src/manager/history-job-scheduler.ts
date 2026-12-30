@@ -123,7 +123,8 @@ export const createHistoryJobScheduler = ({
       void serial(id, async () => {
         const next = await run(id, urgent)
         if (closed) return
-        retryDelay.delete(id)
+        // A job that only gave way keeps its delay for the next retry.
+        if (next !== 'again') retryDelay.delete(id)
         if (next === 'again') request(id)
         if (next === 'idle' && !quietTimers.has(id)) {
           const timer = setTimeout(

@@ -3964,23 +3964,42 @@ test('a typed read past its coverage hides entries an unfinished build staged', 
     ).toEqual(expected(5, ['notice'], before, false))
 })
 
-test('a typed read counts the uncovered rows it decodes against its byte limit', async () => {
-  const { append, cover, expected, tail, view } = typedFixture()
+test('a typed read decodes uncovered rows within its byte limit and otherwise waits for a build', async () => {
+  const { append, cover, expected, host, tail, view } = typedFixture()
   const types = ['notice'] as const
-  const notices = (from: number) =>
-    data(
-      [from, from + 1].map(i =>
-        item(`notice-${i}`, { type: 'notice', message: 'x'.repeat(1000) })
+  const notices = (id: string, from: number, size: number) =>
+    append(
+      id,
+      data(
+        [from, from + 1].map(i =>
+          item(`notice-${i}`, { type: 'notice', message: 'x'.repeat(size) })
+        )
       )
     )
-  append('covered', notices(0))
+  notices('covered', 0, 1000)
   await cover()
-  append('new', notices(2))
-  const read = (limit: number) =>
+  notices('new', 2, 1000)
+  const read = (limit?: number) =>
     tail.readEntries(view(), 10, types, undefined, false, limit)
   // One indexed range costs 512 KiB. The uncovered rows leave less than that.
   expect(await read(512 * 1024)).toEqual(expected(2, types, undefined, false))
   expect(await read(1024 * 1024)).toEqual(expected(10, types, undefined, false))
+
+  notices('large', 4, 300_000)
+  notices('later', 6, 1000)
+  const pages = vi.spyOn(host, 'messageTailPages')
+  onTestFinished(() => pages.mockRestore())
+  expect(await read(256 * 1024)).toBeUndefined()
+  pages.mockClear()
+  // Polls neither decode the same rows again nor hold up the build.
+  expect(await read(256 * 1024)).toBeUndefined()
+  notices('last', 8, 1000)
+  expect(await read(1024)).toBeUndefined()
+  expect(pages).not.toHaveBeenCalled()
+  expect(await read()).toEqual(expected(10, types, undefined, false))
+  await cover()
+  // Covered, the newest match is delivered whatever the limit is.
+  expect((await read(1))!.entries.at(-1)?.id).toBe('notice-9')
 })
 
 test('a typed read builds coverage for a long uncovered tail and declines one past the row limit', async () => {
@@ -4083,6 +4102,79 @@ test('typed coverage of an idle session advances on every run, with no extra com
   expect(beside.builds).toBeGreaterThan(1)
   expect(new Set(beside.starts).size).toBe(beside.starts.length)
   expect(beside.commits).toEqual(alone.commits)
+})
+
+test('typed coverage gives way to other sessions inside a long approval hold', async () => {
+  const { append, cover, files, host, tail } = typedFixture()
+  const other = 'streaming-session' as SessionId
+  DurableSessionStore.create<JsonValue>(
+    files.root(other),
+    fixtureDefinition(other, incarnation, {}, { hash: '', tools: [] })
+  ).close()
+  append(
+    'hold',
+    data([
+      ...Array.from({ length: pageRows }, (_, i) => message(i)),
+      item('start', { type: 'turn.started', turnId: 'held' }),
+      item('request', {
+        type: 'approval.requested',
+        turnId: 'held',
+        approvalId: 'approval',
+        subject: { kind: 'command', command: 'pwd' },
+        choices: [
+          { id: 'allow', origin: 'request', effect: 'approve', scope: 'once' }
+        ]
+      }),
+      item('end', {
+        type: 'turn.completed',
+        turnId: 'held',
+        outcome: 'completed'
+      }),
+      ...Array.from({ length: 3000 }, (_, i) => message(pageRows + i))
+    ])
+  )
+  // Rows each run folds, and whether the other session got its turn after it.
+  const runs: number[] = []
+  let served = 0
+  const { historySnapshot, messageTailPages } = host
+  const snapshots = vi.spyOn(host, 'historySnapshot').mockImplementation(id => {
+    if (id === other && runs.length > 0) served++
+    return historySnapshot(id)
+  })
+  const pages = vi
+    .spyOn(host, 'messageTailPages')
+    .mockImplementation(function* (...args) {
+      const build = args[3] === 'prepare-slots' && args[4]?.parts === true
+      const run = build ? runs.push(0) - 1 : undefined
+      for (const page of messageTailPages(...args)) {
+        if (run !== undefined) runs[run]! += page.length
+        yield page
+      }
+    })
+  onTestFinished(() => {
+    snapshots.mockRestore()
+    pages.mockRestore()
+  })
+  let going = true
+  const stream = (async () => {
+    while (going) {
+      tail.committed(other)
+      await new Promise(resolve => setTimeout(resolve, 5))
+    }
+  })()
+  const covered = cover()
+  try {
+    await expect.poll(() => runs.length, { timeout: 10_000 }).toBeGreaterThan(3)
+  } finally {
+    going = false
+    await stream
+  }
+  const beside = runs.slice(0, 4)
+  expect(served).toBeGreaterThanOrEqual(3)
+  expect(Math.max(...beside.slice(0, 3))).toBeLessThan(600)
+  // Without the other session's load, the next try folds the whole hold.
+  await covered
+  expect(runs.at(-1)).toBeGreaterThan(2900)
 })
 
 test('typed coverage waits while its own session streams', async () => {

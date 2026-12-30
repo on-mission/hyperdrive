@@ -519,6 +519,7 @@ export const createMessageTail = (
     index(id, store => store.at(retired).finishRetirement())
   }
 
+  const heldReleases = Symbol('typed release coverage held by an approval')
   const staleReleaseCoverage = Symbol('stale typed release coverage')
   const deprioritizeReleases = Symbol('defer typed release coverage')
 
@@ -549,6 +550,9 @@ export const createMessageTail = (
     // sessions commit more often than one checkpoint takes to encode, so each
     // run saves one before it gives way to them.
     let progressed = false
+    // An approval hold prevents saving. A run folds this many held rows, then
+    // gives way with nothing saved and waits longer before each new try.
+    let heldRows = 0
     const pause = async () => {
       await wait()
       if (
@@ -556,6 +560,8 @@ export const createMessageTail = (
         (!jobs.isQuiet(id) || (progressed && jobs.hasUrgentWork()))
       )
         throw deprioritizeReleases
+      if (indexReleases && heldRows >= checkpointRows && jobs.hasUrgentWork())
+        throw heldReleases
       check()
     }
     const yieldPage = async () => {
@@ -1010,6 +1016,7 @@ export const createMessageTail = (
           }
         }
         slice?.phase('fold')
+        heldRows = project.hasPending() ? cursor - head.cursor : 0
         // Pending output lives only in the replay. On restart, pick up from
         // the last complete page before the hold and replay its saved rows.
         if (
@@ -1294,6 +1301,10 @@ export const createMessageTail = (
           wanted.state = 'queued'
           throw error
         }
+        if (error === heldReleases) {
+          wanted.state = 'queued'
+          throw retryHistoryJob
+        }
         if (error === deprioritizeReleases) {
           wanted.state = 'queued'
           return jobs.isQuiet(id) ? 'again' : 'idle'
@@ -1517,6 +1528,11 @@ export const createMessageTail = (
   }
 
   type ReleaseKey = Omit<TailRelease, 'value'>
+  /** A suffix that went over a read's byte limit, and the bytes it reached. */
+  const largeSuffixes = new Map<
+    SessionId,
+    { epoch: string; cursor: number; bytes: number }
+  >()
 
   /** The typed coverage and saved head a read can fold a short suffix onto. */
   const partialCoverage = (view: HistorySnapshot, store: MessageTailStore) => {
@@ -1538,6 +1554,7 @@ export const createMessageTail = (
    * Typed entries released after the covered position, newest first by type.
    * Folds from the saved head in memory and saves nothing. Raw entries stay
    * references to their source rows, so only a selected one is decoded.
+   * Undefined once the decoded rows pass the byte limit.
    */
   const foldReleaseSuffix = async (
     view: HistorySnapshot,
@@ -1547,6 +1564,7 @@ export const createMessageTail = (
     count: number,
     before: number | undefined,
     raw: boolean,
+    maxBytes: number,
     { slice, turn }: Pick<ReturnType<typeof foregroundRead>, 'slice' | 'turn'>
   ) => {
     const head = await store.readHead(assertOpen, turn)
@@ -1571,6 +1589,14 @@ export const createMessageTail = (
     )) {
       for (const row of page) {
         bytes += row.releaseBytes?.display ?? 0
+        if (bytes > maxBytes) {
+          largeSuffixes.set(view.sessionId, {
+            epoch: view.epoch,
+            cursor,
+            bytes
+          })
+          return undefined
+        }
         for (const entry of projectPage(project, view, [row])) {
           if (++work === entryChunk) {
             work = 0
@@ -1657,6 +1683,15 @@ export const createMessageTail = (
       const suffixed = covered < through && !newerIndexed
       const partial = suffixed ? partialCoverage(view, store) : undefined
       if (suffixed && partial === undefined) return undefined
+      // Rows are only appended after this head, so its suffix stays too large.
+      const large = largeSuffixes.get(view.sessionId)
+      if (
+        partial !== undefined &&
+        large?.epoch === view.epoch &&
+        large.cursor === partial.cursor &&
+        large.bytes > (maxDecodeBytes ?? Infinity)
+      )
+        return undefined
       // A miss reads only synchronous metadata. Polling must not repeatedly
       // park the build that will satisfy it. A selected slot is pinned before
       // the first yield and stays pinned through reconstruction.
@@ -1693,8 +1728,10 @@ export const createMessageTail = (
               count,
               before,
               raw,
+              maxDecodeBytes ?? Infinity,
               reading
             )
+      if (partial !== undefined && suffix === undefined) return undefined
       const batch = 16
       const streams = [...new Set(types)].map(type => ({
         type,
@@ -1726,7 +1763,7 @@ export const createMessageTail = (
             latest = stream
         if (latest === undefined) break
         const next = latest.entries.shift()!
-        // The suffix is already decoded and counted, whatever is delivered.
+        // A folded suffix is already decoded, counted and within the limit.
         if (budget !== undefined && !replayed.has(next.seq)) {
           const range = next.checkpoint
           const source = next.source
@@ -2243,6 +2280,7 @@ export const createMessageTail = (
       releaseRequests.clear()
       releaseViews.clear()
       brokenReleases.clear()
+      largeSuffixes.clear()
       tailRequested.clear()
       turnIndexRequested.clear()
       sweeps.clear()
@@ -2289,6 +2327,7 @@ export const createMessageTail = (
       releaseRequests.delete(id)
       releaseViews.delete(id)
       brokenReleases.delete(id)
+      largeSuffixes.delete(id)
       tailRequested.delete(id)
       turnIndexRequested.delete(id)
       sweeps.delete(id)
