@@ -2748,7 +2748,29 @@ export const createFold = (): ProviderAgent<State, Body>['fold'] => ({
             typeof message['session_id'] === 'string'
           ) {
             state.session = message['session_id']
-            if (Array.isArray(message['mcp_servers']))
+            if (Array.isArray(message['mcp_servers'])) {
+              const vendorKind = `system/${message['subtype']}`
+              out.push({
+                type: 'event',
+                key: sourceKey({
+                  anchor,
+                  kind: 'notice',
+                  vendorId: 'mcp-servers'
+                }),
+                event: {
+                  type: 'notice',
+                  message: vendorKind,
+                  vendorKind,
+                  mcpServers: message['mcp_servers'].flatMap(raw => {
+                    const server = object(raw)
+                    return typeof server['name'] === 'string' &&
+                      typeof server['status'] === 'string'
+                      ? [server as JsonValue]
+                      : []
+                  }),
+                  ...(turn === null ? {} : { turnId: turn })
+                }
+              })
               for (const [ordinal, raw] of message['mcp_servers'].entries()) {
                 const server = object(raw)
                 const name = server['name'],
@@ -2791,6 +2813,7 @@ export const createFold = (): ProviderAgent<State, Body>['fold'] => ({
                   }
                 })
               }
+            }
             if (typeof message['permissionMode'] === 'string') {
               state.settings['permissionMode'] = message['permissionMode']
               state.settings['settings'] = selectionWithMode(

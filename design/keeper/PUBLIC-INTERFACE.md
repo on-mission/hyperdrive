@@ -561,6 +561,16 @@ A harness loads the person's own hooks, and Hyper does not manage them. What the
 
 Only Grok sends these (seen in 1.0.116). While a session opens it may say `Hooks loaded with 1 error. See /hooks or grok inspect.` with `vendorKind: 'load_errors'` and no list. The list comes when Grok reports that its hooks changed, such as after the folder is trusted: `errors: ["plugin stripe: skipped unsupported event 'PostToolBatch'"]`, with `vendorKind: 'hooks_changed'`, and `message` those errors, one per line. A clean report is the same notice with `message: 'hooks_changed'`, `vendorKind: 'hooks_changed'`, and `errors: []`, whether Grok omitted `load_errors` or sent an empty list. There is one notice per report, and Grok can report the same list twice. `vendorKind` and `errors` are optional fields, so an older Hyper reading the same log still gives the notice with its `message`.
 
+### What a harness says about its MCP servers
+
+At each process start, when the harness reports the status of its MCP servers, Hyper writes one `notice` with no `kind`. It is never a failure and changes no state. A server that failed to start, or that needs a sign-in, is still also an `error`, as before.
+
+- **`message`** is the harness's own name for the report. Claude gives no sentence for it, so `message` is that name and nothing Hyper wrote.
+- **`vendorKind`** is the same name, verbatim: for Claude, its system init message's type and subtype as given, `system/init`.
+- **`mcpServers`** is every server in that report, in the harness's order. Each entry is the harness's own object: `name`, `status`, and any other field it gave, unchanged. It is the full current list, including servers that are fine. The newest notice replaces the earlier list. An empty list means the harness reported no servers. A server object with no string `name` or `status` is left out, so the notice can still be saved.
+
+Only Claude sends these (seen in 2.1.352), on its system init message. A later start of the same conversation sends the list again. `vendorKind` and `mcpServers` are optional fields, so an older Hyper reading the same log still gives the notice with its `message`.
+
 ### File changes made by a shell command
 
 `tool.completed.changes` lists the files a tool changed, when the harness says so. For a shell command most harnesses say nothing, and Hyper never works the changes out itself.
