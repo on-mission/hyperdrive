@@ -801,15 +801,21 @@ const activeItems = (
 
 /** Active items saved after a handoff cursor, in conversation order. */
 const selectInSteps = function* (
-  {
-    index,
-    positions
-  }: { index: TurnIndexResult; positions: ReadonlyMap<string, number> },
+  entries: readonly LogEntry[],
+  index: TurnIndexResult,
   seenThrough: string | null
 ): Generator<void, readonly IndexedConversationItem[]> {
   if (seenThrough === null) return index.items
-  const position = positions.get(seenThrough)
-  if (position === undefined)
+  // The first entry with that id: a log can repeat one.
+  let position = -1
+  for (const [at, entry] of entries.entries()) {
+    if (entry.id === seenThrough) {
+      position = at
+      break
+    }
+    yield
+  }
+  if (position < 0)
     throw new HyperFailure(
       'invalid-request',
       'The delta cursor is not in this session log.'

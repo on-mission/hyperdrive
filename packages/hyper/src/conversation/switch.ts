@@ -169,7 +169,8 @@ const plan = async (
   ): Promise<SwitchPlan> => {
     const selected = await finishWorkInSlices(
       TurnIndex.selectInSteps(
-        prepared,
+        entries,
+        prepared.index,
         mode === 'delta' ? (previous?.seenThrough ?? null) : null
       ),
       budget
