@@ -2899,7 +2899,10 @@ export const createSessionManagerForKeeper = async (
       }
       try {
         const schema = messageTail.schemaWork(input.sessionId)
-        if (schema !== undefined) await schema
+        if (schema !== undefined) {
+          await schema
+          checkDelivery()
+        }
         const result = await read(input, entry => {
           checkDelivery()
           return onEntry(publicEntry(entry))
@@ -3741,6 +3744,8 @@ export const createSessionManagerForKeeper = async (
       const unreadable = unreadableView(id)
       if (unreadable !== undefined) return unreadable
       const view = await getSession(input)
+      const schema = messageTail.schemaWork(id)
+      if (schema !== undefined) await schema
       const snapshot = host.sessionSnapshot({ sessionId: id })
       const {
         epoch,
@@ -4919,6 +4924,8 @@ export const createSessionManagerForKeeper = async (
     async stop(input) {
       if (phase === 'detached' || phase === 'closed') throw releasedFolder()
       const { sessionId, commandId = createId() } = input
+      const schema = messageTail.schemaWork(sessionId)
+      if (schema !== undefined) await schema
       assertIdentifier(commandId, 'The command id is not valid.')
       const entries = commandLog(sessionId, commandId)
       checkCommandKind(entries, commandId, 'stop', sessionId)

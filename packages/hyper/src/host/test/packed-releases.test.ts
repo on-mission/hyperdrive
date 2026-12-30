@@ -104,3 +104,25 @@ test('the schema worker finishes an older partial setup without publishing cover
   expect(reopened.releases().through('epoch')).toBe(10)
   expect(db.prepare('PRAGMA user_version').get()?.['user_version']).toBe(15)
 })
+
+test('the detached schema worker gives an existing SQLite writer priority', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'hyper-packed-schema-'))
+  onTestFinished(() => rmSync(root, { recursive: true, force: true }))
+  const file = join(root, 'session.sqlite')
+  using db = new DatabaseSync(file)
+  db.exec('BEGIN IMMEDIATE')
+  try {
+    await expect(initializePackedReleaseSchema(file)).rejects.toThrow(
+      /database is locked/
+    )
+    expect(
+      new MessageTailStore(db, releaseCoverageSlot).hasPackedSchema()
+    ).toBe(false)
+  } finally {
+    db.exec('ROLLBACK')
+  }
+  await initializePackedReleaseSchema(file)
+  expect(new MessageTailStore(db, releaseCoverageSlot).hasPackedSchema()).toBe(
+    true
+  )
+})
