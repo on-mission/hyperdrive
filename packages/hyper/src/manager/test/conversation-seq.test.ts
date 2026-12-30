@@ -63,7 +63,9 @@ const fixture = async (
     providers: [],
     ...(report === undefined ? {} : { report })
   })
-  onTestFinished(() => manager.close())
+  onTestFinished(async () => {
+    await manager.close()
+  })
   return { root, manager, path }
 }
 
@@ -1267,9 +1269,10 @@ test('getSession returns before reading history with an invalid reader cache', a
 
 test('getSession retains the last turn sequence when the read snapshot falls behind an append', async () => {
   const { manager, path } = await fixture()
-  const store = DurableSessionStore.open(path)
+  let store: DurableSessionStore<JsonValue> | undefined =
+    DurableSessionStore.open(path)
   try {
-    store.appendHistory('turn', [
+    store!.appendHistory('turn', [
       makeEntry(
         sessionId,
         { type: 'turn.started', turnId: 'turn', startedBy: { kind: 'vendor' } },
@@ -1289,7 +1292,7 @@ test('getSession retains the last turn sequence when the read snapshot falls beh
       anchor = entry.id
       if (entry.type !== 'turn.completed') return
       last = entry
-      store.appendHistory('late', [
+      store!.appendHistory('late', [
         makeEntry(
           sessionId,
           { type: 'notice', message: 'after the read snapshot' },
@@ -1305,6 +1308,8 @@ test('getSession retains the last turn sequence when the read snapshot falls beh
     expect(session.lastEntryId).toBe(anchor)
 
     // Changes to saved history invalidate even a matching completion ID.
+    store!.close()
+    store = undefined
     const db = new DatabaseSync(join(path, 'session.sqlite'))
     try {
       db.exec('UPDATE history SET value = value WHERE position = 1')
@@ -1315,7 +1320,7 @@ test('getSession retains the last turn sequence when the read snapshot falls beh
       (await manager.getSession({ sessionId })).lastTurn?.seq
     ).toBeUndefined()
   } finally {
-    store.close()
+    store?.close()
   }
 })
 

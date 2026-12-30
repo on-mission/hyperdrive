@@ -92,7 +92,7 @@ const fixture = async () => {
     attaching = false
     return { host, closed: closed.promise }
   }
-  return { keeper, attach, session, stopKeeper }
+  return { keeper, attach, session, stopKeeper, directory }
 }
 const writes = (keeper: FakeKeeper) =>
   keeper.record.filter(entry => entry.kind === 'bytes' && entry.dir === 'out')
@@ -136,7 +136,7 @@ test('a write whose reply release interrupts is settled by the next host and nev
 })
 
 test('release keeps the folder and its history readers until a commit in progress is saved', async () => {
-  const { keeper, attach } = await fixture()
+  const { keeper, attach, directory } = await fixture()
   const { host } = await attach()
   const committing = Promise.withResolvers<void>()
   const allow = Promise.withResolvers<void>()
@@ -158,9 +158,7 @@ test('release keeps the folder and its history readers until a commit in progres
   await new Promise<void>(resolve => setImmediate(resolve))
   expect(() => reader.assertOpen()).not.toThrow()
   const waiting = createKeeperHost({
-    directory: host
-      .messageTailSourcePath(sessionId, incarnation)
-      .split('/sessions/')[0]!,
+    directory,
     socketRoot: 'unused',
     keeperBinary: 'unused',
     nodeBinary: process.execPath,

@@ -1,4 +1,5 @@
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
@@ -597,29 +598,36 @@ test('catch-up preserves an accepted steer when its outbound write was trimmed',
 
 test('a damaged saved steer is reported and the pump continues', async () => {
   const directory = mkdtempSync(join(tmpdir(), 'hyper-damaged-steer-'))
-  const durable = DurableSessionStore.create<null>(directory, {
-    sessionId,
-    providerId: 'fake',
-    incarnation,
-    bodyVersion: 1,
-    settings: {},
-    declaredTools: { hash: '', tools: [] }
-  })
+  let durable: DurableSessionStore<null> | undefined =
+    DurableSessionStore.create<null>(directory, {
+      sessionId,
+      providerId: 'fake',
+      incarnation,
+      bodyVersion: 1,
+      settings: {},
+      declaredTools: { hash: '', tools: [] }
+    })
   const controller = new AbortController()
   try {
-    await durable.ledger.saveCommand({
+    await durable!.ledger.saveCommand({
       id: 'damaged',
       command: { type: 'steer', text: 'x' },
       owningTurnId: 'turn',
       writes: [],
       result: { delivery: 'written', steer: 'accepted' }
     })
+    durable!.close()
+    durable = undefined
     const db = new DatabaseSync(join(directory, 'session.sqlite'))
-    db.prepare('UPDATE commands SET value = ? WHERE key = ?').run(
-      Uint8Array.of(0),
-      'damaged'
-    )
-    db.close()
+    try {
+      db.prepare('UPDATE commands SET value = ? WHERE key = ?').run(
+        Uint8Array.of(0),
+        'damaged'
+      )
+    } finally {
+      db.close()
+    }
+    durable = DurableSessionStore.open<null>(directory)
     const keeper = new FakeKeeper()
     keeper.inbound(
       line({ type: 'steer-result', id: 'damaged', outcome: 'accepted' })
@@ -644,7 +652,7 @@ test('a damaged saved steer is reported and the pump continues', async () => {
         closeRequest: () => {},
         unknownWrite: () => {},
         steerObserved: id => {
-          durable.acceptedSteerTurn(id)
+          durable?.acceptedSteerTurn(id)
         },
         unreadableCommand: reported,
         steerResult: async () => {}
@@ -656,8 +664,13 @@ test('a damaged saved steer is reported and the pump continues', async () => {
     await running
   } finally {
     controller.abort()
-    durable.close()
-    rmSync(directory, { recursive: true, force: true })
+    durable?.close()
+    await rm(directory, {
+      recursive: true,
+      force: true,
+      maxRetries: 3,
+      retryDelay: 100
+    })
   }
 })
 

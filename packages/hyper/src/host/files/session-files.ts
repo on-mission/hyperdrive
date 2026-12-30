@@ -128,12 +128,21 @@ export const createSessionFiles = (options: {
   const removeSessionFiles = async (id: SessionId) => {
     removing.add(id)
     try {
+      // deleteSession calls this only after takeAway has settled and disposed
+      // the live store. All other store opens are scoped and closed before
+      // their synchronous read or write returns.
       // Windows cannot unlink an open SQLite database. Release idle read
       // handles before touching the folder and prevent another from opening.
-      for (const cancel of historyReaders.get(id) ?? []) cancel('deleted')
+      for (const cancel of [...(historyReaders.get(id) ?? [])])
+        cancel('deleted')
       // A running repair is a writer and owns its store until it settles.
       await preparing.get(id)?.catch(() => {})
-      await rm(root(id), { recursive: true, force: true })
+      await rm(root(id), {
+        recursive: true,
+        force: true,
+        maxRetries: 3,
+        retryDelay: 100
+      })
     } finally {
       removing.delete(id)
     }
