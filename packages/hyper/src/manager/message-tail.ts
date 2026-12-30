@@ -2060,6 +2060,16 @@ export const createMessageTail = (
     },
     committed,
     foreground,
+    async withoutBuild<T>(id: SessionId, work: () => Promise<T>): Promise<T> {
+      // The exceptional raw worker may have a SQLite file open on Windows.
+      // Park scheduled work and let that handle close before deleting the store.
+      const done = foreground(id)
+      try {
+        return await jobs.serial(id, work)
+      } finally {
+        done()
+      }
+    },
     firstUse,
     forget(id: SessionId) {
       seen.delete(id)

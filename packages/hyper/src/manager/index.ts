@@ -3426,8 +3426,10 @@ export const createSessionManagerForKeeper = async (
             'A running session cannot be deleted.'
           )
         await appendDeletedBindings(dataDirectory, bindingsFor(sessionId))
-        const result = await host.whileStopping(asId(sessionId), signal, () =>
-          host.deleteSession({ sessionId: asId(sessionId) })
+        const result = await messageTail.withoutBuild(asId(sessionId), () =>
+          host.whileStopping(asId(sessionId), signal, () =>
+            host.deleteSession({ sessionId: asId(sessionId) })
+          )
         )
         if ('refused' in result) reject(result.refused, sessionId)
         for (const subscription of [
