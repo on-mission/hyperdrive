@@ -586,9 +586,12 @@ export const createMessageTail = (
             const ready = Promise.withResolvers<void>()
             schema = { id, ready: ready.promise }
             try {
-              await initializePackedReleaseSchema(
+              const launch = timing?.start()
+              const worker = initializePackedReleaseSchema(
                 host.messageTailSourcePath(id)
               )
+              launch?.end('startPackedSchemaWorker')
+              await worker
             } finally {
               schema = undefined
               ready.resolve()
