@@ -100,7 +100,8 @@ import type { HistoryRaw } from '../host/session-store.js'
 import {
   beginStartup,
   createStartupPhases,
-  enterStartupPhases
+  type StartupPhases,
+  withStartupPhases
 } from '../host/startup-phases.js'
 import type { StoreMigrationProgress } from '../host/store-migrations/stores.js'
 import { storeOpenFailure } from '../host/store-migrations/stores.js'
@@ -205,12 +206,21 @@ const reject = (failure: Failure, sessionId: string): never => {
   throw operationFailure(failure, { sessionId })
 }
 
-export const createSessionManagerForKeeper = async (
+export const createSessionManagerForKeeper = (
   options: KeeperInterfaceOptions
 ): Promise<SessionManager> => {
-  const startupWall = performance.now()
   const startupPhases =
     options.startupReport === undefined ? undefined : createStartupPhases()
+  return withStartupPhases(startupPhases, () =>
+    openSessionManager(options, startupPhases)
+  )
+}
+
+const openSessionManager = async (
+  options: KeeperInterfaceOptions,
+  startupPhases: StartupPhases | undefined
+): Promise<SessionManager> => {
+  const startupWall = performance.now()
   let startupReported = false
   const reportStartup = (): void => {
     if (startupReported || startupPhases === undefined) return
@@ -225,15 +235,19 @@ export const createSessionManagerForKeeper = async (
       startupPhases.close()
     }
   }
-  if (startupPhases !== undefined) enterStartupPhases(startupPhases)
   const nodeBinary = resolve(options.nodeBinary)
-  for (const provider of options.providers)
-    provider.configure?.({
-      nodeBinary,
-      report: diagnostic => {
-        tryit(() => options.report?.(diagnostic))()
-      }
-    })
+  try {
+    for (const provider of options.providers)
+      provider.configure?.({
+        nodeBinary,
+        report: diagnostic => {
+          tryit(() => options.report?.(diagnostic))()
+        }
+      })
+  } catch (error) {
+    reportStartup()
+    throw error
+  }
   const dataDirectory = resolve(options.dataDirectory)
   const hasSession = (id: SessionId) =>
     existsSync(join(dataDirectory, 'sessions', id, 'session.sqlite'))

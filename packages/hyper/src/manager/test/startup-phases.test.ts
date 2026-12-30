@@ -12,6 +12,7 @@ import {
   timeStartup,
   withStartupPhases
 } from '../../host/startup-phases.js'
+import type { AnyProvider as Provider } from '../../providers/contract.js'
 import { incarnation } from '../../test/fake-keeper.js'
 import { createSessionManager, type Diagnostic } from '../public.js'
 
@@ -229,4 +230,90 @@ test('a task spawned under attach does not time work after open', async () => {
     create.mockRestore()
     open.mockRestore()
   }
+})
+
+test('a reported startup does not collect an unreported one started with it', async () => {
+  const reportedRoot = await mkdtemp(join(tmpdir(), 'hyper-startup-reported-'))
+  const plainRoot = await mkdtemp(join(tmpdir(), 'hyper-startup-plain-'))
+  onTestFinished(() => rm(reportedRoot, { recursive: true, force: true }))
+  onTestFinished(() => rm(plainRoot, { recursive: true, force: true }))
+  sessionStore(join(reportedRoot, 'data'), 'reported-session')
+  sessionStore(join(plainRoot, 'data'), 'plain-session')
+  const startup = await import('../../host/startup-phases.js')
+  const realCreate = startup.createStartupPhases
+  const sessionIds: string[] = []
+  const create = vi
+    .spyOn(startup, 'createStartupPhases')
+    .mockImplementation(() => {
+      const phases = realCreate()
+      const add = phases.add.bind(phases)
+      phases.add = (phase, ms, sessionId) => {
+        if (sessionId !== undefined) sessionIds.push(sessionId)
+        add(phase, ms, sessionId)
+      }
+      return phases
+    })
+  const reports: Diagnostic[] = []
+  const stderr = vi
+    .spyOn(process.stderr, 'write')
+    .mockImplementation(() => true)
+  try {
+    const reported = createSessionManager({
+      dataDirectory: join(reportedRoot, 'data'),
+      providers: [],
+      keeperBinary: 'unused',
+      report: diagnostic => reports.push(diagnostic)
+    })
+    const plain = createSessionManager({
+      dataDirectory: join(plainRoot, 'data'),
+      providers: [],
+      keeperBinary: 'unused'
+    })
+    expect(inheritedStartup()).toBeUndefined()
+    const [reportedManager, plainManager] = await Promise.all([reported, plain])
+    try {
+      expect(inheritedStartup()).toBeUndefined()
+      expect(sessionIds).toContain('reported-session')
+      expect(sessionIds).not.toContain('plain-session')
+      const startupReports = reports.filter(diagnostic =>
+        diagnostic.message.startsWith('Startup phases ')
+      )
+      expect(startupReports).toHaveLength(1)
+      expect(startupReports[0]?.message).toContain('slowest=reported-session')
+      expect(startupReports[0]?.message).not.toContain('plain-session')
+      expect(
+        stderr.mock.calls.map(call => String(call[0])).join('')
+      ).not.toContain('Startup phases')
+    } finally {
+      await Promise.all([reportedManager.close(), plainManager.close()])
+    }
+  } finally {
+    create.mockRestore()
+    stderr.mockRestore()
+  }
+})
+
+test('a configure failure does not leave startup recording on', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'hyper-startup-configure-'))
+  onTestFinished(() => rm(root, { recursive: true, force: true }))
+  const provider = {
+    configure() {
+      throw new Error('configure failed')
+    }
+  } as Provider
+  const reports: Diagnostic[] = []
+  await expect(
+    createSessionManager({
+      dataDirectory: join(root, 'data'),
+      providers: [provider],
+      keeperBinary: 'unused',
+      report: diagnostic => reports.push(diagnostic)
+    })
+  ).rejects.toThrow('configure failed')
+  expect(inheritedStartup()).toBeUndefined()
+  expect(
+    reports.filter(diagnostic =>
+      diagnostic.message.startsWith('Startup phases ')
+    )
+  ).toHaveLength(1)
 })

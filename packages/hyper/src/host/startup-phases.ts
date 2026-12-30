@@ -132,14 +132,10 @@ export const inheritedStartup = ():
 }
 
 /**
- * Records later awaits in this task on `phases`. It does not wrap the await.
- * A closed collector still ignores them.
+ * Runs `run` inside `phases` and returns its result. The callback must return
+ * the original promise, not an awaited wrapper, so the caller's context is
+ * restored before that promise settles. A missing collector just runs `run`.
  */
-export const enterStartupPhases = (phases: StartupPhases): void => {
-  storage.enterWith(phases)
-}
-
-/** Runs `run` with startup samples recorded on `phases`. */
 export const withStartupPhases = <T>(
   phases: StartupPhases | undefined,
   run: () => T
