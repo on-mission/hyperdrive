@@ -76,7 +76,7 @@ export const floorMicros = (created: string): string =>
   `${created.slice(0, -1)}0`
 
 export const processView = (
-  child: Pick<KeeperChild, 'pid' | 'startedAt'> | undefined
+  child: KeeperChild | KeeperDescriptor['keeper'] | undefined
 ) => {
   if (child === undefined) return null
   const { pid, startedAt } = child
