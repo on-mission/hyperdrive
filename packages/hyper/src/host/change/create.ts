@@ -23,6 +23,13 @@ import type { ForkSource } from './fork-source.js'
 import type { LaunchAgent } from './launch-agent.js'
 import type { TakeAway } from './take-away.js'
 
+/** What a creation saves, and a repeat of it has to match. */
+const withoutEpoch = (input: CreateSessionInput): CreateSessionInput => {
+  if (input.start === undefined) return input
+  const { epoch: _checked, ...expected } = input.start.expected
+  return { ...input, start: { ...input.start, expected } }
+}
+
 /** Create or reattach one session and its agent. */
 export const createSessionFactory = ({
   context,
@@ -53,7 +60,10 @@ export const createSessionFactory = ({
   const { run } = runner
   const { open } = attach
   const { forkSource, seedEntries } = sourceTools
-  async function createSession(input: CreateSessionInput): Promise<SessionId> {
+  async function createSession(
+    request: CreateSessionInput
+  ): Promise<SessionId> {
+    const input = withoutEpoch(request)
     if (lifecycle.phase() !== 'live' || lifecycle.signal().aborted)
       throw new Error('Keeper host is not admitting sessions.')
     const operationSignal = lifecycle.signal()
@@ -108,11 +118,11 @@ export const createSessionFactory = ({
         return sessionId
       }
       const prepared =
-        input.start === undefined
+        request.start === undefined
           ? undefined
           : await forkSource({
               input,
-              start: input.start,
+              start: request.start,
               sessionId,
               provider,
               gateSource,

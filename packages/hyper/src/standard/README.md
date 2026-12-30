@@ -49,4 +49,6 @@ question cases still answer the requests they are exercising.
 
 Add one entry to `providers.ts` with the public provider factory, a small model ID or catalogue pattern, and any fixture setup. Set `standIn: true` on an entry when its factory runs a stand-in so the result lines identify that run. The cases call the public manager and use the provider's `support` to choose capability assertions. All profiles and workspaces are temporary. Claude uses the existing sign-in and the installed SDK, with personal settings excluded so permission hooks leave approvals for the test to answer. Cursor runs with `local.settingSources: []` for the same reason: no personal or project rules, skills, hooks or MCP servers.
 
+`skill-from-text` writes a skill whose reply is a random marker, names it as `$name` in the middle of a message, and requires the marker in the reply with no tool used. Providers whose listed commands have no `$` form report not supported.
+
 `steer` sends after an observed shell-tool start. It requires one user message and the new reply in that same turn, with no interruption or second turn. `vendor-steer` applies the same check after an autonomous start. The case reports **not exercised** when its background trigger yields no autonomous turn, or there is no trigger for that provider.

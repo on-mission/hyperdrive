@@ -5,6 +5,7 @@ const idlePublishMs = 250
 const retryStartMs = 50
 const retryMaxMs = 2000
 const parked = Symbol('foreground history work')
+export const isParkedHistoryJob = (error: unknown) => error === parked
 export const retryHistoryJob = Symbol('history job awaiting repair')
 
 /**

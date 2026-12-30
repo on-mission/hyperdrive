@@ -308,6 +308,8 @@ test('growing Grok prefixes share chunks and preserve saved bytes across reads, 
       {
         historySnapshot: history.snapshot,
         historyPages: history.pages,
+        guardHistoryEpoch: history.guardEpoch,
+        prepareHistory: async () => undefined,
         getConversationReplacement: ({ operationId }) =>
           store
             .replacements()

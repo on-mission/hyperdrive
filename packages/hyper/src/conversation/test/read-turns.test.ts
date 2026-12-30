@@ -5,10 +5,10 @@ import { TurnId } from '../../events/turn-id.js'
 import { withPages } from '../../test/paged-history.js'
 import { readConversation } from '../index.js'
 import { planRestore } from '../restore.js'
-import { planSummary } from '../summarize.js'
 import { TurnIndex } from '../turn-index.js'
 import { conversationPartSchema, readTurns } from '../turns.js'
 import { entry, lateDecision, turns } from './history-fixture.js'
+import { planSummary } from './plan-summary.js'
 
 const hostFor = (history: LogEntry[]) => {
   const definition = {
@@ -764,16 +764,18 @@ test('a custom range prompt replaces the request and fork-only mode never starts
   const { summarizeRange } = await import('../summarize.js')
   const history = turns(['one', 'two'])
   const base = hostFor(history) as unknown as {
-    readHistory: () => Record<string, unknown>
+    readHistory: Parameters<typeof withPages>[0]['readHistory']
   }
   let prompt = ''
   let fresh = 0
   let forks = 0
   let running = false
   const host = {
-    readHistory: () => ({
-      ...base.readHistory(),
-      resume: { vendorSessionId: 'vendor' }
+    ...withPages({
+      readHistory: () => ({
+        ...base.readHistory(),
+        resume: { vendorSessionId: 'vendor' }
+      })
     }),
     forksAsItIs: async () => running,
     sessionSnapshot: () => ({
