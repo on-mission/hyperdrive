@@ -864,7 +864,16 @@ test.each([
     toBindingId: source,
     nativePrefix: true
   })
-  log.splice(16, 0, compacted)
+  log.splice(
+    16,
+    0,
+    compacted,
+    entry('retained-notice-a', { type: 'notice', message: 'retained notice' }),
+    entry('retained-notice-b', {
+      type: 'notice',
+      message: 'another retained notice'
+    })
+  )
   const request = { ...input, at: { messageId: `message-${pivot}` } }
   const runs = []
   for (const warm of [false, true]) {

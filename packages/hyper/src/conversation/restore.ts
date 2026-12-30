@@ -313,9 +313,10 @@ const indexedRestore = async (
     budget,
     window
   )
-  const selected = prepared.visibleTurns.find(
+  const pivotIndex = prepared.visibleTurns.findIndex(
     item => item.kind === 'turn' && item.turn.id === pivot
   )
+  const selected = prepared.visibleTurns[pivotIndex]
   if (selected?.kind !== 'turn' || selected.turn.completed === null)
     return undefined
   // Compare the window's visible suffix with the published order. Cuts
@@ -360,7 +361,10 @@ const indexedRestore = async (
     )
       return undefined
   }
-  for (const turn of window.index.turns) {
+  for (let index = pivotIndex; index < prepared.visibleTurns.length; index++) {
+    const item = prepared.visibleTurns[index]!
+    if (item.kind !== 'turn') continue
+    const { turn } = item
     if (
       !prepared.byId.has(turn.started) ||
       (turn.completed !== null && !prepared.byId.has(turn.completed)) ||
