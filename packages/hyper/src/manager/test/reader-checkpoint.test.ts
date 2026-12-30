@@ -109,7 +109,11 @@ test.each([
       paused.resolve()
       await proceed.promise
     }
-    read.mockImplementationOnce(() => ({ turn: pause, slice: pause }))
+    read.mockImplementationOnce(() => ({
+      turn: pause,
+      slice: pause,
+      away: () => () => {}
+    }))
     append('backlog', [
       change(
         'compact-start',

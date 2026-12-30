@@ -94,6 +94,23 @@ test('one large read lets background work go on, whichever turns it takes', asyn
   expect(job.units - before).toBeGreaterThanOrEqual(2)
 })
 
+test('waiting for someone else does not use up the priority of a read', async () => {
+  const job = endless(1, backgroundTurn)
+  const { turn, away } = foregroundRead()
+  const before = job.units
+  const back = away()
+  await new Promise(resolve => setTimeout(resolve, 250))
+  // The wait itself holds nothing up.
+  expect(job.units - before).toBeGreaterThan(20)
+  back()
+  const resumed = job.units
+  for (let step = 0; step < 50; step++) {
+    work(1)
+    await turn()
+  }
+  expect(job.units - resumed).toBeLessThanOrEqual(2)
+})
+
 test('overlapping and back-to-back reads cannot hold up background work for good', async () => {
   const job = endless(1, backgroundTurn)
   const walk = endless(1, timeSlice())

@@ -71,22 +71,39 @@ export type ForegroundRead = {
   turn: () => Promise<void>
   /** Hands the loop back once a slice of work has run. */
   slice: () => Promise<void>
+  /**
+   * Call before waiting for a listener or a worker, and call what it returns
+   * once that is done. Time in between is not the read's work.
+   */
+  away: () => () => void
 }
 
 /**
  * Turns for one foreground read, which go ahead of background work until the
- * read has worked for `readPriorityMs`. Both kinds of turn count toward it.
+ * read has worked for `readPriorityMs`. Work before either kind of turn
+ * counts toward it; time spent waiting for a turn or `away` does not.
  */
 export const foregroundRead = (beginYield?: BeginYield): ForegroundRead => {
   let worked = 0
-  let resumed = performance.now()
+  /** When the read's current stretch of work began; undefined while away. */
+  let resumed: number | undefined = performance.now()
+  const stop = () => {
+    if (resumed !== undefined) worked += performance.now() - resumed
+    resumed = undefined
+  }
   const lane = () => (worked < readPriorityMs ? 'read' : 'background')
   const turn = async () => {
-    worked += performance.now() - resumed
+    stop()
     const endYield = beginYield?.()
     await (lane() === 'read' ? readTurn : backgroundTurn)()
     endYield?.()
     resumed = performance.now()
   }
-  return { turn, slice: sliceOf(lane, turn) }
+  const away = () => {
+    stop()
+    return () => {
+      resumed = performance.now()
+    }
+  }
+  return { turn, slice: sliceOf(lane, turn), away }
 }

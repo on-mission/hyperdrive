@@ -1534,7 +1534,7 @@ export const createMessageTail = (
       const index = store.releases()
 
       const bound = before ?? through + 1
-      const { slice, turn } = view.reading ?? foregroundRead()
+      const { slice, turn, away } = view.reading ?? foregroundRead()
       let steps = 0
       const pause = async () => {
         // A small operation budget also caps repeated SQLite fetches and
@@ -1782,7 +1782,7 @@ export const createMessageTail = (
               if (bytes !== undefined) {
                 if (bytes.byteLength > 16 * 1024) {
                   decoder ??= createMessageTailSaver()
-                  entry = await decoder.decode<SharedEntry>(bytes, pause)
+                  entry = await decoder.decode<SharedEntry>(bytes, pause, away)
                 } else {
                   await pause()
                   entry = decodeRelease<SharedEntry>(bytes)

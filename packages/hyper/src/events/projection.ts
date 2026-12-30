@@ -6,7 +6,7 @@ import {
 } from '../conversation/history.js'
 import type { createKeeperHost } from '../host/host.js'
 import { applySessionState, type SessionState } from '../host/session-state.js'
-import { foregroundRead } from '../host/time-slice.js'
+import { type ForegroundRead, foregroundRead } from '../host/time-slice.js'
 import { sourceKeyPosition } from '../keeper/record.js'
 import { createId } from './id.js'
 import type { NamedModel } from './model-name.js'
@@ -691,7 +691,11 @@ export const subscribeEntries = ({
   after: string | null
   /** The replay arrives in parts through appendInitial, then finishInitial. */
   more?: boolean
-  listener: (entry: SharedEntry) => void | Promise<void>
+  /** Calls `away` before waiting for whoever takes the entry. */
+  listener: (
+    entry: SharedEntry,
+    away: ForegroundRead['away']
+  ) => void | Promise<void>
   onDrop?: (drop: SubscriberDrop) => void
   onError?: (error: unknown) => void
   /** The live queue is empty and the replay is finished, so the watch is waiting. */
@@ -741,7 +745,7 @@ export const subscribeEntries = ({
   }
   const drain = async (): Promise<void> => {
     // A long replay or burst hands the event loop back between entries.
-    const { slice } = foregroundRead()
+    const { slice, away } = foregroundRead()
     try {
       for (;;) {
         await slice()
@@ -750,7 +754,7 @@ export const subscribeEntries = ({
         if (snapshot !== undefined) {
           snapshotIndex += 1
           if (!accept(snapshot)) continue
-          await listener(snapshot)
+          await listener(snapshot, away)
           delivered++
           lastEventId = snapshot.id
           // Release delivered replay entries while more keep arriving.
@@ -775,7 +779,7 @@ export const subscribeEntries = ({
           return
         }
         queueIndex++
-        await listener(next)
+        await listener(next, away)
         lastEventId = next.id
         seen.delete(next.id)
         // Release delivered entries even if new ones keep arriving. Compact

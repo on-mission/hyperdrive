@@ -728,7 +728,7 @@ const openSessionManager = async (
           ? {}
           : { after: { entry: from, eventIndex: null } })
       })
-    const { slice } = view.reading ?? foregroundRead()
+    const { slice, away } = view.reading ?? foregroundRead()
     let last: Entry | undefined
     try {
       for (;;) {
@@ -755,7 +755,12 @@ const openSessionManager = async (
           throw unreadable(sessionId, cause)
         }
         last = entries.at(-1) ?? last
-        if (entries.length > 0 && (await onEntries(entries)) === false) break
+        if (entries.length > 0) {
+          const back = away()
+          const more = await onEntries(entries)
+          back()
+          if (more === false) break
+        }
         await slice()
       }
     } finally {
@@ -906,9 +911,11 @@ const openSessionManager = async (
           { sessionId: input.sessionId }
         )
       const endDelivery = measured?.begin('delivery')
-      const { slice } = pageView.reading
+      const { slice, away } = pageView.reading
       for (const entry of part.entries) {
+        const back = away()
         await onEntry(entry)
+        back()
         await slice()
       }
       endDelivery?.()
@@ -4240,7 +4247,7 @@ const openSessionManager = async (
       })
       let resumed = continuation
       let afterRowsWalked = 0
-      const { slice } = pageView.reading
+      const { slice, away } = pageView.reading
       const guard = host.guardHistoryEpoch(id, epoch)
       const checkEpoch = () => {
         if (!guard.check())
@@ -4339,16 +4346,16 @@ const openSessionManager = async (
                     through: lastDelivered
                   }
                 }
+                if (!fullRead) checkEpoch()
+                const back = away()
                 if (fullRead) {
                   const result = onEntry(entry)
                   if (result && typeof result.then === 'function') {
                     await result
                     guard.assertOpen()
                   }
-                } else {
-                  checkEpoch()
-                  await onEntry(entry)
-                }
+                } else await onEntry(entry)
+                back()
                 if (entryBound !== undefined) {
                   delivered++
                   lastDelivered = entry.seq
@@ -4391,7 +4398,9 @@ const openSessionManager = async (
           const endDelivery = measured?.begin('delivery')
           for (const entry of part.entries) {
             checkEpoch()
+            const back = away()
             await onEntry(entry)
+            back()
             await slice()
           }
           endDelivery?.()
@@ -4501,11 +4510,16 @@ const openSessionManager = async (
         ...(input.types === undefined ? {} : { types: input.types }),
         ...(cursor !== undefined ? { afterSequence: cursor.seq } : {}),
         after,
-        async listener(entry) {
-          if (cursor === undefined)
-            return listener(
-              publicEntry(raw ? restoreRawSlot(id, entry) : entry)
+        async listener(entry, away) {
+          const deliver = async () => {
+            const restored = publicEntry(
+              raw ? restoreRawSlot(id, entry) : entry
             )
+            const back = away()
+            await listener(restored)
+            back()
+          }
+          if (cursor === undefined) return deliver()
           if (!epochGuard?.check()) {
             subscription?.drop?.('epoch-changed')
             return
@@ -4514,7 +4528,7 @@ const openSessionManager = async (
             subscription?.drop?.('sequence-capacity')
             return
           }
-          await listener(publicEntry(raw ? restoreRawSlot(id, entry) : entry))
+          await deliver()
           lastCursor = { epoch: cursor.epoch, seq: entry.seq }
         },
         initial: [],

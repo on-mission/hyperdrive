@@ -1,6 +1,6 @@
 import { existsSync } from 'node:fs'
 import { Worker } from 'node:worker_threads'
-import { backgroundTurn } from './time-slice.js'
+import { backgroundTurn, type ForegroundRead } from './time-slice.js'
 
 type Operation =
   | ['value', number, unknown]
@@ -230,16 +230,26 @@ export const createMessageTailSaver = () => {
         entry
       })) as Uint8Array
     },
-    async decode<T>(bytes: Uint8Array, pause: () => Promise<void>): Promise<T> {
+    async decode<T>(
+      bytes: Uint8Array,
+      pause: () => Promise<void>,
+      away: ForegroundRead['away']
+    ): Promise<T> {
+      const ask = async (message: unknown, transfer?: ArrayBuffer[]) => {
+        const back = away()
+        const part = (await request(message, transfer)) as DecodeBatch
+        back()
+        return part
+      }
       // The source is owned by this read. Transfer it without another BLOB copy.
       const buffer = bytes.buffer as ArrayBuffer
-      let part = (await request({ decode: bytes }, [buffer])) as DecodeBatch
+      let part = await ask({ decode: bytes }, [buffer])
       const refs: unknown[] = []
       for (;;) {
         await pause()
         applyOperations(refs, part.batch)
         if (part.done) return refs[0] as T
-        part = (await request({ next: true })) as DecodeBatch
+        part = await ask({ next: true })
       }
     },
     async close() {

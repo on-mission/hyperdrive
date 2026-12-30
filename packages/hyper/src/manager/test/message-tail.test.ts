@@ -3558,12 +3558,12 @@ test('a packed page delivers the newest match in a huge release before shortenin
         const saver = create()
         return {
           ...saver,
-          async decode<T>(bytes: Uint8Array, pause: () => Promise<void>) {
+          async decode<T>(...input: Parameters<typeof saver.decode>) {
             decodes++
             void setImmediate().then(() => {
               responsive = true
             })
-            return saver.decode<T>(bytes, pause)
+            return saver.decode<T>(...input)
           }
         }
       })
