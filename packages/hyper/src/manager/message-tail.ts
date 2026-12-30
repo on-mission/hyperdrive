@@ -1315,6 +1315,7 @@ export const createMessageTail = (
   ) => {
     const through = rowEndSequence(view.historyRevision)
     if (through === undefined) throw sequenceCapacity(view.sessionId)
+    const done = foreground(view.sessionId)
     queueSweep(view.sessionId)
     const reading = host.withRecentReader(view.sessionId, async active => {
       const typed = active.at(releaseCoverageSlot)
@@ -1377,7 +1378,10 @@ export const createMessageTail = (
       for (const release of selected) {
         if (release.mode === 'replay') {
           needed.add(release.seq)
-          lastReplayRow = Math.floor(release.seq / sequenceStride)
+          lastReplayRow = Math.max(
+            lastReplayRow,
+            Math.floor(release.seq / sequenceStride)
+          )
         }
         await pause()
       }
@@ -1509,19 +1513,21 @@ export const createMessageTail = (
       }
       return { entries, older, newer }
     })
-    return reading.catch(error => {
-      if (!(error instanceof UnreadableMessageTail)) throw error
-      // One attempt to replace a damaged derived index for this snapshot.
-      // A corrupt source must not trigger an unending rebuild on each poll.
-      if (brokenReleases.get(view.sessionId)?.version !== view.version) {
-        brokenReleases.set(view.sessionId, {
-          version: view.version,
-          pending: true
-        })
-        releaseRequests.delete(view.sessionId)
-      }
-      return undefined
-    })
+    return reading
+      .catch(error => {
+        if (!(error instanceof UnreadableMessageTail)) throw error
+        // One attempt to replace a damaged derived index for this snapshot.
+        // A corrupt source must not trigger an unending rebuild on each poll.
+        if (brokenReleases.get(view.sessionId)?.version !== view.version) {
+          brokenReleases.set(view.sessionId, {
+            version: view.version,
+            pending: true
+          })
+          releaseRequests.delete(view.sessionId)
+        }
+        return undefined
+      })
+      .finally(done)
   }
 
   const extendForRead = async (

@@ -1524,6 +1524,94 @@ test('root idle sweep parks and deletes legacy orphans in small yielded batches'
   }
 })
 
+test('typed reconstruction keeps its legacy slot until the read finishes', async () => {
+  const { append, directory, reader, view, host } = fixture()
+  const notice = item('legacy-notice', {
+    type: 'notice',
+    message: 'from legacy coverage'
+  })
+  append('legacy', data([notice]))
+  const snapshot = view()
+  const seed = reader()
+  await seed.read(snapshot, 1, {})
+  await seed.close()
+
+  const entry = { ...notice, seq: entrySequence(1, 0)! }
+  const bytes = serialize(entry)
+  const db = new DatabaseSync(join(directory, 'session.sqlite'))
+  try {
+    const release = new MessageTailReleases(db, 'message_tail_')
+    release.ensure()
+    release.stagePayload(entry.seq, 0, bytes)
+    release.publish({
+      epoch: snapshot.epoch,
+      through: rowEndSequence(snapshot.historyRevision)!,
+      entries: [
+        {
+          seq: entry.seq,
+          type: 'notice',
+          visible: true,
+          mode: 'payload',
+          value: serialize(bytes.byteLength),
+          provider: null
+        }
+      ]
+    })
+    // Freshness will replace this head and retire the captured legacy slot.
+    db.prepare('UPDATE message_tail_head SET value = ? WHERE id = 1').run(
+      Buffer.from([0])
+    )
+  } finally {
+    db.close()
+  }
+
+  const tail = reader()
+  const reconstructing = Promise.withResolvers<void>()
+  const resume = Promise.withResolvers<void>()
+  const retired = Promise.withResolvers<void>()
+  const original = MessageTailReleases.prototype.payload
+  const payload = vi
+    .spyOn(MessageTailReleases.prototype, 'payload')
+    .mockImplementation(async function (this: MessageTailReleases, ...args) {
+      reconstructing.resolve()
+      await resume.promise
+      return original.apply(this, args)
+    })
+  const originalRetire = MessageTailStore.prototype.finishRetirement
+  const retirement = vi
+    .spyOn(MessageTailStore.prototype, 'finishRetirement')
+    .mockImplementation(function (this: MessageTailStore) {
+      originalRetire.call(this)
+      retired.resolve()
+    })
+  const views = vi.spyOn(host, 'historySnapshot')
+  const reading = tail.readEntries(snapshot, 1, ['notice'], undefined, false)
+  try {
+    await reconstructing.promise
+    tail.firstUse(sessionId)
+    for (let i = 0; i < 4; i++) await setImmediate()
+    expect(views).not.toHaveBeenCalled()
+    expect(retirement).not.toHaveBeenCalled()
+    resume.resolve()
+    await expect(reading).resolves.toEqual({
+      entries: [entry],
+      older: false,
+      newer: false
+    })
+    await retired.promise
+    expect(
+      host.withRecent(sessionId, store => store.messageTailIndex().slot)
+    ).toBe(1)
+  } finally {
+    resume.resolve()
+    await reading.catch(() => {})
+    payload.mockRestore()
+    retirement.mockRestore()
+    views.mockRestore()
+    await tail.close()
+  }
+})
+
 test('a 256-entry typed page slices release fetches and large payload restores', async () => {
   const { append, directory, reader, view } = fixture()
   append('row', data([message(0)]))

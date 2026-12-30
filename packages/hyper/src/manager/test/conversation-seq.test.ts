@@ -575,6 +575,50 @@ test('typed coverage coalesces polls and resumes without rebuilding the message 
   expect(snapshot()).toEqual(ordinary)
 })
 
+test('typed pages restore two large replay entries from distinct rows', async () => {
+  const { manager, path } = await fixture()
+  const store = DurableSessionStore.open(path)
+  try {
+    store.appendHistory(
+      'two-large-notices',
+      ['older-large', 'newer-large'].map(
+        id =>
+          makeEntry(
+            sessionId,
+            { type: 'notice', message: id.repeat(800) },
+            id,
+            1
+          ) as JsonValue
+      )
+    )
+  } finally {
+    store.close()
+  }
+  const full = await read(manager)
+  const expected = full.entries
+    .filter(entry => entry.type === 'notice')
+    .slice(-2)
+  expect(expected.map(entry => entry.id)).toEqual([
+    'older-large',
+    'newer-large'
+  ])
+  await expect
+    .poll(() => readEntryPage(manager, { entries: 2, types: ['notice'] }))
+    .toMatchObject({ ready: true, entries: expected })
+  const db = new DatabaseSync(join(path, 'session.sqlite'), { readOnly: true })
+  try {
+    const mode = db.prepare(
+      'SELECT mode FROM message_tail_typed_release WHERE seq = ?'
+    )
+    expect(expected.map(entry => mode.get(entry.seq!)?.['mode'])).toEqual([
+      'replay',
+      'replay'
+    ])
+  } finally {
+    db.close()
+  }
+})
+
 test('typed entries replay nearby large releases and stage payloads beyond a long hold', async () => {
   const { manager, path } = await fixture()
   const large = 'large'.repeat(1600)
