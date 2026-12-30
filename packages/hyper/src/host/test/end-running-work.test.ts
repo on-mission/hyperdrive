@@ -101,7 +101,8 @@ const withAgent = async (
     const processes = createKeeperProcesses({
       keeperBinary,
       nodeBinary: process.execPath,
-      socketRoot
+      socketRoot,
+      ownsFolder: () => true
     })
     await run({
       directory,
@@ -195,7 +196,8 @@ test('an abort while the request is being written stops the agent without watchi
   const processes = createKeeperProcesses({
     keeperBinary: 'unused',
     nodeBinary: process.execPath,
-    socketRoot: 'unused'
+    socketRoot: 'unused',
+    ownsFolder: () => true
   })
   await processes.stop(keeper as never, undefined, provider, controller.signal)
   expect(calls).toEqual(['write', 'stop'])

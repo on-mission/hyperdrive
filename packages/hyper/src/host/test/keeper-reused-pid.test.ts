@@ -75,7 +75,8 @@ test.skipIf(keeperBinary === null)(
       const processes = createKeeperProcesses({
         keeperBinary,
         nodeBinary: process.execPath,
-        socketRoot
+        socketRoot,
+        ownsFolder: () => true
       })
       await expect(processes.connect(join(directory, 'ended'))).resolves.toBe(
         null

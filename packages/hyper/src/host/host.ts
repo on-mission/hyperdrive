@@ -85,14 +85,15 @@ export const createKeeperHost = (options: KeeperHostOptions) => {
   const list = createSessionList(files, sessionsRoot)
   const history = createSessionHistory(files, options.report)
   const lookup = createSessionLookup(files)
+  const lifecycle = createLifecycle(options.directory)
   const processes = createKeeperProcesses({
     keeperBinary: options.keeperBinary,
     nodeBinary: options.nodeBinary,
-    socketRoot: options.socketRoot
+    socketRoot: options.socketRoot,
+    ownsFolder: lifecycle.ownsFolder
   })
   const roster = createRoster<LiveAgent>()
   const gates = createGates()
-  const lifecycle = createLifecycle(options.directory)
   const goalReplies: GoalReplies = new Map()
   const exitRetries = createExitRetries({
     attachOne: (sessionId, signal) => attach.attachOne(sessionId, signal),

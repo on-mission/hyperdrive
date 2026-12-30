@@ -29,18 +29,22 @@ import type {
 import type { ChangeDiagnostic } from '../change/diagnostic.js'
 import type { DurableSessionStore } from '../session-store.js'
 import { settledBefore } from '../settled-before.js'
-import { takeLease } from '../take-lease.js'
 
 export const createKeeperProcesses = (options: {
   keeperBinary: string
   nodeBinary: string
   socketRoot: string
+  /** Whether this manager still holds the lock on its folder. */
+  ownsFolder: () => boolean
 }) => {
   const spawning = new Set<Promise<unknown>>()
   // Stops asked of Keepers whose agents have exited, by folder.
   const ending = new Map<string, Promise<void>>()
   // Keepers that acknowledged a stop and may still be exiting, by folder.
   const stopped = new Map<string, KeeperDescriptor>()
+  // Folders where a request for the lease closed before its reply. The Keeper
+  // can still grant it.
+  const unanswered = new Set<string>()
 
   // Whether a failed connection shows the Keeper gone from its address:
   // nothing is there, or another Keeper answered.
@@ -73,15 +77,62 @@ export const createKeeperProcesses = (options: {
   }
 
   /** Null when the folder's Keeper is gone. */
-  const reach = (
+  const reach = async (
     directory: string,
     signal?: AbortSignal
-  ): Promise<KeeperClient | null> =>
-    connectKeeper(directory, signal).catch(async error => {
+  ): Promise<KeeperClient | null> => {
+    const keeper = await connectKeeper(directory, signal).catch(async error => {
       signal?.throwIfAborted()
       if (await keeperGone(directory, error)) return null
       throw error
     })
+    if (keeper === null || !unanswered.has(directory)) return keeper
+    // Once this lease is granted, the unanswered request can only be refused.
+    const close = () => keeper.close()
+    signal?.addEventListener('abort', close, { once: true })
+    try {
+      signal?.throwIfAborted()
+      await takeLease(directory, keeper)
+      signal?.throwIfAborted()
+      return keeper
+    } catch (error) {
+      close()
+      throw error
+    } finally {
+      signal?.removeEventListener('abort', close)
+    }
+  }
+
+  /**
+   * Takes the lease. An unanswered request of this manager can be granted
+   * between the two calls and make the epoch stale: only then, and only once,
+   * this asks again. Any other stale epoch means someone else took the lease.
+   */
+  const takeLease = async (
+    directory: string,
+    keeper: KeeperClient
+  ): Promise<Lease> => {
+    const take = async () => {
+      const { maxEpochSeen, protocolVersion } = await keeper.identify()
+      try {
+        const lease = await keeper.acquire(maxEpochSeen + 1, protocolVersion)
+        unanswered.delete(directory)
+        return lease
+      } catch (error) {
+        if (!(error instanceof KeeperRefusal)) unanswered.add(directory)
+        throw error
+      }
+    }
+    try {
+      return await take()
+    } catch (error) {
+      const stale =
+        error instanceof KeeperRefusal && error.refusal.code === 'stale-epoch'
+      if (!stale || !unanswered.delete(directory) || !options.ownsFolder())
+        throw error
+      return take()
+    }
+  }
 
   const releasedEarly = () =>
     new HyperFailure(
@@ -206,7 +257,11 @@ export const createKeeperProcesses = (options: {
     provider?: Provider,
     signal?: AbortSignal
   ): Promise<void> => {
-    const { identity, lease } = await takeLease(keeper)
+    const identity = await keeper.identify()
+    const lease = await keeper.acquire(
+      identity.maxEpochSeen + 1,
+      identity.protocolVersion
+    )
     const request =
       identity.child === null ? undefined : provider?.agent.endRunningWork?.()
     // The Keeper stop follows the wait however the wait ends.
@@ -259,8 +314,8 @@ export const createKeeperProcesses = (options: {
    * abort closes the agent's, and this one only until the stop is sent. After
    * that it could lose the reply to a stop that was carried out. It does not
    * wait for the Keeper to exit, and an abort ends its wait for the reply, so a
-   * pump can always finish. The next connect to the folder waits instead. Gives the error of a stop that failed before any
-   * abort.
+   * pump can always finish. The next connect to the folder waits instead.
+   * Gives the error of a stop that failed before any abort.
    */
   const stopEnded = async (
     directory: string,
@@ -280,7 +335,7 @@ export const createKeeperProcesses = (options: {
       released?.addEventListener('abort', close, { once: true })
       try {
         if (unsent.aborted) return
-        const { lease } = await takeLease(keeper)
+        const lease = await takeLease(directory, keeper)
         // Whoever ends the agent since then saves its last rows first.
         if (unsent.aborted) return
         unsent.removeEventListener('abort', close)
