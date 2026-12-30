@@ -300,9 +300,9 @@ export const pump = async <
   readonly lastKeeper?: () => Promise<KeeperPort | null> | undefined
   /** Everything Keeper had recorded when `lastKeeper` was sampled is saved. */
   readonly onRecordSaved?: () => void
-  /** Keeper could not be reached, or its watch ended early. */
-  readonly onKeeperLost?: () => void
-  /** The agent exited, and the rest of Keeper's record was not saved. */
+  /** Keeper's watch ended early. */
+  readonly onWatchLost?: () => void
+  /** The agent exited, and what Keeper recorded is not all dealt with. */
   readonly onRecordUnread?: () => void
   readonly hasPendingHostOperations?: () => boolean
   readonly onExited?: (
@@ -316,16 +316,7 @@ export const pump = async <
   if ((commands === undefined) !== (ledger === undefined))
     throw new Error('Commands and ledger must be supplied together.')
   const incarnation: Incarnation = start.incarnation
-  /** Notes a call that failed for want of a Keeper, not by its refusal. */
-  const reaching = async <T>(call: Promise<T>): Promise<T> => {
-    try {
-      return await call
-    } catch (error) {
-      if (!(error instanceof KeeperRefusal)) input.onKeeperLost?.()
-      throw error
-    }
-  }
-  const before = await reaching(keeper.identify())
+  const before = await keeper.identify()
   if (
     before.protocolVersion !== PROTOCOL_VERSION ||
     before.incarnation !== incarnation
@@ -340,7 +331,7 @@ export const pump = async <
   }
   let lease: Awaited<ReturnType<KeeperPort['acquire']>>
   try {
-    lease = await reaching(keeper.acquire(input.epoch, before.protocolVersion))
+    lease = await keeper.acquire(input.epoch, before.protocolVersion)
   } catch (error) {
     if (error instanceof KeeperRefusal)
       return {
@@ -363,7 +354,7 @@ export const pump = async <
     resolve: (result: CommandResult) => void
   }[] = []
   try {
-    const head = await reaching(keeper.identify())
+    const head = await keeper.identify()
     if (store.replayFrom.seq < head.firstSeq) throw gap(head.firstSeq)
     if (
       store.savedSeq !== null &&
@@ -383,13 +374,11 @@ export const pump = async <
       commandsReady = false,
       abortable = true
     ): Promise<Next> => {
-      const result = await reaching(
-        waitFor(
-          next(),
-          abortable ? signal : undefined,
-          delay,
-          commandsReady ? commands?.ready() : undefined
-        )
+      const result = await waitFor(
+        next(),
+        abortable ? signal : undefined,
+        delay,
+        commandsReady ? commands?.ready() : undefined
       )
       if ('done' in result) pending = undefined
       return result
@@ -916,16 +905,14 @@ export const pump = async <
       signal?.aborted === true && 'done' in item && item.done === true
 
     /** A last save that lost its Keeper. A failed fold keeps its own error. */
-    const unreadable = (error: unknown): PumpRefusal => {
-      input.onKeeperLost?.()
-      return new PumpRefusal({
+    const unreadable = (error: unknown): PumpRefusal =>
+      new PumpRefusal({
         failed: {
           code: 'watch-closed',
           message: `Keeper's record could not be read to its end: ${String(error)}`
         },
         options: ['restart-agent']
       })
-    }
     let catchingUp = true
     const through = async (target: Seq, abortable = true): Promise<void> => {
       await foldThrough(target)
@@ -945,7 +932,7 @@ export const pump = async <
         // last save must reach its target, whatever the rows before it say.
         if (item.done && agentExit !== undefined && abortable) return
         if (item.done) {
-          input.onKeeperLost?.()
+          input.onWatchLost?.()
           throw new PumpRefusal({
             failed: {
               code: 'watch-closed',
@@ -960,7 +947,7 @@ export const pump = async <
     }
 
     const refresh = async (): Promise<void> => {
-      const current = await reaching(keeper.identify())
+      const current = await keeper.identify()
       monoNow = Math.max(monoNow, current.monoNowMs)
       durable = Math.max(durable, current.durableSeq ?? -1)
       await through(durable)
@@ -2220,6 +2207,7 @@ export const pump = async <
           recordUnread = true
           try {
             await saveRest(keeper, true)
+            await act()
           } catch (error) {
             // Whoever asked for the abort saves the rest, or leaves it.
             if (signal?.aborted) break
@@ -2227,7 +2215,6 @@ export const pump = async <
             throw error
           }
           recordUnread = false
-          await act()
           if (signal?.aborted) break
           await onEof()
           const failure = await input.onExited?.(agentExit, lease, {
@@ -2244,7 +2231,7 @@ export const pump = async <
           break
         }
         if (item.done) {
-          input.onKeeperLost?.()
+          input.onWatchLost?.()
           throw new PumpRefusal({
             failed: {
               code: 'watch-closed',

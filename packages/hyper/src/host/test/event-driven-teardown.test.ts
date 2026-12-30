@@ -1,7 +1,7 @@
 import { existsSync } from 'node:fs'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { join } from 'node:path'
-import { afterEach, expect, test, vi } from 'vitest'
+import { afterEach, expect, type Mock, test, vi } from 'vitest'
 import type { JsonValue } from '../../events/values.js'
 import { spawnKeeper } from '../../keeper/client.js'
 import type { KeeperPort, Lease } from '../../keeper/port.js'
@@ -574,7 +574,10 @@ test('the last save reads only the rows not saved yet, however long the open tur
  */
 const exitBeforeOutcome = async (
   lost: boolean,
-  after: (keeper: FakeKeeper) => void = keeper => {
+  after: (
+    keeper: FakeKeeper,
+    stopKeeper: Mock<() => Promise<void>>
+  ) => void = keeper => {
     keeper.completeNext('written')
   }
 ) => {
@@ -606,7 +609,7 @@ const exitBeforeOutcome = async (
           yield item
           if (item.type === 'entry' && item.entry.kind === 'exit') exited = true
           if (exited && item.type === 'durable' && watch.count === 1) {
-            after(keeper)
+            after(keeper, stopKeeper)
             return
           }
         }
@@ -664,7 +667,7 @@ test.each([
   watches
 }) => {
   const { stopKeeper, atStop, outcome, watch, onFailure } =
-    await exitBeforeOutcome(lost, keeper => {
+    await exitBeforeOutcome(lost, (keeper, stopKeeper) => {
       stopKeeper.mockRejectedValueOnce(new Error('refused'))
       keeper.completeNext('written')
     })

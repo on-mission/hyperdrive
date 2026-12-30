@@ -6,6 +6,7 @@ import { type PumpEffects, pump } from '../pump.js'
 import type { PendingHandoff } from '../session-store.js'
 import { slowWork, storeWork } from '../store-work.js'
 import type { LiveAgent } from './live.js'
+import { reportLost } from './report-lost.js'
 import { startInput } from './start-input.js'
 
 type PumpInput = Parameters<typeof pump>[0]
@@ -42,17 +43,15 @@ export const drive = async (
   }
 ): Promise<Failed | null> => {
   const { agent } = provider
-  const { store, keeper } = live
+  const { store } = live
   const start = startInput({ provider, store, socketRoot, nodeBinary })
   if ('failure' in start) return start
   // Reattaching within one host tenure still requires a new Keeper lease.
   const onKeeperLost = () => {
     live.keeperLost = true
   }
-  const identity = await keeper.identify().catch(error => {
-    onKeeperLost()
-    throw error
-  })
+  const keeper = reportLost(live.keeper, onKeeperLost)
+  const identity = await keeper.identify()
   const recoverPromptStarts = (state: unknown) => {
     for (const { commandId, turnId } of agent.recoveredPromptStarts?.(state) ??
       []) {
@@ -89,7 +88,7 @@ export const drive = async (
     onRecordSaved: () => {
       live.recordSaved = true
     },
-    onKeeperLost,
+    onWatchLost: onKeeperLost,
     onRecordUnread: () => {
       live.recordUnread = true
     },
