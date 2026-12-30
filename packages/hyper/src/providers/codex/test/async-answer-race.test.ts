@@ -142,7 +142,6 @@ test.skipIf(keeperBinary === null).each([
                 family: null,
                 version: null,
                 displayName: 'Fixture',
-                recommended: true,
                 contextWindow: null,
                 options: []
               }
@@ -193,7 +192,7 @@ test.skipIf(keeperBinary === null).each([
         model: 'fixture',
         folder: root,
         hostTools: ['ping'],
-        text: 'first',
+        prompt: 'first',
         commandId: 'first'
       })
       await vi.waitFor(
@@ -207,7 +206,7 @@ test.skipIf(keeperBinary === null).each([
         manager.send({
           ...session,
           commandId: 'follow',
-          text: 'queued message',
+          prompt: 'queued message',
           queue: true
         })
       ).resolves.toBe('queued')
@@ -216,7 +215,7 @@ test.skipIf(keeperBinary === null).each([
           queue: false,
           ...session,
           commandId: 'answer',
-          text: 'Yes'
+          prompt: 'Yes'
         })
       ).resolves.toBe('answered')
       await writeFile(join(root, 'start-turn'), '')
@@ -231,7 +230,7 @@ test.skipIf(keeperBinary === null).each([
         manager.send({
           ...session,
           commandId: 'waiting',
-          text: 'another queued agent message',
+          prompt: 'another queued agent message',
           queue: true
         })
       ).resolves.toBe('queued')
@@ -248,7 +247,7 @@ test.skipIf(keeperBinary === null).each([
           queue: false,
           ...session,
           commandId: 'act-now-before-detach',
-          text: 'continue without reopening'
+          prompt: 'continue without reopening'
         })
       }
       await vi.waitFor(
@@ -267,7 +266,7 @@ test.skipIf(keeperBinary === null).each([
         queue: false,
         ...session,
         commandId: 'act-now',
-        text: 'next act-now message'
+        prompt: 'next act-now message'
       })
       expect(
         (await readFile(join(root, 'answer-count'), 'utf8')).trim().split('\n')

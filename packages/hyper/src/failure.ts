@@ -53,7 +53,7 @@ const capabilities = {
   approvalNotes: true,
   toolImages: true,
   toolUi: true,
-  messageKinds: true,
+  messageRoles: true,
   commandsFromText: true,
   compaction: true,
   vendorTools: true,
@@ -72,11 +72,17 @@ const capabilitySchema = z.custom<FailureCapability>(
  * A refusal a caller tells apart from others with the same kind, so it
  * never reads the message: `already-on-provider` refuses a switch to the
  * provider the session is already on, which a caller may read as already
- * switched.
+ * switched. `stale-handoff` refuses a switch whose handoff no longer matches
+ * the conversation; build a new one. `restart-required` refuses what the
+ * running agent can't do: restart it with `restartAgent()` and call again.
+ * From `changeSelection()` it means the session is busy: call again when it is
+ * idle, and Hyper restarts the agent itself.
  */
 export const hyperRefusalSchema = z.enum([
   'already-on-provider',
   'command-id-conflict',
+  'restart-required',
+  'stale-handoff',
   'turn-running'
 ])
 
@@ -104,7 +110,13 @@ export const failureDataSchema = z.object({
    */
   limit: z.string().min(1).optional(),
   vendorCode: z.union([z.string(), z.number()]).nullable().optional(),
-  capability: capabilitySchema.optional(),
+  capability: z
+    .union([
+      capabilitySchema,
+      // A failure saved before the rename.
+      z.literal('messageKinds').transform(() => 'messageRoles' as const)
+    ])
+    .optional(),
   refusal: hyperRefusalSchema.optional().catch(undefined),
   /** Hyper cannot say whether the message arrived. Do not send it as a new message; repeating with the same command id never delivers it twice. */
   delivery: z.literal('unknown').optional(),
@@ -239,19 +251,23 @@ export const operationFailure = (
   failure: Failure,
   context: Pick<
     FailureOptions,
-    'sessionId' | 'provider' | 'turnId' | 'cause'
+    'sessionId' | 'provider' | 'turnId' | 'cause' | 'refusal'
   > = {}
 ): HyperFailure => {
   const { code, message, detail } = failure
   const parsed = failureKindSchema.safeParse(code)
+  const restart = code === 'restart-required'
   const kind =
     failure.kind ??
-    (code === 'resume-target-missing' || code === 'resume-unavailable'
-      ? 'conversation-missing'
-      : parsed.success
-        ? parsed.data
-        : 'other')
+    (restart
+      ? 'invalid-request'
+      : code === 'resume-target-missing' || code === 'resume-unavailable'
+        ? 'conversation-missing'
+        : parsed.success
+          ? parsed.data
+          : 'other')
   return new HyperFailure(kind, message, {
+    ...(restart ? { refusal: 'restart-required' as const } : {}),
     ...context,
     ...failure,
     cause: context.cause ?? detail ?? code

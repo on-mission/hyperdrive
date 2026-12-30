@@ -35,7 +35,7 @@ test.skipIf(process.env['HYPER_CLAUDE_LIVE'] !== '1')(
         model: 'claude-haiku-5-5',
         settings: { permission: 'supervised' },
         folder: root,
-        text: 'Say hi.'
+        prompt: 'Say hi.'
       })
       const frames = async () => {
         const values: unknown[] = []

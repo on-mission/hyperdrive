@@ -66,58 +66,15 @@ export type HostToolCallOf<Tools extends readonly HostTool[]> = {
   }
 }[number]
 
-export const hostToolCutoffSchema = z.enum([
-  'timeout',
-  'stop',
-  'turn-ended',
-  'shutdown'
-])
-
-/** Why a running call was answered before its handler settled. */
-export type HostToolCutoff = z.infer<typeof hostToolCutoffSchema>
-
 /**
- * The model-facing messages Hyper sends on tool failures and cutoffs:
- * `thrown` when a handler throws, and for each cutoff one message for a
- * call whose handler ran and one for a call that was never run.
+ * Your own words for the two messages Hyper has to write for the model:
+ * `thrown` when a handler throws an error without a message, and `timeout`
+ * when a call runs past its deadline.
  */
-export type ResolvedHostToolMessages = {
-  readonly thrown: string
-  readonly cutoff: Readonly<
-    Record<HostToolCutoff, { readonly ran: string; readonly unrun: string }>
-  >
-}
-
-/** Optional overrides for any of `ResolvedHostToolMessages`. */
 export type HostToolMessages = {
   thrown?: string
-  cutoff?: {
-    [K in HostToolCutoff]?: Partial<ResolvedHostToolMessages['cutoff'][K]>
-  }
+  timeout?: string
 }
-
-/** Frozen at every level: changing it would change every later manager. */
-export const defaultHostToolMessages: ResolvedHostToolMessages = Object.freeze({
-  thrown: 'The tool failed. It may still have taken effect.',
-  cutoff: Object.freeze({
-    timeout: Object.freeze({
-      ran: 'The tool did not finish in time. It may still have taken effect.',
-      unrun: 'The tool could not start in time. It was not run.'
-    }),
-    stop: Object.freeze({
-      ran: 'The tool was stopped before it finished. It may still have taken effect.',
-      unrun: 'The turn was stopped. The tool was not run.'
-    }),
-    'turn-ended': Object.freeze({
-      ran: 'The turn ended before the tool finished. It may still have taken effect.',
-      unrun: 'That turn is not running. The tool was not run.'
-    }),
-    shutdown: Object.freeze({
-      ran: 'The tool was stopped before it finished. It may still have taken effect.',
-      unrun: 'Shutting down. The tool was not run.'
-    })
-  })
-})
 
 /**
  * An app's tools and the one function that answers them. Tools declared
@@ -225,7 +182,7 @@ export const configureTools = (
     const input = tool.input.strict().safeParse(what.input)
     if (!input.success) return failed(input.error.message)
     if (stopped.aborted)
-      return failed(defaultHostToolMessages.cutoff.stop.unrun)
+      return failed('The turn was stopped. The tool was not run.')
     const caller =
       what.origin.helperId !== null
         ? { kind: 'helper' as const, helperId: what.origin.helperId }
@@ -283,7 +240,7 @@ export const configureTools = (
             ? message
             : undefined) ??
             options.messages?.thrown ??
-            defaultHostToolMessages.thrown
+            'The tool failed. It may still have taken effect.'
         )
       } finally {
         stopped.removeEventListener('abort', onStop)
@@ -301,8 +258,8 @@ export const configureTools = (
     const expired = Promise.withResolvers<ReturnType<typeof failed>>()
     const expiry = setTimeout(() => {
       const message =
-        options.messages?.cutoff?.timeout?.ran ??
-        defaultHostToolMessages.cutoff.timeout.ran
+        options.messages?.timeout ??
+        'The tool did not finish in time. It may still have taken effect.'
       expired.resolve(failed(message))
       controller.abort('timeout')
     }, deadline)

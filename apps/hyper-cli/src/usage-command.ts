@@ -1,16 +1,18 @@
 import {
   connectSessionManager,
-  summarizeUsage,
-  type UsageCostSums,
-  type UsageHistory,
-  type UsageSummary,
-  type UsageSummaryGroup
+  type UsageHistory
 } from '@on-mission/hyperdrive'
 import { sum, unique } from 'radash'
 import { ArgumentError, dataDirectoryArg, parseArguments } from './arguments.js'
 import { usageHelp } from './help.js'
 import { builtInProviders } from './providers.js'
 import { cleanLine, modelText, unreachable } from './render.js'
+import {
+  summarizeUsage,
+  type UsageCostSums,
+  type UsageSummary,
+  type UsageSummaryGroup
+} from './usage-summary.js'
 import {
   defaultUsageWindow,
   type UsageWindow,

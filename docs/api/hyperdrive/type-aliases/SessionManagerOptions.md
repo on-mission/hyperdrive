@@ -47,8 +47,9 @@ The Keeper executable. Default: the one in @on-mission/hyperdrive-keeper-<platfo
 
 > `optional` **loginShellEnvironment?**: `boolean`
 
-Read the environment from the user's login shell, for an app that was
-not started from a terminal.
+Read the environment of the person's login shell and merge it into this
+process's. For an app started from a desktop, which doesn't get what the
+shell's profile sets.
 
 ***
 
@@ -65,7 +66,8 @@ The Node that runs workers and relays. Default: this process's executable when i
 > `optional` **onStoreMigration?**: (`progress`) => `void`
 
 Called while the session stores this build must bring up to date are
-migrated at open: first `{ done: 0, total }`, then after each store.
+migrated at open: first with nothing done, then after each store.
+`done` and `total` count stores, `doneBytes` and `totalBytes` their size.
 
 #### Parameters
 
@@ -81,7 +83,7 @@ migrated at open: first `{ done: 0, total }`, then after each store.
 
 ### providers
 
-> **providers**: readonly [`AnyProvider`](AnyProvider.md)[]
+> **providers**: readonly `Provider`[]
 
 The providers sessions can use, built in or your own.
 
@@ -91,7 +93,9 @@ The providers sessions can use, built in or your own.
 
 > `optional` **report?**: (`diagnostic`) => `void`
 
-Receives messages about Hyper's own work. Default: written to stderr.
+Told of a problem no call returns, such as a cache that could not be
+written. Without it, Hyper says nothing: it never prints to this
+process's stdout or stderr.
 
 #### Parameters
 

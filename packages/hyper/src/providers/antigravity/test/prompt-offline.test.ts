@@ -36,7 +36,7 @@ it('one prompt runs a turn through the session manager and returns its text', as
       model: 'gemini-4-carbon',
       settings: { effort: 'medium' },
       commandId: 'hello',
-      text: 'hi there'
+      prompt: 'hi there'
     })
     const entries: { type: string; [field: string]: unknown }[] = []
     const done = Promise.withResolvers<void>()

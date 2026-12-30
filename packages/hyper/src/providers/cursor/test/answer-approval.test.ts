@@ -5,7 +5,7 @@ import { FakeKeeper, incarnation, stdio } from '../../../test/fake-keeper.js'
 import { cursor } from '../index.js'
 
 test('answer encodes callback-result with the stored response payload', () => {
-  const bundle = cursor()
+  const bundle = cursor({ clientName: 'Hyper' })
   const start = bundle.agent.fold.initial({
     nodeBinary: process.execPath,
     mode: 'new',
@@ -72,7 +72,7 @@ test('answer encodes callback-result with the stored response payload', () => {
 })
 
 test('a tool approval offers approve and reject, and a reject carries its note as the reason', () => {
-  const bundle = cursor()
+  const bundle = cursor({ clientName: 'Hyper' })
   const start = bundle.agent.fold.initial({
     nodeBinary: process.execPath,
     mode: 'new',

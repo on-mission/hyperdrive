@@ -48,7 +48,7 @@ A built-in provider and how to create it.
 
 ### parseModelId
 
-> `readonly` **parseModelId**: [`ModelMapping`](../../referenced-types/type-aliases/ModelMapping.md)\<`ModelVariant`\>\[`"parse"`\] \| `undefined`
+> `readonly` **parseModelId**: [`ModelMapping`](../../hyperdrive-provider/type-aliases/ModelMapping.md)\<[`ModelVariant`](../../hyperdrive-provider/type-aliases/ModelVariant.md)\>\[`"parse"`\] \| `undefined`
 
 ***
 

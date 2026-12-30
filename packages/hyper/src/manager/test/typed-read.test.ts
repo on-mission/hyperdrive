@@ -8,7 +8,7 @@ import { conversationChange, stopOpenTool } from '../../conversation/history.js'
 import { createId } from '../../events/id.js'
 import { eventId, makeEntry } from '../../events/projection.js'
 import { recentPart } from '../../events/recent.js'
-import type { SharedEntry } from '../../events/schema.js'
+import type { PublicEntry } from '../../events/schema.js'
 import type { JsonValue } from '../../events/values.js'
 import * as keeperHost from '../../host/host.js'
 import { DurableSessionStore } from '../../host/session-store.js'
@@ -27,7 +27,7 @@ const sessionId = 'fixture-session'
  * and notices are the other reads that name a type list. Random subsets are
  * added beside these.
  */
-const consumers: readonly (readonly SharedEntry['type'][])[] = [
+const consumers: readonly (readonly PublicEntry['type'][])[] = [
   ['session.state', 'turn.started', 'turn.completed', 'usage'],
   ['approval.requested', 'approval.resolved'],
   ['question', 'question.answered'],
@@ -162,10 +162,10 @@ const collect = async (
     raw?: boolean
     after?: string | null
     messages?: number
-    types?: readonly SharedEntry['type'][]
+    types?: readonly PublicEntry['type'][]
   }
 ) => {
-  const entries: SharedEntry[] = []
+  const entries: PublicEntry[] = []
   const result = await manager.read({ sessionId, ...input }, entry => {
     entries.push(entry)
   })
@@ -173,8 +173,8 @@ const collect = async (
 }
 
 const filtered = (
-  entries: readonly SharedEntry[],
-  types: readonly SharedEntry['type'][],
+  entries: readonly PublicEntry[],
+  types: readonly PublicEntry['type'][],
   sequenced = false
 ) =>
   entries
@@ -276,10 +276,10 @@ test('a typed read equals the full read filtered, including backfill, fallback, 
       state = (state * 1103515245 + 12345) % 2147483648
       return state
     }
-    const randomSubsets: SharedEntry['type'][][] = []
+    const randomSubsets: PublicEntry['type'][][] = []
     for (let index = 0; index < 8; index++) {
       const size = (random() % present.length) + 1
-      const chosen = new Set<SharedEntry['type']>()
+      const chosen = new Set<PublicEntry['type']>()
       while (chosen.size < size) {
         const type = present[random() % present.length]
         if (type !== undefined) chosen.add(type)
@@ -290,7 +290,7 @@ test('a typed read equals the full read filtered, including backfill, fallback, 
       ...consumers,
       ...present.map(type => [type]),
       ...randomSubsets,
-      [] as SharedEntry['type'][]
+      [] as PublicEntry['type'][]
     ]
     for (const types of subsets) {
       const typed = await collect(manager, { types })
@@ -333,7 +333,7 @@ test('a typed read equals the full read filtered, including backfill, fallback, 
     expect(typedWindow.newer).toBe(expectedWindow.newer)
 
     const notices = filtered(full.entries, ['notice'], true)
-    const got: SharedEntry[] = []
+    const got: PublicEntry[] = []
     const stop = await manager.subscribe(
       { sessionId, after: null, types: ['notice'] },
       entry => {
@@ -660,7 +660,7 @@ test('a typed live subscription replays the whole log and filters its listener',
       )
     ).toBe(true)
     typedWalks = 0
-    const got: SharedEntry[] = []
+    const got: PublicEntry[] = []
     const stop = await manager.subscribe(
       { sessionId, after: null, types: ['notice'] },
       entry => {

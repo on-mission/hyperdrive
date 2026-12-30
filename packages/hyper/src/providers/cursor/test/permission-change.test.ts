@@ -4,7 +4,7 @@ import { incarnation } from '../../../test/fake-keeper.js'
 import { cursor } from '../index.js'
 
 test('permission change asks the host to restart the agent', () => {
-  const bundle = cursor()
+  const bundle = cursor({ clientName: 'Hyper' })
   const { state } = bundle.agent.fold.initial({
     nodeBinary: process.execPath,
     mode: 'new',
@@ -35,7 +35,7 @@ test('permission change asks the host to restart the agent', () => {
 })
 
 test('effort-only change still notes cursor-settings', () => {
-  const bundle = cursor()
+  const bundle = cursor({ clientName: 'Hyper' })
   const { state } = bundle.agent.fold.initial({
     nodeBinary: process.execPath,
     mode: 'new',

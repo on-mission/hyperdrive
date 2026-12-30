@@ -73,7 +73,7 @@ const unsupportedSystem = (code: string, message: string) => ({
   refused: {
     code,
     kind: 'unsupported-by-provider' as const,
-    capability: 'messageKinds' as const,
+    capability: 'messageRoles' as const,
     message
   }
 })
@@ -423,7 +423,7 @@ export const createDriver = (): ProviderAgent<State, Body>['driver'] => ({
             : command.type === 'prompt-batch'
               ? command.messages
               : [{ ...command, messageId: commandId }]
-        const system = messages.filter(message => message.kind === 'system')
+        const system = messages.filter(message => message.role === 'system')
         // Refused before any wait: a system message with images never goes.
         if (system.some(message => message.images?.length))
           return unsupportedSystem(
@@ -449,7 +449,7 @@ export const createDriver = (): ProviderAgent<State, Body>['driver'] => ({
           const nothing = nothingToContinue(state, command.turn)
           if (nothing !== undefined) return { refused: nothing }
         }
-        const users = messages.filter(message => message.kind !== 'system')
+        const users = messages.filter(message => message.role !== 'system')
         // The pending handoff (`context`) is sent first in every case,
         // a lone system message included.
         const input =
@@ -464,7 +464,7 @@ export const createDriver = (): ProviderAgent<State, Body>['driver'] => ({
                     promptInput(message.text, message.images)
                   )
                 ]
-              : command.kind === 'system'
+              : command.role === 'system'
                 ? command.context === undefined
                   ? []
                   : promptInput(command.context)
@@ -534,7 +534,7 @@ export const createDriver = (): ProviderAgent<State, Body>['driver'] => ({
       } else if (command.type === 'steer') {
         if (state.turn === null) return fail('Codex turn is not ready.')
         // Codex refuses a steer with no user input ("input must not be empty").
-        if (command.kind === 'system')
+        if (command.role === 'system')
           return unsupportedSystem(
             'codex-system-steer',
             'Codex cannot add a system message to a running turn; queue it for the next turn.'

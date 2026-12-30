@@ -26,7 +26,7 @@ A harness that any Hyper consumer can supply as a plain object.
 
 ### account
 
-> `readonly` **account**: [`ProviderAccount`](../type-aliases/ProviderAccount.md)\<`Method`\>
+> `readonly` **account**: [`ProviderAccount`](../../hyperdrive-provider/type-aliases/ProviderAccount.md)\<`Method`\>
 
 Account evidence and explicitly available account operations.
 
@@ -34,7 +34,7 @@ Account evidence and explicitly available account operations.
 
 ### agent
 
-> `readonly` **agent**: [`ProviderAgent`](ProviderAgent.md)\<`State`, `Body`\>
+> `readonly` **agent**: [`ProviderAgent`](../../hyperdrive-provider/interfaces/ProviderAgent.md)\<`State`, `Body`\>
 
 How to launch and speak to this harness.
 
@@ -42,7 +42,7 @@ How to launch and speak to this harness.
 
 ### commands?
 
-> `readonly` `optional` **commands?**: [`ProviderCommands`](ProviderCommands.md)
+> `readonly` `optional` **commands?**: [`ProviderCommands`](../../hyperdrive-provider/interfaces/ProviderCommands.md)
 
 The harness's commands and skills. Required when `support.commands` is not false.
 
@@ -74,7 +74,7 @@ Stable name a session saves to find this provider on reopen.
 
 ### models?
 
-> `readonly` `optional` **models?**: `Partial`\<[`ProviderModels`](../type-aliases/ProviderModels.md)\> & `object`
+> `readonly` `optional` **models?**: `Partial`\<[`ProviderModels`](../../hyperdrive-provider/type-aliases/ProviderModels.md)\> & `object`
 
 Optional model catalogue and model-name reader.
 
@@ -82,7 +82,7 @@ Optional model catalogue and model-name reader.
 
 ##### parseModelId?
 
-> `optional` **parseModelId?**: (`vendorId`) => [`ModelName`](../../referenced-types/type-aliases/ModelName.md)\<`ModelVariant`\>
+> `optional` **parseModelId?**: (`vendorId`) => [`ModelName`](../../hyperdrive-provider/type-aliases/ModelName.md)\<[`ModelVariant`](../../hyperdrive-provider/type-aliases/ModelVariant.md)\>
 
 ###### Parameters
 
@@ -92,7 +92,7 @@ Optional model catalogue and model-name reader.
 
 ###### Returns
 
-[`ModelName`](../../referenced-types/type-aliases/ModelName.md)\<`ModelVariant`\>
+[`ModelName`](../../hyperdrive-provider/type-aliases/ModelName.md)\<[`ModelVariant`](../../hyperdrive-provider/type-aliases/ModelVariant.md)\>
 
 ***
 
@@ -107,7 +107,7 @@ The driver writes one operation and confirms the shared command ID.
 
 ### setup?
 
-> `readonly` `optional` **setup?**: [`AgentSetup`](AgentSetup.md)
+> `readonly` `optional` **setup?**: [`ProviderSetup`](../../hyperdrive-provider/interfaces/ProviderSetup.md)
 
 Install offer and optional install actions.
 
@@ -123,13 +123,13 @@ Capabilities the provider reports to consumers.
 
 ### usageHistory?
 
-> `optional` **usageHistory?**: () => [`HistoryFileReader`](../../referenced-types/type-aliases/HistoryFileReader.md)
+> `optional` **usageHistory?**: () => [`HistoryFileReader`](../../hyperdrive-provider/type-aliases/HistoryFileReader.md)
 
 Optional reader for usage the harness saved itself.
 
 #### Returns
 
-[`HistoryFileReader`](../../referenced-types/type-aliases/HistoryFileReader.md)
+[`HistoryFileReader`](../../hyperdrive-provider/type-aliases/HistoryFileReader.md)
 
 ## Methods
 
@@ -149,7 +149,10 @@ Release what this provider's services hold when the manager closes or detaches. 
 
 > `optional` **configure**(`input`): `void`
 
-Receive helper runtime paths chosen by the session manager.
+Receive what the session manager chose: the Node that runs helper
+programs, and the consumer's report function, for a problem no call
+returns. It does nothing when the consumer gave none. A provider never
+writes to the process's own stdout or stderr.
 
 #### Parameters
 
@@ -158,6 +161,10 @@ Receive helper runtime paths chosen by the session manager.
 ###### nodeBinary
 
 `string`
+
+###### report
+
+(`diagnostic`) => `void`
 
 #### Returns
 
@@ -185,7 +192,7 @@ Called after an owned scratch agent stops. Preserve its usage before deleting it
 
 ###### settings
 
-[`SessionSettings`](../type-aliases/SessionSettings.md)
+[`SessionSettings`](../../hyperdrive-provider/type-aliases/SessionSettings.md)
 
 ###### vendorSessionId
 

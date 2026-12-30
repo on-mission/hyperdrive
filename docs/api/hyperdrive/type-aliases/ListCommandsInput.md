@@ -6,7 +6,7 @@
 
 # Type Alias: ListCommandsInput
 
-> **ListCommandsInput** = (\{ `folder?`: `never`; `providerId?`: `never`; `sessionId`: `string`; \} \| \{ `folder`: `string`; `providerId`: `string`; `sessionId?`: `never`; \}) & `object`
+> **ListCommandsInput** = (\{ `folder?`: `never`; `provider?`: `never`; `sessionId`: `string`; \} \| \{ `folder`: `string`; `provider`: `string`; `sessionId?`: `never`; \}) & `object`
 
 What `listCommands()` takes: a session, or a provider and a folder.
 

@@ -6,6 +6,6 @@
 
 # Type Alias: TurnOutcome
 
-> **TurnOutcome** = `"failed"` \| `"stopped"` \| `"completed"` \| `"interrupted"`
+> **TurnOutcome** = `"completed"` \| `"failed"` \| `"interrupted"` \| `"stopped"`
 
 How a turn ended.

@@ -103,7 +103,6 @@ export const cursorCatalogue = (
         version: name.version,
         displayName: model.displayName,
         ...(model.description ? { description: model.description } : {}),
-        recommended: false,
         contextWindow: null,
         options: [
           ...(effort === null ? [] : [effort]),

@@ -101,13 +101,6 @@ describe('Grok catalogue ids', () => {
         Catalogue.resolve(catalogue, { model: 'grok-4.5-build' })
       )
     ).toBe('grok-4.5-build-fast')
-    expect(current?.recommended).toBe(true)
-    expect(
-      catalogue.models.find(model => model.id === 'grok-4.5-build')?.recommended
-    ).toBe(true)
-    expect(
-      catalogue.models.find(model => model.id === 'custom-only')?.recommended
-    ).toBe(false)
     expect(current?.vendorDefault).toBe(true)
   })
 })

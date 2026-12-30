@@ -32,7 +32,7 @@ A standing objective the harness keeps working toward.
 
 ### status
 
-> **status**: `"complete"` \| `"active"` \| `"paused"` \| `"halted"`
+> **status**: `"active"` \| `"paused"` \| `"halted"` \| `"complete"`
 
 ***
 

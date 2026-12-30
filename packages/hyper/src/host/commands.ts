@@ -1,5 +1,5 @@
 import type { JsonObject } from '../events/json.js'
-import type { MessageKind } from '../events/schema.js'
+import type { MessageRole, OmitEach } from '../events/schema.js'
 import type { RequestId } from '../keeper/record.js'
 import type {
   OpenRequest,
@@ -27,13 +27,17 @@ export type HostCommand =
   | (Extract<ProviderCommand, { type: 'answer' | 'reply' }> & {
       readonly metadata?: JsonObject
     })
-  | (Extract<ProviderCommand, { type: 'prompt' | 'steer' }> & {
+  | (OmitEach<
+      Extract<ProviderCommand, { type: 'prompt' | 'steer' }>,
+      'role'
+    > & {
       readonly metadata?: JsonObject
-      readonly kind?: Exclude<MessageKind, 'user'>
+      readonly kind?: Exclude<MessageRole, 'user'>
     })
 
-export type HostPromptMessage = PromptMessage & {
+export type HostPromptMessage = Omit<PromptMessage, 'role'> & {
   readonly metadata?: JsonObject
+  readonly kind?: Exclude<MessageRole, 'user'>
 }
 
 /**

@@ -37,7 +37,7 @@ test.skipIf(process.env['HYPER_CURSOR_LIVE'] !== '1')(
         model,
         settings: { permission: 'full' },
         commandId: 'hello',
-        text: 'Reply with only BIRCH.'
+        prompt: 'Reply with only BIRCH.'
       })
       const entries = await until(manager, sessionId, items =>
         items.some(item => item.type === 'turn.completed')

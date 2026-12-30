@@ -2,6 +2,7 @@ import { dataFolder } from '../../platform/data-folder.js'
 import type { Catalogue } from '../catalogue.js'
 import type { BuiltInProvider, ProviderAgent } from '../contract.js'
 import type { ProviderOptions } from '../index.js'
+import { providerReport } from '../report.js'
 import type { SignInRequest } from '../setup.js'
 import { createDriver } from './driver.js'
 import { endRunningWork } from './end-work.js'
@@ -59,8 +60,9 @@ type CursorServices = ReturnType<typeof createCursorServices>
 
 /** Configure the Cursor harness and its optional setup and account services. */
 export const cursor = (
-  options: ProviderOptions = { clientName: 'Hyper' }
+  options: ProviderOptions
 ): BuiltInProvider<State, Body> => {
+  const reports = providerReport(cursorProviderId)
   let services: CursorServices | undefined
   let nodeBinary: string | undefined
   let cachedCatalogue: Catalogue | undefined
@@ -72,7 +74,11 @@ export const cursor = (
   const ensureServices = (): CursorServices => {
     if (services === undefined) {
       // Standalone providers, such as the CLI install command, use their Node.
-      services = createCursorServices(options, nodeBinary ?? process.execPath)
+      services = createCursorServices(
+        options,
+        nodeBinary ?? process.execPath,
+        reports.line
+      )
     }
     return services
   }
@@ -104,7 +110,8 @@ export const cursor = (
     company: 'Anysphere',
     support: cursorSupport,
     // Cursor's service SDK worker may start before an agent StartInput exists.
-    configure: ({ nodeBinary: configuredNodeBinary }) => {
+    configure: ({ nodeBinary: configuredNodeBinary, report }) => {
+      reports.use(report)
       nodeBinary = configuredNodeBinary
       services?.setNodeBinary(configuredNodeBinary)
     },
@@ -156,8 +163,6 @@ export const cursor = (
   return provider
 }
 
-export const createCursor = cursor
-
 export const cursorProvider = {
   versions,
   id: cursorProviderId,
@@ -170,5 +175,3 @@ export const cursorProvider = {
   },
   create: cursor
 }
-
-export { cursorLaunch } from './launch.js'

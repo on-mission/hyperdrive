@@ -69,21 +69,21 @@ test.skipIf(binary === null)(
     })
     try {
       const inputs = { code: ' 4/0Ab-c d \n' }
-      await manager.submitSignIn({ providerId: taking.id, inputs })
+      await manager.submitSignIn({ provider: taking.id, inputs })
       expect(received).toEqual([inputs])
       // Declared, but given at start rather than after the link.
       await expect(
         manager.submitSignIn({
-          providerId: taking.id,
+          provider: taking.id,
           inputs: { email: 'a@b.c' }
         })
       ).rejects.toMatchObject({ kind: 'invalid-request' })
       await expect(
-        manager.submitSignIn({ providerId: taking.id, inputs: { other: 'x' } })
+        manager.submitSignIn({ provider: taking.id, inputs: { other: 'x' } })
       ).rejects.toMatchObject({ kind: 'invalid-request' })
       expect(received).toHaveLength(1)
       await expect(
-        manager.submitSignIn({ providerId: refusing.id, inputs: { code: 'x' } })
+        manager.submitSignIn({ provider: refusing.id, inputs: { code: 'x' } })
       ).rejects.toMatchObject({ kind: 'provider-unavailable' })
     } finally {
       await manager.close()

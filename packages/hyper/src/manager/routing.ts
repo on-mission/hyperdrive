@@ -24,7 +24,8 @@ import {
 } from '../events/schema.js'
 import type {
   AnswerQuestionInput,
-  DeclineQuestionInput
+  DeclineQuestionInput,
+  StoredSend
 } from '../events/send-input.js'
 import type { SessionView } from '../events/session-types.js'
 import type { Failure, SessionId } from '../events/values.js'
@@ -54,7 +55,7 @@ import type { QueuedPromptFormat } from '../providers/contract.js'
 import type { SessionManager as PublicManager } from './types.js'
 
 type Host = ReturnType<typeof createKeeperHost>
-type Input = Parameters<PublicManager['send']>[0]
+type Input = StoredSend
 
 /** An open ask: its request, public id, and questions when they could be read. */
 export type OpenAsk = {
@@ -1731,7 +1732,7 @@ export const createRouting = (options: {
 
   const releaseQueue: PublicManager['releaseQueue'] = input =>
     serializeSession(input.sessionId, async () => {
-      const { sessionId, commandId } = input
+      const { sessionId, commandId = createId() } = input
       assertIdentifier(commandId, 'The command id is not valid.')
       const entries = options.commandLog(sessionId, commandId)
       checkCommandKind(entries, commandId, 'release-queue', sessionId)

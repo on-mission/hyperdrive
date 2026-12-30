@@ -53,10 +53,7 @@ export const createSessionFactory = ({
   const { run } = runner
   const { open } = attach
   const { forkSource, seedEntries } = sourceTools
-  async function createSession(
-    input: CreateSessionInput,
-    requireRunningSource = false
-  ): Promise<SessionId> {
+  async function createSession(input: CreateSessionInput): Promise<SessionId> {
     if (lifecycle.phase() !== 'live' || lifecycle.signal().aborted)
       throw new Error('Keeper host is not admitting sessions.')
     const operationSignal = lifecycle.signal()
@@ -118,13 +115,15 @@ export const createSessionFactory = ({
               start: input.start,
               sessionId,
               provider,
-              requireRunningSource,
               gateSource,
               sourceChanging: gates.isChanging
             })
       const sourceHistory = prepared?.sourceHistory
       const forkHandoff = prepared?.forkHandoff
-      const initialResume = prepared?.initialResume
+      // A temporary session is saved before its fork is asked for, so a copy
+      // the vendor made is never without an owner.
+      let initialResume =
+        input.scratch === undefined ? await prepared?.runFork?.() : undefined
       const initialFork = prepared?.initialFork
       const incarnation = randomUUID() as Incarnation
       const definition = definitionFor(
@@ -164,7 +163,13 @@ export const createSessionFactory = ({
       const store = DurableSessionStore.create<JsonValue>(directory, definition)
       let pumping = false
       try {
-        store.stageCreation(input, seed, scratchOwnership, forkHandoff)
+        store.stageCreation(
+          input,
+          seed,
+          scratchOwnership,
+          forkHandoff ?? input.handoff
+        )
+        if (scratch !== undefined) initialResume = await prepared?.runFork?.()
         if (initialResume !== undefined) store.setInitialResume(initialResume)
         if (initialFork !== undefined)
           store.setInitialFork(
@@ -254,7 +259,9 @@ export const createSessionFactory = ({
         return sessionId
       } catch (error) {
         if (!pumping) store.close()
-        if (!lifecycle.attachSignal()?.aborted) {
+        // Whoever opened a temporary session deletes it: the vendor may
+        // already hold a copy of the conversation.
+        if (scratch === undefined && !lifecycle.attachSignal()?.aborted) {
           await takeAway(
             directory,
             sessionId,

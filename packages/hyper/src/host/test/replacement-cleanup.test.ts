@@ -101,6 +101,7 @@ test('stop-all during candidate identify closes each handle once and preserves t
       definition,
       directory,
       state: () => ({ settled: [] }),
+      scratchSource: () => undefined,
       submittedPromptsAwaitingStart: () => ({ pending: [], unreadable: [] }),
       close: vi.fn(() => {
         if (storeClosed) throw Error('database is not open')

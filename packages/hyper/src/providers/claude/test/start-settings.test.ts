@@ -3,7 +3,8 @@ import type { SessionId } from '../../../events/values.js'
 import type { Incarnation } from '../../../keeper/record.js'
 import { Catalogue } from '../../catalogue.js'
 import { ClaudeCatalogue } from '../catalogue.js'
-import { claude, claudeLaunch } from '../index.js'
+import { claude } from '../index.js'
+import { claudeLaunch } from '../launch.js'
 
 const incarnation = 'input-fixture' as Incarnation
 const selected = {

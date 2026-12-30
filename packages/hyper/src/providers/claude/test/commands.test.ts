@@ -5,7 +5,7 @@ import { claude } from '../index.js'
 
 // What the worker says when it starts decides whether it can be asked.
 const started = (frame: object) => {
-  const { agent } = claude()
+  const { agent } = claude({ clientName: 'Hyper' })
   const keeper = new FakeKeeper()
   const state = agent.fold.initial({
     nodeBinary: process.execPath,

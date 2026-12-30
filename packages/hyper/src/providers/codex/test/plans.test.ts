@@ -35,7 +35,7 @@ function entry(frame: unknown, seq: number): [RecordEntry, FoldContext] {
   ]
 }
 test('plan item deltas, completion and step updates replay with public plan identities', () => {
-  const provider = codex()
+  const provider = codex({ clientName: 'Hyper' })
   const { state } = provider.agent.fold.initial({
     nodeBinary: process.execPath,
     mode: 'continue',

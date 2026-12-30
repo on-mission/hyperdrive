@@ -71,7 +71,9 @@ export const replacementFailure = (failure: Failure, sessionId: string) =>
     failure.code === 'source-changed'
       ? { ...failure, message: Handoff.staleMessage }
       : failure,
-    { sessionId }
+    failure.code === 'source-changed'
+      ? { sessionId, refusal: 'stale-handoff' }
+      : { sessionId }
   )
 
 type ReplacementHost = Pick<

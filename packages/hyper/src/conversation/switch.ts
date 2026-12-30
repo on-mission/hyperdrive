@@ -265,6 +265,11 @@ export const switchSession = async (
   const fingerprint = operationFingerprint(input)
   const refusal = (message: string) =>
     new HyperFailure('invalid-request', message, { sessionId })
+  const stale = () =>
+    new HyperFailure('invalid-request', Handoff.staleMessage, {
+      refusal: 'stale-handoff',
+      sessionId
+    })
 
   const resultOf = (marker: Switched, pending: boolean): SwitchResult => ({
     bindingId: marker.to.bindingId,
@@ -375,8 +380,7 @@ export const switchSession = async (
   if (!host.sessionSnapshot({ sessionId }).idle)
     throw refusal('A running turn, question, or approval prevents switching.')
   if (input.handoff.length === 0) throw refusal('The handoff is empty.')
-  if (facts.throughEventId !== input.throughEventId)
-    throw refusal(Handoff.staleMessage)
+  if (facts.throughEventId !== input.throughEventId) throw stale()
   // Waiting queued messages carry over to the new provider as they are.
   const unfinished = unfinishedWork(host, sessionId, 'switching')
   if (unfinished !== undefined) throw unfinished
@@ -393,7 +397,7 @@ export const switchSession = async (
       input.built.turns.first !== facts.fromTurn ||
       input.built.turns.last !== facts.toTurn)
   )
-    throw refusal(Handoff.staleMessage)
+    throw stale()
 
   const catalogue = await options.catalogue(input.provider)
   const model = catalogue?.models.find(item => item.id === input.model)

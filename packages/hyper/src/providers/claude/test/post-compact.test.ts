@@ -10,7 +10,7 @@ import { claude } from '../index.js'
 test.each([
   '  A compacted summary.\n雪  '
 ])('PostCompact is preserved in readTurns: %j', async text => {
-  const provider = claude()
+  const provider = claude({ clientName: 'Hyper' })
   const { state } = provider.agent.fold.initial({
     nodeBinary: process.execPath,
     mode: 'new',
@@ -96,7 +96,7 @@ test.each([
 test.each([
   'background'
 ] as const)('a %s helper summary keeps its helper identity', kind => {
-  const provider = claude()
+  const provider = claude({ clientName: 'Hyper' })
   const { state } = provider.agent.fold.initial({
     nodeBinary: process.execPath,
     mode: 'new',
@@ -139,7 +139,7 @@ test.each([
 })
 
 test('a compaction carries what Claude said about it, and its summary is no notice', async () => {
-  const provider = claude()
+  const provider = claude({ clientName: 'Hyper' })
   let { state } = provider.agent.fold.initial({
     nodeBinary: process.execPath,
     mode: 'new',
