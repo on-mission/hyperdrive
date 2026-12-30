@@ -24,11 +24,16 @@ export type SessionManagerOptions<Tools extends readonly HostTool[]> = {
   dataDirectory: string
   /** The providers sessions can use, built in or your own. */
   providers: readonly Provider[]
-  /** Receives messages about Hyper's own work. Default: written to stderr. */
+  /**
+   * Told of a problem no call returns, such as a cache that could not be
+   * written. Without it, Hyper says nothing: it never prints to this
+   * process's stdout or stderr.
+   */
   report?: (diagnostic: Diagnostic) => void
   /**
-   * Read the environment from the user's login shell, for an app that was
-   * not started from a terminal.
+   * Read the environment of the person's login shell and merge it into this
+   * process's. For an app started from a desktop, which doesn't get what the
+   * shell's profile sets.
    */
   loginShellEnvironment?: boolean
   /**
@@ -42,7 +47,8 @@ export type SessionManagerOptions<Tools extends readonly HostTool[]> = {
   nodeBinary?: string
   /**
    * Called while the session stores this build must bring up to date are
-   * migrated at open: first `{ done: 0, total }`, then after each store.
+   * migrated at open: first with nothing done, then after each store.
+   * `done` and `total` count stores, `doneBytes` and `totalBytes` their size.
    */
   onStoreMigration?: (progress: StoreMigrationProgress) => void
 }
@@ -63,11 +69,6 @@ export const createSessionManager = async <
     .update(directory)
     .digest('hex')
     .slice(0, 16)
-  const report = (diagnostic: Diagnostic): void => {
-    if (options.report === undefined)
-      process.stderr.write(`${diagnostic.message}\n`)
-    else options.report(diagnostic)
-  }
   return createSessionManagerForKeeper({
     dataDirectory: directory,
     keeperBinary: keeperBinaryFor(options.keeperBinary),
@@ -77,7 +78,7 @@ export const createSessionManager = async <
     ...(options.loginShellEnvironment === true
       ? {
           holdShell: () =>
-            loginShellEnvironment.hold(message => report({ message }))
+            loginShellEnvironment.hold(message => options.report?.({ message }))
         }
       : {}),
     ...(options.hostTools === undefined
@@ -86,6 +87,6 @@ export const createSessionManager = async <
     ...(options.onStoreMigration === undefined
       ? {}
       : { onStoreMigration: options.onStoreMigration }),
-    report
+    ...(options.report === undefined ? {} : { report: options.report })
   })
 }

@@ -7,7 +7,7 @@ import { serialize } from 'node:v8'
 import { expect, onTestFinished, test, vi } from 'vitest'
 import { createSharedProjection, makeEntry } from '../../events/projection.js'
 import { readerCacheVersion } from '../../events/reader-cache.js'
-import type { SharedEntry } from '../../events/schema.js'
+import type { PublicEntry, SharedEntry } from '../../events/schema.js'
 import type { JsonValue } from '../../events/values.js'
 import * as keeperHost from '../../host/host.js'
 import { DurableSessionStore } from '../../host/session-store.js'
@@ -149,7 +149,7 @@ test.each([
     // The first page already folded the compaction completion. An
     // immediate still must leave the earlier checkpoint alone.
     await setImmediate()
-    const suffix: SharedEntry[] = []
+    const suffix: PublicEntry[] = []
     await manager.read({ sessionId, after: 'completion' }, entry => {
       suffix.push(entry)
     })
@@ -169,7 +169,7 @@ test.each([
       })
     })
 
-    const full: SharedEntry[] = []
+    const full: PublicEntry[] = []
     await manager.read({ sessionId }, entry => {
       full.push(entry)
     })

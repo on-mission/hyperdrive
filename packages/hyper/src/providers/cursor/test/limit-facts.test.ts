@@ -13,7 +13,7 @@ test.each([
     '../../../test/fake-keeper.js'
   )
   const { logEntrySchema } = await import('../../../events/schema.js')
-  const bundle = cursor()
+  const bundle = cursor({ clientName: 'Hyper' })
   const state = bundle.agent.fold.initial({
     nodeBinary: process.execPath,
     mode: 'new',

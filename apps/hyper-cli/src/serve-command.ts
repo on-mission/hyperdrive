@@ -4,7 +4,12 @@ import {
 } from '@on-mission/hyperdrive'
 import { ArgumentError, dataDirectoryArg, parseArguments } from './arguments.js'
 import { serveHelp } from './help.js'
-import { builtInProviders, openProvider, requireProvider } from './providers.js'
+import {
+  builtInProviders,
+  openProvider,
+  printReport,
+  requireProvider
+} from './providers.js'
 
 const stopOnSignal = (stop: () => Promise<void>): Promise<void> =>
   new Promise((resolve, reject) => {
@@ -71,6 +76,7 @@ export const runServe = async (args: readonly string[]): Promise<void> => {
   const dataDirectory = dataDirectoryArg(values.data)
   const manager = await createSessionManager({
     dataDirectory,
+    report: printReport,
     ...(values.keeper === undefined ? {} : { keeperBinary: values.keeper }),
     providers: builtInProviders.map(entry => {
       const executable = executables.get(entry.id)
@@ -82,12 +88,12 @@ export const runServe = async (args: readonly string[]): Promise<void> => {
       })
     })
   })
-  const served = await serveSessionManager(manager).catch(
-    async (error: Error) => {
-      await manager.close()
-      throw error
-    }
-  )
+  const served = await serveSessionManager(manager, {
+    report: printReport
+  }).catch(async (error: Error) => {
+    await manager.close()
+    throw error
+  })
   process.stdout.write(`Listening on 127.0.0.1:${served.port}\n`)
   await stopOnSignal(async () => {
     // Stop first so attached clients still receive the stopped turns, then

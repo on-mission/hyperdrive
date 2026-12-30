@@ -39,7 +39,7 @@ const text =
   'diff --git a/sub/dir/a.txt b/sub/dir/a.txt\nindex 5dbd1c7e6ffde515d066db1a49dcb95da9ebd9f3..2183a940a7acf1044951d8e8ff167bd24dab54b0\n--- a/sub/dir/a.txt\n+++ b/sub/dir/a.txt\n@@ -1,4 +1,4 @@\n-alpha\n+alpha one\n bravo\n charlie\n shell\n'
 
 test("each of the thread's turn diffs is one event with Codex's text unchanged; another thread's stays raw", () => {
-  const provider = codex()
+  const provider = codex({ clientName: 'Hyper' })
   const { state } = provider.agent.fold.initial({
     nodeBinary: process.execPath,
     mode: 'continue',

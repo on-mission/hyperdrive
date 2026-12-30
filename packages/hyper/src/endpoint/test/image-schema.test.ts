@@ -3,7 +3,7 @@ import type { ImageInput } from '../../events/outgoing-text.js'
 import { serveRequestSchema } from '../wire.js'
 
 test('served sends accept path and data images, and refuse URLs', () => {
-  const base = { operation: 'send', sessionId: 's', text: '' }
+  const base = { operation: 'send', sessionId: 's', prompt: '' }
   expect(
     serveRequestSchema.safeParse({
       ...base,

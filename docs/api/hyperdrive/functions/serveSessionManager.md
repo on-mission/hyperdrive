@@ -6,7 +6,7 @@
 
 # Function: serveSessionManager()
 
-> **serveSessionManager**(`manager`): `Promise`\<[`ServedManager`](../../referenced-types/type-aliases/ServedManager.md)\>
+> **serveSessionManager**(`manager`, `options?`): `Promise`\<[`ServedManager`](../../referenced-types/type-aliases/ServedManager.md)\>
 
 Serves a session manager to other processes on this machine.
 
@@ -15,6 +15,15 @@ Serves a session manager to other processes on this machine.
 ### manager
 
 [`SessionManager`](../type-aliases/SessionManager.md)
+
+### options?
+
+#### report?
+
+`Report`
+
+Told of a request that failed for a reason its caller can't act on.
+Without it, nothing is said: Hyper never prints.
 
 ## Returns
 

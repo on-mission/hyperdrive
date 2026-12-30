@@ -24,6 +24,7 @@ import type {
 } from '../index.js'
 import { signInResult } from '../index.js'
 import { installRecipe } from '../install.js'
+import { type ReportLine, silent } from '../report.js'
 
 type CodexEvidence = AccountEvidence<keyof typeof methods>
 
@@ -215,7 +216,7 @@ export const codexSupport = {
       'developer_instructions' // the session's appended prompt
     ]
   },
-  images: { steer: true, paths: true, kinds: ['user'] },
+  images: { steer: true, paths: true, roles: ['user'] },
   toolImages: { hostTools: true },
   toolUi: { readResource: true, callTool: true },
   handoff: { deliver: true, inlineContext: false },
@@ -249,7 +250,7 @@ export const codexSupport = {
     text: true
   },
   approvalNotes: false,
-  messageKinds: ['user', 'system'],
+  messageRoles: ['user', 'system'],
   compaction: { instructions: false, whileTurnRuns: 'refused' },
   goals: {
     setStartsTurn: false,
@@ -273,8 +274,9 @@ const createCodex = (input: {
   clientName: string
   explicitPath?: string
   home?: string
+  report: ReportLine
 }) => {
-  const installs = newInstallRegistry(codexProviderId)
+  const installs = newInstallRegistry(codexProviderId, input.report)
   const { clientName, explicitPath, home } = input
   const state: {
     chain: Promise<void>
@@ -893,11 +895,15 @@ const createCodex = (input: {
 export const codexInstallOffer = () =>
   newInstallRegistry(codexProviderId).setup()
 
-export const createCodexServices = (options: ProviderOptions) => {
+export const createCodexServices = (
+  options: ProviderOptions,
+  report: ReportLine = silent
+) => {
   if (options.clientName.length === 0) {
     throw codexFailure('invalid-request', 'The client name is not valid.')
   }
   return createCodex({
+    report,
     clientName: options.clientName,
     ...(options.executable === undefined
       ? {}

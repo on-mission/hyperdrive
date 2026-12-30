@@ -98,6 +98,22 @@ export const planFork = (
   }
 }
 
+/** A fork's failure, in the terms callers get. */
+export const forkFailure = (
+  error: unknown,
+  providerId: string,
+  sessionId: string
+): unknown => {
+  if (!(error instanceof Error && 'code' in error)) return error
+  if (error.code === 'fork-invalid-handle')
+    return new HyperFailure('other', 'The provider returned an invalid fork.', {
+      sessionId
+    })
+  if (error.code === 'fork-unsupported')
+    return unsupportedByProvider(providerId, 'fork', error.message, sessionId)
+  return error
+}
+
 type ForkHost = Pick<
   ReturnType<typeof createKeeperHost>,
   'readHistory' | 'sessionSnapshot' | 'createSession'
@@ -166,22 +182,7 @@ export const forkSession = async (
       }
     })
     .catch((error: unknown) => {
-      if (error instanceof Error && 'code' in error) {
-        if (error.code === 'fork-invalid-handle')
-          throw new HyperFailure(
-            'other',
-            'The provider returned an invalid fork.',
-            { sessionId }
-          )
-        if (error.code === 'fork-unsupported')
-          throw unsupportedByProvider(
-            providerId,
-            'fork',
-            error.message,
-            sessionId
-          )
-      }
-      throw error
+      throw forkFailure(error, providerId, sessionId)
     })
   const record = host
     .readHistory({ sessionId: childSessionId, raw: false })

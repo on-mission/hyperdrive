@@ -1956,7 +1956,6 @@ const deferredShellArgv = (command: string): Argv =>
 export type ShellExit =
   | { kind: 'exit'; code: number | null; signal: NodeJS.Signals | null }
   | { kind: 'cancelled' }
-  | { kind: 'timeout' }
   | { kind: 'spawn'; message: string }
   | { kind: 'stop-failed'; message: string }
 

@@ -99,7 +99,7 @@ test.skipIf(keeperBinary === null).each([
           queue: false,
           ...session,
           commandId: 'new-agent-turn',
-          text: 'busy'
+          prompt: 'busy'
         })
         await vi.waitFor(async () =>
           expect((await reopened.getSession(session)).activeTurnId).toBe(
@@ -111,7 +111,7 @@ test.skipIf(keeperBinary === null).each([
         queue: false,
         ...session,
         commandId: 'report',
-        text: 'report'
+        prompt: 'report'
       })
       void retry.catch(() => undefined)
       if (outcome === 'new-agent-unknown')
@@ -177,7 +177,7 @@ test.skipIf(keeperBinary === null).each([
           queue: false,
           ...session,
           commandId: 'report',
-          text: 'report'
+          prompt: 'report'
         })
         void result.catch(() => undefined)
         await new Promise<void>(resolve => setImmediate(resolve))
@@ -220,7 +220,7 @@ test.skipIf(keeperBinary === null).each([
           queue: false,
           ...session,
           commandId: 'next',
-          text: 'next'
+          prompt: 'next'
         })
       ).resolves.toBe('queued')
       expect(await readFile(join(folder, 'reports'), 'utf8')).toBe(
@@ -262,7 +262,7 @@ test.skipIf(keeperBinary === null)(
           queue: false,
           sessionId: 'handover',
           commandId: 'report',
-          text: 'report'
+          prompt: 'report'
         })
       ).rejects.toMatchObject({
         kind: 'other',

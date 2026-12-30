@@ -149,7 +149,7 @@ export async function startHandover(
     provider: 'fake',
     folder,
     model: 'fake-model',
-    text: 'busy',
+    prompt: 'busy',
     commandId: 'busy'
   })
   const opened = Promise.withResolvers<void>()
@@ -162,7 +162,7 @@ export async function startHandover(
   const sent = manager.send({
     ...session,
     commandId: 'report',
-    text: 'report',
+    prompt: 'report',
     queue: !actNow
   })
   if (actNow) void sent.catch(() => undefined)

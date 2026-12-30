@@ -101,7 +101,7 @@ test('recorded AgentNotFoundError from the SDK probe maps to resume-status missi
 })
 
 test('fold reports missing when the worker emits resume-status after recorded AgentNotFoundError', () => {
-  const bundle = cursor()
+  const bundle = cursor({ clientName: 'Hyper' })
   const vendorSessionId = 'fixture-agent-1'
   const { state } = bundle.agent.fold.initial({
     nodeBinary: process.execPath,

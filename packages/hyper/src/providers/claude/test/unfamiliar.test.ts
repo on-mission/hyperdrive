@@ -5,7 +5,7 @@ import { FakeKeeper, incarnation, stdio } from '../../../test/fake-keeper.js'
 import { claude } from '../index.js'
 
 test('malformed and unfamiliar SDK messages remain raw and do not stop later events', () => {
-  const bundle = claude()
+  const bundle = claude({ clientName: 'Hyper' })
   const state = bundle.agent.fold.initial({
     nodeBinary: process.execPath,
     mode: 'new',

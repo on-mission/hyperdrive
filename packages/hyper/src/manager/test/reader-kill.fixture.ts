@@ -44,7 +44,6 @@ const provider = {
             family: null,
             version: null,
             displayName: 'Fixture',
-            recommended: true,
             contextWindow: null,
             options: []
           }
@@ -64,7 +63,7 @@ if (role === 'a') {
     provider: 'codex',
     model: 'fixture-model',
     folder: root,
-    text: ''
+    prompt: ''
   })
   const seen: string[] = []
   await manager.subscribe({ ...session, after: null, raw: true }, entry => {
@@ -74,7 +73,7 @@ if (role === 'a') {
     queue: false,
     ...session,
     commandId: 'prompt',
-    text: 'hello'
+    prompt: 'hello'
   })
   for (let i = 0; i < 500; i++) {
     if (seen.includes('turn.completed')) {

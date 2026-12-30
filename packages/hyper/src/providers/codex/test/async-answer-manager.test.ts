@@ -95,7 +95,6 @@ if(x.method==='turn/interrupt'){rpc(x.id,{});say({method:'turn/completed',params
                 family: null,
                 version: null,
                 displayName: 'Fixture',
-                recommended: true,
                 contextWindow: null,
                 options: []
               }
@@ -118,7 +117,7 @@ if(x.method==='turn/interrupt'){rpc(x.id,{});say({method:'turn/completed',params
         provider: 'codex',
         model: 'fixture',
         folder: root,
-        text: 'first',
+        prompt: 'first',
         commandId: 'first'
       })
       await vi.waitFor(async () =>
@@ -134,7 +133,7 @@ if(x.method==='turn/interrupt'){rpc(x.id,{});say({method:'turn/completed',params
         queue: false,
         ...session,
         commandId: 'answer',
-        text: 'Yes',
+        prompt: 'Yes',
         metadata: { by: 'test' }
       })
       void sending.catch(() => undefined)
@@ -168,7 +167,7 @@ if(x.method==='turn/interrupt'){rpc(x.id,{});say({method:'turn/completed',params
               queue: false,
               ...session,
               commandId: 'answer',
-              text: 'Yes',
+              prompt: 'Yes',
               metadata: { by: 'test' }
             })
           ).rejects.toThrow(/unknown/i)
@@ -185,7 +184,7 @@ if(x.method==='turn/interrupt'){rpc(x.id,{});say({method:'turn/completed',params
               queue: false,
               ...session,
               commandId: 'answer',
-              text: 'Yes',
+              prompt: 'Yes',
               metadata: { by: 'test' }
             })
           ).rejects.toThrow(/unknown/i)
@@ -198,7 +197,7 @@ if(x.method==='turn/interrupt'){rpc(x.id,{});say({method:'turn/completed',params
             queue: false,
             ...session,
             commandId: 'second-answer',
-            text: 'No'
+            prompt: 'No'
           })
           secondAnswer = second
           void second.catch(() => undefined)
@@ -254,7 +253,7 @@ if(x.method==='turn/interrupt'){rpc(x.id,{});say({method:'turn/completed',params
               queue: false,
               ...session,
               commandId: 'answer',
-              text: 'Yes',
+              prompt: 'Yes',
               metadata: { by: 'test' }
             })
           ).rejects.toThrow(
@@ -277,7 +276,7 @@ if(x.method==='turn/interrupt'){rpc(x.id,{});say({method:'turn/completed',params
               queue: false,
               ...session,
               commandId: 'answer',
-              text: 'Yes',
+              prompt: 'Yes',
               metadata: { by: 'test' }
             })
           ).resolves.toBe('answered')

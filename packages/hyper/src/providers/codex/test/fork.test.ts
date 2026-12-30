@@ -39,7 +39,7 @@ test.each([
   [{ kind: 'latest' }, false, undefined],
   [{ kind: 'through-turn', turnId: 'vendor-turn' }, false, 'vendor-turn']
 ] as const)('fork encodes %j with ephemeral=%s and correlates its response', (point, ephemeral, lastTurnId) => {
-  const provider = codex()
+  const provider = codex({ clientName: 'Hyper' })
   const { state } = provider.agent.fold.initial({
     nodeBinary: process.execPath,
     mode: 'continue',
@@ -137,7 +137,7 @@ test.each([
 })
 
 test('fork refuses an active turn and reports a vendor error without a child', () => {
-  const provider = codex()
+  const provider = codex({ clientName: 'Hyper' })
   const { state } = provider.agent.fold.initial({
     nodeBinary: process.execPath,
     mode: 'continue',

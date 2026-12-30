@@ -75,7 +75,6 @@ const provider = {
             family: null,
             version: null,
             displayName: 'Fixture',
-            recommended: true,
             contextWindow: null,
             options: []
           }
@@ -141,16 +140,24 @@ try {
     provider: 'codex',
     model: 'fixture',
     folder: root,
-    text: ''
+    text: '',
+    prompt: ''
   })
   unwatch = await m.subscribe({ ...session, after: null }, e => events.push(e))
-  await m.send({ queue: false, ...session, commandId: 'warm', text: 'warm' })
+  await m.send({
+    queue: false,
+    ...session,
+    commandId: 'warm',
+    text: 'warm',
+    prompt: 'warm'
+  })
   await awaitUntil(() => events.some(e => e.type === 'turn.completed'))
   await m.send({
     queue: false,
     ...session,
     commandId: 'working',
-    text: 'working'
+    text: 'working',
+    prompt: 'working'
   })
   await awaitUntil(() =>
     events.some(
@@ -162,10 +169,17 @@ try {
     ...session,
     commandId: 'agent',
     text: 'agent',
+    prompt: 'agent',
     queue: true
   })
   const first = safe(
-    m.send({ queue: false, ...session, commandId: 'act-now', text: 'act-now' })
+    m.send({
+      queue: false,
+      ...session,
+      commandId: 'act-now',
+      text: 'act-now',
+      prompt: 'act-now'
+    })
   )
   await awaitUntil(() => file('act-now-written'))
   let second, stop
@@ -175,7 +189,8 @@ try {
         queue: false,
         ...session,
         commandId: 'act-now-two',
-        text: 'second'
+        text: 'second',
+        prompt: 'second'
       })
     )
   if (mode === 'stop')

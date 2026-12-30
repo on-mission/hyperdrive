@@ -1,7 +1,7 @@
 import type { HostTarget } from '../../platform/index.js'
 import {
+  apiKeysComingSoon,
   describeUnavailableLanes,
-  neverAcceptsSecret,
   providerSetupSchema
 } from '../setup.js'
 import { sdkVersion } from './sdk-install.js'
@@ -51,7 +51,7 @@ export const cursorSetup = describeUnavailableLanes(
           id: 'api-key',
           label: 'API key',
           kind: 'api-key',
-          steps: [{ kind: 'configure', text: neverAcceptsSecret }],
+          steps: [{ kind: 'configure', text: apiKeysComingSoon }],
           inputs: [
             {
               id: 'key',
@@ -61,7 +61,7 @@ export const cursorSetup = describeUnavailableLanes(
               secret: true
             }
           ],
-          start: { startable: false, reason: neverAcceptsSecret }
+          start: { startable: false, reason: apiKeysComingSoon }
         }
       ]
     }

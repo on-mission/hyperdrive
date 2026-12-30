@@ -203,6 +203,7 @@ export const createAgentRunner = ({
     prompts: Parameters<typeof createOpenPrompts>[0]
   }): LiveAgent => {
     const { sessionId } = store.definition
+    const scratchSource = store.scratchSource()
     const live: LiveAgent = {
       store,
       keeper,
@@ -214,7 +215,19 @@ export const createAgentRunner = ({
       controller: new AbortController(),
       tools: createAppTools({
         // A call only gets here when the app gave a runTool.
-        run: (id, call, signal) => hooks.runTool!(sessionId, id, call, signal),
+        // The app knows a scratch session only as the one it works for.
+        run: (id, call, signal) =>
+          scratchSource === undefined
+            ? hooks.runTool!(sessionId, id, call, signal)
+            : hooks.runTool!(
+                scratchSource,
+                id,
+                {
+                  ...call,
+                  origin: { ...call.origin, turnId: null, owningTurnId: null }
+                },
+                signal
+              ),
         declaredTool: name =>
           store.definition.declaredTools.tools.find(tool => tool.name === name),
         finish: (id, result) => store.ledger.finishTool(id, result),

@@ -22,7 +22,7 @@ const base = {
   settings: {},
   tools
 }
-const provider = codex()
+const provider = codex({ clientName: 'Hyper' })
 const frame = (value: unknown, seq: number) => {
   const entry: RecordEntry = {
     kind: 'bytes',

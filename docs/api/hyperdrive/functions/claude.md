@@ -6,15 +6,15 @@
 
 # Function: claude()
 
-> **claude**(`options?`): [`BuiltInProvider`](../../referenced-types/type-aliases/BuiltInProvider.md)\<`State`, `Body`\>
+> **claude**(`options`): [`BuiltInProvider`](../../referenced-types/type-aliases/BuiltInProvider.md)\<`State`, `Body`\>
 
 Configure the Claude harness and its optional setup and account services.
 
 ## Parameters
 
-### options?
+### options
 
-[`ProviderOptions`](../type-aliases/ProviderOptions.md) = `...`
+[`ProviderOptions`](../type-aliases/ProviderOptions.md)
 
 ## Returns
 

@@ -64,7 +64,7 @@ const start = (manager: SessionManager, folder: string, hostTools?: string[]) =>
     provider: 'cursor',
     folder,
     model: 'grok-4.7',
-    text: 'Hello',
+    prompt: 'Hello',
     ...(hostTools === undefined ? {} : { hostTools })
   })
 

@@ -46,7 +46,7 @@ test.skipIf(binary === null)(
 
       const second = await createSessionManager(options)
       try {
-        await expect(second.setup({ providerId: reusable.id })).rejects.toThrow(
+        await expect(second.setup({ provider: reusable.id })).rejects.toThrow(
           'Fixture service reached.'
         )
       } finally {

@@ -7,7 +7,7 @@ import { inTurnRange } from './slice.js'
 import { TurnIndex, type TurnIndexResult } from './turn-index.js'
 import { type TurnIndexDiagnostic, tryTurnWindow } from './turn-index-cache.js'
 
-export { ask } from './ask.js'
+export { ask, openSideQuestion } from './ask.js'
 export { forkSession } from './fork.js'
 export { restoreTo } from './restore.js'
 export { summarize, summarizeRange } from './summarize.js'

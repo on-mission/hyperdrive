@@ -31,7 +31,7 @@ it('an answer sent the moment the question is shown is taken', async () => {
       model: 'gemini-4-carbon',
       settings: { effort: 'medium' },
       commandId: 'ask',
-      text: 'ASK Which color?'
+      prompt: 'ASK Which color?'
     })
     const shown = Promise.withResolvers<void>()
     const unsubscribe = await manager.subscribe(
@@ -45,7 +45,7 @@ it('an answer sent the moment the question is shown is taken', async () => {
       queue: false,
       sessionId,
       commandId: 'red',
-      text: 'red'
+      prompt: 'red'
     })
     const outcome = await Promise.race([
       answer,

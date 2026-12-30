@@ -14,4 +14,4 @@ What `answerQuestion()` and `declineQuestion()` return.
 
 ### outcome
 
-> **outcome**: `"answered"` \| `"declined"`
+> **outcome**: `"declined"` \| `"answered"`

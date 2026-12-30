@@ -4,7 +4,7 @@ import { FakeKeeper, incarnation, stdio } from '../../../test/fake-keeper.js'
 import { claude } from '../index.js'
 
 const start = () => {
-  const provider = claude()
+  const provider = claude({ clientName: 'Hyper' })
   const { state } = provider.agent.fold.initial({
     nodeBinary: process.execPath,
     mode: 'new',

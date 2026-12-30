@@ -6,7 +6,7 @@ import { claude } from '../index.js'
 import { required } from './required.js'
 
 test('a steer is accepted on queued and delivered only on echo, even after a turn boundary', () => {
-  const bundle = claude()
+  const bundle = claude({ clientName: 'Hyper' })
   const state = bundle.agent.fold.initial({
     nodeBinary: process.execPath,
     mode: 'new',
@@ -96,7 +96,7 @@ test('a steer is accepted on queued and delivered only on echo, even after a tur
 })
 
 test('Stop survives replay, keeps unacknowledged steers pending, and cuts the later stopped generation', async () => {
-  const bundle = claude()
+  const bundle = claude({ clientName: 'Hyper' })
   const keeper = new FakeKeeper()
   const writer = keeper.connect()
   await writer.identify()
@@ -216,7 +216,7 @@ test('Stop survives replay, keeps unacknowledged steers pending, and cuts the la
 })
 
 test('Stop alone does not prove an unacknowledged steer was not delivered', async () => {
-  const bundle = claude()
+  const bundle = claude({ clientName: 'Hyper' })
   const keeper = new FakeKeeper()
   const writer = keeper.connect()
   await writer.identify()
@@ -265,7 +265,7 @@ test('Stop alone does not prove an unacknowledged steer was not delivered', asyn
 })
 
 test('a stop folded with no turn open leaves the next turn’s failures as failures', async () => {
-  const bundle = claude()
+  const bundle = claude({ clientName: 'Hyper' })
   const keeper = new FakeKeeper()
   const writer = keeper.connect()
   await writer.identify()

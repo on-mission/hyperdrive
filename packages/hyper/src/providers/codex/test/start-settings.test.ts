@@ -6,7 +6,8 @@ import type {
   RecordEntry
 } from '../../../keeper/record.js'
 import type { FoldContext } from '../../contract.js'
-import { codex, codexLaunch } from '../index.js'
+import { codex } from '../index.js'
+import { codexLaunch } from '../launch.js'
 
 const incarnation = 'input-fixture' as Incarnation
 const connection = 'stdio#0' as ConnectionId

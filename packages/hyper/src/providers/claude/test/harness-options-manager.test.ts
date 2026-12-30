@@ -18,7 +18,7 @@ test.skipIf(keeper === null)(
     if (keeper === null) return
     const root = await mkdtemp(join(testTempRoot(), 'hyper-options-'))
     const frames = join(root, 'frames')
-    const provider = claude()
+    const provider = claude({ clientName: 'Hyper' })
     provider.agent.launchSpec = () => ({
       command: process.execPath,
       args: [
@@ -55,7 +55,7 @@ test.skipIf(keeper === null)(
         provider: 'claude',
         model: 'claude-haiku-5-5',
         folder: root,
-        text: 'hi'
+        prompt: 'hi'
       }
       await expect(
         manager.startSession({

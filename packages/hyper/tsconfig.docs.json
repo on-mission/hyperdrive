@@ -5,11 +5,13 @@
     "rootDir": "../..",
     "paths": {
       "@on-mission/hyperdrive": ["./src/npm-entry.ts"],
+      "@on-mission/hyperdrive/provider": ["./src/provider.ts"],
       "@on-mission/hyperdrive/providers": ["./src/providers/registry.ts"]
     }
   },
   "include": [
     "src/index.ts",
+    "src/provider.ts",
     "src/providers/registry.ts",
     "docs/referenced-types.ts",
     "out/docs/*.ts"

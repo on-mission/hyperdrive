@@ -14,21 +14,7 @@ Grok over ACP on stdio: one `grok agent --no-leader stdio` process.
 
 ### options
 
-#### clientName
-
-`string`
-
-#### dataDirectory?
-
-`string`
-
-#### executable?
-
-`string`
-
-#### home?
-
-`string`
+[`ProviderOptions`](../type-aliases/ProviderOptions.md)
 
 ## Returns
 

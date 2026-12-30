@@ -6,7 +6,6 @@ import {
   type Catalogue,
   type CatalogueModel,
   catalogueSchema,
-  compareVersions,
   type PermissionLevelId,
   permissionLevelIds,
   permissionOptionId,
@@ -111,14 +110,6 @@ const effortLabels: Record<string, string> = {
   ultra: 'Ultra'
 }
 
-/** The families whose newest visible model is recommended. */
-const families = ['sol', 'astra'] as const
-
-type Family = (typeof families)[number]
-
-const isFamily = (value: string): value is Family =>
-  families.some(family => family === value)
-
 const effortChoiceSchema = z.object({
   reasoningEffort: z.string().min(1),
   description: z.string().nullish()
@@ -193,26 +184,6 @@ export const listModelRows = async (
 }
 
 const effortLabel = (id: string): string => effortLabels[id] ?? id
-
-// Newest visible sol and newest visible astra. Hidden rows stay in the
-// catalogue; this flag no longer drops them.
-const recommendedIds = (
-  models: readonly { id: string; hidden: boolean }[]
-): ReadonlySet<string> => {
-  const best = new Map<Family, { id: string; version: string }>()
-  for (const model of models) {
-    if (model.hidden) continue
-    const { family: word, version } = CodexModelId.parse(model.id)
-    if (word === null || version === null) continue
-    const family = word.toLowerCase()
-    if (!isFamily(family)) continue
-    const current = best.get(family)
-    if (current !== undefined && compareVersions(version, current.version) <= 0)
-      continue
-    best.set(family, { id: model.id, version })
-  }
-  return new Set([...best.values()].map(item => item.id))
-}
 
 const described = (
   description: string | null | undefined
@@ -316,11 +287,7 @@ const successorOf = (row: Row): { id: string; note?: string } | undefined => {
   return note === null ? { id } : { id, note }
 }
 
-const modelFrom = (
-  id: string,
-  row: Row,
-  recommended: boolean
-): CatalogueModel => {
+const modelFrom = (id: string, row: Row): CatalogueModel => {
   const successor = successorOf(row)
   const seconds = row.upgradeInfo?.retirementAt
   const retiresAt = typeof seconds === 'number' ? seconds * 1000 : undefined
@@ -333,7 +300,6 @@ const modelFrom = (
     contextWindow: ContextWindow.fromTable(codexContextWindows, id),
     displayName: text(row.displayName) ?? id,
     ...(description === null ? {} : { description }),
-    recommended,
     ...(row.isDefault === true ? { vendorDefault: true } : {}),
     ...(row.hidden === true ? { hidden: true } : {}),
     ...(successor === undefined ? {} : { successor }),
@@ -367,14 +333,9 @@ export const catalogueFromVendor = (input: {
     const id = text(row.model) ?? text(row.id)
     return id === null ? [] : [{ row, id }]
   })
-  const recommended = recommendedIds(
-    identified.map(({ id, row }) => ({ id, hidden: row.hidden === true }))
-  )
   const defaults = identified.filter(({ row }) => row.isDefault === true)
   const onlyDefault = defaults.length === 1 ? defaults[0] : undefined
-  const models = identified.map(({ id, row }) =>
-    modelFrom(id, row, recommended.has(id))
-  )
+  const models = identified.map(({ id, row }) => modelFrom(id, row))
   const catalogue = catalogueSchema.safeParse({
     provider: codexProviderId,
     plan: input.plan,
