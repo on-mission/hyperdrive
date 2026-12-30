@@ -1,5 +1,5 @@
 import { DatabaseSync } from 'node:sqlite'
-import { expect, test } from 'vitest'
+import { expect, test, vi } from 'vitest'
 import { entrySequence } from '../../events/sequence.js'
 import { MessageTailReleases } from '../message-tail-release.js'
 import { MessageTailStore, releaseCoverageSlot } from '../message-tail-store.js'
@@ -50,7 +50,7 @@ test('legacy coverage becomes cold atomically when packed retirement begins', ()
   const packed = new PackedReleases(db, 'message_tail_packed_v1_')
   old.ensure()
   packed.ensure()
-  const entries = Array.from({ length: 100 }, (_, i) => ({
+  const entries = Array.from({ length: 200 }, (_, i) => ({
     seq: entrySequence(8, i)!,
     type: 'notice' as const,
     visible: true,
@@ -64,11 +64,28 @@ test('legacy coverage becomes cold atomically when packed retirement begins', ()
   packed.publish(publication)
   expect(old.through('epoch')).toBe(publication.through)
   expect(old.before('notice', false, Infinity, 1)).toHaveLength(1)
-  expect(new MessageTailStore(db).retireLegacyReleases()).toBe(true)
+  let clock = 0
+  let deleteMs = 20
+  const now = vi.spyOn(performance, 'now').mockImplementation(() => {
+    clock += deleteMs
+    return clock
+  })
   const reopened = new MessageTailReleases(db, 'message_tail_')
-  expect(reopened.through('epoch')).toBeUndefined()
-  expect(reopened.before('notice', false, Infinity, 100)).toHaveLength(68)
   const store = new MessageTailStore(db)
+  try {
+    expect(new MessageTailStore(db).retireLegacyReleases()).toMatchObject({
+      slot: 0,
+      chunks: 1,
+      commitMs: expect.any(Number)
+    })
+    expect(reopened.through('epoch')).toBeUndefined()
+    expect(reopened.before('notice', false, Infinity, 200)).toHaveLength(168)
+    deleteMs = 5
+    expect(store.retireLegacyReleases()).toMatchObject({ slot: 0, chunks: 3 })
+    expect(reopened.before('notice', false, Infinity, 200)).toHaveLength(72)
+  } finally {
+    now.mockRestore()
+  }
   while (store.retireLegacyReleases()) {}
   expect(reopened.before('notice', false, Infinity, 1)).toEqual([])
   reopened.publish(publication)

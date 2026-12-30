@@ -1300,19 +1300,29 @@ export const createMessageTail = (
 
     const pending = cleanup?.values().next().value
     if (pending !== undefined) {
-      const more = index(id, store => {
+      const result = index(id, store => {
         const slot = store.at(pending)
-        if (pending === releaseCoverageSlot && store.retireLegacyReleases())
-          return true
+        if (pending === releaseCoverageSlot) {
+          const retired = store.retireLegacyReleases(jobs.checkAdmission)
+          if (retired !== undefined) return retired
+        }
         if (slot.hasPendingClear()) return slot.clearRows()
         const payload = slot.stagedPayload()
         return payload !== undefined && slot.discardPayload(payload)
       })
-      if (!more) {
+      if (typeof result === 'object') {
+        const { slot, chunks, sqlMs, sqlCpuMs, commitMs } = result
+        report(
+          `typed-release-coverage retirement slot=${slot} chunks=${chunks} sqlMs=${sqlMs.toFixed(1)} sqlCpuMs=${sqlCpuMs.toFixed(1)} commitMs=${commitMs.toFixed(1)}`,
+          id
+        )
+      } else if (!result) {
         cleanup?.delete(pending)
         if (cleanup?.size === 0) cleanups.delete(id)
       }
-      if (more || cleanups.has(id) || sweep != null) return 'again'
+      // Each scheduler run performs one retirement transaction. Returning
+      // 'again' gives the event loop a turn before the next run.
+      if (result || cleanups.has(id) || sweep != null) return 'again'
       return
     }
 

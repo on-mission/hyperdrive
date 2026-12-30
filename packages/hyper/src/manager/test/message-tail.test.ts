@@ -3818,3 +3818,83 @@ test('first packed writes yield to queued reads, sends and commits between store
     schema.mockRestore()
   }
 })
+
+test('legacy release retirement yields and parks for foreground work between commits', async () => {
+  const { append, directory, reader, view } = fixture()
+  append(
+    'retirement',
+    data([item('retirement', { type: 'notice', message: 'saved' })])
+  )
+  const snapshot = view()
+  const store = DurableSessionStore.open(directory)
+  try {
+    const tail = store.messageTailIndex()
+    const old = tail.releases()
+    const packed = tail.at(releaseCoverageSlot)
+    packed.initializePackedSchema(() => {})
+    old.ensure()
+    const publication = {
+      epoch: snapshot.epoch,
+      through: rowEndSequence(snapshot.historyRevision)!,
+      entries: Array.from({ length: 64 }, (_, i) => ({
+        seq: entrySequence(1, i)!,
+        type: 'notice' as const,
+        visible: true,
+        mode: 'replay' as const,
+        value: null,
+        provider: null
+      }))
+    }
+    old.publish(publication)
+    packed.releases().publish({ ...publication, entries: [] })
+  } finally {
+    store.close()
+  }
+
+  const admitted = Promise.withResolvers<void>()
+  const resumed = Promise.withResolvers<void>()
+  let release: (() => void) | undefined
+  const batches: string[] = []
+  const tail = reader(undefined, note => {
+    if (!note.startsWith('typed-release-coverage retirement ')) return
+    batches.push(note)
+    if (batches.length === 1) {
+      void setImmediate().then(() => {
+        release = tail.foregroundSend()
+        admitted.resolve()
+      })
+    } else resumed.resolve()
+  })
+  const retire = MessageTailStore.prototype.retireLegacyReleases
+  const timed = vi
+    .spyOn(MessageTailStore.prototype, 'retireLegacyReleases')
+    .mockImplementation(function (this: MessageTailStore, beforeWrite) {
+      let time = 0
+      const clock = vi.spyOn(performance, 'now').mockImplementation(() => {
+        time += 15
+        return time
+      })
+      try {
+        return retire.call(this, beforeWrite)
+      } finally {
+        clock.mockRestore()
+      }
+    })
+  try {
+    tail.requestReleases(snapshot)
+    await admitted.promise
+    await setImmediate()
+    await setImmediate()
+    expect(batches).toHaveLength(1)
+    expect(batches[0]).toMatch(
+      /chunks=1 sqlMs=\d+\.\d sqlCpuMs=\d+\.\d commitMs=\d+\.\d$/u
+    )
+    release?.()
+    release = undefined
+    await resumed.promise
+  } finally {
+    release?.()
+    await tail.close()
+    timed.mockRestore()
+  }
+})

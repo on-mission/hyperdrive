@@ -97,6 +97,7 @@ const prefixes = {
 } as const
 const prefix = (slot: MessageTailSlot) => prefixes[slot]
 const trimRows = 128
+const retirementSqlMs = 14
 
 type PayloadPointer = { readonly messageTailPayload: string }
 const payloadPointer = (value: unknown): value is PayloadPointer =>
@@ -576,7 +577,7 @@ export class MessageTailStore {
   }
 
   /** Keep the ordinary tail and its checkpoints while retiring its release cache. */
-  retireLegacyReleases(): boolean {
+  retireLegacyReleases(beforeWrite?: () => void) {
     const coverage = this.at(releaseCoverageSlot).releases().published()
     for (const slot of [0, 1, legacyReleaseCoverageSlot] as const) {
       const legacy = this.at(slot).releases()
@@ -594,20 +595,43 @@ export class MessageTailStore {
           published.through > coverage.through)
       )
         continue
+      beforeWrite?.()
+      let chunks = 0
+      let sqlMs = 0
+      let sqlCpuMs = 0
+      let sqlFinished = 0
       this.transaction(() => {
+        const started = performance.now()
+        const cpuStart = process.threadCpuUsage()
         if (!pending) {
           this.db.exec(
             `CREATE TABLE IF NOT EXISTS ${table} (slot INTEGER PRIMARY KEY)`
           )
           this.db.prepare(`INSERT INTO ${table} VALUES (?)`).run(slot)
         }
-        legacy.invalidate()
-        if (!legacy.trimUnpublished())
-          this.db.prepare(`DELETE FROM ${table} WHERE slot = ?`).run(slot)
+        if (published !== undefined) legacy.invalidate()
+        // Each delete touches a fixed number of rows and payload chunks.
+        // Group as many as fit the measured SQL budget in one durable commit.
+        do {
+          chunks++
+          if (!legacy.trimUnpublished()) {
+            this.db.prepare(`DELETE FROM ${table} WHERE slot = ?`).run(slot)
+            break
+          }
+        } while (performance.now() - started < retirementSqlMs)
+        sqlFinished = performance.now()
+        sqlMs = sqlFinished - started
+        const cpu = process.threadCpuUsage(cpuStart)
+        sqlCpuMs = (cpu.user + cpu.system) / 1000
       })
-      return true
+      return {
+        slot,
+        chunks,
+        sqlMs,
+        sqlCpuMs,
+        commitMs: performance.now() - sqlFinished
+      }
     }
-    return false
   }
 
   trimUnpublishedReleases(): boolean {
