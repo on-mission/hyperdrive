@@ -333,6 +333,7 @@ const openLines = (
                 else if (
                   body.operation === 'read' ||
                   body.operation === 'readEntries' ||
+                  body.operation === 'readEntriesWithBudget' ||
                   body.operation === 'subscribe'
                 )
                   await onLine(next)
@@ -1398,13 +1399,15 @@ export const connectSessionManager = async (options: {
                   : { types: [...input.types] })
               }
             : {
-                operation: 'readEntries',
+                ...(input.maxDecodeBytes === undefined
+                  ? { operation: 'readEntries' }
+                  : {
+                      operation: 'readEntriesWithBudget',
+                      maxDecodeBytes: input.maxDecodeBytes
+                    }),
                 sessionId: input.sessionId,
                 entries: input.entries,
                 types: [...input.types],
-                ...(input.maxDecodeBytes === undefined
-                  ? {}
-                  : { maxDecodeBytes: input.maxDecodeBytes }),
                 ...(input.before === undefined ? {} : { before: input.before }),
                 ...(input.raw === undefined ? {} : { raw: input.raw })
               },

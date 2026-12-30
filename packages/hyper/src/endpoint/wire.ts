@@ -147,6 +147,14 @@ export const streamFailureSchema = z.object({
   failure: hyperFailureFieldsSchema
 })
 
+const typedEntryWindowSchema = z.object({
+  sessionId: identifierSchema,
+  before: conversationCursorSchema.optional(),
+  entries: z.number().int().positive(),
+  raw: z.boolean().optional(),
+  types: z.tuple([z.string().min(1)]).rest(z.string().min(1))
+})
+
 export const serveRequestSchema = z.discriminatedUnion('operation', [
   z.object({
     operation: z.literal('status'),
@@ -427,14 +435,14 @@ export const serveRequestSchema = z.discriminatedUnion('operation', [
     raw: z.boolean().optional(),
     types: z.array(z.string().min(1)).optional()
   }),
-  z.object({
-    operation: z.literal('readEntries'),
-    sessionId: identifierSchema,
-    before: conversationCursorSchema.optional(),
-    entries: z.number().int().positive(),
-    maxDecodeBytes: z.number().int().positive().optional(),
-    raw: z.boolean().optional(),
-    types: z.tuple([z.string().min(1)]).rest(z.string().min(1))
+  typedEntryWindowSchema.extend({
+    operation: z.literal('readEntries')
+  }),
+  // Older endpoints strip unknown fields on readEntries. An unfamiliar
+  // operation makes them refuse a budget they cannot enforce.
+  typedEntryWindowSchema.extend({
+    operation: z.literal('readEntriesWithBudget'),
+    maxDecodeBytes: z.number().int().positive()
   }),
   z.object({
     operation: z.literal('subscribe'),
@@ -527,6 +535,7 @@ export const serveResponseSchemas = {
   read: publicEntrySchema,
   readAfterEntries: publicEntrySchema,
   readEntries: publicEntrySchema,
+  readEntriesWithBudget: publicEntrySchema,
   readTurns: conversationPartSchema,
   subscribe: publicEntrySchema,
   stopEverything: z.null()

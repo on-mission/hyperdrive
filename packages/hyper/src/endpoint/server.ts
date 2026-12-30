@@ -676,6 +676,7 @@ const dispatch = async (
       return
     case 'read':
     case 'readEntries':
+    case 'readEntriesWithBudget':
     case 'readAfterEntries':
     case 'readTurns':
       await writeRead(manager, body, response, report)
@@ -1193,7 +1194,14 @@ const writeRead = async (
   manager: SessionManager,
   body: Extract<
     ReturnType<typeof serveRequestSchema.parse>,
-    { operation: 'read' | 'readEntries' | 'readAfterEntries' | 'readTurns' }
+    {
+      operation:
+        | 'read'
+        | 'readEntries'
+        | 'readEntriesWithBudget'
+        | 'readAfterEntries'
+        | 'readTurns'
+    }
   >,
   response: ServerResponse,
   report: Report | undefined
@@ -1222,7 +1230,10 @@ const writeRead = async (
         await push(next.value)
       }
     }
-    if (body.operation === 'readEntries')
+    if (
+      body.operation === 'readEntries' ||
+      body.operation === 'readEntriesWithBudget'
+    )
       return manager.read(
         {
           sessionId: body.sessionId,
@@ -1231,9 +1242,9 @@ const writeRead = async (
             PublicEntry['type'],
             ...PublicEntry['type'][]
           ],
-          ...(body.maxDecodeBytes === undefined
-            ? {}
-            : { maxDecodeBytes: body.maxDecodeBytes }),
+          ...(body.operation === 'readEntriesWithBudget'
+            ? { maxDecodeBytes: body.maxDecodeBytes }
+            : {}),
           ...(body.before === undefined ? {} : { before: body.before }),
           ...(body.raw === undefined ? {} : { raw: body.raw })
         },
