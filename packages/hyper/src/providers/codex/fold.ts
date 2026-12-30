@@ -1109,6 +1109,9 @@ export const createFold = (
               ? { nativeName: `${item.server}__${item.tool}` }
               : {}),
             input: described.tool.input,
+            ...(described.durationMs === undefined
+              ? {}
+              : { durationMs: described.durationMs }),
             ...(described.tool.subject === undefined
               ? {}
               : { subject: described.tool.subject }),
@@ -1123,6 +1126,8 @@ export const createFold = (
           state.toolItems[id] = tracked
           start()
         }
+        if (described.durationMs !== undefined)
+          tracked.durationMs = described.durationMs
         if (item.type === 'commandExecution') {
           tracked.command = true
           tracked.item = rawItem ?? (item as JsonValue)
@@ -2967,6 +2972,9 @@ export const createFold = (
                   toolCallId: toolId,
                   itemId: toolId,
                   output: tool.output,
+                  ...(tool.durationMs === undefined
+                    ? {}
+                    : { durationMs: tool.durationMs }),
                   status: state.interruptReason === null ? 'failed' : 'stopped'
                 }
               })
@@ -3949,7 +3957,12 @@ export const createFold = (
           p['item']?.type === 'fileChange' ||
           p['item']?.type === 'webSearch' ||
           p['item']?.type === 'mcpToolCall' ||
-          p['item']?.type === 'dynamicToolCall')
+          p['item']?.type === 'dynamicToolCall' ||
+          p['item']?.type === 'sleep' ||
+          p['item']?.type === 'hookPrompt' ||
+          p['item']?.type === 'functionCallOutput' ||
+          p['item']?.type === 'enteredReviewMode' ||
+          p['item']?.type === 'exitedReviewMode')
       ) {
         const item = threadItemSchema.safeParse(p['item'])
         const ownMcp =

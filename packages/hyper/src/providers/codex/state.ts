@@ -190,6 +190,7 @@ export type State = {
       started: boolean
       turnId: string
       digest?: string
+      durationMs?: number
       processId?: string
       command?: boolean
       stopFailed?: boolean
