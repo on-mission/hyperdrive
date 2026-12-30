@@ -1,12 +1,18 @@
 /** How long long work may hold the event loop before it gets a turn; fixed. */
 const sliceMs = 10
 /**
- * How often a read goes ahead of background work: about 200 ms of its own
- * work. A message page needs a few turns. A read with no usable index can walk
- * a whole history, and would hold up every other session for seconds; after
- * this many turns it shares the loop with background work instead.
+ * How long one read may work ahead of background work. A message page needs
+ * about 25 ms. A read with no usable index can walk a whole history, and
+ * would hold up every other session for seconds; past this it shares the loop
+ * with background work instead. This is time and not a count of turns, since
+ * a read of large rows hands the loop back after every few of them.
  */
-const readTurns = 20
+const readPriorityMs = 200
+/**
+ * How long background work gives way to reads before it runs one slice, no
+ * matter how many reads overlap or follow each other. Then it gives way again.
+ */
+const longestWaitMs = 200
 
 type BeginYield = () => () => void
 
@@ -20,64 +26,67 @@ let waitingReads = 0
 
 const yieldToLoop = () => new Promise<void>(resolve => setImmediate(resolve))
 
-/** Hands the event loop back once, ahead of any background work. */
-export const readTurn = async (beginYield?: BeginYield): Promise<void> => {
-  const endYield = beginYield?.()
+/**
+ * Hands the event loop back, then again while a read is waiting for its turn,
+ * up to `longestWaitMs`. A read that awaits anything else is not waiting
+ * here, so background work it depends on keeps going.
+ */
+export const backgroundTurn = async (): Promise<void> => {
+  const asked = performance.now()
+  do await yieldToLoop()
+  while (waitingReads > 0 && performance.now() - asked < longestWaitMs)
+}
+
+const readTurn = async (): Promise<void> => {
   waitingReads++
   try {
     await yieldToLoop()
   } finally {
     waitingReads--
-    endYield?.()
   }
 }
 
-/**
- * Hands the event loop back, then again while a read is waiting for its turn.
- * A read that awaits anything else is not waiting here, so background work it
- * depends on keeps going.
- */
-export const backgroundTurn = async (
-  beginYield?: BeginYield
-): Promise<void> => {
-  const endYield = beginYield?.()
-  do await yieldToLoop()
-  while (waitingReads > 0)
-  endYield?.()
-}
-
-const pause = async (
-  lane: keyof typeof started,
-  beginYield: BeginYield | undefined
-): Promise<boolean> => {
-  if (performance.now() - started[lane] < sliceMs) return false
-  const asked = performance.now()
-  await (lane === 'read' ? readTurn : backgroundTurn)(beginYield)
-  // The first one back in this turn starts the lane's next slice.
-  if (started[lane] < asked) started[lane] = performance.now()
-  return true
-}
+const sliceOf =
+  (lane: () => keyof typeof started, turn: () => Promise<void>) =>
+  async (): Promise<void> => {
+    const current = lane()
+    if (performance.now() - started[current] < sliceMs) return
+    const asked = performance.now()
+    await turn()
+    // The first one back in this turn starts the lane's next slice.
+    if (started[current] < asked) started[current] = performance.now()
+  }
 
 /**
  * For long work nobody is watching a page for: the returned function settles
  * at once until a slice of work has run, then hands the event loop back
  * before letting the work go on. Reads go first.
  */
-export const timeSlice =
-  (beginYield?: BeginYield): (() => Promise<void>) =>
-  async () => {
-    await pause('background', beginYield)
-  }
+export const timeSlice = (): (() => Promise<void>) =>
+  sliceOf(() => 'background', backgroundTurn)
+
+/** How one read hands the event loop back. Everything the read does shares it. */
+export type ForegroundRead = {
+  /** Hands the loop back now, after a step that is large on its own. */
+  turn: () => Promise<void>
+  /** Hands the loop back once a slice of work has run. */
+  slice: () => Promise<void>
+}
 
 /**
- * The same for a foreground read, which waits at most for the slice already
- * running. A read that turns out to walk a long history joins the background
- * lane, so it cannot hold up shorter reads or starve other work.
+ * Turns for one foreground read, which go ahead of background work until the
+ * read has worked for `readPriorityMs`. Both kinds of turn count toward it.
  */
-export const readSlice = (beginYield?: BeginYield): (() => Promise<void>) => {
-  let turns = 0
-  return async () => {
-    if (await pause(turns < readTurns ? 'read' : 'background', beginYield))
-      turns++
+export const foregroundRead = (beginYield?: BeginYield): ForegroundRead => {
+  let worked = 0
+  let resumed = performance.now()
+  const lane = () => (worked < readPriorityMs ? 'read' : 'background')
+  const turn = async () => {
+    worked += performance.now() - resumed
+    const endYield = beginYield?.()
+    await (lane() === 'read' ? readTurn : backgroundTurn)()
+    endYield?.()
+    resumed = performance.now()
   }
+  return { turn, slice: sliceOf(lane, turn) }
 }

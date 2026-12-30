@@ -12,7 +12,6 @@ import {
 } from './message-tail-release.js'
 import { PackedReleases, packedReleaseSchema } from './packed-releases.js'
 import { messageTailSchema } from './store-migrations/12-message-tail.js'
-import { backgroundTurn, readTurn } from './time-slice.js'
 
 export type TailRawSlot = {
   file?: string
@@ -235,10 +234,10 @@ export class MessageTailStore {
 
   readHead(
     check: () => void,
-    beforeChunk?: () => Promise<void>,
-    beginYield?: () => () => void
+    turn: () => Promise<void>,
+    beforeChunk?: () => Promise<void>
   ): Promise<MessageTailHead | undefined> {
-    return this.readPoint('head', 'id', 1, check, beforeChunk, beginYield)
+    return this.readPoint('head', 'id', 1, check, turn, beforeChunk)
   }
 
   async checkpointAtOrBefore(
@@ -246,7 +245,7 @@ export class MessageTailStore {
     epoch: string,
     newerThan: number,
     check: () => void,
-    beginYield?: () => () => void
+    turn: () => Promise<void>
   ): Promise<MessageTailPoint | undefined> {
     const next = this.prepare(`
       SELECT cursor FROM message_tail_checkpoint WHERE cursor <= ? AND cursor > ?
@@ -263,8 +262,7 @@ export class MessageTailStore {
           'cursor',
           position,
           check,
-          undefined,
-          beginYield
+          turn
         )
         if (point?.epoch === epoch && point.sequence?.overflow === false)
           return point
@@ -272,7 +270,7 @@ export class MessageTailStore {
         if (!(error instanceof UnreadableMessageTail)) throw error
       }
       cursor = position - 1
-      await readTurn(beginYield)
+      await turn()
     }
     return undefined
   }
@@ -280,7 +278,7 @@ export class MessageTailStore {
   async readCheckpointBefore(
     message: number,
     check: () => void,
-    beginYield?: () => () => void
+    turn: () => Promise<void>
   ): Promise<MessageTailPoint | undefined> {
     const row = this.prepare(`
       SELECT cursor FROM message_tail_checkpoint WHERE messages < ?
@@ -293,8 +291,7 @@ export class MessageTailStore {
           'cursor',
           Number(row['cursor']),
           check,
-          undefined,
-          beginYield
+          turn
         )
   }
 
@@ -303,11 +300,9 @@ export class MessageTailStore {
     key: 'id' | 'cursor',
     position: number,
     check: () => void,
-    beforeChunk?: () => Promise<void>,
-    beginYield?: () => () => void
+    turn: () => Promise<void>,
+    beforeChunk?: () => Promise<void>
   ): Promise<T | undefined> {
-    // Only a build passes beforeChunk; everything else is a read.
-    const turn = beforeChunk === undefined ? readTurn : backgroundTurn
     if (beforeChunk !== undefined) await beforeChunk()
     const row = this.prepare(
       `SELECT length(value) AS bytes FROM message_tail_${table} WHERE ${key} = ?`
@@ -334,7 +329,7 @@ export class MessageTailStore {
         )
       bytes.set(chunk, offset)
       if (offset + block < size) {
-        await turn(beginYield)
+        await turn()
       }
     }
     if (before !== version?.get()?.['data_version'])
@@ -372,7 +367,7 @@ export class MessageTailStore {
           )
         payload.set(chunk, offset)
         if (offset + block < size) {
-          await turn(beginYield)
+          await turn()
         }
       }
       value = decode(payload)
@@ -400,9 +395,10 @@ export class MessageTailStore {
 
   readSeekCheckpoint(
     cursor: number,
-    check: () => void
+    check: () => void,
+    turn: () => Promise<void>
   ): Promise<MessageTailHead | undefined> {
-    return this.readPoint('checkpoint', 'cursor', cursor, check)
+    return this.readPoint('checkpoint', 'cursor', cursor, check, turn)
   }
 
   seekAnchor(id: string, through: number): TailMessage | undefined {

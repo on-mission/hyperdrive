@@ -49,7 +49,7 @@ import {
 } from '../host/message-tail-store.js'
 import { encodeSavedValue } from '../host/saved-value.js'
 import type { StoreWork } from '../host/store-work.js'
-import { backgroundTurn, readSlice, readTurn } from '../host/time-slice.js'
+import { backgroundTurn, foregroundRead } from '../host/time-slice.js'
 import {
   createHistoryJobScheduler,
   isParkedHistoryJob,
@@ -215,8 +215,8 @@ const withSuffix = (
       pivot < head.messages ? store.countAfter(pivot, head.messages, type) : 0
     return matching[offset - prefixCount]
   },
-  readCheckpointBefore: (number, check, beginYield) =>
-    store.readCheckpointBefore(number, check, beginYield)
+  readCheckpointBefore: (number, check, turn) =>
+    store.readCheckpointBefore(number, check, turn)
 })
 
 const locate = async (
@@ -227,7 +227,7 @@ const locate = async (
   input: Direction,
   assertOpen: () => void,
   loadHead: () => Promise<MessageTailHead>,
-  beginYield?: () => () => void
+  turn: () => Promise<void>
 ) => {
   const user = input.types === undefined || input.types.includes('message.user')
   const text =
@@ -262,7 +262,7 @@ const locate = async (
       ? undefined
       : headMessages < first.number
         ? await loadHead()
-        : await store.readCheckpointBefore(first.number, assertOpen, beginYield)
+        : await store.readCheckpointBefore(first.number, assertOpen, turn)
   return { from: first?.entry ?? 0, last, newer: last.entry < end.entry, point }
 }
 
@@ -482,7 +482,7 @@ export const createMessageTail = (
     beforeChunk: () => Promise<void>
   ) => {
     try {
-      return await store.readHead(assertOpen, beforeChunk)
+      return await store.readHead(assertOpen, backgroundTurn, beforeChunk)
     } catch (error) {
       if (!(error instanceof UnreadableMessageTail)) throw error
       return undefined
@@ -1361,7 +1361,7 @@ export const createMessageTail = (
     const { from, last, point, newer } = range
     const entries: SharedEntry[] = []
     const raw = direction.raw === true ? true : 'slots'
-    const slice = readSlice(view.beginYield)
+    const { slice } = view.reading ?? foregroundRead()
     await slice()
     if (legacy) {
       const start = point?.cursor ?? 0
@@ -1517,14 +1517,14 @@ export const createMessageTail = (
       const index = store.releases()
 
       const bound = before ?? through + 1
-      const slice = readSlice()
+      const { slice, turn } = view.reading ?? foregroundRead()
       let steps = 0
       const pause = async () => {
         // A small operation budget also caps repeated SQLite fetches and
         // payload copies that individually finish inside the time budget.
         if (++steps === 4) {
           steps = 0
-          await readTurn()
+          await turn()
         } else await slice()
         assertOpen()
       }
@@ -1637,7 +1637,8 @@ export const createMessageTail = (
                 cursor === undefined
                   ? Math.max(0, row - releaseReplayRows - 1)
                   : cursor - 1,
-                assertOpen
+                assertOpen,
+                turn
               )
         if (
           cursor === undefined
@@ -1705,7 +1706,7 @@ export const createMessageTail = (
       }
       const rawEntries = new Map<number, SharedEntry>()
       for (const [position, references] of rawByRow) {
-        await readTurn()
+        await turn()
         assertOpen()
         // Keep just the selected frames. Each source row can be large, and
         // its frames may be interleaved with releases from other rows.
@@ -1828,7 +1829,7 @@ export const createMessageTail = (
     const project = projection(view.sessionId, head, false, false)
     const through = view.through ?? view.historyRevision
     const raw = direction.raw === true ? true : 'slots'
-    const slice = readSlice(view.beginYield)
+    const { slice } = view.reading ?? foregroundRead()
     let work = 0
     await slice()
     assertOpen()
@@ -1862,6 +1863,8 @@ export const createMessageTail = (
   ) => {
     assertOpen()
     const id = view.sessionId
+    const reading = view.reading ?? foregroundRead()
+    view = { ...view, reading }
     let slot: MessageTailSlot | undefined
     async function capture(store: MessageTailStore) {
       slot = store.slot
@@ -1883,11 +1886,7 @@ export const createMessageTail = (
       let captured: MessageTailHead | undefined
       const loadHead = async (): Promise<MessageTailHead> => {
         if (captured !== undefined) return captured
-        const head = await store.readHead(
-          assertOpen,
-          undefined,
-          view.beginYield
-        )
+        const head = await store.readHead(assertOpen, reading.turn)
         if (
           head === undefined ||
           (!legacyHead(view, head) && !validHead(view, head)) ||
@@ -1921,7 +1920,7 @@ export const createMessageTail = (
         metadata === undefined
           ? async () => header as MessageTailHead
           : loadHead,
-        view.beginYield
+        reading.turn
       )
       if (store.open(view.version) === undefined) return null
       return { legacy, range }
@@ -1954,7 +1953,7 @@ export const createMessageTail = (
             direction,
             assertOpen,
             async () => head,
-            view.beginYield
+            reading.turn
           )
           return stillPublished() ? located : null
         })
@@ -1998,6 +1997,7 @@ export const createMessageTail = (
   ) =>
     host.withRecentReader(view.sessionId, async store => {
       if (!store.hasHead()) return undefined
+      const { turn } = view.reading ?? foregroundRead()
       const through = view.through ?? view.historyRevision
       const stable = Math.min(through, stableThrough(view))
       const compatible = (point: {
@@ -2046,8 +2046,8 @@ export const createMessageTail = (
       // Legacy points have a relational cursor but no metadata. Validate just
       // that one payload, without opening the head on the way.
       const point = useHead
-        ? await store.readHead(assertOpen)
-        : await store.readSeekCheckpoint(cursor, assertOpen)
+        ? await store.readHead(assertOpen, turn)
+        : await store.readSeekCheckpoint(cursor, assertOpen, turn)
       if (
         point === undefined ||
         point.cursor !== cursor ||

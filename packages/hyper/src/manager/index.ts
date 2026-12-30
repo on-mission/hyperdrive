@@ -106,7 +106,11 @@ import {
 import type { StoreMigrationProgress } from '../host/store-migrations/stores.js'
 import { storeOpenFailure } from '../host/store-migrations/stores.js'
 import { type StoreSlice, storeWork } from '../host/store-work.js'
-import { backgroundTurn, readSlice, timeSlice } from '../host/time-slice.js'
+import {
+  backgroundTurn,
+  foregroundRead,
+  timeSlice
+} from '../host/time-slice.js'
 import type { RequestId } from '../keeper/record.js'
 import { dataFolder } from '../platform/data-folder.js'
 import { isErrno } from '../platform/index.js'
@@ -528,7 +532,7 @@ const openSessionManager = async (
     return {
       view: {
         ...view,
-        beginYield: () => {
+        reading: foregroundRead(() => {
           const end = begin('schedulerYields')
           const from = performance.now()
           return () => {
@@ -539,7 +543,7 @@ const openSessionManager = async (
             )
             end()
           }
-        },
+        }),
         measurePage: (
           next: Parameters<NonNullable<typeof view.measurePage>>[0]
         ) => {
@@ -723,7 +727,7 @@ const openSessionManager = async (
           ? {}
           : { after: { entry: from, eventIndex: null } })
       })
-    const slice = readSlice(view.beginYield)
+    const { slice } = view.reading ?? foregroundRead()
     let last: Entry | undefined
     try {
       for (;;) {
@@ -777,7 +781,7 @@ const openSessionManager = async (
       nameModel,
       reportRejectedEvent
     )
-    const slice = readSlice(view.beginYield)
+    const { slice } = view.reading ?? foregroundRead()
     try {
       const pages =
         (types === undefined
@@ -826,7 +830,10 @@ const openSessionManager = async (
         pageStarted === undefined
           ? undefined
           : measureMessagePage(view, pageStarted)
-      const pageView = measured?.view ?? view
+      const pageView = measured?.view ?? {
+        ...view,
+        reading: foregroundRead()
+      }
       let path: 'prepared-index' | 'readRecent' | 'whole-walk' =
         'prepared-index'
       let part:
@@ -888,7 +895,7 @@ const openSessionManager = async (
         if (host.historyEpoch(id) !== view.epoch) throw new HistoryRewritten(id)
       } catch (error) {
         if (!(error instanceof HistoryRewritten)) throw error
-        await readSlice(pageView.beginYield)()
+        await pageView.reading.slice()
         continue
       }
       if (part === undefined)
@@ -898,7 +905,7 @@ const openSessionManager = async (
           { sessionId: input.sessionId }
         )
       const endDelivery = measured?.begin('delivery')
-      const slice = readSlice(pageView.beginYield)
+      const { slice } = pageView.reading
       for (const entry of part.entries) {
         await onEntry(entry)
         await slice()
@@ -975,12 +982,13 @@ const openSessionManager = async (
         }
     }
     if ((candidate?.row ?? 0) === through) return candidate
+    const { turn } = view.reading ?? foregroundRead()
     try {
       const point = await host.withRecentReader(view.sessionId, async store => {
         if (!store.hasHead()) return undefined
         let head: ReturnType<typeof store.head>
         try {
-          head = await store.readHead(admitRead, undefined, view.beginYield)
+          head = await store.readHead(admitRead, turn)
         } catch (error) {
           if (!(error instanceof UnreadableMessageTail)) throw error
         }
@@ -993,7 +1001,7 @@ const openSessionManager = async (
               view.epoch,
               candidate?.row ?? 0,
               admitRead,
-              view.beginYield
+              turn
             )
       })
       if (
@@ -1058,6 +1066,7 @@ const openSessionManager = async (
     } catch (cause) {
       throw unreadable(sessionId, cause)
     }
+    view = { ...view, reading: foregroundRead() }
     const saved = savedCache
     const current = view.tail
     if (input.afterSequence !== undefined) {
@@ -4164,7 +4173,10 @@ const openSessionManager = async (
         pageStarted === undefined || measureAfter
           ? undefined
           : measureMessagePage(view, pageStarted)
-      const pageView = measured?.view ?? view
+      const pageView = measured?.view ?? {
+        ...view,
+        reading: foregroundRead()
+      }
       let saved: Awaited<ReturnType<typeof sequenceCheckpoint>>
       if (cursor !== undefined && continuation === undefined) {
         const endCheckpoint = measured?.begin('checkpoint')
@@ -4218,7 +4230,7 @@ const openSessionManager = async (
       })
       let resumed = continuation
       let afterRowsWalked = 0
-      const slice = readSlice(pageView.beginYield)
+      const { slice } = pageView.reading
       const guard = host.guardHistoryEpoch(id, epoch)
       const checkEpoch = () => {
         if (!guard.check())

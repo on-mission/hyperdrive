@@ -1,6 +1,5 @@
 import type { DatabaseSync } from 'node:sqlite'
 import type { SharedEntry } from '../events/schema.js'
-import { readTurn } from './time-slice.js'
 
 export class UnreadableMessageTail extends Error {}
 
@@ -205,7 +204,7 @@ export class MessageTailReleases {
     seq: number,
     size: number,
     check: () => void,
-    pause: () => Promise<void> = () => readTurn()
+    pause: () => Promise<void>
   ): Promise<Uint8Array | undefined> {
     if (!Number.isSafeInteger(size) || size <= 0) return undefined
     const bytes = Buffer.allocUnsafe(size)

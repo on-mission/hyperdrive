@@ -1,5 +1,5 @@
 import { expect, onTestFinished, test } from 'vitest'
-import { backgroundTurn, readSlice, timeSlice } from '../time-slice.js'
+import { backgroundTurn, foregroundRead, timeSlice } from '../time-slice.js'
 
 const work = (ms: number) => {
   const from = performance.now()
@@ -30,7 +30,7 @@ const readBeside = async (
   units: number
 ): Promise<{ handBacks: number; background: number }> => {
   let handBacks = 0
-  const slice = readSlice(() => {
+  const { slice } = foregroundRead(() => {
     handBacks++
     return () => {}
   })
@@ -63,15 +63,62 @@ test('a long walk neither runs during a read nor spends its time budget', async 
   expect(read.background).toBeLessThanOrEqual(12)
 })
 
-test('a read that walks a long history lets background work go on', async () => {
+test('one large read lets background work go on, whichever turns it takes', async () => {
   const job = endless(1, backgroundTurn)
   await backgroundTurn()
-  const read = await readBeside(job, 300)
-  expect(read.background).toBeGreaterThan(1)
+  const { slice, turn } = foregroundRead()
+  // A page's worth of work, handing back after every step, goes first.
+  let before = job.units
+  for (let step = 0; step < 50; step++) {
+    work(1)
+    await turn()
+  }
+  expect(job.units - before).toBeLessThanOrEqual(2)
+  // Past its priority the read alternates with background work.
+  for (let step = 0; step < 200; step++) {
+    work(1)
+    await turn()
+  }
+  before = job.units
+  for (let step = 0; step < 40; step++) {
+    work(1)
+    await turn()
+  }
+  expect(job.units - before).toBeGreaterThanOrEqual(30)
+  // Turns taken by `turn` also use up the priority of `slice`.
+  before = job.units
+  for (let step = 0; step < 60; step++) {
+    work(1)
+    await slice()
+  }
+  expect(job.units - before).toBeGreaterThanOrEqual(2)
+})
+
+test('overlapping and back-to-back reads cannot hold up background work for good', async () => {
+  const job = endless(1, backgroundTurn)
+  const walk = endless(1, timeSlice())
+  await backgroundTurn()
+  const before = { job: job.units, walk: walk.units }
+  const until = performance.now() + 1000
+  // Every read stays well inside its own priority; together they never stop.
+  const reader = async () => {
+    while (performance.now() < until) {
+      const { turn } = foregroundRead()
+      for (let step = 0; step < 20; step++) {
+        work(1)
+        await turn()
+      }
+    }
+  }
+  await Promise.all([reader(), reader()])
+  expect(job.units - before.job).toBeGreaterThanOrEqual(3)
+  expect(walk.units - before.walk).toBeGreaterThanOrEqual(3)
+  // They still give way most of the time.
+  expect(job.units - before.job).toBeLessThanOrEqual(8)
 })
 
 test('background work a read awaits is never held up by that read', async () => {
-  const slice = readSlice()
+  const { slice } = foregroundRead()
   work(11)
   await slice()
   let done = false

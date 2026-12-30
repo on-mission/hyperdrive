@@ -1343,8 +1343,8 @@ test('a large checkpoint publishes staged chunks and restores open tool output',
   let appended = false
   const concurrentWrite = vi
     .spyOn(MessageTailStore.prototype, 'readCheckpointBefore')
-    .mockImplementation(function (this: MessageTailStore, number, check) {
-      const reading = original.call(this, number, check)
+    .mockImplementation(function (this: MessageTailStore, number, check, turn) {
+      const reading = original.call(this, number, check, turn)
       if (!appended) {
         appended = true
         append('during-checkpoint-read', data([message(count)]))

@@ -26,6 +26,7 @@ import type {
   SessionDefinition
 } from '../session-store.js'
 import { storeWork } from '../store-work.js'
+import type { ForegroundRead } from '../time-slice.js'
 import type { SessionFiles } from './session-files.js'
 
 /** Rows read from the store at once, and the most a page gathers; fixed internal sizes. */
@@ -114,8 +115,8 @@ export type HistorySnapshot = {
   measurePage?: (
     next: () => IteratorResult<HistoryEntry<JsonValue>[]>
   ) => IteratorResult<HistoryEntry<JsonValue>[]>
-  /** Optional timing for an actual event-loop yield during a message page. */
-  beginYield?: () => () => void
+  /** The turns of the read this view was taken for; its steps share them. */
+  reading?: ForegroundRead
 }
 
 const historyVersion = (

@@ -66,7 +66,7 @@ test.each([
   })
   const paused = Promise.withResolvers<void>()
   const proceed = Promise.withResolvers<void>()
-  const slice = vi.spyOn(slices, 'readSlice')
+  const read = vi.spyOn(slices, 'foregroundRead')
   let stop: (() => void) | undefined
   try {
     const view = host.historySnapshot(sessionId)
@@ -105,10 +105,11 @@ test.each([
     // The completion's publish runs in a microtask and queues the save as
     // an immediate. Start a backlog catch-up before giving it that turn.
     await Promise.resolve()
-    slice.mockImplementationOnce(() => async () => {
+    const pause = async () => {
       paused.resolve()
       await proceed.promise
-    })
+    }
+    read.mockImplementationOnce(() => ({ turn: pause, slice: pause }))
     append('backlog', [
       change(
         'compact-start',
@@ -189,7 +190,7 @@ test.each([
   } finally {
     proceed.resolve()
     stop?.()
-    slice.mockRestore()
+    read.mockRestore()
     await manager.close()
   }
 })
