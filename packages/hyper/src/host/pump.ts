@@ -48,7 +48,7 @@ import type {
 } from './ledger.js'
 import { hasImages, prepareImages } from './prepare-images.js'
 import { providerCommandOf } from './provider-command.js'
-import { beginStartup, recordStartup } from './startup-phases.js'
+import { beginStartup, beginStartupCatchUp } from './startup-phases.js'
 
 type Display<Body extends JsonValue> = Extract<
   FoldOutput<Body>,
@@ -363,15 +363,11 @@ export const pump = async <
     id: string
     resolve: (result: CommandResult) => void
   }[] = []
-  let catchUpStarted: number | undefined
+  /** Set during startup while its report is on, until this pump is ready. */
+  let catchUp: ReturnType<typeof beginStartupCatchUp>
   const recordCatchUp = (): void => {
-    if (catchUpStarted === undefined) return
-    recordStartup(
-      'keeper-catch-up',
-      start.sessionId,
-      performance.now() - catchUpStarted
-    )
-    catchUpStarted = undefined
+    catchUp?.end()
+    catchUp = undefined
   }
   try {
     const endHead = beginStartup('keeper-identify', start.sessionId)
@@ -388,7 +384,7 @@ export const pump = async <
     ) {
       throw gap(head.firstSeq)
     }
-    catchUpStarted = performance.now()
+    catchUp = beginStartupCatchUp(start.sessionId)
     watch = keeper.watch(store.replayFrom.seq)[Symbol.asyncIterator]()
     let stream = watch
     let pending: Promise<IteratorResult<WatchItem>> | undefined
@@ -875,6 +871,8 @@ export const pump = async <
         const startByte =
           seq === store.replayFrom.seq ? store.replayFrom.byteOffset : 0
         anchorAt(entry, 0, startByte)
+        catchUp?.row('bytes' in entry ? entry.bytes.length : 0)
+        const endFold = catchUp?.fold()
         try {
           const result = fold(() =>
             agent.fold.apply(state, entry, {
@@ -894,6 +892,7 @@ export const pump = async <
           )
             harnessAdvanced = true
           collect(result.out, entry)
+          endFold?.()
         } catch (error) {
           // The fold can report a terminal problem after emitting valid
           // output from this entry. Save that output before reporting it.
@@ -1134,6 +1133,7 @@ export const pump = async <
       const settled = ends.splice(0)
       const settings = settingsResults.splice(0)
       const hostTools = hostToolsResults.splice(0)
+      const endCommit = catchUp?.commit()
       await effects.commit(
         {
           savedSeq: folded,
@@ -1156,6 +1156,7 @@ export const pump = async <
         },
         harnessAdvanced
       )
+      endCommit?.()
       harnessAdvanced = false
       if (store.indexedKeys) {
         shown.clear()

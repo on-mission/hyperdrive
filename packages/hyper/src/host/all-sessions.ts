@@ -12,7 +12,7 @@ import type { Gates } from './gates.js'
 import type { Lifecycle } from './lifecycle.js'
 import type { Roster } from './roster.js'
 import type { RestartPlan } from './session-store.js'
-import { beginStartup } from './startup-phases.js'
+import { beginStartup, beginStartupAttach } from './startup-phases.js'
 import {
   migrateStores,
   type StoreMigrationProgress,
@@ -152,6 +152,7 @@ export const createAllSessions = ({
       } finally {
         endEntries?.()
       }
+      const endAttach = beginStartupAttach()
       const outcomes = await Promise.all(
         entries
           .filter(entry => entry.isDirectory())
@@ -188,6 +189,7 @@ export const createAllSessions = ({
             return { sessionId, result: await attachOne(sessionId, signal) }
           })
       )
+      endAttach?.()
       return {
         attached: outcomes.flatMap(({ sessionId, result }) =>
           result.state === 'attached' ? [sessionId] : []

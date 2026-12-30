@@ -1,10 +1,12 @@
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { setTimeout } from 'node:timers/promises'
 import { expect, onTestFinished, test, vi } from 'vitest'
 import type { SessionId } from '../../events/values.js'
 import { DurableSessionStore } from '../../host/session-store.js'
 import {
+  beginStartupCatchUp,
   createStartupPhases,
   inheritedStartup,
   recordStartup,
@@ -86,6 +88,72 @@ test('startup phases sum per session and name the slowest', async () => {
   )
 })
 
+test('startup is split around the attach, and keeps the slowest catch-up', async () => {
+  const spans = (message: string) =>
+    ['wallMs', 'beforeAttachMs', 'attachMs', 'afterAttachMs'].map(name =>
+      Number(message.match(new RegExp(` ${name}=(-?[\\d.]+)`))?.[1])
+    )
+  const began = performance.now()
+  const phases = createStartupPhases()
+  // An attach that was never reached leaves all the time before it.
+  expect(spans(phases.format(5))).toEqual([5, 5, 0, 0])
+  await setTimeout(20)
+  const end = phases.beginAttach()
+  await setTimeout(40)
+  end()
+  await setTimeout(20)
+  const [wall, before, attach, after] = spans(
+    phases.format(performance.now() - began)
+  ) as [number, number, number, number]
+  expect(before).toBeGreaterThan(15)
+  expect(attach).toBeGreaterThan(35)
+  expect(after).toBeGreaterThan(15)
+  expect(Math.abs(before + attach + after - wall)).toBeLessThan(0.3)
+
+  const catchUp = {
+    rows: 1,
+    bytes: 2,
+    foldMs: 3,
+    commitMs: 4,
+    slices: 5,
+    longestSliceMs: 6
+  }
+  phases.addCatchUp({ sessionId: 'quick', ms: 5, ...catchUp })
+  phases.addCatchUp({ sessionId: 'slow', ms: 9, ...catchUp, rows: 7 })
+  phases.addCatchUp({ sessionId: 'middle', ms: 6, ...catchUp })
+  expect(phases.format(1)).toMatch(
+    /slowest-catch-up session=slow ms=9\.0 rows=7 bytes=2 foldMs=3\.0 commitMs=4\.0 slices=5 longestSliceMs=6\.0$/
+  )
+  phases.close()
+  expect(phases.format(1)).not.toContain('slowest-catch-up')
+})
+
+test('a catch-up reports the longest it held the event loop in one go', async () => {
+  const phases = createStartupPhases()
+  const catchUp = withStartupPhases(phases, () => beginStartupCatchUp('one'))
+  if (catchUp === undefined) throw Error('Startup is being recorded.')
+  const work = (part: 'fold' | 'commit', ms: number) => {
+    const end = catchUp[part]()
+    const from = performance.now()
+    while (performance.now() - from < ms);
+    end()
+  }
+  // Awaiting a settled promise does not hand the loop back.
+  work('fold', 20)
+  await Promise.resolve()
+  work('commit', 20)
+  await setTimeout(60)
+  work('fold', 5)
+  catchUp.end()
+  await setTimeout(1)
+  const [, slices, longest] =
+    phases.format(1).match(/ slices=(\d+) longestSliceMs=([\d.]+)$/) ?? []
+  expect(slices).toBe('2')
+  expect(Number(longest)).toBeGreaterThanOrEqual(39)
+  expect(Number(longest)).toBeLessThan(60)
+  expect(beginStartupCatchUp('unreported')).toBeUndefined()
+})
+
 const sessionStore = (dataDirectory: string, sessionId: string) => {
   DurableSessionStore.create(join(dataDirectory, 'sessions', sessionId), {
     sessionId: sessionId as SessionId,
@@ -118,7 +186,9 @@ test('createSessionManager reports startup phases only through report', async ()
     )
     expect(startup).toHaveLength(1)
     const message = startup[0]?.message ?? ''
-    expect(message).toContain('wallMs=')
+    expect(message).toMatch(
+      /wallMs=\S+ beforeAttachMs=\d+\.\d attachMs=\d+\.\d afterAttachMs=\d+\.\d /
+    )
     for (const name of startupPhaseNames)
       expect(clause(message, name)).toMatch(
         new RegExp(`^${name} totalMs=\\d+\\.\\d maxMs=\\d+\\.\\d`)

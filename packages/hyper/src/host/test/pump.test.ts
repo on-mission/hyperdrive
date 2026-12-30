@@ -16,6 +16,7 @@ import { MemorySessionLedger } from '../ledger.js'
 import type { PumpCommit, PumpStore } from '../pump.js'
 import { pump } from '../pump.js'
 import { DurableSessionStore } from '../session-store.js'
+import { createStartupPhases, withStartupPhases } from '../startup-phases.js'
 
 const store = (overrides?: Partial<PumpStore>): PumpStore => ({
   replayFrom: { seq: 0, byteOffset: 0 },
@@ -77,6 +78,33 @@ const fixture = (
     }
   }
 }
+
+test('a reported startup counts what a catch-up folded and stops once it is ready', async () => {
+  const keeper = new FakeKeeper()
+  const rows = [
+    line({ type: 'start', turn: 'one' }),
+    line({ type: 'end', turn: 'one', settled: true })
+  ]
+  for (const row of rows) keeper.inbound(row)
+  const phases = createStartupPhases()
+  const running = withStartupPhases(phases, () => fixture(keeper))
+  await vi.waitFor(() => expect(phases.format(1)).toContain('slowest-catch-up'))
+  const reported = phases.format(1).split('slowest-catch-up ')[1]
+  const bytes = rows.reduce((sum, row) => sum + Buffer.byteLength(row), 0)
+  expect(reported).toMatch(
+    new RegExp(
+      `^session=${sessionId} ms=\\d+\\.\\d rows=2 bytes=${bytes} foldMs=\\d+\\.\\d commitMs=\\d+\\.\\d slices=\\d+ longestSliceMs=\\d+\\.\\d$`
+    )
+  )
+  const commits = running.commits.length
+  expect(commits).toBeGreaterThan(0)
+  keeper.inbound(line({ type: 'start', turn: 'two' }))
+  await vi.waitFor(() =>
+    expect(running.commits.length).toBeGreaterThan(commits)
+  )
+  expect(phases.format(1).split('slowest-catch-up ')[1]).toBe(reported)
+  await running.stop()
+})
 
 test('replay rebuilds relay sends but Keeper receipts decide whether they are written again', async () => {
   const makeAgent = (relay: string) => {

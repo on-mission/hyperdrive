@@ -8,6 +8,11 @@ import { basename, dirname, relative, sep } from 'node:path'
  * `keeper-catch-up` is the wait until a live Keeper's pump is ready after
  * that. Totals sum every sample. `maxMs` is the slowest session's sum, or
  * the largest span that has no session when that span is slower.
+ *
+ * Every session attaches at once on one thread, so a session's phase includes
+ * waiting for the others' work. Phase totals can't be compared with `wallMs`.
+ * `beforeAttachMs`, `attachMs` and `afterAttachMs` can: they don't overlap
+ * and add up to it.
  */
 export const startupPhaseNames = [
   'folder-lease',
@@ -33,9 +38,27 @@ type PhaseTotals = {
 export type StartupPhases = {
   readonly closed: boolean
   add(phase: StartupPhase, ms: number, sessionId?: string): void
+  /** Marks where attaching the sessions starts; the result marks its end. */
+  beginAttach(): () => void
+  /** Keeps the slowest session's catch-up. */
+  addCatchUp(catchUp: CatchUpTotals): void
   format(wallMs: number): string
   /** Drops every sample. Later calls, including from inherited tasks, do nothing. */
   close(): void
+}
+
+type CatchUpTotals = {
+  sessionId: string
+  ms: number
+  /** Keeper rows folded, saved before or not, and the bytes they carry. */
+  rows: number
+  bytes: number
+  foldMs: number
+  /** Saving what was folded and publishing it. */
+  commitMs: number
+  /** Turns of the event loop that did any of it, and the longest hold of one. */
+  slices: number
+  longestSliceMs: number
 }
 
 const storage = new AsyncLocalStorage<StartupPhases>()
@@ -63,6 +86,10 @@ const summarize = (current: PhaseTotals | undefined) => {
 export const createStartupPhases = (): StartupPhases => {
   let open = true
   let phases = new Map<StartupPhase, PhaseTotals>()
+  const began = performance.now()
+  let attachStarted: number | undefined
+  let attachEnded: number | undefined
+  let slowestCatchUp: CatchUpTotals | undefined
   const bucket = (phase: StartupPhase): PhaseTotals => {
     const existing = phases.get(phase)
     if (existing !== undefined) return existing
@@ -93,8 +120,28 @@ export const createStartupPhases = (): StartupPhases => {
       const sum = (current.sessions.get(id) ?? 0) + ms
       current.sessions.set(id, sum)
     },
+    beginAttach() {
+      attachStarted = performance.now()
+      return () => {
+        attachEnded = performance.now()
+      }
+    },
+    addCatchUp(catchUp) {
+      if (!open) return
+      if (slowestCatchUp === undefined || catchUp.ms > slowestCatchUp.ms)
+        slowestCatchUp = catchUp
+    },
     format(wallMs) {
-      const parts = [`Startup phases wallMs=${wallMs.toFixed(1)}`]
+      const within = (at: number | undefined) =>
+        at === undefined ? wallMs : Math.min(wallMs, at - began)
+      const attachAt = within(attachStarted)
+      const attachedAt = within(attachEnded)
+      const parts = [
+        `Startup phases wallMs=${wallMs.toFixed(1)}`,
+        `beforeAttachMs=${attachAt.toFixed(1)}`,
+        `attachMs=${(attachedAt - attachAt).toFixed(1)}`,
+        `afterAttachMs=${(wallMs - attachedAt).toFixed(1)}`
+      ]
       for (const name of startupPhaseNames) {
         const { total, max, slowest } = summarize(
           open ? phases.get(name) : undefined
@@ -102,6 +149,15 @@ export const createStartupPhases = (): StartupPhases => {
         parts.push(
           `${name} totalMs=${total.toFixed(1)} maxMs=${max.toFixed(1)}` +
             (slowest === undefined ? '' : ` slowest=${slowest}`)
+        )
+      }
+      if (slowestCatchUp !== undefined) {
+        const { sessionId, ms, rows, bytes, foldMs, commitMs } = slowestCatchUp
+        const { slices, longestSliceMs } = slowestCatchUp
+        parts.push(
+          `slowest-catch-up session=${sessionId} ms=${ms.toFixed(1)} rows=${rows} bytes=${bytes} ` +
+            `foldMs=${foldMs.toFixed(1)} commitMs=${commitMs.toFixed(1)} ` +
+            `slices=${slices} longestSliceMs=${longestSliceMs.toFixed(1)}`
         )
       }
       return parts.join(' ')
@@ -112,6 +168,7 @@ export const createStartupPhases = (): StartupPhases => {
       for (const totals of phases.values()) totals.sessions.clear()
       phases.clear()
       phases = new Map()
+      slowestCatchUp = undefined
     }
   }
 }
@@ -181,6 +238,68 @@ export const beginStartup = (
   return () => {
     if (phases.closed) return
     phases.add(phase, performance.now() - started, sessionId)
+  }
+}
+
+/** Marks the attach of every session. No-op outside startup. */
+export const beginStartupAttach = (): (() => void) | undefined =>
+  currentStartup()?.beginAttach()
+
+/**
+ * Measures one session's catch-up with its Keeper. Returns undefined when
+ * startup is not being recorded, so nothing is counted or timed.
+ */
+export const beginStartupCatchUp = (sessionId: string) => {
+  const phases = currentStartup()
+  if (phases === undefined) return undefined
+  const started = performance.now()
+  const totals = {
+    rows: 0,
+    bytes: 0,
+    foldMs: 0,
+    commitMs: 0,
+    slices: 0,
+    longestSliceMs: 0
+  }
+  /** Runs from the first work in one turn of the event loop to the last. */
+  let slice: { from: number; to: number } | undefined
+  const endSlice = () => {
+    if (slice === undefined) return
+    totals.slices++
+    totals.longestSliceMs = Math.max(
+      totals.longestSliceMs,
+      slice.to - slice.from
+    )
+    slice = undefined
+  }
+  const timed = (part: 'foldMs' | 'commitMs') => () => {
+    const from = performance.now()
+    if (slice === undefined) {
+      slice = { from, to: from }
+      setImmediate(endSlice)
+    }
+    return () => {
+      const to = performance.now()
+      totals[part] += to - from
+      if (slice !== undefined) slice.to = to
+    }
+  }
+  return {
+    row(bytes: number) {
+      totals.rows++
+      totals.bytes += bytes
+    },
+    fold: timed('foldMs'),
+    commit: timed('commitMs'),
+    end() {
+      const now = performance.now()
+      const ms = now - started
+      // Making the session ready follows its last commit in the same turn.
+      if (slice !== undefined) slice.to = now
+      endSlice()
+      recordStartup('keeper-catch-up', sessionId, ms)
+      phases.addCatchUp({ sessionId, ms, ...totals })
+    }
   }
 }
 
