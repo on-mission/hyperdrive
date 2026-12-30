@@ -554,6 +554,7 @@ test('summarize publishes the transcript and marker together, and reuses its sav
     hasPendingPrompt: () => false,
     hasPendingSteer: () => false,
     hasPendingDeferredCommands: () => false,
+    forksAsItIs: async () => true,
     sessionSnapshot: () => ({
       definition,
       resume: undefined,
@@ -589,11 +590,12 @@ test('summarize publishes the transcript and marker together, and reuses its sav
       ...input,
       commandId: 'summary-once',
       direction: 'up' as const,
+      writeTranscriptFile: true,
       summarizer: vi.fn(async () => 'A summary')
     }
     const result = await summarize(host, compaction, options)
     expect(result).toMatchObject({
-      direction: 'up',
+      direction: 'above',
       collapsedTurnIds: ['T1'],
       summary: 'A summary'
     })
@@ -626,6 +628,7 @@ const switchSetup = (
     hasPendingPrompt: () => pending === 'prompt',
     hasPendingSteer: () => pending === 'steer',
     hasPendingDeferredCommands: () => pending === 'deferred',
+    forksAsItIs: async () => true,
     sessionSnapshot: () => ({
       definition,
       resume: undefined,
@@ -666,7 +669,6 @@ const switchSetup = (
             family: null,
             version: null,
             displayName: 'Second',
-            recommended: true,
             contextWindow: null,
             options: []
           }

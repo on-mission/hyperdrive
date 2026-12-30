@@ -84,7 +84,7 @@ test.each([
     message: forkError,
     error: { name: 'Error', message: forkError, stack: expect.any(String) }
   })
-  const bundle = claude(),
+  const bundle = claude({ clientName: 'Hyper' }),
     keeper = new FakeKeeper()
   const state = bundle.agent.fold.initial({
     nodeBinary: process.execPath,

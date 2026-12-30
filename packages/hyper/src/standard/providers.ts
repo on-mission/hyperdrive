@@ -10,7 +10,7 @@ import {
   codex,
   cursor,
   grok,
-  type AnyProvider as Provider
+  type Provider
 } from '../index.js'
 import { dataFolder } from '../platform/data-folder.js'
 import { cursorProviderId } from '../providers/cursor/provider-id.js'

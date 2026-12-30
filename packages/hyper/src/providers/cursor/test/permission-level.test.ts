@@ -79,7 +79,7 @@ test('accept-edits resolves on open frame only', () => {
     )
   ).toEqual({ id: 'composer-2.5' })
 
-  const bundle = cursor()
+  const bundle = cursor({ clientName: 'Hyper' })
   const initial = bundle.agent.fold.initial({
     nodeBinary: process.execPath,
     mode: 'new',
@@ -114,7 +114,7 @@ test('accept-edits resolves on open frame only', () => {
 })
 
 test('full access omits the approval handler path on the open frame', () => {
-  const bundle = cursor()
+  const bundle = cursor({ clientName: 'Hyper' })
   const initial = bundle.agent.fold.initial({
     nodeBinary: process.execPath,
     mode: 'new',
@@ -132,7 +132,7 @@ test('full access omits the approval handler path on the open frame', () => {
 })
 
 test('the provider refuses an unencodable permission and setting by name', () => {
-  const provider = cursor()
+  const provider = cursor({ clientName: 'Hyper' })
   expect(() =>
     provider.agent.checkSettings?.({
       model: 'composer',

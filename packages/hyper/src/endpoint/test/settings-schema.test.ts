@@ -17,7 +17,7 @@ test.each([
     provider: 'p',
     folder: '/tmp',
     model: 'm',
-    text: '',
+    prompt: '',
     settings
   }
   const change = { sessionId: 's', model: 'm', settings }

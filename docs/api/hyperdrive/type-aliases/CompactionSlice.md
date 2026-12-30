@@ -34,7 +34,7 @@ The turns a summarizer function is given.
 
 ### direction
 
-> **direction**: `"up"` \| `"down"`
+> **direction**: `"above"` \| `"below"`
 
 ***
 

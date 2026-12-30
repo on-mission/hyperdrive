@@ -160,7 +160,7 @@ endpointTest(
         cancelInstall: async () => {}
       },
       async client => {
-        const started = await client.install({ providerId: 'test' })
+        const started = await client.install({ provider: 'test' })
         if (started.outcome !== 'started')
           throw new Error('Install did not start')
         const iterator = started.run.events()[Symbol.asyncIterator]()
@@ -338,7 +338,7 @@ endpointTest(
       async client => {
         for (const failure of failures) {
           const error = await client
-            .send({ sessionId: 'session-1', text: 'hello' })
+            .send({ sessionId: 'session-1', prompt: 'hello' })
             .catch(error => error)
           expect(failureFields(error)).toEqual(failureFields(failure))
         }
@@ -463,14 +463,14 @@ endpointTest(
           provider: 'fixture',
           model: 'm',
           folder: '/tmp',
-          text: '',
+          prompt: '',
           images
         })
         expect(started?.images).toEqual(images)
         expect(
           await client.send({
             sessionId: 's',
-            text: '',
+            prompt: '',
             images,
             commandId: 'image'
           })
@@ -496,7 +496,7 @@ endpointTest(
       { install: unused, cancelInstall: unused },
       async client => {
         const started = await client.startSignIn({
-          providerId: 'test',
+          provider: 'test',
           signal: new AbortController().signal
         })
         expect(started).toEqual({

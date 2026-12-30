@@ -6,7 +6,7 @@
 
 # Type Alias: HeldWork
 
-> **HeldWork** = \{ `command?`: `string`; `createdInTurn?`: `string`; `exitCode?`: `number`; `helperId?`: `string`; `kind`: `"task"`; `outputPath?`: `string`; `raw`: `JsonValue`; `state`: `"cancelled"` \| `"failed"` \| `"done"` \| `"running"` \| `"pending"`; `title?`: `string`; `toolCallId?`: `string`; `what`: `"other"` \| `"command"` \| `"agent"` \| `"monitor"`; `workId`: `string`; \} \| \{ `createdInTurn?`: `string`; `expiresAt?`: `number`; `kind`: `"schedule"`; `lastAt?`: `number`; `nextAt?`: `number`; `prompt?`: `string`; `raw`: `JsonValue`; `runs?`: `number`; `state`: `"cancelled"` \| `"failed"` \| `"done"` \| `"running"` \| `"pending"`; `title?`: `string`; `toolCallId?`: `string`; `when?`: \{ `afterMs?`: `number`; `at?`: `number`; `kind`: `"once"`; \} \| \{ `intervalMs`: `number`; `kind`: `"every"`; \} \| \{ `expression`: `string`; `kind`: `"cron"`; \}; `workId`: `string`; \} \| \{ `createdInTurn?`: `string`; `kind`: `"queued"`; `position?`: `number`; `raw`: `JsonValue`; `state`: `"cancelled"` \| `"failed"` \| `"done"` \| `"running"` \| `"pending"`; `text`: `string`; `title?`: `string`; `toolCallId?`: `string`; `workId`: `string`; \}
+> **HeldWork** = \{ `command?`: `string`; `createdInTurn?`: `string`; `exitCode?`: `number`; `helperId?`: `string`; `kind`: `"task"`; `outputPath?`: `string`; `raw`: `JsonValue`; `state`: `"cancelled"` \| `"failed"` \| `"pending"` \| `"running"` \| `"done"`; `title?`: `string`; `toolCallId?`: `string`; `what`: `"other"` \| `"command"` \| `"monitor"` \| `"agent"`; `workId`: `string`; \} \| \{ `createdInTurn?`: `string`; `expiresAt?`: `number`; `kind`: `"schedule"`; `lastAt?`: `number`; `nextAt?`: `number`; `prompt?`: `string`; `raw`: `JsonValue`; `runs?`: `number`; `state`: `"cancelled"` \| `"failed"` \| `"pending"` \| `"running"` \| `"done"`; `title?`: `string`; `toolCallId?`: `string`; `when?`: \{ `afterMs?`: `number`; `at?`: `number`; `kind`: `"once"`; \} \| \{ `intervalMs`: `number`; `kind`: `"every"`; \} \| \{ `expression`: `string`; `kind`: `"cron"`; \}; `workId`: `string`; \} \| \{ `createdInTurn?`: `string`; `kind`: `"queued"`; `position?`: `number`; `raw`: `JsonValue`; `state`: `"cancelled"` \| `"failed"` \| `"pending"` \| `"running"` \| `"done"`; `text`: `string`; `title?`: `string`; `toolCallId?`: `string`; `workId`: `string`; \}
 
 Work the harness holds outside the current turn: a running task, a
 schedule or a queued message.
@@ -15,7 +15,7 @@ schedule or a queued message.
 
 ### Type Literal
 
-\{ `command?`: `string`; `createdInTurn?`: `string`; `exitCode?`: `number`; `helperId?`: `string`; `kind`: `"task"`; `outputPath?`: `string`; `raw`: `JsonValue`; `state`: `"cancelled"` \| `"failed"` \| `"done"` \| `"running"` \| `"pending"`; `title?`: `string`; `toolCallId?`: `string`; `what`: `"other"` \| `"command"` \| `"agent"` \| `"monitor"`; `workId`: `string`; \}
+\{ `command?`: `string`; `createdInTurn?`: `string`; `exitCode?`: `number`; `helperId?`: `string`; `kind`: `"task"`; `outputPath?`: `string`; `raw`: `JsonValue`; `state`: `"cancelled"` \| `"failed"` \| `"pending"` \| `"running"` \| `"done"`; `title?`: `string`; `toolCallId?`: `string`; `what`: `"other"` \| `"command"` \| `"monitor"` \| `"agent"`; `workId`: `string`; \}
 
 #### command?
 
@@ -51,7 +51,7 @@ The harness's original, unchanged.
 
 #### state
 
-> **state**: `"cancelled"` \| `"failed"` \| `"done"` \| `"running"` \| `"pending"`
+> **state**: `"cancelled"` \| `"failed"` \| `"pending"` \| `"running"` \| `"done"`
 
 #### title?
 
@@ -65,7 +65,7 @@ The harness's own description, when it gives one.
 
 #### what
 
-> **what**: `"other"` \| `"command"` \| `"agent"` \| `"monitor"`
+> **what**: `"other"` \| `"command"` \| `"monitor"` \| `"agent"`
 
 #### workId
 
@@ -77,7 +77,7 @@ The harness's own id for it.
 
 ### Type Literal
 
-\{ `createdInTurn?`: `string`; `expiresAt?`: `number`; `kind`: `"schedule"`; `lastAt?`: `number`; `nextAt?`: `number`; `prompt?`: `string`; `raw`: `JsonValue`; `runs?`: `number`; `state`: `"cancelled"` \| `"failed"` \| `"done"` \| `"running"` \| `"pending"`; `title?`: `string`; `toolCallId?`: `string`; `when?`: \{ `afterMs?`: `number`; `at?`: `number`; `kind`: `"once"`; \} \| \{ `intervalMs`: `number`; `kind`: `"every"`; \} \| \{ `expression`: `string`; `kind`: `"cron"`; \}; `workId`: `string`; \}
+\{ `createdInTurn?`: `string`; `expiresAt?`: `number`; `kind`: `"schedule"`; `lastAt?`: `number`; `nextAt?`: `number`; `prompt?`: `string`; `raw`: `JsonValue`; `runs?`: `number`; `state`: `"cancelled"` \| `"failed"` \| `"pending"` \| `"running"` \| `"done"`; `title?`: `string`; `toolCallId?`: `string`; `when?`: \{ `afterMs?`: `number`; `at?`: `number`; `kind`: `"once"`; \} \| \{ `intervalMs`: `number`; `kind`: `"every"`; \} \| \{ `expression`: `string`; `kind`: `"cron"`; \}; `workId`: `string`; \}
 
 #### createdInTurn?
 
@@ -117,7 +117,7 @@ The harness's original, unchanged.
 
 #### state
 
-> **state**: `"cancelled"` \| `"failed"` \| `"done"` \| `"running"` \| `"pending"`
+> **state**: `"cancelled"` \| `"failed"` \| `"pending"` \| `"running"` \| `"done"`
 
 #### title?
 
@@ -148,7 +148,7 @@ The harness's own id for it.
 
 ### Type Literal
 
-\{ `createdInTurn?`: `string`; `kind`: `"queued"`; `position?`: `number`; `raw`: `JsonValue`; `state`: `"cancelled"` \| `"failed"` \| `"done"` \| `"running"` \| `"pending"`; `text`: `string`; `title?`: `string`; `toolCallId?`: `string`; `workId`: `string`; \}
+\{ `createdInTurn?`: `string`; `kind`: `"queued"`; `position?`: `number`; `raw`: `JsonValue`; `state`: `"cancelled"` \| `"failed"` \| `"pending"` \| `"running"` \| `"done"`; `text`: `string`; `title?`: `string`; `toolCallId?`: `string`; `workId`: `string`; \}
 
 #### createdInTurn?
 
@@ -172,7 +172,7 @@ The harness's original, unchanged.
 
 #### state
 
-> **state**: `"cancelled"` \| `"failed"` \| `"done"` \| `"running"` \| `"pending"`
+> **state**: `"cancelled"` \| `"failed"` \| `"pending"` \| `"running"` \| `"done"`
 
 #### text
 

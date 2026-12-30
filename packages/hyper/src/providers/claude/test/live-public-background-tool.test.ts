@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { expect, test, vi } from 'vitest'
 import { z } from 'zod'
-import type { SharedEntry } from '../../../events/schema.js'
+import type { PublicEntry } from '../../../events/schema.js'
 import { createSessionManager } from '../../../manager/public.js'
 import { claude } from '../index.js'
 import { useBuiltWorker } from './built-worker.js'
@@ -59,10 +59,11 @@ test.skipIf(process.env['HYPER_CLAUDE_LIVE'] !== '1')(
         settings: { permission: 'full' },
         folder: root,
         hostTools: ['secret_word'],
-        text: 'Use Agent with run_in_background true. Tell the helper to run `sleep 12` with Bash, then call the secret_word tool and report its exact result. Immediately say done without waiting.'
+        prompt:
+          'Use Agent with run_in_background true. Tell the helper to run `sleep 12` with Bash, then call the secret_word tool and report its exact result. Immediately say done without waiting.'
       })
       const read = async () => {
-        const entries: SharedEntry[] = []
+        const entries: PublicEntry[] = []
         await manager.read(session, entry => {
           entries.push(entry)
         })
@@ -104,7 +105,7 @@ test.skipIf(process.env['HYPER_CLAUDE_LIVE'] !== '1')(
       expect(
         entries.some(e => e.type === 'text.completed' && e.text.includes(token))
       ).toBe(true)
-      const withRaw: SharedEntry[] = []
+      const withRaw: PublicEntry[] = []
       await manager.read({ ...session, raw: true }, entry => {
         withRaw.push(entry)
       })
@@ -118,7 +119,7 @@ test.skipIf(process.env['HYPER_CLAUDE_LIVE'] !== '1')(
             entry.type === 'raw' && JSON.stringify(entry.frame).includes(token)
         )
       ).toBe(true)
-      const streamed: SharedEntry[] = []
+      const streamed: PublicEntry[] = []
       const unsubscribe = await manager.subscribe(
         { ...session, raw: true, after: null },
         entry => {

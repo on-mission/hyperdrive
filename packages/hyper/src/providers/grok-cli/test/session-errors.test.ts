@@ -53,7 +53,7 @@ lines.on('line', line => {
         provider: 'grok-cli',
         folder,
         model: 'grok-4.7',
-        text: 'Hello'
+        prompt: 'Hello'
       })
       await vi.waitFor(async () => {
         const entries: SharedEntry[] = []

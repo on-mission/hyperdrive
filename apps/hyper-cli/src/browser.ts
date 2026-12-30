@@ -1,5 +1,5 @@
 import { spawnSync } from 'node:child_process'
-import { HyperFailure, hostValue } from '@on-mission/hyperdrive'
+import { HyperFailure } from '@on-mission/hyperdrive'
 
 // Any control character: C0, DEL and C1, everything `cleanLine` strips. The
 // URL parser silently drops some of them (tab, newline, leading C0), so a
@@ -21,12 +21,7 @@ export const refuseControlCharacters = (url: string): void => {
 
 /** Opens a web address in the user's browser. */
 export const openUrl = (url: string): void => {
-  const opener = hostValue({
-    macos: '/usr/bin/open',
-    linux: null,
-    windows: null
-  })
-  if (opener === null) {
+  if (process.platform !== 'darwin') {
     throw new HyperFailure('other', 'Not supported on this platform yet.')
   }
   refuseControlCharacters(url)
@@ -47,7 +42,7 @@ export const openUrl = (url: string): void => {
       'Only a web address can be opened.'
     )
   }
-  const result = spawnSync(opener, [url], { stdio: 'ignore' })
+  const result = spawnSync('/usr/bin/open', [url], { stdio: 'ignore' })
   if (result.status !== 0) {
     throw new HyperFailure('other', 'The browser could not be opened.', {
       cause: result.error

@@ -1,7 +1,7 @@
 import { mkdtemp, rm } from 'node:fs/promises'
 import { join } from 'node:path'
-import { expect, inject, test } from 'vitest'
-import type { SharedEntry } from '../../../events/schema.js'
+import { expect, inject, test, vi } from 'vitest'
+import type { PublicEntry } from '../../../events/schema.js'
 import type { SessionId } from '../../../events/values.js'
 import type { Incarnation } from '../../../keeper/record.js'
 import { createSessionManagerForKeeper } from '../../../manager/index.js'
@@ -16,7 +16,7 @@ import { codex } from '../index.js'
 const incarnation = 'system-message-fixture' as Incarnation
 
 const setup = () => {
-  const provider = codex()
+  const provider = codex({ clientName: 'Hyper' })
   const { state } = provider.agent.fold.initial({
     nodeBinary: process.execPath,
     mode: 'continue',
@@ -47,7 +47,7 @@ const setup = () => {
 test('a system message is a developer message through additionalContext, keyed by its own id', () => {
   const { encode } = setup()
   const params = encode(
-    { type: 'prompt', text: 'Answer in French.', kind: 'system' },
+    { type: 'prompt', text: 'Answer in French.', role: 'system' },
     'cmd-1'
   )
   expect(params.input).toEqual([])
@@ -62,7 +62,7 @@ test('a lone system message sends the pending handoff as its input', () => {
     {
       type: 'prompt',
       text: 'Answer in French.',
-      kind: 'system',
+      role: 'system',
       context: 'The handoff.'
     },
     'cmd-1'
@@ -82,8 +82,8 @@ test('in a batch, user messages stay input and system messages become context, e
       type: 'prompt-batch',
       messages: [
         { messageId: 'm1', text: 'First, from the user.' },
-        { messageId: 'm2', text: 'A rule.', kind: 'system' },
-        { messageId: 'm3', text: 'Another rule.', kind: 'system' }
+        { messageId: 'm2', text: 'A rule.', role: 'system' },
+        { messageId: 'm3', text: 'Another rule.', role: 'system' }
       ]
     },
     'cmd-2'
@@ -107,12 +107,12 @@ test('Codex refuses a steer with no user input, so a system steer is refused as 
   const { state, encode } = setup()
   state.turn = 'turn'
   expect(
-    encode({ type: 'steer', text: 'A rule.', kind: 'system' }, 'cmd-4')
+    encode({ type: 'steer', text: 'A rule.', role: 'system' }, 'cmd-4')
   ).toMatchObject({
     refused: {
       code: 'codex-system-steer',
       kind: 'unsupported-by-provider',
-      capability: 'messageKinds'
+      capability: 'messageRoles'
     }
   })
 })
@@ -124,7 +124,7 @@ test('a system message with images is refused: Codex takes context as text only'
       {
         type: 'prompt',
         text: 'See this.',
-        kind: 'system',
+        role: 'system',
         images: [{ path: '/tmp/x.png' }]
       },
       'cmd-5'
@@ -166,7 +166,6 @@ test.skipIf(binary === null)(
                 family: null,
                 version: null,
                 displayName: 'Fixture',
-                recommended: true,
                 contextWindow: null,
                 options: []
               }
@@ -183,7 +182,7 @@ test.skipIf(binary === null)(
     })
     const session = { sessionId: 'system-images' }
     const read = async () => {
-      const rows: SharedEntry[] = []
+      const rows: PublicEntry[] = []
       await manager.read(session, row => {
         rows.push(row)
       })
@@ -195,14 +194,14 @@ test.skipIf(binary === null)(
         provider: 'codex',
         model: 'fixture',
         folder: root,
-        text: ''
+        prompt: ''
       })
       const before = await read()
       await expect(
         manager.send({
           ...session,
-          kind: 'system',
-          text: 'See this.',
+          role: 'system',
+          prompt: 'See this.',
           images: [{ path: join(root, 'x.png') }]
         })
       ).rejects.toMatchObject({
@@ -210,6 +209,23 @@ test.skipIf(binary === null)(
         capability: 'images'
       })
       expect(await read()).toEqual(before)
+      // The store writes `kind`; every way out calls it `role`.
+      const followed: PublicEntry[] = []
+      const unsubscribe = await manager.subscribe(
+        { ...session, after: null },
+        entry => {
+          followed.push(entry)
+        }
+      )
+      await manager.send({ ...session, role: 'system', prompt: 'A rule.' })
+      const queued = { type: 'message.queued', text: 'A rule.', role: 'system' }
+      await vi.waitFor(() =>
+        expect(followed).toContainEqual(expect.objectContaining(queued))
+      )
+      unsubscribe()
+      const row = (await read()).find(entry => entry.type === 'message.queued')
+      expect(row).toMatchObject(queued)
+      expect(row).not.toHaveProperty('kind')
     } finally {
       await manager.close().catch(() => undefined)
       await rm(root, { recursive: true, force: true })

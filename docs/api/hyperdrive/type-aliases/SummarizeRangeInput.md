@@ -44,7 +44,7 @@ Do not start a fresh summarizer if the source cannot be forked.
 
 > `optional` **prompt?**: `string`
 
-Replace the complete request sent to the summarizer.
+Asked in place of Hyper's own request for a summary.
 
 ***
 
@@ -63,3 +63,5 @@ Replace the complete request sent to the summarizer.
 ### words?
 
 > `optional` **words?**: `number`
+
+Ask for at most this many words. No length is asked for without it.

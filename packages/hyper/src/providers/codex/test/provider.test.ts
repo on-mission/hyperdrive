@@ -67,7 +67,7 @@ test.each([
   const bytes = Buffer.from(
     frames.map(frame => JSON.stringify(frame)).join('\n') + '\n'
   )
-  const provider = codex()
+  const provider = codex({ clientName: 'Hyper' })
   for (let split = 0; split <= bytes.length; split++) {
     const { state } = provider.agent.fold.initial({
       nodeBinary: process.execPath,
@@ -131,7 +131,7 @@ test.each([
 })
 
 test('recorded settings change the next turn and usage uses per-call counts', () => {
-  const provider = codex()
+  const provider = codex({ clientName: 'Hyper' })
   const { state } = provider.agent.fold.initial({
     nodeBinary: process.execPath,
     mode: 'continue',
@@ -412,7 +412,7 @@ test.each([
   { kind: 'latest' },
   { kind: 'through-turn', turnId: 'turn-1' }
 ] as const)('candidate startup forks %j with the stored settings', point => {
-  const provider = codex()
+  const provider = codex({ clientName: 'Hyper' })
   const { state } = provider.agent.fold.initial({
     nodeBinary: process.execPath,
     mode: 'fork',
@@ -459,7 +459,7 @@ test.each([
 })
 
 test('a Codex user question opens and answers the original vendor request', () => {
-  const provider = codex()
+  const provider = codex({ clientName: 'Hyper' })
   const { state } = provider.agent.fold.initial({
     nodeBinary: process.execPath,
     mode: 'continue',
@@ -586,7 +586,7 @@ test('a Codex user question opens and answers the original vendor request', () =
   })
 })
 test('an async agent question stays open after completion and its answer starts a turn', () => {
-  const provider = codex()
+  const provider = codex({ clientName: 'Hyper' })
   const { state } = provider.agent.fold.initial({
     nodeBinary: process.execPath,
     mode: 'continue',
@@ -753,7 +753,7 @@ test.each([
   { id: 'thread', result: { thread: { id: 'wrong' } } },
   { id: 'thread', error: { message: 'archived' } }
 ])('resume mismatch or error refuses without publishing another thread', frame => {
-  const provider = codex()
+  const provider = codex({ clientName: 'Hyper' })
   const { state } = provider.agent.fold.initial({
     nodeBinary: process.execPath,
     mode: 'resume',
@@ -772,7 +772,7 @@ test.each([
 })
 
 test('resolved catalogue permission and instructions are encoded at thread start', () => {
-  const provider = codex()
+  const provider = codex({ clientName: 'Hyper' })
   const { state } = provider.agent.fold.initial({
     nodeBinary: process.execPath,
     mode: 'new',
@@ -806,7 +806,7 @@ test('resolved catalogue permission and instructions are encoded at thread start
 })
 
 test('all offered approval decisions return the exact vendor value', () => {
-  const provider = codex()
+  const provider = codex({ clientName: 'Hyper' })
   const { state } = provider.agent.fold.initial({
     nodeBinary: process.execPath,
     mode: 'continue',
@@ -873,7 +873,7 @@ test('all offered approval decisions return the exact vendor value', () => {
 })
 
 test('plan setting reaches turn/start as Codex collaborationMode', () => {
-  const provider = codex()
+  const provider = codex({ clientName: 'Hyper' })
   const { state } = provider.agent.fold.initial({
     nodeBinary: process.execPath,
     mode: 'continue',
@@ -910,7 +910,7 @@ test('plan setting reaches turn/start as Codex collaborationMode', () => {
 })
 
 test('a saved default mode explicitly leaves plan after replay', () => {
-  const provider = codex()
+  const provider = codex({ clientName: 'Hyper' })
   const { state } = provider.agent.fold.initial({
     nodeBinary: process.execPath,
     mode: 'continue',
@@ -947,7 +947,7 @@ test('a saved default mode explicitly leaves plan after replay', () => {
 })
 
 test('an archived resume unarchives once then retries the same resume', () => {
-  const provider = codex()
+  const provider = codex({ clientName: 'Hyper' })
   const { state } = provider.agent.fold.initial({
     nodeBinary: process.execPath,
     mode: 'resume',
@@ -997,7 +997,7 @@ test('an archived resume unarchives once then retries the same resume', () => {
 })
 
 test('a rejected unloaded turn reloads then retries its exact original prompt', () => {
-  const provider = codex()
+  const provider = codex({ clientName: 'Hyper' })
   const { state } = provider.agent.fold.initial({
     nodeBinary: process.execPath,
     mode: 'continue',
@@ -1066,7 +1066,7 @@ const textDelta = (turnId: string, itemId: string, delta: string) => ({
 })
 
 const mappedEvents = (frames: readonly unknown[]) => {
-  const { fold } = codex().agent
+  const { fold } = codex({ clientName: 'Hyper' }).agent
   const { state } = fold.initial({
     nodeBinary: process.execPath,
     mode: 'continue',
@@ -1143,7 +1143,7 @@ test.each([
   status,
   helper
 }) => {
-  const provider = codex()
+  const provider = codex({ clientName: 'Hyper' })
   const { state } = provider.agent.fold.initial({
     nodeBinary: process.execPath,
     mode: 'continue',
@@ -1261,7 +1261,7 @@ test('recorded Codex helper MCP call keeps its caller for allow and deny policie
     readFileSync(new URL('./helper-mcp-call.fixture', import.meta.url), 'utf8')
   )
   const meta = frame.params._meta
-  const provider = codex()
+  const provider = codex({ clientName: 'Hyper' })
   const { state } = provider.agent.fold.initial({
     nodeBinary: process.execPath,
     mode: 'continue',
@@ -1340,7 +1340,7 @@ test('recorded Codex helper MCP call keeps its caller for allow and deny policie
 })
 
 test('a late terminal id for the stopped turn is terminated once and the earlier turn is left alone', () => {
-  const provider = codex()
+  const provider = codex({ clientName: 'Hyper' })
   const { state } = provider.agent.fold.initial({
     nodeBinary: process.execPath,
     mode: 'continue',
@@ -1487,7 +1487,7 @@ test('a late terminal id for the stopped turn is terminated once and the earlier
 
 test('reattach replays the interrupt and a later terminal id with the same termination action', () => {
   const run = () => {
-    const provider = codex()
+    const provider = codex({ clientName: 'Hyper' })
     const { state } = provider.agent.fold.initial({
       nodeBinary: process.execPath,
       mode: 'continue',
@@ -1576,7 +1576,7 @@ test('reattach replays the interrupt and a later terminal id with the same termi
 })
 
 test('an open background command survives later settled boundaries and reattach', () => {
-  const provider = codex()
+  const provider = codex({ clientName: 'Hyper' })
   const initial = (body: Body) =>
     provider.agent.fold.initial({
       nodeBinary: process.execPath,
@@ -1729,7 +1729,7 @@ test('an open background command survives later settled boundaries and reattach'
 })
 
 test('recorded 0.177.4 null-processId approval stop closes from the vendor completion', () => {
-  const provider = codex()
+  const provider = codex({ clientName: 'Hyper' })
   const { state } = provider.agent.fold.initial({
     nodeBinary: process.execPath,
     mode: 'continue',
@@ -1826,7 +1826,7 @@ test.each([
   false,
   true
 ])('recorded late command output keeps its original turn after reattach=%s', reattach => {
-  const provider = codex()
+  const provider = codex({ clientName: 'Hyper' })
   const initial = (body: Body) =>
     provider.agent.fold.initial({
       nodeBinary: process.execPath,
@@ -1936,7 +1936,7 @@ test.each([
 })
 
 test('only an unambiguously unprompted root turn is marked as vendor-started', () => {
-  const provider = codex()
+  const provider = codex({ clientName: 'Hyper' })
   expect(provider.support.vendorTurns).toBe(true)
   const initial = () =>
     provider.agent.fold.initial({
@@ -2000,7 +2000,7 @@ test('only an unambiguously unprompted root turn is marked as vendor-started', (
 })
 
 test('an ambiguous steer error is not proof of non-delivery', () => {
-  const provider = codex()
+  const provider = codex({ clientName: 'Hyper' })
   const { state } = provider.agent.fold.initial({
     nodeBinary: process.execPath,
     mode: 'continue',
@@ -2045,7 +2045,7 @@ test.each([
   'app',
   'acme_tools'
 ])('a socket-delivered MCP call hides the native item after selecting %s', server => {
-  const provider = codex()
+  const provider = codex({ clientName: 'Hyper' })
   const { state } = provider.agent.fold.initial({
     nodeBinary: process.execPath,
     mode: 'continue',
@@ -2149,7 +2149,7 @@ test('recorded 0.177.4 systemError precedes the structured bad-model failure', (
   const frames = JSON.parse(
     readFileSync(new URL('./bad-model-0.177.4.json', import.meta.url), 'utf8')
   ) as unknown[]
-  const provider = codex()
+  const provider = codex({ clientName: 'Hyper' })
   const { state } = provider.agent.fold.initial({
     nodeBinary: process.execPath,
     mode: 'continue',
@@ -2190,7 +2190,7 @@ test('recorded 0.177.4 systemError precedes the structured bad-model failure', (
 test.each([
   [true, false]
 ])('a late async answer reply does not reactivate its completed turn (later: %s, start reported: %s)', () => {
-  const provider = codex()
+  const provider = codex({ clientName: 'Hyper' })
   const { state } = provider.agent.fold.initial({
     nodeBinary: process.execPath,
     mode: 'continue',
@@ -2259,7 +2259,7 @@ test.each([
 })
 
 test('direct Codex tool calls retain the selected variant ID', () => {
-  const provider = codex()
+  const provider = codex({ clientName: 'Hyper' })
   const { state } = provider.agent.fold.initial({
     nodeBinary: process.execPath,
     mode: 'continue',
@@ -2319,7 +2319,7 @@ test('direct Codex tool calls retain the selected variant ID', () => {
 })
 
 test('a rejected steer is not retained in the stopped turn body', () => {
-  const provider = codex()
+  const provider = codex({ clientName: 'Hyper' })
   const { state } = provider.agent.fold.initial({
     nodeBinary: process.execPath,
     mode: 'continue',
@@ -2407,7 +2407,7 @@ test('a rejected steer is not retained in the stopped turn body', () => {
 })
 
 test('a closed host-tools connection asks Codex to reload its MCP servers', () => {
-  const provider = codex()
+  const provider = codex({ clientName: 'Hyper' })
   const { state } = provider.agent.fold.initial({
     nodeBinary: process.execPath,
     mode: 'continue',

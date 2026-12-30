@@ -10,23 +10,16 @@ import {
   type ShellHandle
 } from '../platform/index.js'
 import { claimInstall, type InstallLock } from '../platform/install-lock.js'
+import { type ReportLine, silent } from './report.js'
 import {
   type ImmediateInstall,
   type InstallEvent,
   type InstallMethod,
   type InstallResult,
   installOffer,
-  type ProviderSetup,
-  type ResolvedProviderSetup
+  type ResolvedProviderSetup,
+  type SetupInfo
 } from './setup.js'
-
-type Report = (line: string) => void
-
-// The served process's stderr is its local log. Ids and causes only:
-// never installer output.
-const reportToStderr: Report = line => {
-  process.stderr.write(`${line}\n`)
-}
 
 type Stuck = Map<string, { runId: string; lock: InstallLock }>
 
@@ -37,7 +30,7 @@ const markStuck = (
   live: Live,
   lock: InstallLock,
   cause: 'stop-failed' | 'release-refused',
-  report: Report
+  report: ReportLine
 ): void => {
   stuck.set(live.providerId, { runId: live.runId, lock })
   tryit(report)(
@@ -60,7 +53,7 @@ export type InstallStart =
 
 export type BeginInstallInput = {
   providerId: string
-  setup: ProviderSetup
+  setup: SetupInfo
   state: () => Promise<'missing' | 'current' | 'outdated'>
   explicitExecutable: boolean
   clearLookup?: () => void
@@ -117,15 +110,16 @@ const deepFreeze = (value: object): void => {
 
 /** Capture the shipped recipe before any consumer sees a setup view. */
 export const installRecipe = (
-  setup: ProviderSetup
-): ((providerId: string) => InstallRegistry) => {
+  setup: SetupInfo
+): ((providerId: string, report?: ReportLine) => InstallRegistry) => {
   const recipe = structuredClone(setup)
   deepFreeze(recipe)
-  return providerId => createInstallRegistry(recipe, providerId)
+  return (providerId, report = silent) =>
+    createInstallRegistry(recipe, providerId, { report })
 }
 
 export const createInstallRegistry = (
-  recipe: ProviderSetup,
+  recipe: SetupInfo,
   providerId: string,
   options: {
     runShell?: RunShell
@@ -134,7 +128,7 @@ export const createInstallRegistry = (
     /** Decide the install offer as if the host were this OS. */
     platform?: HostOperatingSystem
     lockDirectory?: string | null
-    report?: Report
+    report?: ReportLine
   } = {}
 ): InstallRegistry => {
   const frozenRecipe = structuredClone(recipe)
@@ -321,7 +315,7 @@ const runResult = async (
   handle: ShellHandle,
   input: BeginInstallInput,
   stuck: Stuck,
-  report: Report,
+  report: ReportLine,
   afterShell?: RunInProcess
 ): Promise<InstallResult> => {
   try {
@@ -337,14 +331,6 @@ const runResult = async (
     }
     if (live.stopRequested || outcome.kind === 'cancelled') {
       return { outcome: 'cancelled' }
-    }
-    if (outcome.kind === 'timeout') {
-      flushCarry(live)
-      return {
-        outcome: 'failed',
-        reason: 'timeout',
-        tail: [...live.lines]
-      }
     }
     if (outcome.kind === 'spawn') {
       if (handle.pid === undefined) live.lock?.markNeverSpawned()
@@ -439,7 +425,7 @@ const settle = async (
   input: BeginInstallInput,
   lives: Map<string, Live>,
   stuck: Stuck,
-  report: Report,
+  report: ReportLine,
   afterShell?: RunInProcess
 ): Promise<void> => {
   const result = await runResult(live, handle, input, stuck, report, afterShell)
@@ -468,7 +454,7 @@ const beginInstall = async (
     afterShell?: RunInProcess
     platform?: HostOperatingSystem
     lockDirectory?: string | null
-    report?: Report
+    report?: ReportLine
   },
   stuck: Stuck
 ): Promise<InstallStart> => {
@@ -536,15 +522,7 @@ const beginInstall = async (
     return { outcome: 'not-needed' }
   }
   const method = offer.method
-  const env = { ...installEnvironment(), ...method.env }
-  if (hasCredentialedProxy(env)) {
-    await lock?.release()
-    return {
-      outcome: 'not-offered',
-      reason:
-        'A proxy with a password is set in the environment. Install it yourself.'
-    }
-  }
+  const env = { ...processEnvironmentCopy(), ...method.env }
   await lock?.markSpawning().catch(async error => {
     await lock.abandon()
     throw error
@@ -632,7 +610,7 @@ const beginInstall = async (
       )
     }
   }
-  const report = options.report ?? reportToStderr
+  const report = options.report ?? silent
   if (method.kind === 'in-process') {
     void handle.exit.finally(() => lock?.markNeverSpawned())
   }
@@ -732,84 +710,3 @@ const joinInstall = async (
   }
   return { outcome: 'started', run: view(live) }
 }
-
-/** Only process essentials and networking settings reach a vendor installer. */
-export const installEnvironment = (): Record<string, string> => {
-  const allowed = new Set([
-    'PATH',
-    'HOME',
-    'USER',
-    'LOGNAME',
-    'SHELL',
-    'TMPDIR',
-    'LANG',
-    'TERM',
-    'HTTP_PROXY',
-    'HTTPS_PROXY',
-    'NO_PROXY',
-    'http_proxy',
-    'https_proxy',
-    'no_proxy',
-    'ALL_PROXY',
-    'all_proxy',
-    'SSL_CERT_FILE',
-    'SSL_CERT_DIR',
-    'NODE_EXTRA_CA_CERTS',
-    'CURL_CA_BUNDLE',
-    'REQUESTS_CA_BUNDLE',
-    'SYSTEMROOT',
-    'WINDIR',
-    'COMSPEC',
-    'PATHEXT',
-    'USERPROFILE',
-    'APPDATA',
-    'LOCALAPPDATA',
-    'PROGRAMDATA',
-    'PROGRAMFILES',
-    'PROGRAMFILES(X86)',
-    'PROGRAMW6432',
-    'TEMP',
-    'TMP',
-    'USERNAME',
-    'USERDOMAIN',
-    'PSMODULEPATH',
-    'HOMEDRIVE',
-    'HOMEPATH',
-    'NUMBER_OF_PROCESSORS',
-    'PROCESSOR_ARCHITECTURE',
-    'OS'
-  ])
-  return Object.fromEntries(
-    Object.entries(processEnvironmentCopy()).filter(
-      ([name]) => allowed.has(name) || name.startsWith('LC_')
-    )
-  )
-}
-
-const proxyNames = [
-  'HTTP_PROXY',
-  'HTTPS_PROXY',
-  'ALL_PROXY',
-  'http_proxy',
-  'https_proxy',
-  'all_proxy'
-]
-
-const hasProxyUserinfo = (value: string): boolean => {
-  try {
-    const parsed = new URL(value)
-    return parsed.username !== '' || parsed.password !== ''
-  } catch {
-    const authority = value
-      .replace(/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//, '')
-      .replace(/^\/\//, '')
-      .split(/[/?#]/, 1)[0]
-    return authority?.includes('@') ?? false
-  }
-}
-
-const hasCredentialedProxy = (env: Readonly<Record<string, string>>): boolean =>
-  proxyNames.some(name => {
-    const value = env[name]
-    return value !== undefined && hasProxyUserinfo(value)
-  })

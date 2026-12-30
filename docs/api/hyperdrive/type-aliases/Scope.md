@@ -6,6 +6,6 @@
 
 # Type Alias: Scope
 
-> **Scope** = `"session"` \| `"server"`
+> **Scope** = `"server"` \| `"session"`
 
 What a change to an option applies to.

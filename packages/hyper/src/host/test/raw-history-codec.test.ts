@@ -7,7 +7,7 @@ import { serialize } from 'node:v8'
 import { expect, onTestFinished, test } from 'vitest'
 import { restoreTo } from '../../conversation/restore.js'
 import { turns } from '../../conversation/test/history-fixture.js'
-import type { SharedEntry } from '../../events/schema.js'
+import type { PublicEntry } from '../../events/schema.js'
 import { TurnId } from '../../events/turn-id.js'
 import type { JsonValue, SessionId } from '../../events/values.js'
 import type { Incarnation, SourceKey } from '../../keeper/record.js'
@@ -517,7 +517,7 @@ test('only a raw read reports chunk damage when the row has valid raw slots', as
   })
   try {
     const read = async (raw: boolean) => {
-      const entries: SharedEntry[] = []
+      const entries: PublicEntry[] = []
       await manager.read({ sessionId, raw }, entry => {
         entries.push(entry)
       })

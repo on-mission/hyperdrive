@@ -12,7 +12,7 @@ import { codex } from '../index.js'
 const incarnation = 'compact-fixture' as Incarnation
 const connection = 'stdio#0' as ConnectionId
 const open = () => {
-  const provider = codex()
+  const provider = codex({ clientName: 'Hyper' })
   const { state } = provider.agent.fold.initial({
     nodeBinary: process.execPath,
     mode: 'continue',

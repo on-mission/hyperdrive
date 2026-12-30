@@ -13,7 +13,7 @@ const incarnation = 'fixture-incarnation' as Incarnation
 const connection = 'stdio#0' as ConnectionId
 
 test('recorded dynamic call retains its typed id and encodes the host outcome', () => {
-  const provider = codex()
+  const provider = codex({ clientName: 'Hyper' })
   const { state } = provider.agent.fold.initial({
     nodeBinary: process.execPath,
     mode: 'new',

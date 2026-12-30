@@ -1,7 +1,7 @@
 import { mkdir, mkdtemp, rm } from 'node:fs/promises'
 import { join } from 'node:path'
 import { expect, test, vi } from 'vitest'
-import { ask } from '../../../conversation/ask.js'
+import { askTurn } from '../../../conversation/ask-turn.js'
 import type { SessionId } from '../../../events/values.js'
 import { createKeeperHost } from '../../../host/host.js'
 import { DurableSessionStore } from '../../../host/session-store.js'
@@ -79,7 +79,7 @@ test.skipIf(process.env['HYPER_CODEX_LIVE'] !== '1')(
       await vi.waitFor(() => expect(vendorId(scratch!)).toBeTruthy(), {
         timeout: 20000
       })
-      await ask(host, { sessionId: scratch, text: 'Reply with just OK.' })
+      await askTurn(host, { sessionId: scratch, text: 'Reply with just OK.' })
       const target = vendorId(scratch)
       expect(target).not.toBe(vendorId(source))
       expect(

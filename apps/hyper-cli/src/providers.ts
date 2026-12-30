@@ -27,12 +27,17 @@ export const requireProvider = (id: string): ProviderEntry => {
   return entry
 }
 
+/** The CLI is the app, so what Hyper reports goes to its own stderr. */
+export const printReport = ({ message }: { message: string }): void => {
+  process.stderr.write(`${message}\n`)
+}
+
 /** Opens a provider with the CLI's client name and its path arguments expanded. */
 export const openProvider = (
   entry: ProviderEntry,
   options: Omit<ProviderOptions, 'clientName'>
-): ReturnType<ProviderEntry['create']> =>
-  entry.create({
+): ReturnType<ProviderEntry['create']> => {
+  const provider = entry.create({
     clientName,
     ...(options.executable === undefined
       ? {}
@@ -42,6 +47,9 @@ export const openProvider = (
       ? {}
       : { dataDirectory: absolutePath(options.dataDirectory) })
   })
+  provider.configure?.({ nodeBinary: process.execPath, report: printReport })
+  return provider
+}
 
 export const providerHelp = (): readonly string[] => [
   'Providers:',

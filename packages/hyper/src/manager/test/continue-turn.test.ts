@@ -1,7 +1,7 @@
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { expect, inject, test, vi } from 'vitest'
-import type { SharedEntry } from '../../events/schema.js'
+import type { PublicEntry } from '../../events/schema.js'
 import { HyperFailure } from '../../failure.js'
 import { catalogueSchema } from '../../providers/catalogue.js'
 import { codex } from '../../providers/codex/index.js'
@@ -84,7 +84,6 @@ test.skipIf(binary === null)(
                     displayName: 'Fixture',
                     family: null,
                     version: null,
-                    recommended: true,
                     contextWindow: null,
                     options: []
                   }
@@ -96,7 +95,7 @@ test.skipIf(binary === null)(
     })
     const session = { sessionId: 'session' }
     const history = async () => {
-      const entries: SharedEntry[] = []
+      const entries: PublicEntry[] = []
       await manager.read(session, entry => {
         entries.push(entry)
       })
@@ -110,7 +109,7 @@ test.skipIf(binary === null)(
         provider: 'codex',
         model: 'fixture',
         folder: root,
-        text: 'work',
+        prompt: 'work',
         commandId: 'work'
       })
       await vi.waitFor(async () =>
@@ -124,7 +123,7 @@ test.skipIf(binary === null)(
         await manager.send({
           ...session,
           commandId: 'waiting',
-          text: 'waiting'
+          prompt: 'waiting'
         })
       ).toBe('queued')
       expect(await manager.stop({ ...session, commandId: 'stop' })).toBe(

@@ -17,7 +17,7 @@ const start = {
 }
 
 test('opened closed and reopened includes instructions on the first prompt once', () => {
-  const bundle = cursor()
+  const bundle = cursor({ clientName: 'Hyper' })
   let state = bundle.agent.fold.initial(start).state
   state.opened = true
   state.agentId = 'agent-1'

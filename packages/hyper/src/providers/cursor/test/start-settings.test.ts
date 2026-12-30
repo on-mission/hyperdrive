@@ -3,7 +3,8 @@ import type { SessionId } from '../../../events/values.js'
 import type { Incarnation } from '../../../keeper/record.js'
 import { Catalogue } from '../../catalogue.js'
 import { cursorCatalogue } from '../catalogue.js'
-import { cursor, cursorLaunch } from '../index.js'
+import { cursor } from '../index.js'
+import { cursorLaunch } from '../launch.js'
 import { workerEnvironment } from '../worker-client.js'
 
 const incarnation = 'input-fixture' as Incarnation

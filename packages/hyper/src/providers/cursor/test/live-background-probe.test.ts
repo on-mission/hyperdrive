@@ -9,13 +9,13 @@ import {
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { expect, inject, test, vi } from 'vitest'
-import type { SharedEntry } from '../../../events/schema.js'
+import type { PublicEntry } from '../../../events/schema.js'
 import { createSessionManager } from '../../../index.js'
 import { builtCursor, ensureCursorSdkInstalled } from './live-host.js'
 
 const keeperBinary = inject('hyperKeeperBinary')
 
-const workerFrame = (entry: SharedEntry): Record<string, unknown> | null => {
+const workerFrame = (entry: PublicEntry): Record<string, unknown> | null => {
   if (
     entry.type !== 'raw' ||
     entry.frame === null ||
@@ -95,7 +95,7 @@ test.skipIf(process.env['HYPER_CURSOR_LIVE'] !== '1' || keeperBinary === null)(
       keeperBinary: keeperBinary!,
       providers: [provider]
     })
-    const entries: SharedEntry[] = []
+    const entries: PublicEntry[] = []
     let afterTurn = false
     const afterTurnFinishedDeltas: string[] = []
     const afterTurnFinishedPublic: string[] = []
@@ -107,7 +107,7 @@ test.skipIf(process.env['HYPER_CURSOR_LIVE'] !== '1' || keeperBinary === null)(
         model: 'composer-2.5',
         settings: { permission: 'full' },
         commandId: 'shell-bg',
-        text: `In folder ${folder}: run one shell command only: (sleep 8; echo LATE > ${lateFile}; printf done > ${marker}) & Do not wait for it. Reply with only WAIT.`
+        prompt: `In folder ${folder}: run one shell command only: (sleep 8; echo LATE > ${lateFile}; printf done > ${marker}) & Do not wait for it. Reply with only WAIT.`
       })
       const unsub = await manager.subscribe(
         { ...session, raw: true, after: null },
