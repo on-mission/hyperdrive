@@ -1755,6 +1755,13 @@ export const createSessionManagerForKeeper = async (
       for (const id of pendingCommits) {
         if (!known.has(id)) continue
         pendingCommits.delete(id)
+        const schema = messageTail.schemaWork(id)
+        if (schema !== undefined) {
+          void schema.then(() => {
+            if (phase === 'open') publishLater(id)
+          })
+          continue
+        }
         try {
           publish(id)
         } catch (error) {
@@ -2699,6 +2706,7 @@ export const createSessionManagerForKeeper = async (
   const conversation = conversationMethods({
     host,
     reportRejectedEvent,
+    schemaWork: messageTail.schemaWork,
     historyReadActivity(sessionId) {
       const done = messageTail.foreground(sessionId)
       messageTail.firstUse(asId(sessionId))

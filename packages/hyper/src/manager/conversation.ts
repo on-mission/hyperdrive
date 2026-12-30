@@ -66,6 +66,7 @@ export const conversationMethods = (options: {
   canDisableMemory(provider: string): boolean
   validate(sessionId: string): void
   historyReadActivity?(sessionId: string): () => void
+  schemaWork?(sessionId: string): Promise<void> | undefined
   serialize<T>(sessionId: string, action: () => Promise<T>): Promise<T>
   changed(sessionId: string): void
   report?: (diagnostic: import('./public.js').Diagnostic) => void
@@ -260,6 +261,8 @@ export const conversationMethods = (options: {
       rejectRetiredTemplate(input)
       const summaryOption = input.summary
       if (summaryOption === undefined) {
+        const schema = options.schemaWork?.(input.sessionId)
+        if (schema !== undefined) await schema
         await host.prepareHistory(input.sessionId as SessionId)
         return handoff(host, input, operations)
       }
@@ -290,6 +293,8 @@ export const conversationMethods = (options: {
     },
     planSwitch: async input => {
       options.validate(input.sessionId)
+      const schema = options.schemaWork?.(input.sessionId)
+      if (schema !== undefined) await schema
       await host.prepareHistory(input.sessionId as SessionId)
       return planSwitch(host, input, operations)
     },
@@ -298,6 +303,8 @@ export const conversationMethods = (options: {
       return (async function* () {
         const done = options.historyReadActivity?.(input.sessionId)
         try {
+          const schema = options.schemaWork?.(input.sessionId)
+          if (schema !== undefined) await schema
           await host.prepareHistory(input.sessionId as SessionId)
           const historyVersion = host.historyVersion(
             input.sessionId as SessionId
@@ -320,6 +327,8 @@ export const conversationMethods = (options: {
       return (async () => {
         const done = options.historyReadActivity?.(input.sessionId)
         try {
+          const schema = options.schemaWork?.(input.sessionId)
+          if (schema !== undefined) await schema
           await host.prepareHistory(input.sessionId as SessionId)
           const historyVersion = host.historyVersion(
             input.sessionId as SessionId
