@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import { mkdirSync, statSync } from 'node:fs'
 import { join } from 'node:path'
 import {
@@ -300,6 +301,14 @@ type LocalHistory<Body extends JsonValue> =
     >
 
 type HistorySource = 'keeper' | 'local' | 'seed'
+
+// Fingerprint collisions can only trigger an exact whole-log restore.
+const restoreKey = (id: string): number =>
+  Number.parseInt(
+    /^event-([a-f0-9]{13})/u.exec(id)?.[1] ??
+      createHash('sha256').update(id).digest('hex').slice(0, 13),
+    16
+  )
 
 type LookupKind =
   | 'approval'
@@ -2171,6 +2180,47 @@ export class DurableSessionStore<Body extends JsonValue> {
       this.db.exec('ROLLBACK')
       throw error
     }
+  }
+
+  /** A bounded batch of earliest projected positions for the restore index. */
+  stageRestoreIds(epoch: string, ids: ReadonlyMap<string, number>): void {
+    if (this.db.isTransaction)
+      throw new Error('The restore index cannot join a history transaction.')
+    this.db.exec(`CREATE TABLE IF NOT EXISTS turn_restore_ids (
+      key INTEGER PRIMARY KEY, epoch INTEGER NOT NULL, position INTEGER NOT NULL
+    )`)
+    const write = this.db.prepare(`
+      INSERT INTO turn_restore_ids VALUES (?, ?, ?)
+      ON CONFLICT(key) DO UPDATE SET position =
+        CASE WHEN epoch = excluded.epoch THEN min(position, excluded.position)
+        ELSE excluded.position END, epoch = excluded.epoch
+    `)
+    const generation = restoreKey(epoch)
+    this.db.exec('BEGIN IMMEDIATE')
+    try {
+      for (const [id, position] of ids)
+        write.run(restoreKey(id), generation, position)
+      this.db.exec('COMMIT')
+    } catch (error) {
+      this.db.exec('ROLLBACK')
+      throw error
+    }
+  }
+
+  hasRestorePrefixIds(
+    epoch: string,
+    before: number,
+    ids: readonly string[]
+  ): boolean {
+    // A missing or damaged table throws to the exact restore fallback.
+    const query = this.db.prepare(`
+      SELECT 1 FROM turn_restore_ids
+      WHERE key IN (${ids.map(() => '?').join(',')}) AND epoch = ? AND position < ?
+      LIMIT 1
+    `)
+    return (
+      query.get(...ids.map(restoreKey), restoreKey(epoch), before) !== undefined
+    )
   }
 
   saveReaderCache(

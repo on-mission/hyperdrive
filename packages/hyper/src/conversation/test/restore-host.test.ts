@@ -8,11 +8,12 @@ import type { LogEntry } from '../../events/schema.js'
 import { TurnId } from '../../events/turn-id.js'
 import type { JsonValue, ProviderId, SessionId } from '../../events/values.js'
 import { emptyMessageQueue } from '../../host/message-queue.js'
-import type {
-  HistoryEntry,
-  HistorySummary,
-  ReplacementPlan,
-  SessionDefinition
+import {
+  DurableSessionStore,
+  type HistoryEntry,
+  type HistorySummary,
+  type ReplacementPlan,
+  type SessionDefinition
 } from '../../host/session-store.js'
 import type { Incarnation, SourceKey } from '../../keeper/record.js'
 import { catalogueSchema } from '../../providers/catalogue.js'
@@ -66,6 +67,7 @@ const fakeHost = (
       resume: undefined
     }
   }))
+  const restoreIds = new Map<string, { epoch: string; position: number }>()
   const saved = new Map<string, ReplacementPlan>()
   const state = {
     forks: 0,
@@ -90,7 +92,11 @@ const fakeHost = (
   const open = (): RestoreHost &
     Pick<
       ReturnType<typeof import('../../host/host.js').createKeeperHost>,
-      'readHistory' | 'readTurnIndexRow' | 'saveTurnIndex'
+      | 'readHistory'
+      | 'readTurnIndexRow'
+      | 'saveTurnIndex'
+      | 'stageRestoreIds'
+      | 'hasRestorePrefixIds'
     > => ({
     historySnapshot: () => ({
       sessionId,
@@ -134,6 +140,23 @@ const fakeHost = (
       if (fresh) table.clear()
       for (const row of rows) table.set(row.id, structuredClone(row.value))
     },
+    stageRestoreIds: (_id, epoch, ids) => {
+      for (const [key, position] of ids) {
+        const previous = restoreIds.get(key)
+        restoreIds.set(key, {
+          epoch,
+          position:
+            previous?.epoch === epoch
+              ? Math.min(position, previous.position)
+              : position
+        })
+      }
+    },
+    hasRestorePrefixIds: async (_id, epoch, before, ids) =>
+      ids.some(key => {
+        const indexed = restoreIds.get(key)
+        return indexed?.epoch === epoch && indexed.position < before
+      }),
     readHistory: () => ({
       entries: [...history],
       historyRevision: history.length,
@@ -497,6 +520,7 @@ test.each([
   const before = projectHistory(sessionId, host.readHistory({ sessionId }))
   const whole = planRestore(request, before.entries, before.initialBindingId)
   await extendTurnIndex(host, sessionId, {
+    repairRestoreIndex: true,
     every: 3,
     name: (_provider, model) => unreadModelName(model)
   })
@@ -892,6 +916,7 @@ test.each([
     }
     if (warm)
       await extendTurnIndex(host, sessionId, {
+        repairRestoreIndex: true,
         name: (_provider, model) => unreadModelName(model),
         every: 32
       })
@@ -933,6 +958,7 @@ test('restore restarts a pinned window if a saved row is rewritten', async () =>
     close: () => undefined
   })
   await extendTurnIndex(host, sessionId, {
+    repairRestoreIndex: true,
     every: 16,
     name: (_provider, model) => unreadModelName(model)
   })
@@ -968,6 +994,7 @@ test('restore uses the whole cut and queues a rebuild if a published checkpoint 
   )
   const host = fake.open()
   await extendTurnIndex(host, sessionId, {
+    repairRestoreIndex: true,
     every: 16,
     name: (_provider, model) => unreadModelName(model)
   })
@@ -996,6 +1023,7 @@ test('a repeated message key selects its first visible turn', async () => {
   )
   const host = fake.open()
   await extendTurnIndex(host, sessionId, {
+    repairRestoreIndex: true,
     every: 16,
     name: (_provider, model) => unreadModelName(model)
   })
@@ -1010,11 +1038,13 @@ test('a repeated message key selects its first visible turn', async () => {
 const compareRestore = async ({
   log,
   pivot,
-  spacing
+  spacing,
+  restoreIndex
 }: {
   log: readonly LogEntry[]
   pivot: number
   spacing?: number
+  restoreIndex?: DurableSessionStore<JsonValue>
 }) => {
   const request = { ...input, at: { turnId: TurnId.nth(pivot) } }
   const runs = []
@@ -1024,8 +1054,15 @@ const compareRestore = async ({
       log.map(event => [event])
     )
     const host = fake.open()
+    if (restoreIndex !== undefined) {
+      host.stageRestoreIds = (_id, epoch, ids) =>
+        restoreIndex.stageRestoreIds(epoch, ids)
+      host.hasRestorePrefixIds = async (_id, epoch, before, ids) =>
+        restoreIndex.hasRestorePrefixIds(epoch, before, ids)
+    }
     if (warm)
       await extendTurnIndex(host, sessionId, {
+        repairRestoreIndex: true,
         name: (_provider, model) => unreadModelName(model),
         ...(spacing === undefined ? {} : { every: spacing })
       })
@@ -1154,3 +1191,38 @@ test.skipIf(process.env['HYPER_RESTORE_MEASURE'] !== '1')(
     }
   }
 )
+
+test('a helper answer sharing a retained answer ID cannot discard the retained answer', async () => {
+  const log = turns(Array.from({ length: 80 }, (_, i) => `message ${i}`))
+  const shared = log[2]!.id
+  log.splice(
+    -1,
+    0,
+    entry(shared, {
+      type: 'text.completed',
+      turnId: 'vendor-80',
+      helperId: 'helper',
+      text: 'a helper answer inside the discarded turn'
+    })
+  )
+  const directory = await mkdtemp(join(tmpdir(), 'hyper-restore-prefix-'))
+  const restoreIndex = DurableSessionStore.create<JsonValue>(
+    directory,
+    definition
+  )
+  try {
+    const { cut, beforeRows, afterRows } = await compareRestore({
+      log,
+      pivot: 80,
+      spacing: 32,
+      restoreIndex
+    })
+    const projectedId = `event-${createHash('sha256').update(source).update('\0').update(shared).digest('hex')}`
+    expect(cut.discardedEventIds).not.toContain(projectedId)
+    // The indexed suffix is tried first, then the whole cut resolves the repeat.
+    expect(afterRows).toBeGreaterThan(beforeRows)
+  } finally {
+    restoreIndex.close()
+    await rm(directory, { recursive: true })
+  }
+})

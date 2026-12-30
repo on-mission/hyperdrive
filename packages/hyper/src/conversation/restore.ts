@@ -101,7 +101,8 @@ function* restoreCut(
   { byId, positions, index, visibleTurns }: PreparedTurns,
   throughEventId: string | undefined,
   offset = 0,
-  keptTurnIds: RestoredEntry['keptTurnIds'] = []
+  keptTurnIds: RestoredEntry['keptTurnIds'] = [],
+  checkPrefix?: string[]
 ) {
   if (throughEventId === undefined)
     throw new HyperFailure(
@@ -182,7 +183,10 @@ function* restoreCut(
         ? turnEventIds(item.turn, log, positions, offset)
         : [item.compaction.id]
     for (const id of ids) {
-      if (id !== undefined && !keptEventIds.has(id)) discard(id)
+      if (id !== undefined && !keptEventIds.has(id) && !discarded[id]) {
+        checkPrefix?.push(id)
+        discard(id)
+      }
       yield
     }
   }
@@ -248,15 +252,15 @@ export type RestoreHost = Pick<
   Partial<
     Pick<
       ReturnType<typeof createKeeperHost>,
-      'readTurnIndexRow' | 'saveTurnIndex'
+      'readTurnIndexRow' | 'saveTurnIndex' | 'hasRestorePrefixIds'
     >
   >
 
 const indexedHost = (host: RestoreHost) => {
-  const { readTurnIndexRow, saveTurnIndex } = host
+  const { readTurnIndexRow, saveTurnIndex, hasRestorePrefixIds } = host
   if (readTurnIndexRow === undefined || saveTurnIndex === undefined)
     return undefined
-  return { ...host, readTurnIndexRow, saveTurnIndex }
+  return { ...host, readTurnIndexRow, saveTurnIndex, hasRestorePrefixIds }
 }
 
 const indexedRestore = async (
@@ -386,6 +390,7 @@ const indexedRestore = async (
     const pause = budget()
     if (pause !== undefined) await pause
   }
+  const checkPrefix: string[] | undefined = window.offset > 0 ? [] : undefined
   const plan = await finishWorkInSlices(
     restoreCut(
       { ...input, at: { turnId: pivot } },
@@ -393,7 +398,8 @@ const indexedRestore = async (
       prepared,
       Handoff.through(window.entries),
       window.offset,
-      prefix
+      prefix,
+      checkPrefix
     ),
     budget
   )
@@ -403,6 +409,36 @@ const indexedRestore = async (
     head.restoreItems[prefixLength - 1]?.kind !== 'compaction'
   )
     return undefined
+  // A helper occurrence can contribute an ID to a discarded turn without
+  // producing a visible item. Re-run the exact cut if it may also be shown
+  // in the retained prefix, which the window did not read.
+  if (checkPrefix !== undefined && checkPrefix.length > 0) {
+    if (host.hasRestorePrefixIds === undefined) return undefined
+    const slice = timeSlice()
+    try {
+      if (
+        await host.hasRestorePrefixIds(
+          at.view.sessionId,
+          at.view.epoch,
+          window.offset,
+          checkPrefix,
+          async () => {
+            await slice()
+            signal?.throwIfAborted()
+            at.check()
+          }
+        )
+      )
+        return undefined
+    } catch (error) {
+      signal?.throwIfAborted()
+      at.check()
+      if (error instanceof HyperFailure && error.kind === 'cancelled')
+        throw error
+      repair?.()
+      return undefined
+    }
+  }
   at.check()
   return {
     source: at.view,

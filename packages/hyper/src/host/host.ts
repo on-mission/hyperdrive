@@ -443,6 +443,39 @@ export const createKeeperHost = (options: KeeperHostOptions) => {
       rows: readonly { id: number; position: number; value: unknown }[],
       fresh: boolean
     ) => files.withIndex(sessionId, store => store.saveTurnIndex(rows, fresh)),
+    stageRestoreIds: (
+      sessionId: SessionId,
+      epoch: string,
+      ids: ReadonlyMap<string, number>
+    ) => files.withIndex(sessionId, store => store.stageRestoreIds(epoch, ids)),
+    async hasRestorePrefixIds(
+      sessionId: SessionId,
+      epoch: string,
+      before: number,
+      ids: readonly string[],
+      step: () => Promise<void>
+    ): Promise<boolean> {
+      const root = files.open(sessionId)
+      const reader = files.pinHistoryReader(sessionId, () => root.close())
+      try {
+        for (let start = 0; start < ids.length; start += 256) {
+          reader.assertOpen()
+          if (
+            root.hasRestorePrefixIds(
+              epoch,
+              before,
+              ids.slice(start, start + 256)
+            )
+          )
+            return true
+          await step()
+        }
+        reader.assertOpen()
+        return false
+      } finally {
+        reader.close()
+      }
+    },
     readReaderCache: (sessionId: SessionId) =>
       withReaderStore(sessionId, store => store.readerCache()),
     writeReaderCache: (

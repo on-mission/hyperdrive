@@ -76,7 +76,8 @@ type Host = Pick<
   | 'prepareHistory'
   | 'readTurnIndexRow'
   | 'saveTurnIndex'
->
+> &
+  Partial<Pick<ReturnType<typeof createKeeperHost>, 'stageRestoreIds'>>
 type Names = (provider: string, model: string) => NamedModel
 
 type Segment = { incarnation: string | null; base: number; last: number }
@@ -149,6 +150,7 @@ export type TurnIndexHead = {
   restoreItems?: RestoreVisibleItem[]
   /** Message keys that appeared more than once and need the whole resolver. */
   restoreAmbiguousMessages?: string[]
+  restoreIdPositions?: true
   checkpoints: { row: number; position: number; cursor: number | null }[]
   /**
    * User messages bound to a turn, by entry id and by messageId. A key the
@@ -277,6 +279,7 @@ type RestoreTurnIndexHead = TurnIndexHead &
 const restoreIndexReady = (head: TurnIndexHead): head is RestoreTurnIndexHead =>
   Array.isArray(head.restoreItems) &&
   Array.isArray(head.restoreAmbiguousMessages) &&
+  head.restoreIdPositions === true &&
   head.cuts.every(cut => cut.explicit) &&
   head.turns.every(turn => typeof turn.startId === 'string')
 
@@ -394,7 +397,12 @@ const feed = async (
   segments: Segment[],
   resumed: { head: TurnIndexHead; from: TurnIndexCheckpointRow } | undefined,
   every: number,
-  options: { name: Names; signal?: AbortSignal; checkBackground?: () => void }
+  options: {
+    name: Names
+    signal?: AbortSignal
+    checkBackground?: () => void
+    repairRestoreIndex?: boolean
+  }
 ): Promise<
   | 'from-start'
   | {
@@ -477,6 +485,16 @@ const feed = async (
   )
     snapshotSettings = resumed.head.settings
   /** Where each entry fed in this pass lies, and which ended a turn. */
+  // Only the restore preparation job starts this side index. Once present,
+  // incremental turn-index extensions keep it current alongside their head.
+  const stageIds =
+    host.stageRestoreIds !== undefined &&
+    (resumed === undefined
+      ? options.repairRestoreIndex === true
+      : resumed.head.restoreIdPositions === true)
+      ? host.stageRestoreIds
+      : undefined
+  const restoreIds = new Map<string, number>()
   const fed = new Map<string, number>()
   const completed = new Set<string>()
   const startedAt: [TurnId, number, string][] = []
@@ -493,6 +511,13 @@ const feed = async (
     checkpoint => checkpoint.position <= position
   )
   const slice = timeSlice()
+  const flushRestoreIds = () => {
+    if (stageIds === undefined || restoreIds.size === 0) return
+    check()
+    options.checkBackground?.()
+    stageIds(sessionId, view.epoch, restoreIds)
+    restoreIds.clear()
+  }
   const pages = host.historyPages(view, {
     raw: false,
     ...(cursor === null ? {} : { after: { entry: cursor, eventIndex: null } })
@@ -555,6 +580,13 @@ const feed = async (
               seenMessageKeys.add(key)
             }
           }
+          if (stageIds !== undefined && !restoreIds.has(entry.id)) {
+            restoreIds.set(entry.id, position)
+            if (restoreIds.size === 512) {
+              flushRestoreIds()
+              await slice()
+            }
+          }
           fed.set(entry.id, position)
           if (entry.type === 'turn.completed') completed.add(entry.id)
           turnIndex.push(entry)
@@ -598,6 +630,7 @@ const feed = async (
   } finally {
     pages.return(undefined)
   }
+  flushRestoreIds()
   const settled = openIndex(view.definition.incarnation)
   const spans = new Map<TurnId, TurnSpan>(
     (resumed?.head.turns ?? []).map(span => [span.id, { ...span }])
@@ -743,6 +776,7 @@ const feed = async (
           restoreItems,
           restoreAmbiguousMessages: [...restoreAmbiguousMessages].sort()
         }),
+    ...(stageIds === undefined ? {} : { restoreIdPositions: true }),
     checkpoints,
     messages: [...bound].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)),
     tail: { row: TAIL_ROW, position, cursor },
