@@ -1,6 +1,7 @@
 import { existsSync, readdirSync } from 'node:fs'
 import { basename, dirname, join } from 'node:path'
 import type { DatabaseSync } from 'node:sqlite'
+import { startupSessionDirectoryId, timeStartup } from '../startup-phases.js'
 import { sendShape } from './5-send-shape.js'
 import { antigravityFinishedCalls } from './6-antigravity-finished-calls.js'
 import { questionShape } from './7-question-shape.js'
@@ -43,20 +44,26 @@ export const storeSession = (directory: string): StoreSession => {
     basename(dirname(directory)) === 'incarnations'
       ? dirname(dirname(directory))
       : directory
-  let incarnations: string[] = []
-  try {
-    incarnations = readdirSync(join(root, 'incarnations'), {
-      withFileTypes: true
-    })
-      .filter(item => item.isDirectory())
-      .map(item => join(root, 'incarnations', item.name))
-  } catch {}
-  return {
-    otherStores: [root, ...incarnations]
-      .filter(folder => folder !== directory)
-      .map(folder => join(folder, 'session.sqlite'))
-      .filter(path => existsSync(path))
-  }
+  return timeStartup(
+    'incarnation-scan',
+    startupSessionDirectoryId(root),
+    () => {
+      let incarnations: string[] = []
+      try {
+        incarnations = readdirSync(join(root, 'incarnations'), {
+          withFileTypes: true
+        })
+          .filter(item => item.isDirectory())
+          .map(item => join(root, 'incarnations', item.name))
+      } catch {}
+      return {
+        otherStores: [root, ...incarnations]
+          .filter(folder => folder !== directory)
+          .map(folder => join(folder, 'session.sqlite'))
+          .filter(path => existsSync(path))
+      }
+    }
+  )
 }
 
 /**

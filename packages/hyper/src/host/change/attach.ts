@@ -1,6 +1,7 @@
 import type { JsonValue, SessionId } from '../../events/values.js'
 import { type Failed, failure } from '../failed.js'
 import { DurableSessionStore, type RestartPlan } from '../session-store.js'
+import { timeStartup } from '../startup-phases.js'
 import { storeOpenFailure } from '../store-migrations/stores.js'
 import { slowWork } from '../store-work.js'
 import type { AbandonReplacement } from './abandon-replacement.js'
@@ -152,20 +153,28 @@ export const createAttach = (
           promotion === undefined
             ? directory
             : files.incarnation(sessionId, promotion.incarnation)
-        store =
+        const opened =
           active === directory
             ? root
             : DurableSessionStore.open<JsonValue>(active, openOptions)
-        if (store.pendingHistoryRepairs().includes('grok-finished-tools')) {
+        store = opened
+        if (
+          timeStartup('deferred-repair', sessionId, () =>
+            opened.pendingHistoryRepairs()
+          ).includes('grok-finished-tools')
+        ) {
           // The Keeper can keep running. Restore its saved tool memory on
           // first use, after the repair has made the history and state agree.
           deferred.add(sessionId)
           store.close()
           return { state: 'skipped' }
         }
-        state = store.state()
-        store.historySummary()
-        store.restoreApprovalFacts()
+        state = timeStartup('index-metadata', sessionId, () => {
+          const next = opened.state()
+          opened.historySummary()
+          opened.restoreApprovalFacts()
+          return next
+        })
       } catch (error) {
         store?.close()
         return { state: 'failed', detail: storeOpenFailure(error) }

@@ -4,6 +4,10 @@ import { readFile } from 'node:fs/promises'
 import { createConnection, type Socket } from 'node:net'
 import { isAbsolute, join } from 'node:path'
 import { Duplex } from 'node:stream'
+import {
+  beginStartup,
+  startupSessionDirectoryId
+} from '../host/startup-phases.js'
 import { keeperLaunchKind } from '../platform/host.js'
 import {
   type KeeperDescriptor,
@@ -108,7 +112,8 @@ export interface KeeperClient extends KeeperPort {
 /** Connects to the Keeper this descriptor names, and to no other. */
 export const openClient = async (
   descriptor: KeeperDescriptor,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  sessionId?: string
 ): Promise<KeeperClient> => {
   signal?.throwIfAborted()
   const control = socketAt(descriptor.socketPath)
@@ -245,8 +250,18 @@ export const openClient = async (
   const abort = () => client.close()
   signal?.addEventListener('abort', abort, { once: true })
   try {
-    await once(control, 'connect', signal === undefined ? {} : { signal })
-    await client.identify()
+    const endConnect = beginStartup('keeper-connect', sessionId)
+    try {
+      await once(control, 'connect', signal === undefined ? {} : { signal })
+    } finally {
+      endConnect?.()
+    }
+    const endIdentify = beginStartup('keeper-identify', sessionId)
+    try {
+      await client.identify()
+    } finally {
+      endIdentify?.()
+    }
     signal?.throwIfAborted()
     return client
   } catch (error) {
@@ -261,6 +276,8 @@ export const connectKeeper = async (
   sessionDirectory: string,
   signal?: AbortSignal
 ): Promise<KeeperClient | null> => {
+  const sessionId = startupSessionDirectoryId(sessionDirectory)
+  const endRead = beginStartup('keeper-connect', sessionId)
   let contents: string
   try {
     contents = await readFile(join(sessionDirectory, 'keeper.json'), 'utf8')
@@ -268,8 +285,14 @@ export const connectKeeper = async (
     if (error instanceof Error && 'code' in error && error.code === 'ENOENT')
       return null
     throw error
+  } finally {
+    endRead?.()
   }
-  return openClient(descriptorOf(JSON.parse(contents) as unknown), signal)
+  return openClient(
+    descriptorOf(JSON.parse(contents) as unknown),
+    signal,
+    sessionId
+  )
 }
 
 type BootstrapFailure = Exclude<SpawnResult, { type: 'ready' }>
@@ -361,5 +384,9 @@ export const spawnKeeper = async (
 ): Promise<KeeperClient> => {
   const { keeperBinary, ...input } = options
   const started = await startKeeper(keeperBinary)
-  return openClient(await bootstrapExchange(started, input))
+  return openClient(
+    await bootstrapExchange(started, input),
+    undefined,
+    startupSessionDirectoryId(input.sessionDirectory)
+  )
 }

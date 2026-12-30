@@ -4,6 +4,7 @@ import type { AnyProvider as Provider } from '../../providers/contract.js'
 import type { Failed } from '../failed.js'
 import { type PumpEffects, pump } from '../pump.js'
 import type { PendingHandoff } from '../session-store.js'
+import { beginStartup } from '../startup-phases.js'
 import { slowWork, storeWork } from '../store-work.js'
 import type { LiveAgent } from './live.js'
 import { reportLost } from './report-lost.js'
@@ -53,7 +54,16 @@ export const drive = async (
     throw error
   }
   const keeper = reportLost(live.keeper, lost)
-  const identity = await keeper.identify().catch(endedBy)
+  const endIdentify = beginStartup(
+    'keeper-identify',
+    store.definition.sessionId
+  )
+  let identity: Awaited<ReturnType<typeof keeper.identify>>
+  try {
+    identity = await keeper.identify().catch(endedBy)
+  } finally {
+    endIdentify?.()
+  }
   const recoverPromptStarts = (state: unknown) => {
     for (const { commandId, turnId } of agent.recoveredPromptStarts?.(state) ??
       []) {

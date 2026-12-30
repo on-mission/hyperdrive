@@ -1,7 +1,8 @@
 import { type Dirent, readdirSync, statSync } from 'node:fs'
-import { dirname, join } from 'node:path'
+import { dirname, join, relative, sep } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { DurableSessionStore, sessionStoreVersion } from '../session-store.js'
+import { startupSessionId, timeStartup } from '../startup-phases.js'
 import { pendingHistoryRepairs } from './deferred-repair.js'
 import { oldestMigratableVersion } from './index.js'
 
@@ -10,9 +11,22 @@ export const storePaths = (dataDirectory: string): string[] => {
   const sessions = join(dataDirectory, 'sessions')
   const found: string[] = []
   const walk = (directory: string): void => {
+    const rel = relative(sessions, directory)
+    const parts = rel === '' ? [] : rel.split(sep)
+    const sessionId = parts[0]
+    const phase =
+      parts.indexOf('incarnations') > 0
+        ? 'incarnation-scan'
+        : 'store-enumeration'
     let items: Dirent[]
     try {
-      items = readdirSync(directory, { withFileTypes: true })
+      items = timeStartup(
+        phase,
+        sessionId === undefined || sessionId.length === 0
+          ? undefined
+          : sessionId,
+        () => readdirSync(directory, { withFileTypes: true })
+      )
     } catch {
       return
     }
@@ -103,20 +117,24 @@ export const migrateStores = async (
   const pendingRepairs: string[] = []
   const failed: { path: string; error: unknown }[] = []
   const stores: { path: string; bytes: number }[] = []
+  const sessionsRoot = join(dataDirectory, 'sessions')
   for (const [index, path] of storePaths(dataDirectory).entries()) {
+    const sessionId = startupSessionId(sessionsRoot, path)
     signal.throwIfAborted()
     try {
-      const version = inspectStore(path, (db, version) => {
-        if (version === sessionStoreVersion) {
-          try {
-            if (pendingHistoryRepairs(db).length > 0)
-              pendingRepairs.push(dirname(path))
-          } catch (error) {
-            failed.push({ path, error })
+      const version = timeStartup('store-open', sessionId, () =>
+        inspectStore(path, (db, version) => {
+          if (version === sessionStoreVersion) {
+            try {
+              if (pendingHistoryRepairs(db).length > 0)
+                pendingRepairs.push(dirname(path))
+            } catch (error) {
+              failed.push({ path, error })
+            }
           }
-        }
-        return version
-      })
+          return version
+        })
+      )
       if (canMigrate(version)) stores.push({ path, bytes: sizeOf(path) })
     } catch {}
     if ((index + 1) % 32 === 0)

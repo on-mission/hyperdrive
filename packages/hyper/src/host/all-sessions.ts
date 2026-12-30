@@ -1,3 +1,4 @@
+import type { Dirent } from 'node:fs'
 import { mkdir, readdir, stat } from 'node:fs/promises'
 import { dirname, join, relative, sep } from 'node:path'
 import type { SessionId } from '../events/values.js'
@@ -11,6 +12,7 @@ import type { Gates } from './gates.js'
 import type { Lifecycle } from './lifecycle.js'
 import type { Roster } from './roster.js'
 import type { RestartPlan } from './session-store.js'
+import { beginStartup } from './startup-phases.js'
 import {
   migrateStores,
   type StoreMigrationProgress,
@@ -143,7 +145,13 @@ export const createAllSessions = ({
         if (sessionId !== undefined && !unmigrated.has(sessionId as SessionId))
           unmigrated.set(sessionId as SessionId, error)
       }
-      const entries = await readdir(sessionsRoot, { withFileTypes: true })
+      const endEntries = beginStartup('store-enumeration')
+      let entries: Dirent<string>[]
+      try {
+        entries = await readdir(sessionsRoot, { withFileTypes: true })
+      } finally {
+        endEntries?.()
+      }
       const outcomes = await Promise.all(
         entries
           .filter(entry => entry.isDirectory())
@@ -158,6 +166,7 @@ export const createAllSessions = ({
                   detail: storeOpenFailure(unmigrated.get(sessionId))
                 }
               }
+            const endStat = beginStartup('store-enumeration', sessionId)
             try {
               await stat(join(sessionsRoot, entry.name, 'session.sqlite'))
             } catch (error) {
@@ -173,6 +182,8 @@ export const createAllSessions = ({
                         detail: storeOpenFailure(error)
                       }
               }
+            } finally {
+              endStat?.()
             }
             return { sessionId, result: await attachOne(sessionId, signal) }
           })
