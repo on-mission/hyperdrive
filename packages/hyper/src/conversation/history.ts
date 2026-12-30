@@ -379,7 +379,7 @@ export const historyBatchThrough = <Body extends JsonValue>(
   return { ...batch, display, raw, ends: [] }
 }
 
-const eventId = (incarnation: string, key: string): string =>
+export const eventId = (incarnation: string, key: string): string =>
   `event-${createHash('sha256').update(incarnation).update('\0').update(key).digest('hex')}`
 
 /** Adapt saved host output to the existing event schema and stable display IDs. */

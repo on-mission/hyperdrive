@@ -5,6 +5,7 @@ import type {
   LogEntry,
   RestoreResult
 } from '../events/schema.js'
+import type { TurnId } from '../events/turn-id.js'
 import type { SessionId } from '../events/values.js'
 import { HyperFailure, unsupportedByProvider } from '../failure.js'
 import {
@@ -21,12 +22,18 @@ import {
   createHistoryProjection,
   projectHistory,
   readOneEpoch,
-  recheckHistory
+  recheckHistory,
+  type SnapshotRead
 } from './history.js'
-import { handoffParts } from './prepared-turns.js'
+import { handoffParts, prepareTurns } from './prepared-turns.js'
 import { prefixReplacement } from './replacement.js'
 import { inTurnRange, resolvePivotIndexInSteps, turnEventIds } from './slice.js'
 import { TurnIndex } from './turn-index.js'
+import {
+  currentTurnIndex,
+  readTurnWindow,
+  turnOfMessage
+} from './turn-index-cache.js'
 import { type PreparedTurns, turnsFromEntries } from './turns.js'
 import { finishWork, finishWorkInSlices, sliceWork } from './work.js'
 
@@ -92,7 +99,10 @@ function* restoreCut(
   input: RestoreInput,
   log: readonly LogEntry[],
   { byId, positions, index, visibleTurns }: PreparedTurns,
-  throughEventId: string | undefined
+  throughEventId: string | undefined,
+  offset = 0,
+  keptTurnIds: RestoredEntry['keptTurnIds'] = [],
+  checkPrefix?: string[]
 ) {
   if (throughEventId === undefined)
     throw new HyperFailure(
@@ -117,7 +127,6 @@ function* restoreCut(
     pivotItem.turn.you === null ? undefined : byId.get(pivotItem.turn.you)
   const restoredMessageText =
     youEntry?.type === 'message.user' ? youEntry.text : ''
-  const keptTurnIds: RestoredEntry['keptTurnIds'] = []
   const discardedTurnIds: RestoredEntry['discardedTurnIds'] = []
   for (const [position, item] of visibleTurns.entries()) {
     const ids = position < pivotIndex ? keptTurnIds : discardedTurnIds
@@ -171,10 +180,13 @@ function* restoreCut(
     const item = visibleTurns[position]!
     const ids =
       item.kind === 'turn'
-        ? turnEventIds(item.turn, log, positions)
+        ? turnEventIds(item.turn, log, positions, offset)
         : [item.compaction.id]
     for (const id of ids) {
-      if (id !== undefined && !keptEventIds.has(id)) discard(id)
+      if (id !== undefined && !keptEventIds.has(id) && !discarded[id]) {
+        checkPrefix?.push(id)
+        discard(id)
+      }
       yield
     }
   }
@@ -236,13 +248,244 @@ export type RestoreHost = Pick<
   | 'replaceConversation'
   | 'getConversationReplacement'
   | 'continueConversationReplacement'
->
+> &
+  Partial<
+    Pick<
+      ReturnType<typeof createKeeperHost>,
+      'readTurnIndexRow' | 'saveTurnIndex' | 'hasRestorePrefixIds'
+    >
+  >
+
+const indexedHost = (host: RestoreHost) => {
+  const { readTurnIndexRow, saveTurnIndex, hasRestorePrefixIds } = host
+  if (readTurnIndexRow === undefined || saveTurnIndex === undefined)
+    return undefined
+  return { ...host, readTurnIndexRow, saveTurnIndex, hasRestorePrefixIds }
+}
+
+const indexedRestore = async (
+  host: NonNullable<ReturnType<typeof indexedHost>>,
+  input: RestoreInput,
+  at: SnapshotRead,
+  budget: ReturnType<typeof sliceWork>,
+  signal?: AbortSignal,
+  repair?: () => void
+) => {
+  const head = currentTurnIndex(host, at)
+  if (head === undefined) return undefined
+  // The full visibility fold resolves repeated starts to the last turn with
+  // that entry ID. A suffix cannot establish the earlier occurrence's pivot
+  // position, so use the full resolver for such histories.
+  const starts = new Set<string | undefined>()
+  for (const turn of head.turns) {
+    if (starts.has(turn.startId)) return undefined
+    starts.add(turn.startId)
+    const pause = budget()
+    if (pause !== undefined) await pause
+  }
+  if (
+    'messageId' in input.at &&
+    head.restoreAmbiguousMessages.includes(input.at.messageId)
+  )
+    return undefined
+  const pivot =
+    'turnId' in input.at
+      ? input.at.turnId
+      : turnOfMessage(head, input.at.messageId)
+  if (pivot === undefined || !head.turns.some(span => span.id === pivot))
+    return undefined
+  const options = {
+    name: nameHandoffModel,
+    at,
+    head,
+    restore: true,
+    ...(signal === undefined ? {} : { signal })
+  }
+  const window = await readTurnWindow(
+    host,
+    input.sessionId,
+    { fromTurn: pivot },
+    options
+  ).catch(error => {
+    at.check()
+    signal?.throwIfAborted()
+    if (error instanceof HyperFailure && error.kind === 'cancelled') throw error
+    return undefined
+  })
+  if (window === undefined) {
+    repair?.()
+    return undefined
+  }
+  if (
+    !window.coversEnd ||
+    (head.tailBindingId === undefined && window.cursor !== head.cursor)
+  )
+    return undefined
+  const prepared = await prepareTurns(
+    window.entries,
+    window.initialBindingId,
+    budget,
+    window
+  )
+  const pivotIndex = prepared.visibleTurns.findIndex(
+    item => item.kind === 'turn' && item.turn.id === pivot
+  )
+  const selected = prepared.visibleTurns[pivotIndex]
+  if (selected?.kind !== 'turn' || selected.turn.completed === null)
+    return undefined
+  // Compare the window's visible suffix with the published order. Cuts
+  // wholly before the checkpoint contribute IDs without replaying their bodies.
+  const prefix: TurnId[] = []
+  const prefixLength = head.restoreItems.length - prepared.visibleTurns.length
+  if (prefixLength < 0) return undefined
+  for (const [index, expected] of head.restoreItems.entries()) {
+    if (index < prefixLength) {
+      for (const id of expected.turnIds) {
+        prefix.push(id)
+        const pause = budget()
+        if (pause !== undefined) await pause
+      }
+    } else {
+      const actual = prepared.visibleTurns[index - prefixLength]
+      if (actual?.kind === 'turn') {
+        if (expected.kind !== 'turn' || actual.turn.id !== expected.turnIds[0])
+          return undefined
+      } else if (
+        actual?.kind !== 'compaction' ||
+        expected.kind !== 'compaction' ||
+        actual.compaction.id !== expected.id
+      )
+        return undefined
+    }
+    const pause = budget()
+    if (pause !== undefined) await pause
+  }
+  // If the pivot was selected through a message, check the same message
+  // ownership the whole cut uses. A stale alias must never select a turn.
+  if ('messageId' in input.at) {
+    const { messageId } = input.at
+    if (
+      !(selected.turn.batchMessages ?? [selected.turn.you]).some(id => {
+        const entry = id === null ? undefined : prepared.byId.get(id)
+        return (
+          entry?.type === 'message.user' &&
+          (entry.id === messageId || entry.messageId === messageId)
+        )
+      })
+    )
+      return undefined
+  }
+  for (let index = pivotIndex; index < prepared.visibleTurns.length; index++) {
+    const item = prepared.visibleTurns[index]!
+    if (item.kind !== 'turn') continue
+    const { turn } = item
+    if (
+      !prepared.byId.has(turn.started) ||
+      (turn.completed !== null && !prepared.byId.has(turn.completed)) ||
+      (turn.batchMessages ?? [turn.you]).some(
+        id => id !== null && !prepared.byId.has(id)
+      )
+    )
+      return undefined
+    const pause = budget()
+    if (pause !== undefined) await pause
+  }
+  const checkPrefix: string[] | undefined = window.offset > 0 ? [] : undefined
+  const plan = await finishWorkInSlices(
+    restoreCut(
+      { ...input, at: { turnId: pivot } },
+      window.entries,
+      prepared,
+      Handoff.through(window.entries),
+      window.offset,
+      prefix,
+      checkPrefix
+    ),
+    budget
+  )
+  if (
+    prefixLength > 0 &&
+    plan.keptLastItem === undefined &&
+    head.restoreItems[prefixLength - 1]?.kind !== 'compaction'
+  )
+    return undefined
+  // A helper occurrence can contribute an ID to a discarded turn without
+  // producing a visible item. Re-run the exact cut if it may also be shown
+  // in the retained prefix, which the window did not read.
+  if (checkPrefix !== undefined && checkPrefix.length > 0) {
+    if (
+      host.hasRestorePrefixIds === undefined ||
+      window.checkpointCursor === null
+    )
+      return undefined
+    const slice = timeSlice()
+    try {
+      if (
+        await host.hasRestorePrefixIds(
+          at.view.sessionId,
+          at.view.epoch,
+          window.checkpointCursor,
+          checkPrefix,
+          async () => {
+            await slice()
+            signal?.throwIfAborted()
+            at.check()
+          }
+        )
+      )
+        return undefined
+    } catch (error) {
+      signal?.throwIfAborted()
+      at.check()
+      if (error instanceof HyperFailure && error.kind === 'cancelled')
+        throw error
+      repair?.()
+      return undefined
+    }
+  }
+  at.check()
+  return {
+    source: at.view,
+    bindingId: head.tailBindingId ?? window.bindingId,
+    plan,
+    handoff: async (pinned: SnapshotRead) => {
+      const retained = await readTurnWindow(
+        host,
+        input.sessionId,
+        { toTurn: pivot },
+        { ...options, at: pinned }
+      )
+      if (retained === undefined) return undefined
+      const parts = await handoffParts(
+        budget,
+        retained.entries,
+        retained.initialBindingId,
+        handoffDefinition,
+        { sessionId: input.sessionId },
+        nameHandoffModel,
+        false,
+        { above: pivot },
+        retained,
+        await prepareTurns(
+          retained.entries,
+          retained.initialBindingId,
+          budget,
+          retained
+        )
+      )
+      pinned.check()
+      return (await finishWorkInSlices(formatHandoffInSteps(parts), budget))
+        .text
+    }
+  }
+}
 
 export const restoreTo = async (
   host: RestoreHost,
   input: RestoreInput,
   options: {
     canDeliverHandoff?: (providerId: string) => boolean
+    requestTurnIndex?: (sessionId: SessionId, rebuild?: boolean) => void
     diagnostic?: ChangeDiagnostic | undefined
     signal?: AbortSignal | undefined
   } = {}
@@ -272,15 +515,129 @@ export const restoreTo = async (
   if (replayed !== undefined) return restoreResultOf(replayed)
 
   const budget = sliceWork(options.signal)
+  const whole = async (at: SnapshotRead) => {
+    const {
+      source,
+      log,
+      byId,
+      positions,
+      projection,
+      initialBindingId,
+      builder,
+      throughEventId
+    } = await measureChangeAsync(
+      options.diagnostic,
+      'read-project-history',
+      async () => {
+        const { view: source, check } = at
+        const slice = timeSlice()
+        const log: LogEntry[] = []
+        const byId = new Map<string, LogEntry>()
+        const positions = new Map<string, number>()
+        const projection = createHistoryProjection()
+        let initialBindingId: string = source.definition.incarnation
+        let builder: ReturnType<typeof TurnIndex.builder> | undefined
+        let throughEventId: string | undefined
+        for (const entries of host.historyPages(source, { raw: false })) {
+          check()
+          options.signal?.throwIfAborted()
+          const part = projectHistory(
+            sessionId,
+            { ...source, entries },
+            projection
+          )
+          if (builder === undefined && entries.length > 0) {
+            initialBindingId = part.initialBindingId
+            builder = TurnIndex.builder(initialBindingId)
+          }
+          for (const entry of part.entries) {
+            byId.set(entry.id, entry)
+            positions.set(entry.id, log.length)
+            log.push(entry)
+            const work = builder?.pushInSteps(entry)
+            if (work !== undefined) await finishWorkInSlices(work, budget)
+            const pause = budget()
+            if (pause !== undefined) await pause
+          }
+          throughEventId = Handoff.through(part.entries) ?? throughEventId
+          await slice()
+        }
+        return {
+          source,
+          log,
+          byId,
+          positions,
+          projection,
+          initialBindingId,
+          builder,
+          throughEventId
+        }
+      }
+    )
+    const { prepared, plan } = await measureChangeAsync(
+      options.diagnostic,
+      'plan-restore',
+      async () => {
+        const index = await finishWorkInSlices(
+          (builder ?? TurnIndex.builder(initialBindingId)).finishInSteps(),
+          budget
+        )
+        const visibleTurns = await finishWorkInSlices(
+          TurnIndex.activeItemsInSteps(log, index),
+          budget
+        )
+        const prepared = { byId, positions, index, visibleTurns }
+        const plan = await finishWorkInSlices(
+          restoreCut(input, log, prepared, throughEventId),
+          budget
+        )
+        return { prepared, plan }
+      }
+    )
+    return {
+      source,
+      bindingId: projection.bindingId ?? initialBindingId,
+      plan,
+      handoff: async () => {
+        const parts = await handoffParts(
+          budget,
+          log,
+          initialBindingId,
+          handoffDefinition,
+          { sessionId: input.sessionId },
+          nameHandoffModel,
+          false,
+          { above: plan.pivotTurn },
+          undefined,
+          prepared
+        )
+        return (await finishWorkInSlices(formatHandoffInSteps(parts), budget))
+          .text
+      }
+    }
+  }
+  const indexed = indexedHost(host)
+  const planAt = async (at: SnapshotRead) => {
+    if (indexed !== undefined) {
+      let rebuild = false
+      const bounded = await measureChangeAsync(
+        options.diagnostic,
+        'read-restore-window',
+        () =>
+          indexedRestore(indexed, input, at, budget, options.signal, () => {
+            rebuild = true
+          })
+      )
+      if (bounded !== undefined) return bounded
+      options.requestTurnIndex?.(sessionId, rebuild)
+    }
+    return whole(at)
+  }
   const {
     source,
-    log,
-    byId,
-    positions,
-    projection,
-    initialBindingId,
-    builder,
-    throughEventId
+    bindingId,
+    plan,
+    handoff: makeHandoff
   } = await readOneEpoch(
     {
       guardHistoryEpoch: host.guardHistoryEpoch,
@@ -291,78 +648,9 @@ export const restoreTo = async (
         )
     },
     sessionId,
-    ({ view: source, check }) =>
-      measureChangeAsync(
-        options.diagnostic,
-        'read-project-history',
-        async () => {
-          const slice = timeSlice()
-          const log: LogEntry[] = []
-          const byId = new Map<string, LogEntry>()
-          const positions = new Map<string, number>()
-          const projection = createHistoryProjection()
-          let initialBindingId: string = source.definition.incarnation
-          let builder: ReturnType<typeof TurnIndex.builder> | undefined
-          let throughEventId: string | undefined
-          for (const entries of host.historyPages(source, { raw: false })) {
-            check()
-            options.signal?.throwIfAborted()
-            const part = projectHistory(
-              sessionId,
-              { ...source, entries },
-              projection
-            )
-            if (builder === undefined && entries.length > 0) {
-              initialBindingId = part.initialBindingId
-              builder = TurnIndex.builder(initialBindingId)
-            }
-            for (const entry of part.entries) {
-              byId.set(entry.id, entry)
-              positions.set(entry.id, log.length)
-              log.push(entry)
-              const work = builder?.pushInSteps(entry)
-              if (work !== undefined) await finishWorkInSlices(work, budget)
-              const pause = budget()
-              if (pause !== undefined) await pause
-            }
-            throughEventId = Handoff.through(part.entries) ?? throughEventId
-            await slice()
-          }
-          return {
-            source,
-            log,
-            byId,
-            positions,
-            projection,
-            initialBindingId,
-            builder,
-            throughEventId
-          }
-        }
-      )
-  )
-  const { prepared, plan } = await measureChangeAsync(
-    options.diagnostic,
-    'plan-restore',
-    async () => {
-      const index = await finishWorkInSlices(
-        (builder ?? TurnIndex.builder(initialBindingId)).finishInSteps(),
-        budget
-      )
-      const visibleTurns = await finishWorkInSlices(
-        TurnIndex.activeItemsInSteps(log, index),
-        budget
-      )
-      const prepared = { byId, positions, index, visibleTurns }
-      const plan = await finishWorkInSlices(
-        restoreCut(input, log, prepared, throughEventId),
-        budget
-      )
-      return { prepared, plan }
-    }
+    planAt
   )
   const { definition } = source
-  const bindingId = projection.bindingId ?? initialBindingId
   const last = plan.keptLastItem
   const point =
     last?.kind === 'turn' &&
@@ -376,27 +664,23 @@ export const restoreTo = async (
     if (
       mode.kind === 'fresh' &&
       input.handoff === undefined &&
-      plan.keptLastItem !== undefined
+      (plan.keptLastItem !== undefined || plan.keptTurnIds.length > 0)
     )
       handoff = await measureChangeAsync(
         options.diagnostic,
         'generate-handoff',
-        async () => {
-          const parts = await handoffParts(
-            budget,
-            log,
-            initialBindingId,
-            handoffDefinition,
-            { sessionId: input.sessionId },
-            nameHandoffModel,
-            false,
-            { above: plan.pivotTurn },
-            undefined,
-            prepared
-          )
-          return (await finishWorkInSlices(formatHandoffInSteps(parts), budget))
-            .text
-        }
+        () =>
+          readOneEpoch(host, sessionId, async at => {
+            if (at.view.epoch !== source.epoch)
+              await recheckHistory(host, sessionId, source, options.signal)
+            // Keep the original admission revision if history appended after
+            // planning. The final recheck decides whether it can still apply.
+            const pinned = { ...at, view: source }
+            return (
+              (await makeHandoff(pinned)) ??
+              (await (await whole(pinned)).handoff())
+            )
+          })
       )
     if (
       handoff !== null &&

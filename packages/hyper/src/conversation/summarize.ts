@@ -60,6 +60,7 @@ import {
 import { writeSummaryTranscript } from './transcript.js'
 import {
   extendTurnIndex,
+  foregroundTurnIndex,
   readTurnWindow,
   type TurnReadWindow,
   turnOfMessage
@@ -486,7 +487,7 @@ type SummaryHost = Pick<
       ReturnType<typeof createKeeperHost>,
       'readTurnIndexRow' | 'saveTurnIndex'
     >
-  >
+  > & { requestTurnIndex?(sessionId: SessionId): void }
 
 type SummaryOptions = {
   signal?: AbortSignal
@@ -716,7 +717,7 @@ const messageWindowHost = (host: SummaryHost): IndexHost | undefined => {
   const { readTurnIndexRow, saveTurnIndex } = host
   if (readTurnIndexRow === undefined || saveTurnIndex === undefined)
     return undefined
-  return { ...host, readTurnIndexRow, saveTurnIndex }
+  return foregroundTurnIndex({ ...host, readTurnIndexRow, saveTurnIndex })
 }
 
 const indexNames = (_provider: string, model: string) => unreadModelName(model)
@@ -745,7 +746,7 @@ const messageWindow = async (
       host,
       sessionId,
       options.below ? { fromTurn: turn } : { toTurn: turn },
-      named
+      { ...named, head }
     )
   } catch (error) {
     if (

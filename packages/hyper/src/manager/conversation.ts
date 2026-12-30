@@ -65,6 +65,7 @@ export const conversationMethods = (options: {
   canFork(provider: string): boolean
   canDisableMemory(provider: string): boolean
   validate(sessionId: string): void
+  requestTurnIndex?(sessionId: SessionId, rebuild?: boolean): void
   historyReadActivity?(sessionId: string): () => void
   serialize<T>(sessionId: string, action: () => Promise<T>): Promise<T>
   changed(sessionId: string): void
@@ -72,6 +73,10 @@ export const conversationMethods = (options: {
   reportRejectedEvent(message: string, entryId: string): void
 }): ConversationMethods => {
   const { host } = options
+  const readHost = {
+    ...host,
+    requestTurnIndex: (id: SessionId) => options.requestTurnIndex?.(id)
+  }
   const operations = {
     catalogue: options.catalogue,
     nameModel: options.nameModel,
@@ -303,7 +308,7 @@ export const conversationMethods = (options: {
             input.sessionId as SessionId
           )
           yield* readTurns(
-            host,
+            readHost,
             input,
             options.nameModel,
             options.reportRejectedEvent,
@@ -326,7 +331,7 @@ export const conversationMethods = (options: {
           )
           return {
             ...(await readConversation(
-              host,
+              readHost,
               input,
               options.nameModel,
               options.reportRejectedEvent,
@@ -351,10 +356,27 @@ export const conversationMethods = (options: {
             )
       return mutating(
         input.sessionId,
-        signal =>
-          measureChangeAsync(diagnostic, 'restore', () =>
-            restoreTo(host, input, { ...operations, diagnostic, signal })
-          ),
+        async signal => {
+          let requested: boolean | undefined
+          try {
+            return await measureChangeAsync(diagnostic, 'restore', () =>
+              restoreTo(host, input, {
+                ...operations,
+                diagnostic,
+                signal,
+                requestTurnIndex: (_id, rebuild = false) => {
+                  requested = rebuild || requested === true
+                }
+              })
+            )
+          } finally {
+            if (requested !== undefined)
+              options.requestTurnIndex?.(
+                input.sessionId as SessionId,
+                requested
+              )
+          }
+        },
         undefined,
         diagnostic
       )
@@ -366,7 +388,7 @@ export const conversationMethods = (options: {
     summarizeRange: input =>
       mutating(
         input.sessionId,
-        signal => summarizeRange(host, input, summaryOptions(signal)),
+        signal => summarizeRange(readHost, input, summaryOptions(signal)),
         input.signal
       ),
     switchSession: ({ signal, ...input }) =>
