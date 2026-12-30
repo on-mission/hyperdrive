@@ -33,7 +33,7 @@ test('store work counts synchronous phases and excludes time between slices', as
   expect(report).toHaveBeenCalledExactlyOnceWith({
     sessionId: 'session',
     message: expect.stringMatching(
-      /^Slow store work typed-backfill session=session incarnation=incarnation startedAt=\S+ endedAt=\S+ syncMs=500\.0 cpuMs=30\.0 maxSliceMs=340\.0 maxSliceCpuMs=0\.0 decodeMs=320\.0 indexMs=180\.0$/
+      /^Slow store work typed-backfill session=session incarnation=incarnation startedAt=\S+ endedAt=\S+ syncMs=500\.0 cpuMs=30\.0 maxSliceMs=340\.0 maxSliceCpuMs=0\.0 decodeMs=320\.0 indexMs=180\.0 openStores=\d+ external=\d+ arrayBuffers=\d+$/
     )
   })
 })

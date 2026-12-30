@@ -175,7 +175,8 @@ test('growing Grok prefixes share chunks and preserve saved bytes across reads, 
     sessionsRoot: join(directory, 'sessions')
   })
   const path = files.root(sessionId)
-  const store = DurableSessionStore.create(path, definition)
+  let store: DurableSessionStore<JsonValue> | undefined =
+    DurableSessionStore.create(path, definition)
   const childId = 'raw-child' as SessionId
   const batches = Array.from({ length: 12 }, (_, i) =>
     batch(i + 1, i * 5000 + 32)
@@ -202,18 +203,20 @@ test('growing Grok prefixes share chunks and preserve saved bytes across reads, 
   }
   const expected = batches.flatMap(item => item.raw)
   try {
-    for (const item of batches) await store.commit(item)
-    expect(rawOf(store.history())).toEqual(expected)
-    expect(rawOf(store.historyRange(10, 12, true))).toEqual(expected.slice(10))
-    expect(rawOf(store.historyAt([2, 12], true))).toEqual([
+    for (const item of batches) await store!.commit(item)
+    expect(rawOf(store!.history())).toEqual(expected)
+    expect(rawOf(store!.historyRange(10, 12, true))).toEqual(expected.slice(10))
+    expect(rawOf(store!.historyAt([2, 12], true))).toEqual([
       expected[1],
       ...expected.slice(11)
     ])
-    expect(rawOf(store.historySince({ incarnation, position: 11 }))).toEqual(
+    expect(rawOf(store!.historySince({ incarnation, position: 11 }))).toEqual(
       expected.slice(11)
     )
-    expect(rawOf(store.history(false))).toEqual([])
-    expect(store.commits().flatMap(item => item.raw)).toEqual(expected)
+    expect(rawOf(store!.history(false))).toEqual([])
+    expect(store!.commits().flatMap(item => item.raw)).toEqual(expected)
+    store!.close()
+    store = undefined
     sqlite(path, db => {
       const codec = new RawHistoryCodec(db)
       const rows = rawRows(db)
@@ -242,13 +245,17 @@ test('growing Grok prefixes share chunks and preserve saved bytes across reads, 
       expect(listBytes).toBeLessThan(totalBytes / 100)
       expect(chunkBytes).toBeLessThan(totalBytes / 2)
     })
+    store = DurableSessionStore.open<JsonValue>(path)
 
     const history = createSessionHistory(files)
+    store!.close()
+    store = undefined
     sqlite(path, db => {
       db.exec(
         'DELETE FROM history_type; UPDATE history_type_mark SET position = 0'
       )
     })
+    store = DurableSessionStore.open<JsonValue>(path)
     const typed = await history.typedPages(history.snapshot(sessionId), [
       'raw-approval'
     ])
@@ -259,10 +266,8 @@ test('growing Grok prefixes share chunks and preserve saved bytes across reads, 
       sessionId: childId,
       incarnation: 'child' as Incarnation
     }
-    const child = DurableSessionStore.create(
-      files.root(childId),
-      childDefinition
-    )
+    let child: DurableSessionStore<JsonValue> | undefined =
+      DurableSessionStore.create(files.root(childId), childDefinition)
     try {
       const { seedEntries } = createForkSource({
         context: { files, history }
@@ -279,12 +284,14 @@ test('growing Grok prefixes share chunks and preserve saved bytes across reads, 
         incarnation: childDefinition.incarnation,
         resume: undefined
       })
-      child.stageCreation({ ...childDefinition, seedHistory }, seed)
+      child!.stageCreation({ ...childDefinition, seedHistory }, seed)
       // Fork seeding has always serialized the decoded and possibly clipped batch again.
       const seedBytes = seed.flatMap(entry =>
         entry.type === 'batch' ? [serialize(entry.batch.raw)] : []
       )
-      expect(rawOf(child.history())).toEqual(expected)
+      expect(rawOf(child!.history())).toEqual(expected)
+      child!.close()
+      child = undefined
       sqlite(files.root(childId), db => {
         const codec = new RawHistoryCodec(db)
         const rows = rawRows(db)
@@ -299,7 +306,7 @@ test('growing Grok prefixes share chunks and preserve saved bytes across reads, 
           ).toBe(true)
       })
     } finally {
-      child.close()
+      child?.close()
     }
 
     const restored = 'restored' as Incarnation
@@ -311,7 +318,7 @@ test('growing Grok prefixes share chunks and preserve saved bytes across reads, 
         guardHistoryEpoch: history.guardEpoch,
         prepareHistory: async () => undefined,
         getConversationReplacement: ({ operationId }) =>
-          store
+          store!
             .replacements()
             .find(plan => plan.input.operationId === operationId),
         continueConversationReplacement: async () => {
@@ -329,9 +336,9 @@ test('growing Grok prefixes share chunks and preserve saved bytes across reads, 
             result: { from: incarnation, to: restored, status: 'confirmed' }
           }
           files.promoteReplacement(
-            store,
+            store!,
             plan,
-            store.historyRevision() + 1,
+            store!.historyRevision() + 1,
             true
           )
           return plan.result
@@ -349,7 +356,7 @@ test('growing Grok prefixes share chunks and preserve saved bytes across reads, 
       expected
     )
   } finally {
-    store.close()
+    store?.close()
   }
 
   const reopened = DurableSessionStore.open(path)
@@ -438,7 +445,8 @@ test('the portable codec compares colliding chunks by bytes and reports missing 
 
 test('a failed history commit rolls back new chunks, the row and the saved position', async () => {
   const directory = temp()
-  const store = DurableSessionStore.create(directory, definition)
+  let store: DurableSessionStore<JsonValue> | undefined =
+    DurableSessionStore.create(directory, definition)
   const fixture = new URL(
     '../../providers/grok-cli/test/fixtures/helper-one.jsonl',
     import.meta.url
@@ -447,53 +455,84 @@ test('a failed history commit rolls back new chunks, the row and the saved posit
     readFileSync(fixture, 'utf8').split('\n')[63] ?? '{}'
   ).line as string
   const withFixture = (seq: number, length: number): PumpCommit<JsonValue> => {
-    const update = batch(seq, length)
+    const update = batch(1, length)
     return {
       ...update,
+      savedSeq: seq,
       raw: [
         ...update.raw,
         {
           type: 'raw',
-          at: seq,
-          key: `fixture-${seq}` as SourceKey,
+          at: 1,
+          key: 'fixture-shared' as SourceKey,
           frame: JSON.parse(captured)
+        },
+        {
+          type: 'raw',
+          at: 2,
+          key: 'fixture-repeat' as SourceKey,
+          frame: { type: 'fixture-repeat', value: '0'.repeat(100_000) }
         }
       ]
     }
   }
   const earlier = withFixture(1, 32_000)
-  const sample = withFixture(2, 37_000)
+  const warmup = withFixture(2, 32_000)
+  const rewarm = withFixture(3, 32_000)
+  const sample = withFixture(4, 32_000)
   try {
-    await store.commit(earlier)
+    await store!.commit(earlier)
+    store!.close()
+    store = undefined
     sqlite(directory, db =>
       db.exec(`
-      CREATE TRIGGER fail_raw_commit BEFORE INSERT ON history_raw WHEN NEW.codec = 1
+      CREATE TRIGGER fail_raw_commit BEFORE INSERT ON history_raw
+      WHEN NEW.codec = 1
       BEGIN SELECT RAISE(ABORT, 'injected raw write failure'); END;
     `)
     )
-    await expect(store.commit(sample)).rejects.toThrow(
+    store = DurableSessionStore.open<JsonValue>(directory)
+    // Reopening clears the codec's in-memory literal sample. Warm it with an
+    // identical raw batch so the following commit exercises chunk rollback.
+    await store!.commit(warmup)
+    await expect(store!.commit(sample)).rejects.toThrow(
       'injected raw write failure'
     )
-    expect(rawOf(store.history())).toEqual(earlier.raw)
-    expect(store.state().savedSeq).toBe(1)
+    expect(rawOf(store!.history())).toEqual([...earlier.raw, ...warmup.raw])
+    expect(store!.state().savedSeq).toBe(2)
+    store!.close()
+    store = undefined
     sqlite(directory, db => {
       expect(db.prepare('SELECT * FROM raw_history_chunk').all()).toEqual([])
       db.exec('DROP TRIGGER fail_raw_commit')
     })
-    await store.commit(sample)
-    expect(rawOf(store.history())).toEqual([...earlier.raw, ...sample.raw])
+    store = DurableSessionStore.open<JsonValue>(directory)
+    await store!.commit(rewarm)
+    await store!.commit(sample)
+    expect(rawOf(store!.history())).toEqual([
+      ...earlier.raw,
+      ...warmup.raw,
+      ...rewarm.raw,
+      ...sample.raw
+    ])
+    store!.close()
+    store = undefined
     sqlite(directory, db =>
-      db.exec('DELETE FROM history_raw WHERE position = 1')
+      db.exec('DELETE FROM history_raw WHERE position < 4')
     )
-    expect(rawOf(store.historyAt([2], true))).toEqual(sample.raw)
+    store = DurableSessionStore.open<JsonValue>(directory)
+    expect(rawOf(store!.historyAt([4], true))).toEqual(sample.raw)
+    store!.close()
+    store = undefined
     sqlite(directory, db => db.exec('DELETE FROM raw_history_chunk'))
-    const damaged = store.historyAt([2], true)[0]
+    store = DurableSessionStore.open<JsonValue>(directory)
+    const damaged = store!.historyAt([4], true)[0]
     expect(damaged?.decodeIssues).toMatchObject([
       { part: 'raw', reason: 'Missing or invalid raw history chunk.' }
     ])
     expect(damaged && rawOf([damaged])).toEqual([])
   } finally {
-    store.close()
+    store?.close()
   }
 })
 

@@ -1,7 +1,9 @@
 import type { JsonValue, SessionId } from '../../events/values.js'
+import { HyperFailure } from '../../failure.js'
 import type { AnyProvider as Provider } from '../../providers/contract.js'
 import type { Slot } from '../roster.js'
 import { DurableSessionStore } from '../session-store.js'
+import { settledBefore } from '../settled-before.js'
 import type { ChangeContext } from './context.js'
 import type { ChangeDiagnostic } from './diagnostic.js'
 
@@ -12,10 +14,17 @@ export const createTakeAway = ({
   roster,
   runner,
   providerFor,
-  stopSignals
+  stopSignals,
+  lifecycle
 }: Pick<
   ChangeContext,
-  'files' | 'processes' | 'roster' | 'runner' | 'providerFor' | 'stopSignals'
+  | 'files'
+  | 'processes'
+  | 'roster'
+  | 'runner'
+  | 'providerFor'
+  | 'stopSignals'
+  | 'lifecycle'
 >) => {
   // An agent this host is not driving is known only by its saved session.
   const savedProvider = (directory: string): Provider | undefined => {
@@ -33,6 +42,8 @@ export const createTakeAway = ({
   const connect = async (directory: string, diagnostic?: ChangeDiagnostic) => {
     const connecting = diagnostic?.('keeper-connect')
     try {
+      // A release never waits for a Keeper that is not exiting.
+      await processes.exited(directory, lifecycle.attachSignal())
       const keeper = await processes.connect(directory)
       connecting?.()
       return keeper
@@ -42,10 +53,10 @@ export const createTakeAway = ({
     }
   }
 
-  return async (
+  const end = async (
     directory: string,
     sessionId: SessionId,
-    slot: Slot | null = 'active',
+    slot: Slot | null,
     diagnostic?: ChangeDiagnostic
   ): Promise<void> => {
     const live = slot === null ? undefined : roster.get(sessionId, slot)
@@ -98,7 +109,13 @@ export const createTakeAway = ({
             })
           // The provider ends what its agent is running before the agent stops.
           await stopSignals.wait(sessionId, signal =>
-            processes.stop(keeper, diagnostic, provider, signal)
+            processes.stop(
+              keeper,
+              diagnostic,
+              provider,
+              signal,
+              lifecycle.attachSignal()
+            )
           )
         } finally {
           keeper.close()
@@ -112,6 +129,40 @@ export const createTakeAway = ({
       )
     }
     if (failure !== undefined) throw failure.error
+  }
+
+  const ending = new Map<string, Promise<unknown>>()
+  /**
+   * Closing the manager can end an agent while an unfinished restart cleans
+   * it up. Two stops of one Keeper would take its lease from each other, so
+   * they take turns: the later one finds what the earlier one left.
+   */
+  return (
+    directory: string,
+    sessionId: SessionId,
+    slot: Slot | null = 'active',
+    diagnostic?: ChangeDiagnostic
+  ): Promise<void> => {
+    const earlier = ending.get(directory)
+    const turn = (async () => {
+      if (
+        earlier !== undefined &&
+        !(await settledBefore(earlier, lifecycle.attachSignal()))
+      )
+        throw new HyperFailure(
+          'hyper-unavailable',
+          'The session manager was released before an earlier stop of this agent finished.',
+          { sessionId }
+        )
+      await end(directory, sessionId, slot, diagnostic)
+    })()
+    // A turn given up at a release leaves the earlier stop in the way.
+    const over = Promise.allSettled([earlier, turn])
+    ending.set(directory, over)
+    void over.then(() => {
+      if (ending.get(directory) === over) ending.delete(directory)
+    })
+    return turn
   }
 }
 export type TakeAway = ReturnType<typeof createTakeAway>

@@ -110,6 +110,7 @@ const fakeHost = (nativeFork: boolean) => {
     guardHistoryEpoch: () => ({
       assertOpen: () => undefined,
       check: () => true,
+      release: () => undefined,
       close: () => undefined
     }),
     *historyPages(view, options) {

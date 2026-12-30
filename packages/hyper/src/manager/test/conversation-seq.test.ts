@@ -26,7 +26,10 @@ import {
 } from '../../host/files/session-history.js'
 import * as keeperHost from '../../host/host.js'
 import { PackedReleases } from '../../host/packed-releases.js'
-import { DurableSessionStore } from '../../host/session-store.js'
+import {
+  DurableSessionStore,
+  openSessionStoreCount
+} from '../../host/session-store.js'
 import type { Incarnation, SourceKey } from '../../keeper/record.js'
 import { incarnation, sessionId } from '../../test/fake-keeper.js'
 import { fixtureDefinition } from '../../test/fake-provider.js'
@@ -64,7 +67,9 @@ const fixture = async (
     providers: [],
     ...(report === undefined ? {} : { report })
   })
-  onTestFinished(() => manager.close())
+  onTestFinished(async () => {
+    await manager.close()
+  })
   return { root, manager, path }
 }
 
@@ -1111,6 +1116,58 @@ test.each([
   }
 })
 
+test('an idle end watch holds no store connection', async () => {
+  const { manager } = await fixture()
+  expect(openSessionStoreCount()).toBe(0)
+  const stop = await manager.subscribe({ sessionId, after: 'end' }, () => {})
+  try {
+    expect(openSessionStoreCount()).toBe(0)
+  } finally {
+    stop()
+  }
+  expect(openSessionStoreCount()).toBe(0)
+})
+
+test('an end watch keeps one store open across a delivery and releases it after', async () => {
+  const { publish } = observeEndWatch()
+  const { manager, path } = await fixture()
+  const seen: number[] = []
+  const received: string[] = []
+  const stop = await manager.subscribe({ sessionId, after: 'end' }, entry => {
+    seen.push(openSessionStoreCount())
+    received.push(entry.id)
+  })
+  try {
+    expect(openSessionStoreCount()).toBe(0)
+    const store = DurableSessionStore.open(path)
+    try {
+      for (const id of ['one', 'two', 'three'])
+        store.appendHistory(id, [
+          makeEntry(
+            sessionId,
+            { type: 'notice', message: id },
+            id,
+            2
+          ) as JsonValue
+        ])
+    } finally {
+      store.close()
+    }
+    publish()
+    await expect.poll(() => received).toEqual(['one', 'two', 'three'])
+    // The first entry can overlap the publish read. Later entries keep the
+    // same pinned guard, and the watch releases it once the queue is empty.
+    expect(seen.length).toBe(3)
+    expect(seen.every(count => count > 0)).toBe(true)
+    expect(seen[1]).toBeLessThanOrEqual(seen[0] ?? 0)
+    expect(seen[2]).toBe(seen[1])
+    await expect.poll(() => openSessionStoreCount()).toBe(0)
+  } finally {
+    stop()
+  }
+  expect(openSessionStoreCount()).toBe(0)
+})
+
 test('an end watch drops on epoch change even without a matching entry', async () => {
   const { publish } = observeEndWatch()
   const { manager, path } = await fixture()
@@ -1274,9 +1331,10 @@ test('getSession returns before reading history with an invalid reader cache', a
 
 test('getSession retains the last turn sequence when the read snapshot falls behind an append', async () => {
   const { manager, path } = await fixture()
-  const store = DurableSessionStore.open(path)
+  let store: DurableSessionStore<JsonValue> | undefined =
+    DurableSessionStore.open(path)
   try {
-    store.appendHistory('turn', [
+    store!.appendHistory('turn', [
       makeEntry(
         sessionId,
         { type: 'turn.started', turnId: 'turn', startedBy: { kind: 'vendor' } },
@@ -1296,7 +1354,7 @@ test('getSession retains the last turn sequence when the read snapshot falls beh
       anchor = entry.id
       if (entry.type !== 'turn.completed') return
       last = entry
-      store.appendHistory('late', [
+      store!.appendHistory('late', [
         makeEntry(
           sessionId,
           { type: 'notice', message: 'after the read snapshot' },
@@ -1312,6 +1370,8 @@ test('getSession retains the last turn sequence when the read snapshot falls beh
     expect(session.lastEntryId).toBe(anchor)
 
     // Changes to saved history invalidate even a matching completion ID.
+    store!.close()
+    store = undefined
     const db = new DatabaseSync(join(path, 'session.sqlite'))
     try {
       db.exec('UPDATE history SET value = value WHERE position = 1')
@@ -1322,7 +1382,7 @@ test('getSession retains the last turn sequence when the read snapshot falls beh
       (await manager.getSession({ sessionId })).lastTurn?.seq
     ).toBeUndefined()
   } finally {
-    store.close()
+    store?.close()
   }
 })
 

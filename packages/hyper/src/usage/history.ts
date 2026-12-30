@@ -184,11 +184,31 @@ type UsageHistorySource<S extends JsonValue> = {
  * true deletes that path. Without pruning, old paths remain in the cache file
  * but are not included in the history sum.
  */
+/**
+ * One whole file in the shared cache, keyed by size and mtime the way
+ * `HistoryCache.file` keys a JSONL file. `state` is the reader's own JSON.
+ * `head` is a second stamp when the records also depend on another file.
+ */
+export type HistoryFileCacheEntry = {
+  size: number
+  mtimeMs: number
+  head: string
+  state: JsonValue
+}
+
 export type HistoryRecordCache = {
   get: (path: string, fingerprint: string) => JsonValue | undefined
   set: (path: string, fingerprint: string, value: JsonValue) => void
   delete: (path: string) => void
   prune: (remove: (path: string) => boolean) => void
+  /**
+   * The size-and-mtime cache. Absent for a caller that only has
+   * fingerprints. Entries live in the same file as the JSONL cache.
+   */
+  file?: {
+    get: (path: string) => HistoryFileCacheEntry | undefined
+    set: (path: string, entry: HistoryFileCacheEntry) => void
+  }
 }
 
 /**
@@ -1009,6 +1029,34 @@ const readWith = async (
           delete: path => {
             if (keyOf(path) in kept) {
               delete kept[keyOf(path)]
+              onChange()
+            }
+          },
+          file: {
+            get: path => {
+              const found = kept[keyOf(path)]
+              if (found === undefined) return undefined
+              return {
+                size: found.size,
+                mtimeMs: found.mtimeMs,
+                head: found.head,
+                state: found.state
+              }
+            },
+            set: (path, entry) => {
+              // Records stay in `state`. The packed rows drop fields a
+              // record reader needs, such as a vendor-reported cost.
+              kept[keyOf(path)] = {
+                size: entry.size,
+                mtimeMs: entry.mtimeMs,
+                head: entry.head,
+                tail: '',
+                read: entry.size,
+                state: entry.state,
+                malformed: 0,
+                pending: 0,
+                records: []
+              }
               onChange()
             }
           },

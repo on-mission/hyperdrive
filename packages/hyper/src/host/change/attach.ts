@@ -1,10 +1,12 @@
 import type { JsonValue, SessionId } from '../../events/values.js'
 import { type Failed, failure } from '../failed.js'
 import { DurableSessionStore, type RestartPlan } from '../session-store.js'
+import { timeStartup } from '../startup-phases.js'
 import { storeOpenFailure } from '../store-migrations/stores.js'
 import { slowWork } from '../store-work.js'
 import type { AbandonReplacement } from './abandon-replacement.js'
 import type { ChangeContext } from './context.js'
+import type { ExitRetries } from './exit-retries.js'
 import type { TakeAway } from './take-away.js'
 
 export type AttachFailure = Failed & { error?: unknown; provider?: string }
@@ -28,10 +30,12 @@ export const createAttach = (
     | 'runner'
   >,
   takeAway: TakeAway,
-  abandonment: AbandonReplacement
+  abandonment: AbandonReplacement,
+  exitRetries: Pick<ExitRetries, 'saved'>
 ) => {
   const { files, lifecycle, roster, providerFor, processes, runner, hooks } =
     context
+  const openOptions = hooks.report === undefined ? undefined : { measure: true }
   const { run, gone: agentGone } = runner
   const { abandonReplacement } = abandonment
   const deferred = new Set<SessionId>()
@@ -121,7 +125,7 @@ export const createAttach = (
           await slowWork(hooks.report, 'prepareHistory', sessionId, () =>
             files.prepareHistory(sessionId, lifecycle.hostSignal())
           )
-        root = DurableSessionStore.open<JsonValue>(directory)
+        root = DurableSessionStore.open<JsonValue>(directory, openOptions)
         const scratch =
           lifecycle.phase() === 'attaching'
             ? root.scratchOwnership()
@@ -149,20 +153,28 @@ export const createAttach = (
           promotion === undefined
             ? directory
             : files.incarnation(sessionId, promotion.incarnation)
-        store =
+        const opened =
           active === directory
             ? root
-            : DurableSessionStore.open<JsonValue>(active)
-        if (store.pendingHistoryRepairs().includes('grok-finished-tools')) {
+            : DurableSessionStore.open<JsonValue>(active, openOptions)
+        store = opened
+        if (
+          timeStartup('deferred-repair', sessionId, () =>
+            opened.pendingHistoryRepairs()
+          ).includes('grok-finished-tools')
+        ) {
           // The Keeper can keep running. Restore its saved tool memory on
           // first use, after the repair has made the history and state agree.
           deferred.add(sessionId)
           store.close()
           return { state: 'skipped' }
         }
-        state = store.state()
-        store.historySummary()
-        store.restoreApprovalFacts()
+        state = timeStartup('index-metadata', sessionId, () => {
+          const next = opened.state()
+          opened.historySummary()
+          opened.restoreApprovalFacts()
+          return next
+        })
       } catch (error) {
         store?.close()
         return { state: 'failed', detail: storeOpenFailure(error) }
@@ -201,6 +213,7 @@ export const createAttach = (
         })
       )
       .then(result => {
+        if (result.state !== 'failed') exitRetries.saved(sessionId)
         if (!wasDeferred) return result
         if (result.state === 'failed') {
           try {

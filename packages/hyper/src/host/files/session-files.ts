@@ -10,6 +10,7 @@ import {
   type HistorySummary,
   type ReplacementPlan
 } from '../session-store.js'
+import { timeStartup } from '../startup-phases.js'
 import type { HistoryRepair } from '../store-migrations/deferred-repair.js'
 
 type Store = DurableSessionStore<JsonValue>
@@ -86,10 +87,13 @@ export const createSessionFiles = (options: {
   const assertAvailable = (id: string) => {
     if (removing.has(id)) throw cancelled(id, 'deleted')
   }
+  const openOptions =
+    options.report === undefined ? undefined : { measure: true }
   const open = (id: string, value?: Incarnation): Store => {
     assertAvailable(id)
     return DurableSessionStore.open<JsonValue>(
-      value === undefined ? root(id) : incarnation(id, value)
+      value === undefined ? root(id) : incarnation(id, value),
+      openOptions
     )
   }
   const pinHistoryReader = (id: string, close?: () => void) => {
@@ -128,12 +132,21 @@ export const createSessionFiles = (options: {
   const removeSessionFiles = async (id: SessionId) => {
     removing.add(id)
     try {
+      // deleteSession calls this only after takeAway has settled and disposed
+      // the live store. All other store opens are scoped and closed before
+      // their synchronous read or write returns.
       // Windows cannot unlink an open SQLite database. Release idle read
       // handles before touching the folder and prevent another from opening.
-      for (const cancel of historyReaders.get(id) ?? []) cancel('deleted')
+      for (const cancel of [...(historyReaders.get(id) ?? [])])
+        cancel('deleted')
       // A running repair is a writer and owns its store until it settles.
       await preparing.get(id)?.catch(() => {})
-      await rm(root(id), { recursive: true, force: true })
+      await rm(root(id), {
+        recursive: true,
+        force: true,
+        maxRetries: 3,
+        retryDelay: 100
+      })
     } finally {
       removing.delete(id)
     }
@@ -300,9 +313,11 @@ export const createSessionFiles = (options: {
     for (const directory of directories) {
       const id = relative(options.sessionsRoot, directory).split(sep)[0]
       if (id === undefined) continue
-      const stores = startupRepairs.get(id) ?? []
-      stores.push(directory)
-      startupRepairs.set(id, stores)
+      timeStartup('deferred-repair', id, () => {
+        const stores = startupRepairs?.get(id) ?? []
+        stores.push(directory)
+        startupRepairs?.set(id, stores)
+      })
     }
   }
   const prepareHistory = (
@@ -426,9 +441,11 @@ export const createSessionFiles = (options: {
   }
   const withEach = <T>(
     id: SessionId,
-    read: (store: Store) => readonly T[]
+    read: (store: Store) => readonly T[],
+    countStores?: (count: number) => void
   ): T[] => {
     const index = open(id)
+    let opened = 1
     try {
       const matches = [...read(index)]
       const promotion = index.promotion()
@@ -442,6 +459,7 @@ export const createSessionFiles = (options: {
           continue
         const store = open(id, plan.result.to)
         try {
+          opened++
           matches.push(...read(store))
         } finally {
           store.close()
@@ -457,6 +475,7 @@ export const createSessionFiles = (options: {
       )
     } finally {
       index.close()
+      countStores?.(opened)
     }
   }
   return {

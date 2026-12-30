@@ -165,7 +165,11 @@ const addSegmentGeneration = (
 
 export const createSessionHistory = (
   files: SessionFiles,
-  report?: (diagnostic: Diagnostic) => void
+  report?: (diagnostic: Diagnostic) => void,
+  /** The attached agent's store, when one is already open for this session. */
+  borrowActive?: (
+    sessionId: SessionId
+  ) => DurableSessionStore<JsonValue> | undefined
 ) => {
   /** What the active store saved after `from`, on the same incarnation. */
   const since = (
@@ -383,6 +387,42 @@ export const createSessionHistory = (
   }
   const clearEpochs = (): void => epochs.clear()
 
+  /**
+   * The archive chain for these open stores. A generation key fences the
+   * shared memo: appends keep the key, so a later check does not walk again.
+   */
+  const rememberedChain = (
+    sessionId: SessionId,
+    index: DurableSessionStore<JsonValue>,
+    store: DurableSessionStore<JsonValue>,
+    promotion: ReturnType<SessionFiles['openActive']>['promotion']
+  ): CachedSequenceChain => {
+    const root = index.historyGeneration()
+    const active = promotion?.incarnation
+    const local = store === index ? root : store.historyGeneration()
+    const rootRows = store === index ? 0 : index.historyRevision()
+    const key = JSON.stringify([root, active, rootRows, local])
+    const token = files.historyCacheToken(sessionId)
+    const cached = epochs.get(sessionId)
+    if (token !== undefined && cached?.key === key && cached.token === token)
+      return cached
+    const prefix: string[] = []
+    const { epoch, base } = boundedChain(
+      sessionId,
+      index,
+      store,
+      promotion,
+      (segment, _start, _last, plan) => {
+        if (plan !== undefined) prefix.push(plan.result.to)
+        if (segment !== store) prefix.push(segment.historyVersion())
+      }
+    )
+    const chain = { key, token: token ?? null, epoch, base, prefix }
+    if (token !== undefined) epochs.set(sessionId, chain)
+    else forgetEpoch(sessionId)
+    return chain
+  }
+
   /** Check the mutable stores and reuse the effective base of their archive chain. */
   const sequenceHead = (
     sessionId: SessionId
@@ -393,31 +433,8 @@ export const createSessionHistory = (
   } => {
     const { index, store, promotion, close } = files.openActive(sessionId)
     try {
-      const root = index.historyGeneration()
-      const active = promotion?.incarnation
-      const local = store === index ? root : store.historyGeneration()
+      const chain = rememberedChain(sessionId, index, store, promotion)
       const physical = store.historyTail()
-      const rootRows = store === index ? 0 : index.historyRevision()
-      const key = JSON.stringify([root, active, rootRows, local])
-      const token = files.historyCacheToken(sessionId)
-      const cached = epochs.get(sessionId)
-      let chain = cached
-      if (token === undefined || chain?.key !== key || chain.token !== token) {
-        const prefix: string[] = []
-        const { epoch, base } = boundedChain(
-          sessionId,
-          index,
-          store,
-          promotion,
-          (segment, _start, _last, plan) => {
-            if (plan !== undefined) prefix.push(plan.result.to)
-            if (segment !== store) prefix.push(segment.historyVersion())
-          }
-        )
-        chain = { key, token: token ?? null, epoch, base, prefix }
-        if (token !== undefined) epochs.set(sessionId, chain)
-        else forgetEpoch(sessionId)
-      }
       const tail = { ...physical, entry: chain.base + physical.position }
       return {
         epoch: chain.epoch,
@@ -434,67 +451,172 @@ export const createSessionHistory = (
   }
   const epoch = (sessionId: SessionId): string => sequenceHead(sessionId).epoch
 
-  /** Pin the mutable SQLite handles. WAL changes trigger a generation check. */
+  /**
+   * Watch one epoch. Checks keep the stores they open, so a read or a
+   * catch-up pays for one open. `release` drops those handles while a watch
+   * is waiting; the next check opens them again. A borrowed agent store is
+   * reused and never closed here. Each check confirms the roster still
+   * returns that same object and that the promotion token is unchanged.
+   * Either change drops the pair and opens the current one before the epoch
+   * is memoized, so a restarted agent or an extending promotion cannot be
+   * read from a store that has already been closed or replaced. Deletion
+   * and folder release still cancel the registration and close whatever
+   * this guard has open.
+   */
   const guardEpoch = (sessionId: SessionId, expected: string) => {
-    let pinned = files.openActive(sessionId)
-    const reader = files.pinHistoryReader(sessionId, () => pinned.close())
-    try {
-      let token = files.historyCacheToken(sessionId)
-      const versions = () => {
-        const root = pinned.index.historyDataVersion()
-        return [
-          root,
-          pinned.store === pinned.index
-            ? root
-            : pinned.store.historyDataVersion()
-        ] as const
+    let held: ReturnType<typeof openForCheck> | undefined
+    let heldToken: symbol | null | undefined
+    const dropHeld = (): void => {
+      const opened = held
+      held = undefined
+      heldToken = undefined
+      opened?.close()
+    }
+    const reader = files.pinHistoryReader(sessionId, dropHeld)
+    let current = true
+    let closed = false
+    const once = (close: () => void) => {
+      let done = false
+      return () => {
+        if (done) return
+        done = true
+        close()
       }
-      const generation = () => {
-        const root = pinned.index.historyGeneration()
-        const active =
-          pinned.store === pinned.index
-            ? root
-            : pinned.store.historyGeneration()
-        return JSON.stringify([root, active])
-      }
-      let [rootVersion, activeVersion] = versions()
-      let savedGeneration = generation()
-      let current = epoch(sessionId) === expected
-      return {
-        assertOpen: reader.assertOpen,
-        check() {
-          reader.assertOpen()
-          if (!current) return false
-          const nextToken = files.historyCacheToken(sessionId)
-          if (nextToken === undefined) return false
-          const [root, active] = versions()
-          if (
-            nextToken === token &&
-            root === rootVersion &&
-            active === activeVersion
-          )
-            return true
-          const nextGeneration = generation()
-          if (nextToken !== token || nextGeneration !== savedGeneration) {
-            current = epoch(sessionId) === expected
-            if (current && nextToken !== token) {
-              const prior = pinned
-              pinned = files.openActive(sessionId)
-              prior.close()
-            }
-            token = nextToken
-            savedGeneration = generation()
+    }
+    const openForCheck = () => {
+      const borrowed = borrowActive?.(sessionId)
+      const rootDir = files.root(sessionId)
+      if (borrowed !== undefined && borrowed.directory === rootDir) {
+        const promotion = borrowed.promotion()
+        if (promotion === undefined)
+          return {
+            index: borrowed,
+            store: borrowed,
+            promotion,
+            borrowed,
+            close: once(() => {})
           }
-          const versionsNow = versions()
-          rootVersion = versionsNow[0]
-          activeVersion = versionsNow[1]
-          return current
-        },
-        close: reader.close
+        const store = files.open(sessionId, promotion.incarnation)
+        return {
+          index: borrowed,
+          store,
+          promotion,
+          borrowed,
+          close: once(() => store.close())
+        }
       }
-    } catch (error) {
-      reader.close()
-      throw error
+      if (borrowed !== undefined) {
+        const index = files.open(sessionId)
+        try {
+          const promotion = index.promotion()
+          const activeDir =
+            promotion === undefined
+              ? rootDir
+              : files.incarnation(sessionId, promotion.incarnation)
+          if (borrowed.directory === activeDir)
+            return {
+              index,
+              store: borrowed,
+              promotion,
+              borrowed,
+              close: once(() => index.close())
+            }
+          const store =
+            promotion === undefined
+              ? index
+              : files.open(sessionId, promotion.incarnation)
+          return {
+            index,
+            store,
+            promotion,
+            borrowed,
+            close: once(() => {
+              if (store !== index) store.close()
+              index.close()
+            })
+          }
+        } catch (error) {
+          index.close()
+          throw error
+        }
+      }
+      const opened = files.openActive(sessionId)
+      return { ...opened, borrowed, close: once(() => opened.close()) }
+    }
+    // Reopen when the roster store or the promotion token changed. The
+    // epoch memo keys off the stores passed in, so a stale pair would
+    // record the new child as an archive and then miss a rewrite there.
+    const ensure = () => {
+      const token = files.historyCacheToken(sessionId)
+      const borrowedNow = borrowActive?.(sessionId)
+      if (
+        held !== undefined &&
+        held.borrowed === borrowedNow &&
+        heldToken === token
+      )
+        return held
+      dropHeld()
+      const opened = openForCheck()
+      held = opened
+      heldToken = token
+      return opened
+    }
+    return {
+      assertOpen: reader.assertOpen,
+      check() {
+        reader.assertOpen()
+        if (closed || !current) return false
+        if (files.historyCacheToken(sessionId) === undefined) {
+          dropHeld()
+          return false
+        }
+        let opened = ensure()
+        // Opening can race a promotion. Do not memoize that pair.
+        let attempts = 2
+        while (attempts > 0) {
+          attempts -= 1
+          const tokenNow = files.historyCacheToken(sessionId)
+          if (
+            tokenNow !== undefined &&
+            tokenNow === heldToken &&
+            borrowActive?.(sessionId) === opened.borrowed
+          )
+            break
+          dropHeld()
+          if (files.historyCacheToken(sessionId) === undefined) return false
+          opened = ensure()
+        }
+        if (files.historyCacheToken(sessionId) === undefined) {
+          dropHeld()
+          return false
+        }
+        try {
+          reader.assertOpen()
+          current =
+            rememberedChain(
+              sessionId,
+              opened.index,
+              opened.store,
+              opened.promotion
+            ).epoch === expected
+          reader.assertOpen()
+          if (!current) dropHeld()
+          return current
+        } catch (error) {
+          dropHeld()
+          throw error
+        }
+      },
+      /** Drop the stores opened for checks. The next check opens them again. */
+      release() {
+        if (!closed) dropHeld()
+      },
+      close() {
+        if (closed) return
+        closed = true
+        dropHeld()
+        reader.close()
+      }
     }
   }
 
@@ -935,14 +1057,42 @@ export const createSessionHistory = (
     sessionId: SessionId
     operationId: string
     entries: readonly JsonValue[]
-  }) =>
-    files.withActive(input.sessionId, (store, index) => {
-      const promotion = index.promotion()
-      store.appendHistory(input.operationId, input.entries)
-      return {
-        historyRevision: (promotion?.historyBase ?? 0) + store.historyRevision()
+  }) => {
+    const started = report === undefined ? 0 : performance.now()
+    let opened = false
+    try {
+      return files.withActive(input.sessionId, (store, index) => {
+        opened = true
+        const promotion = index.promotion()
+        store.appendHistory(input.operationId, input.entries, report)
+        return {
+          historyRevision:
+            (promotion?.historyBase ?? 0) + store.historyRevision()
+        }
+      })
+    } catch (error) {
+      if (!opened && report !== undefined) {
+        const elapsed = performance.now() - started
+        if (elapsed >= 500) {
+          const code =
+            error instanceof Error &&
+            'errcode' in error &&
+            typeof error.errcode === 'number'
+              ? ` sqliteExtendedCode=${error.errcode}`
+              : ''
+          try {
+            report({
+              sessionId: input.sessionId,
+              message: `Slow store work appendHistory session=${input.sessionId} incarnation=unknown connectionId=unknown journalMode=unknown openMs=${elapsed.toFixed(1)}${code}`
+            })
+          } catch {
+            // Diagnostic observers cannot change the result of store work.
+          }
+        }
       }
-    })
+      throw error
+    }
+  }
   const confirmedMessage = (
     sessionId: SessionId,
     incarnation: Incarnation,

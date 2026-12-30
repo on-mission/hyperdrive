@@ -88,8 +88,16 @@ export const createSessionLookup = (files: SessionFiles) => {
     }
   }
 
-  const commandEvents = (sessionId: SessionId, commandId: string) =>
-    files.withEach(sessionId, store => store.commandEvents(commandId))
+  const commandEvents = (
+    sessionId: SessionId,
+    commandId: string,
+    countStores?: (count: number) => void
+  ) =>
+    files.withEach(
+      sessionId,
+      store => store.commandEvents(commandId),
+      countStores
+    )
   const lastTurn = (sessionId: SessionId, turnId: string) =>
     files
       .withEach(sessionId, store => {

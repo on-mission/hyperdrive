@@ -1,6 +1,7 @@
 import { tryit } from 'radash'
 import type { JsonValue, SessionId } from '../../events/values.js'
 import type { DurableSessionStore, HistorySummary } from '../session-store.js'
+import { timeStartup } from '../startup-phases.js'
 import type { SessionFiles } from './session-files.js'
 
 export type SavedSnapshotTiming = {
@@ -50,8 +51,12 @@ const readSnapshot = <Extra extends object>(
     files.openActive(id)
   )
   try {
-    const state = timed('snapshotState', () => store.snapshotState())
-    const current = timed('historySummary', () => store.historySummary())
+    const state = timed('snapshotState', () =>
+      timeStartup('index-metadata', id, () => store.snapshotState())
+    )
+    const current = timed('historySummary', () =>
+      timeStartup('index-metadata', id, () => store.historySummary())
+    )
     const currentVendorId = state.resume?.vendorSessionId
     let start = current.start
     let forkedFrom = current.forkedFrom
@@ -76,9 +81,11 @@ const readSnapshot = <Extra extends object>(
       resume?: Parameters<Store['savedBindings']>[0]
     ) =>
       timed('savedBindings', () =>
-        bindingMode === 'narrow'
-          ? from.savedViewBindings(resume)
-          : from.savedBindings(resume)
+        timeStartup('index-metadata', id, () =>
+          bindingMode === 'narrow'
+            ? from.savedViewBindings(resume)
+            : from.savedBindings(resume)
+        )
       )
     const bindingIds = (
       bindings: ReturnType<Store['savedViewBindings']> | undefined
@@ -96,7 +103,9 @@ const readSnapshot = <Extra extends object>(
           () => ({
             bindings: bindings(index),
             summary: pastSummary(
-              timed('historySummary', () => index.historySummary())
+              timed('historySummary', () =>
+                timeStartup('index-metadata', id, () => index.historySummary())
+              )
             )
           }),
           { mode: bindingMode, historyVersion: () => index.historyVersion() }
@@ -132,7 +141,11 @@ const readSnapshot = <Extra extends object>(
                 if (bindingsError !== undefined)
                   files.reportPreviousError(id, to, bindingsError)
                 const [summaryError, summary] = tryit(() =>
-                  timed('historySummary', () => previous.historySummary())
+                  timed('historySummary', () =>
+                    timeStartup('index-metadata', id, () =>
+                      previous.historySummary()
+                    )
+                  )
                 )()
                 if (summaryError !== undefined)
                   files.reportPreviousError(id, to, summaryError)
@@ -241,7 +254,9 @@ export const savedSnapshot = (
     view === true ? 'full' : 'none',
     timing,
     (store, current, promotion, timed) => {
-      const state = timed('state', () => store.state())
+      const state = timed('state', () =>
+        timeStartup('index-metadata', id, () => store.state())
+      )
       const position = store.historyRevision()
       const historyRevision = (promotion?.historyBase ?? 0) + position
       const incarnation = store.definition.incarnation
@@ -297,11 +312,12 @@ export const savedListSnapshot = (files: SessionFiles, id: SessionId) => {
     id,
     'list',
     undefined,
-    store => ({
-      definition: store.definition,
-      deferred: store.deferredViewFacts(),
-      scratch: store.scratchOwnership() !== undefined
-    })
+    store =>
+      timeStartup('index-metadata', id, () => ({
+        definition: store.definition,
+        deferred: store.deferredViewFacts(),
+        scratch: store.scratchOwnership() !== undefined
+      }))
   )
   if (listBase === undefined) throw new Error('Missing list snapshot metadata.')
   return { ...saved, base: listBase }

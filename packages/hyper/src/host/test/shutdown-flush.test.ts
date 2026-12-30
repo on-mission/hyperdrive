@@ -56,8 +56,10 @@ test.each([
   const takeAway = createTakeAway({
     processes: {
       connect: async () => ({ ...keeper.connect(), close() {} }),
+      exited: async () => {},
       stop: async () => {}
     },
+    lifecycle: { attachSignal: () => undefined },
     stopSignals: { wait: (_id: string, stop: () => Promise<void>) => stop() },
     roster,
     runner,

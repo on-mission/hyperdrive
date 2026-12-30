@@ -52,6 +52,7 @@ import type {
   Seq,
   SourceKey
 } from '../keeper/record.js'
+import type { Diagnostic } from '../manager/public.js'
 import type {
   BeforeResume,
   ForkPoint,
@@ -96,6 +97,7 @@ import {
   rawHistoryWriteBudget
 } from './raw-history-codec.js'
 import { decodeSavedValue, encodeSavedValue } from './saved-value.js'
+import { startupSessionDirectoryId, timeStartup } from './startup-phases.js'
 import { repairCodexToolPages } from './store-migrations/9-codex-tool-page.js'
 import { repairGrokFinishedTools } from './store-migrations/11-grok-finished-tools.js'
 import { messageTailSchema } from './store-migrations/12-message-tail.js'
@@ -551,19 +553,50 @@ const storeBusyTimeoutMs = 1_000
 // Keep the rollback journal between commits instead of creating and
 // deleting it each time: the same durability, without a file create and
 // unlink per commit, which file indexers on macOS watch and can stall.
-const openStoreFile = (file: string): DatabaseSync => {
-  const db = new DatabaseSync(file, { timeout: storeBusyTimeoutMs })
+const openSessionStores = new Set<DatabaseSync>()
+
+/** Session stores this process still has open. Page caches live with these. */
+export const openSessionStoreCount = (): number => openSessionStores.size
+
+const retainSessionStore = (db: DatabaseSync): void => {
+  openSessionStores.add(db)
+}
+
+const releaseSessionStore = (db: DatabaseSync): void => {
+  openSessionStores.delete(db)
+}
+
+let connectionId = 0
+class SessionDatabase extends DatabaseSync {
+  readonly connectionId = ++connectionId
+  journalMode: unknown = 'unknown'
+  openMs = 0
+  pragmaMs = 0
+  device?: number
+  inode?: number
+}
+const openStoreFile = (file: string, measure: boolean): DatabaseSync => {
+  const started = measure ? performance.now() : 0
+  const db = measure
+    ? new SessionDatabase(file, { timeout: storeBusyTimeoutMs })
+    : new DatabaseSync(file, { timeout: storeBusyTimeoutMs })
+  const opened = measure ? performance.now() : 0
+  if (db instanceof SessionDatabase) db.openMs = opened - started
   try {
     // Only the default mode changes; a store someone put in WAL stays there.
     const mode = db.prepare('PRAGMA journal_mode').get()?.['journal_mode']
-    if (mode === 'delete')
-      // A large transaction would otherwise leave an equally large journal.
+    if (db instanceof SessionDatabase) db.journalMode = mode
+    if (mode === 'delete') {
       db.exec(
         'PRAGMA journal_mode = PERSIST; PRAGMA journal_size_limit = 1048576'
       )
+      if (db instanceof SessionDatabase) db.journalMode = 'persist'
+    }
   } catch (error) {
     db.close()
     throw error
+  } finally {
+    if (db instanceof SessionDatabase) db.pragmaMs = performance.now() - opened
   }
   return db
 }
@@ -638,6 +671,7 @@ export class DurableSessionStore<Body extends JsonValue> {
         saveCommand.run(key, this.encode(entry), Number(commandIsOpen(entry)))
       )
     }
+    retainSessionStore(db)
     this.ledger = new TableSessionLedger(
       table<ToolEntry>(db, 'tools', this.encode, this.write),
       {
@@ -677,10 +711,11 @@ export class DurableSessionStore<Body extends JsonValue> {
 
   static create<Body extends JsonValue>(
     directory: string,
-    definition: SessionDefinition
+    definition: SessionDefinition,
+    measure = false
   ): DurableSessionStore<Body> {
     mkdirSync(directory, { recursive: true, mode: 0o700 })
-    const db = openStoreFile(join(directory, 'session.sqlite'))
+    const db = openStoreFile(join(directory, 'session.sqlite'), measure)
     try {
       db.exec(`
         BEGIN;
@@ -744,6 +779,7 @@ export class DurableSessionStore<Body extends JsonValue> {
       store.updateView({ refresh: true })
       return store
     } catch (error) {
+      releaseSessionStore(db)
       db.close()
       throw error
     }
@@ -757,14 +793,23 @@ export class DurableSessionStore<Body extends JsonValue> {
    */
   static open<Body extends JsonValue>(
     directory: string,
-    options: { migrate?: boolean } = {}
+    options: { migrate?: boolean; measure?: boolean } = {}
   ): DurableSessionStore<Body> {
     const file = join(directory, 'session.sqlite')
-    statSync(file)
-    const db = openStoreFile(file)
+    const sessionId = startupSessionDirectoryId(directory)
+    const measured = options.measure === true
+    const started = measured ? performance.now() : 0
+    const info = statSync(file)
+    const db = timeStartup('store-open', sessionId, () =>
+      openStoreFile(file, measured)
+    )
+    if (db instanceof SessionDatabase) {
+      db.device = info.dev
+      db.inode = info.ino
+    }
     try {
-      const found = Number(
-        db.prepare('PRAGMA user_version').get()?.['user_version']
+      const found = timeStartup('store-open', sessionId, () =>
+        Number(db.prepare('PRAGMA user_version').get()?.['user_version'])
       )
       if (!Number.isSafeInteger(found) || found > sessionStoreVersion)
         throw new HyperFailure(
@@ -796,25 +841,32 @@ export class DurableSessionStore<Body extends JsonValue> {
             'hyper-unavailable',
             `This session store (version ${found}) has not been brought up to version ${sessionStoreVersion} yet.`
           )
-        return migrateStore(
-          db,
-          found,
-          sessionStoreVersion,
-          () => {
-            const store = open()
-            store.state()
-            store.historySummary()
-            store.promotion()
-            store.replacements()
-            return store
-          },
-          storeSession(directory)
+        const session = storeSession(directory)
+        return timeStartup('store-open', sessionId, () =>
+          migrateStore(
+            db,
+            found,
+            sessionStoreVersion,
+            () => {
+              const store = open()
+              store.state()
+              store.historySummary()
+              store.promotion()
+              store.replacements()
+              return store
+            },
+            session
+          )
         )
       }
-      return open()
+      return timeStartup('store-open', sessionId, () => open())
     } catch (error) {
+      releaseSessionStore(db)
       db.close()
       throw error
+    } finally {
+      if (db instanceof SessionDatabase)
+        db.openMs = performance.now() - started - db.pragmaMs
     }
   }
 
@@ -850,7 +902,13 @@ export class DurableSessionStore<Body extends JsonValue> {
     result: 'COMMIT' | 'ROLLBACK',
     definition?: SessionDefinition
   ): void {
-    this.db.exec(result)
+    const sample = this.writeSample && result === 'COMMIT'
+    const started = sample ? performance.now() : 0
+    try {
+      this.db.exec(result)
+    } finally {
+      if (sample) this.commitMs += performance.now() - started
+    }
     const pending = this.pendingView
     delete this.pendingView
     if (result === 'ROLLBACK') return
@@ -1883,10 +1941,43 @@ export class DurableSessionStore<Body extends JsonValue> {
     if (finished) this.updateDeferredView(id, null)
   }
 
+  private declare writeSample: boolean | undefined
+  private declare rawInsertMs: number
+  private declare mainInsertMs: number
+  private declare lookupInsertMs: number
+  private declare beginMs: number
+  private declare commitMs: number
+  private declare writeError: unknown
+
+  private sampleWrite(): void {
+    this.writeSample = true
+    this.rawInsertMs = this.mainInsertMs = this.lookupInsertMs = 0
+    this.beginMs = this.commitMs = 0
+    this.writeError = undefined
+  }
+
+  writeDiagnostics(): string {
+    const error = this.writeError
+    const db = this.db instanceof SessionDatabase ? this.db : undefined
+    const code =
+      error instanceof Error &&
+      'errcode' in error &&
+      typeof error.errcode === 'number'
+        ? ` sqliteExtendedCode=${error.errcode}`
+        : ''
+    return `connectionId=${db?.connectionId ?? 'unknown'} storeDevice=${db?.device ?? 'unknown'} storeInode=${db?.inode ?? 'unknown'} journalMode=${db?.journalMode ?? 'unknown'} openMs=${db?.openMs.toFixed(1) ?? 'unknown'} pragmaMs=${db?.pragmaMs.toFixed(1) ?? 'unknown'} beginSqlMs=${this.beginMs.toFixed(1)} rawInsertMs=${this.rawInsertMs.toFixed(1)} mainInsertMs=${this.mainInsertMs.toFixed(1)} lookupInsertMs=${this.lookupInsertMs.toFixed(1)} commitSqlMs=${this.commitMs.toFixed(1)}${code}`
+  }
+
   private transaction(work: () => void | boolean): void {
-    this.db.exec('BEGIN IMMEDIATE')
+    const started = this.writeSample ? performance.now() : 0
     try {
-      this.finishTransaction(work() === false ? 'ROLLBACK' : 'COMMIT')
+      this.db.exec('BEGIN IMMEDIATE')
+    } finally {
+      if (this.writeSample) this.beginMs += performance.now() - started
+    }
+    try {
+      const result = work() === false ? 'ROLLBACK' : 'COMMIT'
+      this.finishTransaction(result)
     } catch (error) {
       this.finishTransaction('ROLLBACK')
       throw error
@@ -2776,43 +2867,56 @@ export class DurableSessionStore<Body extends JsonValue> {
     // A new row's raw companion precedes the history insert. Raw inserted
     // at an existing history position is a rewrite instead.
     const position = this.historyRevision() + 1
-    if (raw !== undefined) {
-      const bytes = this.encode(raw)
-      const grokToolUpdate =
-        (source === 'keeper' || source === 'seed') &&
-        row.definition.providerId === grokProviderId &&
-        row.type === 'batch' &&
-        row.batch.raw.some(({ frame }) => {
-          const method = fieldsOf(frame)?.['method']
-          if (
-            method !== 'session/update' &&
-            method !== '_x.ai/session/update' &&
-            method !== '_x.ai/session_notification'
+    let started = this.writeSample ? performance.now() : 0
+    try {
+      if (raw !== undefined) {
+        const bytes = this.encode(raw)
+        const grokToolUpdate =
+          (source === 'keeper' || source === 'seed') &&
+          row.definition.providerId === grokProviderId &&
+          row.type === 'batch' &&
+          row.batch.raw.some(({ frame }) => {
+            const method = fieldsOf(frame)?.['method']
+            if (
+              method !== 'session/update' &&
+              method !== '_x.ai/session/update' &&
+              method !== '_x.ai/session_notification'
+            )
+              return false
+            const params = fieldsOf(fieldsOf(frame)?.['params'])
+            return (
+              fieldsOf(params?.['update'])?.['sessionUpdate'] ===
+              'tool_call_update'
+            )
+          })
+        const manifest = grokToolUpdate
+          ? this.rawCodec.encode(bytes, position, rawBudget)
+          : undefined
+        this.db
+          .prepare(
+            'INSERT INTO history_raw (position, value, codec) VALUES (?, ?, ?)'
           )
-            return false
-          const params = fieldsOf(fieldsOf(frame)?.['params'])
-          return (
-            fieldsOf(params?.['update'])?.['sessionUpdate'] ===
-            'tool_call_update'
+          .run(
+            position,
+            manifest ?? bytes,
+            manifest === undefined ? literalRawHistory : chunkedRawHistory
           )
-        })
-      const manifest = grokToolUpdate
-        ? this.rawCodec.encode(bytes, position, rawBudget)
-        : undefined
-      this.db
-        .prepare(
-          'INSERT INTO history_raw (position, value, codec) VALUES (?, ?, ?)'
-        )
-        .run(
-          position,
-          manifest ?? bytes,
-          manifest === undefined ? literalRawHistory : chunkedRawHistory
-        )
+      }
+    } finally {
+      if (this.writeSample) {
+        const ended = performance.now()
+        if (raw !== undefined) this.rawInsertMs += ended - started
+        started = ended
+      }
     }
-    this.insertHistory ??= this.db.prepare(
-      'INSERT INTO history(position, binding, source, seq, value) VALUES (?, ?, ?, ?, ?)'
-    )
-    this.insertHistory.run(position, binding, source, seq, this.encode(value))
+    try {
+      this.insertHistory ??= this.db.prepare(
+        'INSERT INTO history(position, binding, source, seq, value) VALUES (?, ?, ?, ?, ?)'
+      )
+      this.insertHistory.run(position, binding, source, seq, this.encode(value))
+    } finally {
+      if (this.writeSample) this.mainInsertMs += performance.now() - started
+    }
     timing?.phase('historyRows')
 
     const lookupDisplay = (
@@ -2853,84 +2957,95 @@ export class DurableSessionStore<Body extends JsonValue> {
       if (parsed.data.type === 'usage')
         this.lookup('usage', parsed.data.turnId, binding, position, offset)
     }
-    if (row.type === 'batch')
-      for (const [offset, event] of row.batch.display.entries())
-        lookupDisplay(event.event, offset)
-    if (row.type === 'change') {
-      const fields = fieldsOf(row.change)
-      lookupDisplay(fields, -1)
-      const command = commandOf(fields)
-      if (command !== null) this.lookup('command', command, binding, position)
-      if (typeof fields?.['id'] === 'string')
-        this.lookup('event', fields['id'], binding, position)
-      if (typeof fields?.['approvalId'] === 'string')
-        this.lookup('approval', fields['approvalId'], binding, position)
-      if (
-        fields?.['type'] === 'turn.completed' &&
-        typeof fields['turnId'] === 'string'
-      )
-        this.lookup('turn-completed', fields['turnId'], binding, position)
-    } else if (source === 'keeper') {
-      for (const [offset, event] of row.batch.display.entries()) {
-        this.lookup(
-          'display-key',
-          event.key,
-          binding,
-          position,
-          offset,
-          event.type === 'final' ? 'final' : null
+    if (this.writeSample) started = performance.now()
+    try {
+      if (row.type === 'batch')
+        for (const [offset, event] of row.batch.display.entries())
+          lookupDisplay(event.event, offset)
+      if (row.type === 'change') {
+        const fields = fieldsOf(row.change)
+        lookupDisplay(fields, -1)
+        const command = commandOf(fields)
+        if (command !== null) this.lookup('command', command, binding, position)
+        if (typeof fields?.['id'] === 'string')
+          this.lookup('event', fields['id'], binding, position)
+        if (typeof fields?.['approvalId'] === 'string')
+          this.lookup('approval', fields['approvalId'], binding, position)
+        if (
+          fields?.['type'] === 'turn.completed' &&
+          typeof fields['turnId'] === 'string'
         )
-        if (event.type === 'final')
+          this.lookup('turn-completed', fields['turnId'], binding, position)
+      } else if (source === 'keeper') {
+        for (const [offset, event] of row.batch.display.entries()) {
           this.lookup(
-            'final-item',
-            event.vendorItemId,
+            'display-key',
+            event.key,
             binding,
             position,
-            offset
+            offset,
+            event.type === 'final' ? 'final' : null
           )
-        if (
-          event.event.type === 'turn.completed' &&
-          typeof event.event['turnId'] === 'string'
-        )
-          this.lookup(
-            'turn-completed',
-            event.event['turnId'],
-            binding,
-            position
+          if (event.type === 'final')
+            this.lookup(
+              'final-item',
+              event.vendorItemId,
+              binding,
+              position,
+              offset
+            )
+          if (
+            event.event.type === 'turn.completed' &&
+            typeof event.event['turnId'] === 'string'
           )
-      }
-      for (const [offset, entry] of row.batch.raw.entries())
-        this.lookup('raw-key', entry.key, binding, position, offset)
-      for (const end of row.batch.ends)
-        this.lookup('turn-completed', end.turnId, binding, position)
-      for (const start of row.batch.starts ?? [])
-        if (start.commandId !== undefined)
+            this.lookup(
+              'turn-completed',
+              event.event['turnId'],
+              binding,
+              position
+            )
+        }
+        for (const [offset, entry] of row.batch.raw.entries())
+          this.lookup('raw-key', entry.key, binding, position, offset)
+        for (const end of row.batch.ends)
+          this.lookup('turn-completed', end.turnId, binding, position)
+        for (const start of row.batch.starts ?? [])
+          if (start.commandId !== undefined)
+            this.lookup(
+              'prompt-start',
+              start.commandId,
+              binding,
+              position,
+              -1,
+              start.turnId
+            )
+        for (const id of row.batch.promptsNotStarted ?? []) {
+          const reason = row.batch.promptRejections?.[id]
           this.lookup(
-            'prompt-start',
-            start.commandId,
+            'prompt-rejection',
+            id,
             binding,
             position,
             -1,
-            start.turnId
+            reason === undefined ? null : JSON.stringify(reason)
           )
-      for (const id of row.batch.promptsNotStarted ?? []) {
-        const reason = row.batch.promptRejections?.[id]
-        this.lookup(
-          'prompt-rejection',
-          id,
-          binding,
-          position,
-          -1,
-          reason === undefined ? null : JSON.stringify(reason)
-        )
+        }
+        for (const [offset, settings] of (row.batch.settings ?? []).entries())
+          if (settings.commandId !== undefined)
+            this.lookup(
+              'settings',
+              settings.commandId,
+              binding,
+              position,
+              offset
+            )
+        for (const [offset, tools] of (row.batch.hostTools ?? []).entries())
+          this.lookup('host-tools', tools.commandId, binding, position, offset)
+      } else if (messageKey !== undefined) {
+        this.lookup('message', messageKey, binding, position)
       }
-      for (const [offset, settings] of (row.batch.settings ?? []).entries())
-        if (settings.commandId !== undefined)
-          this.lookup('settings', settings.commandId, binding, position, offset)
-      for (const [offset, tools] of (row.batch.hostTools ?? []).entries())
-        this.lookup('host-tools', tools.commandId, binding, position, offset)
-    } else if (messageKey !== undefined) {
-      this.lookup('message', messageKey, binding, position)
+    } finally {
+      if (this.writeSample) this.lookupInsertMs += performance.now() - started
     }
     timing?.phase('historyLookup')
     if (row.type === 'batch')
@@ -2944,52 +3059,84 @@ export class DurableSessionStore<Body extends JsonValue> {
     return position
   }
 
-  appendHistory(operationId: string, entries: readonly JsonValue[]): void {
-    this.transaction(() => {
-      const binding = this.definition.incarnation
-      const existing = this.db
-        .prepare(
-          'SELECT first, count FROM append_operations WHERE binding = ? AND id = ?'
-        )
-        .get(binding, operationId)
-      if (existing !== undefined) {
-        const first = Number(existing['first'])
-        const saved =
-          existing['count'] === entries.length
-            ? this.historyRange(first - 1, first + entries.length - 1, true)
-            : []
-        if (
-          existing['count'] !== entries.length ||
-          !isDeepStrictEqual(
-            saved.map(row => (row.type === 'change' ? row.change : undefined)),
-            entries
+  appendHistory(
+    operationId: string,
+    entries: readonly JsonValue[],
+    report?: (diagnostic: Diagnostic) => void
+  ): void {
+    const start = report === undefined ? 0 : performance.now()
+    if (report !== undefined) this.sampleWrite()
+    try {
+      this.transaction(() => {
+        const binding = this.definition.incarnation
+        const existing = this.db
+          .prepare(
+            'SELECT first, count FROM append_operations WHERE binding = ? AND id = ?'
           )
-        )
-          throw new Error('History operation ID already has different input.')
-        return
-      }
-      this.db
-        .prepare('INSERT INTO append_operations VALUES (?, ?, ?, ?)')
-        .run(binding, operationId, this.historyRevision() + 1, entries.length)
-      const state = this.snapshotState()
-      const added = entries.map(change => {
-        const row = {
-          type: 'change' as const,
-          resume: state.resume,
-          definition: this.definition,
-          incarnation: binding,
-          change
+          .get(binding, operationId)
+        if (existing !== undefined) {
+          const first = Number(existing['first'])
+          const saved =
+            existing['count'] === entries.length
+              ? this.historyRange(first - 1, first + entries.length - 1, true)
+              : []
+          if (
+            existing['count'] !== entries.length ||
+            !isDeepStrictEqual(
+              saved.map(row =>
+                row.type === 'change' ? row.change : undefined
+              ),
+              entries
+            )
+          )
+            throw new Error('History operation ID already has different input.')
+          return
         }
-        return {
-          ...row,
-          cursor: {
-            entry: this.writeHistory('local', row, null),
-            eventIndex: null
+        this.db
+          .prepare('INSERT INTO append_operations VALUES (?, ?, ?, ?)')
+          .run(binding, operationId, this.historyRevision() + 1, entries.length)
+        const state = this.snapshotState()
+        const added = entries.map(change => {
+          const row = {
+            type: 'change' as const,
+            resume: state.resume,
+            definition: this.definition,
+            incarnation: binding,
+            change
+          }
+          return {
+            ...row,
+            cursor: {
+              entry: this.writeHistory('local', row, null),
+              eventIndex: null
+            }
+          }
+        })
+        this.advanceHistory(added.length, added)
+      })
+    } catch (error) {
+      if (this.writeSample) this.writeError = error
+      throw error
+    } finally {
+      if (report !== undefined) {
+        this.writeSample = false
+        const db = this.db instanceof SessionDatabase ? this.db : undefined
+        const syncMs =
+          performance.now() - start + (db?.openMs ?? 0) + (db?.pragmaMs ?? 0)
+        if (syncMs >= 500) {
+          const { sessionId, incarnation } = this.definition
+          const endedAt = Date.now()
+          try {
+            report({
+              sessionId,
+              message: `Slow store work appendHistory session=${sessionId} incarnation=${incarnation} startedAt=${new Date(endedAt - syncMs).toISOString()} endedAt=${new Date(endedAt).toISOString()} syncMs=${syncMs.toFixed(1)} ${this.writeDiagnostics()}`
+            })
+          } catch {
+            // Diagnostic observers cannot change a store operation's result.
           }
         }
-      })
-      this.advanceHistory(added.length, added)
-    })
+      }
+    }
   }
 
   private recordUserMessage(
@@ -3673,10 +3820,16 @@ export class DurableSessionStore<Body extends JsonValue> {
   ): Promise<void> {
     const { unconfirmedSteers = [], ...batch } = input
     const slice = timing?.start()
+    if (timing !== undefined) this.sampleWrite()
     let began = false
     try {
-      this.db.exec('BEGIN IMMEDIATE')
-      began = true
+      const started = this.writeSample ? performance.now() : 0
+      try {
+        this.db.exec('BEGIN IMMEDIATE')
+        began = true
+      } finally {
+        if (this.writeSample) this.beginMs += performance.now() - started
+      }
       slice?.phase('begin')
       const current = this.state()
       if (current.savedSeq !== null && batch.savedSeq <= current.savedSeq)
@@ -3875,14 +4028,17 @@ export class DurableSessionStore<Body extends JsonValue> {
         latestTools === undefined ? undefined : definition
       )
     } catch (error) {
+      if (this.writeSample) this.writeError = error
       if (began) this.finishTransaction('ROLLBACK')
       throw error
     } finally {
+      if (timing !== undefined) this.writeSample = false
       slice?.end('finishTransaction')
     }
   }
 
   close(): void {
+    releaseSessionStore(this.db)
     this.db.close()
   }
 }

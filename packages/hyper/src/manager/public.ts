@@ -87,6 +87,8 @@ export const createSessionManager = async <
     ...(options.onStoreMigration === undefined
       ? {}
       : { onStoreMigration: options.onStoreMigration }),
-    ...(options.report === undefined ? {} : { report: options.report })
+    ...(options.report === undefined
+      ? {}
+      : { report: options.report, startupReport: options.report })
   })
 }

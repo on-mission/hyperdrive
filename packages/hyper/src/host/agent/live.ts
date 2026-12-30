@@ -21,6 +21,7 @@ import type {
   SettingsResult,
   WorkResult
 } from '../../providers/contract.js'
+import type { ExitRetries } from '../change/exit-retries.js'
 import { CommandInbox } from '../commands.js'
 import { type Failed, failure } from '../failed.js'
 import {
@@ -133,6 +134,12 @@ export type LiveAgent = {
   lastKeeper?: Promise<KeeperClient | null>
   /** The pump saved all of it. Otherwise `saveRest` still has to. */
   recordSaved?: true
+  /** It exited, and Keeper still holds rows that are not saved. */
+  recordUnread?: true
+  /** The pump ended because it could no longer reach its Keeper. */
+  keeperLost?: true
+  /** The record is saved, but the Keeper could not be stopped. */
+  stopFailed?: true
   readonly tools: ReturnType<typeof createAppTools>
   readonly requests: Map<RequestId, OpenRequest>
   /** Requests the fold has opened and not closed, before the pump exposes them. */
@@ -175,7 +182,8 @@ export const createAgentRunner = ({
   processes,
   socketRoot,
   nodeBinary,
-  goalReplies
+  goalReplies,
+  exitRetries
 }: {
   hooks: HostHooks
   files: SessionFiles
@@ -186,7 +194,9 @@ export const createAgentRunner = ({
   socketRoot: string
   nodeBinary: string
   goalReplies: GoalReplies
+  exitRetries: Pick<ExitRetries, 'isNews' | 'keeperLost' | 'stopFailed'>
 }) => {
+  const openOptions = hooks.report === undefined ? undefined : { measure: true }
   const createLive = ({
     store,
     keeper,
@@ -313,6 +323,14 @@ export const createAgentRunner = ({
     live.controller.signal.addEventListener('abort', abortKeeper, {
       once: true
     })
+    const stopEnded = async () => {
+      const failed = await processes.stopEnded(
+        store.directory,
+        live.controller.signal,
+        lifecycle.attachSignal()
+      )
+      if (failed !== null) live.stopFailed = true
+    }
     live.result = drive(provider, {
       socketRoot,
       nodeBinary,
@@ -326,7 +344,7 @@ export const createAgentRunner = ({
         if (publish) hooks.onLive?.(sessionId, foldedDurableSeq)
         ready.resolve('ready')
       },
-      async onExited(exit, lease, evidence) {
+      async onExited(exit, _lease, evidence) {
         if (!evidence.stopped) {
           const { code: status, signal } = exit
           const { stderr } = evidence
@@ -347,11 +365,7 @@ export const createAgentRunner = ({
         // later host can finish this cleanup if we die before the stop.
         if (live.visible) await gone(store, exitFailure)
         else store.markExited()
-        try {
-          await keeper.stop(lease, 0)
-        } catch {
-          // An explicit stop can close the control connection concurrently.
-        }
+        await stopEnded()
         try {
           hooks.onExited?.(sessionId, exit)
         } catch {
@@ -380,9 +394,15 @@ export const createAgentRunner = ({
           if (publish && result?.failure.code === 'watch-closed') {
             const identity = await keeper.identify().catch(() => null)
             if (identity !== null && identity.child === null) {
-              await gone(store)
-              await processes.stop(keeper).catch(() => undefined)
-              result = null
+              // With rows still unsaved, Keeper stays until they are read.
+              if ((identity.durableSeq ?? -1) > (store.state().savedSeq ?? -1))
+                live.recordUnread = true
+              else {
+                await gone(store)
+                await stopEnded()
+                result = null
+                delete live.recordUnread
+              }
             }
           }
           live.ready = false
@@ -403,7 +423,7 @@ export const createAgentRunner = ({
           if (result !== null) {
             live.failure = result.failure
             try {
-              if (live.visible)
+              if (live.visible && exitRetries.isNews(sessionId, result.failure))
                 hooks.onFailure?.(sessionId, result.failure, {
                   provider: provider.id,
                   options: result.options,
@@ -412,6 +432,17 @@ export const createAgentRunner = ({
             } catch {
               /* Observer only. */
             }
+          }
+          // After an abort, whoever asked for it deals with the Keeper.
+          if (publish && !live.controller.signal.aborted) {
+            if (live.stopFailed)
+              exitRetries.stopFailed(sessionId, store.directory)
+            else if (result !== null && live.keeperLost)
+              exitRetries.keeperLost(
+                sessionId,
+                result.failure,
+                live.recordUnread === true
+              )
           }
           return (
             result ??
@@ -558,14 +589,14 @@ export const createAgentRunner = ({
     await keeper.acquire(maxEpochSeen + 1, protocolVersion)
     const { durableSeq } = await keeper.identify()
     const save = async (): Promise<Failed | null> => {
-      let store = DurableSessionStore.open<JsonValue>(directory)
+      let store = DurableSessionStore.open<JsonValue>(directory, openOptions)
       try {
         const { savedSeq } = store.state()
         if (durableSeq === null || durableSeq <= (savedSeq ?? -1)) return null
         if (store.pendingHistoryRepairs().includes('grok-finished-tools')) {
           store.close()
           await files.prepareHistory(sessionId, lifecycle.hostSignal())
-          store = DurableSessionStore.open<JsonValue>(directory)
+          store = DurableSessionStore.open<JsonValue>(directory, openOptions)
         }
         const live = createLive({
           store,

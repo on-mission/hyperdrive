@@ -1,3 +1,4 @@
+import type { Dirent } from 'node:fs'
 import { mkdir, readdir, stat } from 'node:fs/promises'
 import { dirname, join, relative, sep } from 'node:path'
 import type { SessionId } from '../events/values.js'
@@ -11,6 +12,7 @@ import type { Gates } from './gates.js'
 import type { Lifecycle } from './lifecycle.js'
 import type { Roster } from './roster.js'
 import type { RestartPlan } from './session-store.js'
+import { beginStartup } from './startup-phases.js'
 import {
   migrateStores,
   type StoreMigrationProgress,
@@ -25,6 +27,10 @@ export type AttachResult = {
   scratches: readonly { sessionId: SessionId; operationId: string }[]
   lockHeldBy?: { pid: number | null }
 }
+/** Puts nested errors in the message: a printed AggregateError can omit them. */
+const messagesOf = (errors: readonly unknown[]): string =>
+  errors.map(String).join('; ')
+
 /** Attach, stop and release the agents across all sessions. */
 export const createAllSessions = ({
   sessionsRoot,
@@ -86,7 +92,7 @@ export const createAllSessions = ({
               if (errors.length > 0)
                 throw new AggregateError(
                   errors,
-                  `Could not stop session ${sessionId}.`
+                  `Could not stop session ${sessionId}: ${messagesOf(errors)}`
                 )
 
               let saved: ReturnType<SessionFiles['openActive']> | undefined
@@ -109,7 +115,10 @@ export const createAllSessions = ({
           result.status === 'rejected' ? [result.reason] : []
         )
         if (errors.length > 0)
-          throw new AggregateError(errors, 'Could not stop every Keeper.')
+          throw new AggregateError(
+            errors,
+            `Could not stop every Keeper. ${messagesOf(errors)}`
+          )
       }
     )
   }
@@ -136,7 +145,13 @@ export const createAllSessions = ({
         if (sessionId !== undefined && !unmigrated.has(sessionId as SessionId))
           unmigrated.set(sessionId as SessionId, error)
       }
-      const entries = await readdir(sessionsRoot, { withFileTypes: true })
+      const endEntries = beginStartup('store-enumeration')
+      let entries: Dirent<string>[]
+      try {
+        entries = await readdir(sessionsRoot, { withFileTypes: true })
+      } finally {
+        endEntries?.()
+      }
       const outcomes = await Promise.all(
         entries
           .filter(entry => entry.isDirectory())
@@ -151,6 +166,7 @@ export const createAllSessions = ({
                   detail: storeOpenFailure(unmigrated.get(sessionId))
                 }
               }
+            const endStat = beginStartup('store-enumeration', sessionId)
             try {
               await stat(join(sessionsRoot, entry.name, 'session.sqlite'))
             } catch (error) {
@@ -166,6 +182,8 @@ export const createAllSessions = ({
                         detail: storeOpenFailure(error)
                       }
               }
+            } finally {
+              endStat?.()
             }
             return { sessionId, result: await attachOne(sessionId, signal) }
           })

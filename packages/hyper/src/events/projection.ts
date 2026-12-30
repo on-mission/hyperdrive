@@ -679,6 +679,7 @@ export const subscribeEntries = ({
   listener,
   onDrop,
   onError,
+  onIdle,
   remove,
   more = false
 }: {
@@ -693,6 +694,8 @@ export const subscribeEntries = ({
   listener: (entry: SharedEntry) => void | Promise<void>
   onDrop?: (drop: SubscriberDrop) => void
   onError?: (error: unknown) => void
+  /** The live queue is empty and the replay is finished, so the watch is waiting. */
+  onIdle?: () => void
   remove: () => void
 }): Subscription => {
   let lastEventId = after
@@ -768,6 +771,7 @@ export const subscribeEntries = ({
         if (next === undefined) {
           queue.length = 0
           queueIndex = 0
+          onIdle?.()
           return
         }
         queueIndex++

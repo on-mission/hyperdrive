@@ -16,7 +16,8 @@ test('deletion reports a waiting pump and continues after it settles', async () 
   }
   const takeAway = createTakeAway({
     roster: { get: () => live, remove: vi.fn() },
-    processes: { connect: async () => null },
+    processes: { connect: async () => null, exited: async () => {} },
+    lifecycle: { attachSignal: () => undefined },
     providerFor: () => undefined
   } as never)
   const diagnostic = changeDiagnostic(
@@ -31,6 +32,8 @@ test('deletion reports a waiting pump and continues after it settles', async () 
     sessionId,
     message: expect.stringContaining('phase=pump-abort-settle state=start')
   })
+  // The connection opens while the pump still settles.
+  await vi.waitFor(() => expect(lines).toHaveLength(3))
   pending.resolve(null)
   await done
   expect(
@@ -72,7 +75,8 @@ test.each([
   const signal = new AbortController().signal
   const takeAway = createTakeAway({
     roster: { get: () => live, remove() {} },
-    processes: { connect: async () => keeper, stop },
+    processes: { connect: async () => keeper, exited: async () => {}, stop },
+    lifecycle: { attachSignal: () => undefined },
     stopSignals: {
       wait: (_id: string, action: (signal: AbortSignal) => Promise<void>) =>
         action(signal)
@@ -99,7 +103,13 @@ test.each([
     await expect(done).rejects.toBe(error)
   }
   expect(live.dispose).toHaveBeenCalledOnce()
-  expect(stop).toHaveBeenCalledWith(keeper, diagnostic, { id: 'fake' }, signal)
+  expect(stop).toHaveBeenCalledWith(
+    keeper,
+    diagnostic,
+    { id: 'fake' },
+    signal,
+    undefined
+  )
   expect(keeper.close).toHaveBeenCalledOnce()
   expect(lines).toContainEqual(
     expect.objectContaining({
