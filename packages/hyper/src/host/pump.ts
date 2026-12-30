@@ -300,7 +300,7 @@ export const pump = async <
   readonly lastKeeper?: () => Promise<KeeperPort | null> | undefined
   /** Everything Keeper had recorded when `lastKeeper` was sampled is saved. */
   readonly onRecordSaved?: () => void
-  /** Keeper's watch ended early. */
+  /** The pump ends because Keeper's watch did, or could not be opened. */
   readonly onWatchLost?: () => void
   /** The agent exited, and what Keeper recorded is not all dealt with. */
   readonly onRecordUnread?: () => void
@@ -905,14 +905,16 @@ export const pump = async <
       signal?.aborted === true && 'done' in item && item.done === true
 
     /** A last save that lost its Keeper. A failed fold keeps its own error. */
-    const unreadable = (error: unknown): PumpRefusal =>
-      new PumpRefusal({
+    const unreadable = (error: unknown): PumpRefusal => {
+      if (!(error instanceof KeeperRefusal)) input.onWatchLost?.()
+      return new PumpRefusal({
         failed: {
           code: 'watch-closed',
           message: `Keeper's record could not be read to its end: ${String(error)}`
         },
         options: ['restart-agent']
       })
+    }
     let catchingUp = true
     const through = async (target: Seq, abortable = true): Promise<void> => {
       await foldThrough(target)

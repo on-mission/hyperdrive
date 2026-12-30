@@ -47,11 +47,13 @@ export const drive = async (
   const start = startInput({ provider, store, socketRoot, nodeBinary })
   if ('failure' in start) return start
   // Reattaching within one host tenure still requires a new Keeper lease.
-  const onKeeperLost = () => {
-    live.keeperLost = true
+  const lost = new Set<unknown>()
+  const endedBy = (error: unknown): never => {
+    if (lost.has(error)) live.keeperLost = true
+    throw error
   }
-  const keeper = reportLost(live.keeper, onKeeperLost)
-  const identity = await keeper.identify()
+  const keeper = reportLost(live.keeper, lost)
+  const identity = await keeper.identify().catch(endedBy)
   const recoverPromptStarts = (state: unknown) => {
     for (const { commandId, turnId } of agent.recoveredPromptStarts?.(state) ??
       []) {
@@ -88,7 +90,9 @@ export const drive = async (
     onRecordSaved: () => {
       live.recordSaved = true
     },
-    onWatchLost: onKeeperLost,
+    onWatchLost: () => {
+      live.keeperLost = true
+    },
     onRecordUnread: () => {
       live.recordUnread = true
     },
@@ -170,7 +174,7 @@ export const drive = async (
         }
       }
     }
-  })
+  }).catch(endedBy)
   return 'failed' in result
     ? { failure: result.failed, options: result.options }
     : null

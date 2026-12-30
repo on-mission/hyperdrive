@@ -579,7 +579,8 @@ const exitBeforeOutcome = async (
     stopKeeper: Mock<() => Promise<void>>
   ) => void = keeper => {
     keeper.completeNext('written')
-  }
+  },
+  release: Partial<Pick<KeeperPort, 'release'>> = {}
 ) => {
   const { keeper, attach, session, stopKeeper } = await fixture()
   const saved = async () => {
@@ -601,6 +602,7 @@ const exitBeforeOutcome = async (
   const onFailure = vi.fn()
   const { host } = await attach(
     port => ({
+      ...release,
       async *watch(from: number) {
         watch.count += 1
         if (watch.count > 1 && lost) throw new Error('it was lost')
@@ -625,6 +627,7 @@ const exitBeforeOutcome = async (
     const port = await connect()
     return {
       ...port,
+      ...release,
       watch: (from: number) => {
         watch.count += 1
         if (watch.lost) throw new Error('it was lost')
@@ -685,23 +688,41 @@ test.each([
   )
 })
 
-test('a last save the provider cannot fold is reported once and not retried', async () => {
-  const { stopKeeper, onFailure, watch } = await exitBeforeOutcome(
-    false,
-    keeper => void keeper.inbound(line({ type: 'problem' }))
-  )
-  await vi.waitFor(() =>
-    expect(onFailure).toHaveBeenCalledWith(
-      sessionId,
-      expect.objectContaining({ code: 'fake-problem' }),
-      expect.anything()
+test.each([
+  { lost: false, release: 'works' },
+  { lost: false, release: 'fails' },
+  { lost: true, release: 'fails' }
+])('a last save the provider cannot fold is reported once and not retried (after a lost one: $lost, release $release)', async ({
+  lost,
+  release
+}) => {
+  const { host, stopKeeper, atStop, outcome, onFailure, watch } =
+    await exitBeforeOutcome(
+      lost,
+      keeper => void keeper.inbound(line({ type: 'problem' })),
+      release === 'works'
+        ? {}
+        : { release: () => Promise.reject(new Error('disconnected')) }
     )
-  )
-  // The first retry would come at once.
-  await new Promise(resolve => setTimeout(resolve, 100))
-  expect(onFailure).toHaveBeenCalledOnce()
-  expect(watch.count).toBe(2)
+  if (lost) {
+    await vi.waitFor(() => expect(onFailure).toHaveBeenCalled())
+    watch.lost = false
+  }
+  const problems = () =>
+    onFailure.mock.calls.filter(
+      ([, failure]) => failure.code === 'fake-problem'
+    )
+  await vi.waitFor(() => expect(problems()).toHaveLength(1), { timeout: 3000 })
+  const read = watch.count
+  if (!lost) expect(read).toBe(2)
+  // The first retry would come at once, and a later one within two seconds.
+  await new Promise(resolve => setTimeout(resolve, lost ? 2500 : 100))
+  expect(problems()).toHaveLength(1)
+  expect(watch.count).toBe(read)
   expect(stopKeeper).not.toHaveBeenCalled()
+  // The next call ends the Keeper, with the row that failed saved too.
+  await expect(host.stopAgent({ sessionId })).resolves.toEqual({ ok: true })
+  expect(atStop.map(({ seq }) => seq)).toEqual([outcome.seq])
 })
 
 test('a stop takes over from the retries of a last save', async () => {

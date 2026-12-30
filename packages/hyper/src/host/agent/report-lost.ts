@@ -1,16 +1,20 @@
 import type { KeeperPort } from '../../keeper/port.js'
 import { KeeperRefusal } from '../../keeper/refusal.js'
 
-/** The same Keeper, telling when a call failed for any but its own refusal. */
+/**
+ * The same Keeper, noting the errors of calls that failed for any reason but
+ * its own refusal. An error counts only if it is what ended the work: one from
+ * cleanup says nothing about why the work failed.
+ */
 export const reportLost = (
   keeper: KeeperPort,
-  onLost: () => void
+  lost: Set<unknown>
 ): KeeperPort => {
   const reaching = async <T>(call: () => Promise<T>): Promise<T> => {
     try {
       return await call()
     } catch (error) {
-      if (!(error instanceof KeeperRefusal)) onLost()
+      if (!(error instanceof KeeperRefusal)) lost.add(error)
       throw error
     }
   }
