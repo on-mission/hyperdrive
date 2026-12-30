@@ -3559,3 +3559,64 @@ test('a packed page delivers the newest match in a huge release before shortenin
     await tail.close()
   }
 })
+
+test('a small raw release recovers its canonical envelope without reading its oversized source row', async () => {
+  const { directory, view, reader, host } = fixture()
+  const store = DurableSessionStore.open(directory)
+  try {
+    await store.commit({
+      savedSeq: 1,
+      activeTurnId: null,
+      resume: undefined,
+      ends: [],
+      display: [],
+      raw: [
+        {
+          type: 'raw',
+          key: 'large' as SourceKey,
+          at: 4,
+          frame: { text: 'x'.repeat(300 * 1024) }
+        },
+        {
+          type: 'raw',
+          key: 'small' as SourceKey,
+          at: 5,
+          label: 'note',
+          frame: { text: 'small' }
+        }
+      ]
+    })
+  } finally {
+    store.close()
+  }
+  const snapshot = view()
+  const canonical = createSequencedProjection(() =>
+    createSharedProjection(sessionId)
+  )
+  const expected = [...host.historyPages(snapshot, { raw: true })]
+    .flatMap(rows => [...canonical.iterate({ ...snapshot, entries: rows })])
+    .filter(entry => entry.type === 'raw')
+  const published = Promise.withResolvers<void>()
+  const tail = reader(undefined, message => {
+    if (message.includes('state=complete')) published.resolve()
+    if (message.startsWith('Could not')) published.reject(new Error(message))
+  })
+  try {
+    tail.requestReleases(snapshot)
+    await published.promise
+    const source = vi.spyOn(host, 'messageTailPages')
+    try {
+      expect(
+        await tail.readEntries(snapshot, 1, ['raw'], undefined, true)
+      ).toEqual({ entries: expected.slice(-1), older: true, newer: false })
+      expect(source).not.toHaveBeenCalled()
+      expect(
+        await tail.readEntries(snapshot, 1, ['raw'], undefined, false)
+      ).toEqual({ entries: [], older: false, newer: false })
+    } finally {
+      source.mockRestore()
+    }
+  } finally {
+    await tail.close()
+  }
+})

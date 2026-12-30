@@ -989,7 +989,8 @@ export const createMessageTail = (
             slice?.phase('fold')
             if (
               messages.length >= stageLimit ||
-              releases.length >= packedWriteEntries
+              releases.length >= packedWriteEntries ||
+              releaseBytes >= packedWriteBytes
             )
               flush(stageLimit)
             work = 0
