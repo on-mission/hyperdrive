@@ -25,6 +25,7 @@ import {
   pageRows
 } from '../../host/files/session-history.js'
 import * as keeperHost from '../../host/host.js'
+import { PackedReleases } from '../../host/packed-releases.js'
 import {
   DurableSessionStore,
   openSessionStoreCount
@@ -431,7 +432,14 @@ test('typed entry windows warm without walking and page by exclusive position ov
       }
     })
   onTestFinished(() => host.mockRestore())
-  const { root, manager, path } = await fixture()
+  const published = Promise.withResolvers<void>()
+  const { root, manager, path } = await fixture(undefined, ({ message }) => {
+    if (
+      message.startsWith('typed-release-coverage build ') &&
+      message.includes('state=complete')
+    )
+      published.resolve()
+  })
   const store = DurableSessionStore.open(path)
   try {
     store.appendHistory(
@@ -492,14 +500,21 @@ test('typed entry windows warm without walking and page by exclusive position ov
       modelName: expect.anything()
     })
     walk.mockClear()
-    await expect
-      .poll(() => readEntryPage(client, input))
-      .toMatchObject({
-        ready: true,
-        older: true,
-        newer: false,
-        entries: matches.slice(-2)
-      })
+    await published.promise
+    expect(await readEntryPage(client, input)).toMatchObject({
+      ready: true,
+      older: true,
+      newer: false,
+      entries: matches.slice(-2)
+    })
+    expect(
+      await readEntryPage(client, { ...input, maxDecodeBytes: 1 })
+    ).toMatchObject({
+      ready: true,
+      older: true,
+      newer: false,
+      entries: matches.slice(-1)
+    })
     const epoch = full.epoch!
     const before = { epoch, seq: matches.at(-2)!.seq! }
     expect(await readEntryPage(client, { ...input, before })).toMatchObject({
@@ -534,7 +549,7 @@ test('typed coverage coalesces polls and resumes without rebuilding the message 
       return {
         ...host,
         messageTailPages(view, from, through, raw) {
-          starts.push(from)
+          if (raw === 'prepare-slots') starts.push(from)
           return host.messageTailPages(view, from, through, raw)
         }
       }
@@ -638,13 +653,12 @@ test('typed pages restore two large replay entries from distinct rows', async ()
     .toMatchObject({ ready: true, entries: expected })
   const db = new DatabaseSync(join(path, 'session.sqlite'), { readOnly: true })
   try {
-    const mode = db.prepare(
-      'SELECT mode FROM message_tail_typed_release WHERE seq = ?'
-    )
-    expect(expected.map(entry => mode.get(entry.seq!)?.['mode'])).toEqual([
-      'replay',
-      'replay'
-    ])
+    const releases = new PackedReleases(db, 'message_tail_packed_v1_')
+    expect(
+      expected.map(
+        entry => releases.before('notice', false, entry.seq! + 1, 1)[0]?.mode
+      )
+    ).toEqual(['replay', 'replay'])
   } finally {
     db.close()
   }
@@ -704,13 +718,12 @@ test('typed entries replay nearby large releases and stage payloads beyond a lon
     readOnly: true
   })
   try {
-    const mode = check.prepare(
-      'SELECT mode FROM message_tail_typed_release WHERE seq = ?'
-    )
-    expect(expected.map(entry => mode.get(entry.seq!)?.['mode'])).toEqual([
-      'replay',
-      'payload'
-    ])
+    const releases = new PackedReleases(check, 'message_tail_packed_v1_')
+    expect(
+      expected.map(
+        entry => releases.before('notice', false, entry.seq! + 1, 1)[0]?.mode
+      )
+    ).toEqual(['replay', 'payload'])
   } finally {
     check.close()
   }
@@ -841,7 +854,9 @@ test('typed raw pages decode each source row once and yield between rows', async
       older: true,
       entries: expected
     })
-    expect(decoded.toSorted((a, b) => a - b)).toEqual([5, 6])
+    // The large source is covered by exact exceptional payloads. Only the
+    // later, small batch needs to be opened during delivery.
+    expect(decoded).toEqual([6])
   } finally {
     range.mockRestore()
   }

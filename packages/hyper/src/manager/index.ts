@@ -2705,9 +2705,12 @@ const openSessionManager = async (
         role: input.kind ?? 'user',
         sessionId: input.sessionId
       })
-    return host.duringWork(() =>
-      routing.send(input, generation, waitForRecovery, started, snapshotMs)
-    )
+    return host.duringWork(() => {
+      const done = messageTail.foregroundSend()
+      return routing
+        .send(input, generation, waitForRecovery, started, snapshotMs)
+        .finally(done)
+    })
   }
   const scratches = new Set(scratchSessions.map(item => item.sessionId))
   try {
@@ -3499,8 +3502,10 @@ const openSessionManager = async (
             'A running session cannot be deleted.'
           )
         await appendDeletedBindings(dataDirectory, bindingsFor(sessionId))
-        const result = await host.whileStopping(asId(sessionId), signal, () =>
-          host.deleteSession({ sessionId: asId(sessionId) })
+        const result = await messageTail.withoutBuild(asId(sessionId), () =>
+          host.whileStopping(asId(sessionId), signal, () =>
+            host.deleteSession({ sessionId: asId(sessionId) })
+          )
         )
         if ('refused' in result) reject(result.refused, sessionId)
         for (const subscription of [
@@ -3916,6 +3921,18 @@ const openSessionManager = async (
     read: trackRead(async (input, onEntry) => {
       const afterPosition =
         input.after !== null && typeof input.after === 'object'
+      if (
+        input.maxDecodeBytes !== undefined &&
+        (input.entries === undefined ||
+          input.after !== undefined ||
+          !Number.isSafeInteger(input.maxDecodeBytes) ||
+          input.maxDecodeBytes <= 0)
+      )
+        throw new HyperFailure(
+          'invalid-request',
+          'Use a positive decode byte limit with a typed entry window.',
+          { sessionId: input.sessionId }
+        )
       const pageStarted =
         (input.messages !== undefined || afterPosition) &&
         options.report !== undefined
@@ -3970,7 +3987,8 @@ const openSessionManager = async (
             input.entries,
             input.types,
             before?.seq,
-            input.raw === true
+            input.raw === true,
+            input.maxDecodeBytes
           )
           if (!guard.check())
             throw new HyperFailure(

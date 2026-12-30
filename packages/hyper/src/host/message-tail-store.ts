@@ -8,8 +8,10 @@ import type { SequencedProjectionCheckpoint } from '../events/sequenced-projecti
 import {
   MessageTailReleases,
   type ReleasePublication,
-  type TailRelease
+  type TailRelease,
+  UnreadableMessageTail
 } from './message-tail-release.js'
+import { PackedReleases, packedReleaseSchema } from './packed-releases.js'
 import { messageTailSchema } from './store-migrations/12-message-tail.js'
 
 export type TailRawSlot = {
@@ -54,7 +56,7 @@ export type TailMessage = TailPosition & {
 
 type MessageType = TailMessage['type']
 
-export class UnreadableMessageTail extends Error {}
+export { UnreadableMessageTail }
 
 const positions = (value: MessageTailPositions | undefined): boolean =>
   value != null &&
@@ -80,15 +82,22 @@ const checkpoint = (value: MessageTailPoint | undefined): boolean =>
           value.sequence.lastSeq <= value.sequence.through)) &&
       typeof value.sequence.overflow === 'boolean'))
 
-export const releaseCoverageSlot = 2
-export type MessageTailSlot = 0 | 1 | typeof releaseCoverageSlot
+export const legacyReleaseCoverageSlot = 2
+export const releaseCoverageSlot = 3
+export type MessageTailSlot =
+  | 0
+  | 1
+  | typeof legacyReleaseCoverageSlot
+  | typeof releaseCoverageSlot
 const prefixes = {
   0: 'message_tail_',
   1: 'message_tail_next_',
-  [releaseCoverageSlot]: 'message_tail_typed_'
+  [legacyReleaseCoverageSlot]: 'message_tail_typed_',
+  [releaseCoverageSlot]: 'message_tail_packed_v1_'
 } as const
 const prefix = (slot: MessageTailSlot) => prefixes[slot]
 const trimRows = 128
+const retirementSqlMs = 14
 
 type PayloadPointer = { readonly messageTailPayload: string }
 const payloadPointer = (value: unknown): value is PayloadPointer =>
@@ -150,7 +159,9 @@ export class MessageTailStore {
   }
 
   releases(): MessageTailReleases {
-    return new MessageTailReleases(this.db, prefix(this.slot))
+    return this.slot === releaseCoverageSlot
+      ? new PackedReleases(this.db, prefix(this.slot))
+      : new MessageTailReleases(this.db, prefix(this.slot))
   }
 
   retired(): MessageTailSlot | undefined {
@@ -173,6 +184,22 @@ export class MessageTailStore {
       this.db.exec(this.sql(messageTailSchema))
       this.invalidateHead()
     })
+  }
+
+  /** Publish the private schema atomically. Coverage is still absent. */
+  initializePackedSchema(beforeWrite: () => void) {
+    // The release progress table is the final object in the format.
+    if (this.exists(prefix(this.slot) + 'release_progress')) return
+    beforeWrite()
+    let sqlMs = 0
+    let sqlFinished = 0
+    this.transaction(() => {
+      const started = performance.now()
+      this.db.exec(this.sql(`${messageTailSchema}\n${packedReleaseSchema}`))
+      sqlFinished = performance.now()
+      sqlMs = sqlFinished - started
+    })
+    return { sqlMs, commitMs: performance.now() - sqlFinished }
   }
 
   head(): MessageTailHead | undefined {
@@ -545,7 +572,75 @@ export class MessageTailStore {
   invalidateForRepair(): void {
     this.invalidateHead()
     this.other().invalidateHead()
+    this.at(legacyReleaseCoverageSlot).invalidateHead()
     this.at(releaseCoverageSlot).invalidateHead()
+  }
+
+  /** Keep the ordinary tail and its checkpoints while retiring its release cache. */
+  retireLegacyReleases(beforeWrite?: () => void) {
+    const coverage = this.at(releaseCoverageSlot).releases().published()
+    for (const slot of [0, 1, legacyReleaseCoverageSlot] as const) {
+      const legacy = this.at(slot).releases()
+      const published = legacy.published()
+      const table = 'message_tail_packed_v1_retirement'
+      const pending =
+        this.exists(table) &&
+        this.db.prepare(`SELECT 1 FROM ${table} WHERE slot = ?`).get(slot) !==
+          undefined
+      if (published === undefined && !pending) continue
+      if (
+        published !== undefined &&
+        (coverage === undefined ||
+          published.epoch !== coverage.epoch ||
+          published.through > coverage.through)
+      )
+        continue
+      beforeWrite?.()
+      let chunks = 0
+      let sqlMs = 0
+      let sqlCpuMs = 0
+      let sqlFinished = 0
+      this.transaction(() => {
+        const started = performance.now()
+        const cpuStart = process.threadCpuUsage()
+        if (!pending) {
+          this.db.exec(
+            `CREATE TABLE IF NOT EXISTS ${table} (slot INTEGER PRIMARY KEY)`
+          )
+          this.db.prepare(`INSERT INTO ${table} VALUES (?)`).run(slot)
+        }
+        if (published !== undefined) legacy.invalidate()
+        // Each delete touches a fixed number of rows and payload chunks.
+        // Group as many as fit the measured SQL budget in one durable commit.
+        do {
+          chunks++
+          if (!legacy.trimUnpublished()) {
+            this.db.prepare(`DELETE FROM ${table} WHERE slot = ?`).run(slot)
+            break
+          }
+        } while (performance.now() - started < retirementSqlMs)
+        sqlFinished = performance.now()
+        sqlMs = sqlFinished - started
+        const cpu = process.threadCpuUsage(cpuStart)
+        sqlCpuMs = (cpu.user + cpu.system) / 1000
+      })
+      return {
+        slot,
+        chunks,
+        sqlMs,
+        sqlCpuMs,
+        commitMs: performance.now() - sqlFinished
+      }
+    }
+    return undefined
+  }
+
+  trimUnpublishedReleases(): boolean {
+    let more = false
+    this.transaction(() => {
+      more = this.releases().trimUnpublished()
+    })
+    return more
   }
 
   /** Remove at most one batch from each retired or abandoned table. */

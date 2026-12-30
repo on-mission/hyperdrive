@@ -1,3 +1,4 @@
+import { existsSync } from 'node:fs'
 import { setImmediate } from 'node:timers/promises'
 import { Worker } from 'node:worker_threads'
 
@@ -55,39 +56,123 @@ function* checkpointOperations(value: unknown): Generator<Operation> {
   yield* visit(value)
 }
 
-// The worker reassembles one checkpoint at a time and transfers its encoded bytes.
-const script = `
-const { parentPort } = require('node:worker_threads')
-const { serialize } = require('node:v8')
-let refs = []
-parentPort.on('message', operations => {
-  if (operations === null) {
-    const encoded = Uint8Array.from(serialize(refs[0]))
-    refs = []
-    parentPort.postMessage(encoded, [encoded.buffer])
-    return
-  }
+function applyOperations(refs: unknown[], operations: Operation[]): void {
   for (const [kind, id, a, b] of operations) {
+    const ref = refs[id]
     if (kind === 'value') refs[id] = a
     else if (kind === 'new')
-      refs[id] = a === 'map' ? new Map() : a === 'set' ? new Set() : a === 'object' ? {} : []
-    else if (kind === 'chunk') refs[id].push(a)
-    else if (kind === 'join') refs[id] = refs[id].join('')
-    else if (refs[id] instanceof Map) refs[id].set(refs[a], refs[b])
-    else if (refs[id] instanceof Set) refs[id].add(refs[b])
-    else Object.defineProperty(refs[id], refs[a], {
-      value: refs[b], enumerable: true, writable: true, configurable: true
-    })
+      refs[id] =
+        a === 'map'
+          ? new Map()
+          : a === 'set'
+            ? new Set()
+            : a === 'object'
+              ? {}
+              : a === 'array'
+                ? []
+                : ''
+    else if (kind === 'chunk') refs[id] = String(ref) + a
+    else if (kind === 'put') {
+      if (ref instanceof Map) ref.set(refs[a], refs[b])
+      else if (ref instanceof Set) ref.add(refs[a])
+      else
+        Object.defineProperty(ref, refs[a] as PropertyKey, {
+          value: refs[b],
+          enumerable: true,
+          writable: true,
+          configurable: true
+        })
+    }
+  }
+}
+
+const workerModule = (file: string): string => {
+  const js = new URL(`${file}.js`, import.meta.url)
+  return (existsSync(js) ? js : new URL(`${file}.ts`, import.meta.url)).href
+}
+
+// The same worker handles exceptional values without a large structured clone.
+const script = `
+const { parentPort } = require('node:worker_threads')
+const { serialize, deserialize } = require('node:v8')
+const { createHash } = require('node:crypto')
+const chunkLength = ${chunkLength}
+const applyOperations = ${applyOperations.toString()}
+const checkpointOperations = ${checkpointOperations.toString()}
+let refs = []
+let output
+let raw
+const sendBytes = value => {
+  const encoded = Uint8Array.from(serialize(value))
+  parentPort.postMessage(encoded, [encoded.buffer])
+}
+const next = () => {
+  const batch = []
+  let size = 0
+  while (batch.length < 128 && size < chunkLength) {
+    const item = output.next()
+    if (item.done) {
+      output = undefined
+      parentPort.postMessage({ batch, done: true })
+      return
+    }
+    batch.push(item.value)
+    if (typeof item.value[2] === 'string') size += item.value[2].length
+  }
+  parentPort.postMessage({ batch, done: false })
+}
+parentPort.on('message', async input => {
+  try {
+    if (input === null) {
+      sendBytes(refs[0])
+      refs = []
+    } else if (Array.isArray(input)) {
+      applyOperations(refs, input)
+    } else if (input.decode !== undefined) {
+      output = checkpointOperations(deserialize(input.decode))
+      next()
+    } else if (input.next) next()
+    else {
+      if (raw?.file !== input.file || raw.position !== input.position) {
+        const { DatabaseSync } = require('node:sqlite')
+        const { RawHistoryCodec } = await import(${JSON.stringify(workerModule('raw-history-codec'))})
+        const { decodeSavedValue } = await import(${JSON.stringify(workerModule('saved-value'))})
+        const store = new DatabaseSync(input.file, { readOnly: true })
+        try {
+          const saved = store.prepare('SELECT value,codec FROM history_raw WHERE position = ?').get(input.position)
+          if (!saved) throw new Error('Missing raw source row.')
+          raw = {
+            file: input.file,
+            position: input.position,
+            frames: decodeSavedValue(saved.codec === 0 ? saved.value : new RawHistoryCodec(store).decode(saved.value, saved.codec))
+          }
+        } finally {
+          store.close()
+        }
+      }
+      const saved = raw.frames[input.offset]
+      const id = 'event-' + createHash('sha256').update(input.incarnation + '/raw/' + saved.key).digest('hex')
+      if (id !== input.entry.id) throw new Error('Raw source identity changed.')
+      sendBytes({ ...input.entry, at: saved.at, ...(saved.label === undefined ? {} : { label: saved.label }), frame: saved.frame })
+    }
+  } catch (error) {
+    parentPort.postMessage({ error: String(error) })
   }
 })
 `
+
+type DecodeBatch = { batch: Operation[]; done: boolean }
 
 export const createMessageTailSaver = () => {
   const worker = new Worker(script, { eval: true })
   let termination: Promise<number> | undefined
   let failure: Error | undefined
-  let pending: PromiseWithResolvers<Uint8Array> | undefined
-  worker.on('message', value => pending?.resolve(value))
+  let pending: PromiseWithResolvers<Uint8Array | DecodeBatch> | undefined
+  worker.on('message', value => {
+    if (typeof value?.error === 'string')
+      pending?.reject(new Error(value.error))
+    else pending?.resolve(value)
+  })
   const fail = (error: Error) => {
     failure ??= error
     pending?.reject(error)
@@ -96,6 +181,16 @@ export const createMessageTailSaver = () => {
   worker.on('exit', () =>
     fail(new Error('The message checkpoint worker exited.'))
   )
+  const request = async (message: unknown, transfer: ArrayBuffer[] = []) => {
+    if (failure !== undefined) throw failure
+    pending = Promise.withResolvers<Uint8Array | DecodeBatch>()
+    worker.postMessage(message, transfer)
+    try {
+      return await pending.promise
+    } finally {
+      pending = undefined
+    }
+  }
 
   return {
     async encode(head: unknown, beforeBatch: () => Promise<void>) {
@@ -118,11 +213,34 @@ export const createMessageTailSaver = () => {
       await beforeBatch()
       if (failure !== undefined) throw failure
       if (batch.length > 0) worker.postMessage(batch)
-      pending = Promise.withResolvers<Uint8Array>()
-      worker.postMessage(null)
-      const result = await pending.promise
-      pending = undefined
-      return result
+      return (await request(null)) as Uint8Array
+    },
+    async encodeRaw(
+      file: string,
+      position: number,
+      offset: number,
+      incarnation: string,
+      entry: unknown
+    ): Promise<Uint8Array> {
+      return (await request({
+        file,
+        position,
+        offset,
+        incarnation,
+        entry
+      })) as Uint8Array
+    },
+    async decode<T>(bytes: Uint8Array, pause: () => Promise<void>): Promise<T> {
+      // The source is owned by this read. Transfer it without another BLOB copy.
+      const buffer = bytes.buffer as ArrayBuffer
+      let part = (await request({ decode: bytes }, [buffer])) as DecodeBatch
+      const refs: unknown[] = []
+      for (;;) {
+        await pause()
+        applyOperations(refs, part.batch)
+        if (part.done) return refs[0] as T
+        part = (await request({ next: true })) as DecodeBatch
+      }
     },
     async close() {
       termination ??= worker.terminate()

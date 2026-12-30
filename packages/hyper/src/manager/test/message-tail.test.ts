@@ -26,6 +26,7 @@ import {
   MessageTailReleases,
   releasePayloadChunk
 } from '../../host/message-tail-release.js'
+import * as tailSave from '../../host/message-tail-save.js'
 import {
   MessageTailStore,
   releaseCoverageSlot,
@@ -101,8 +102,10 @@ const fixture = () => {
       store.close()
     }
   }
-  const reader = (assertOpen = () => {}) =>
-    createMessageTail(host, undefined, undefined, assertOpen, () => {})
+  const reader = (
+    assertOpen = () => {},
+    report: (message: string) => void = () => {}
+  ) => createMessageTail(host, undefined, undefined, assertOpen, report)
   const state = () =>
     host.withRecent(sessionId, store => store.messageTailIndex().head())
   const view = () => host.historySnapshot(sessionId)
@@ -1816,7 +1819,11 @@ test('a 256-entry typed page slices release fetches and large payload restores',
 
 test.each([
   { mode: 'ordinary', slot: 0, prefix: 'message_tail_' },
-  { mode: 'typed', slot: releaseCoverageSlot, prefix: 'message_tail_typed_' }
+  {
+    mode: 'typed',
+    slot: releaseCoverageSlot,
+    prefix: 'message_tail_packed_v1_'
+  }
 ])('a parked $mode build resumes without leaving abandoned checkpoint chunks', async ({
   mode,
   slot,
@@ -1962,7 +1969,7 @@ test('a reopened tail resumes clearing an invalid typed slot without a typed reb
     })
     try {
       return db
-        .prepare('SELECT count(*) AS total FROM message_tail_typed_payload')
+        .prepare('SELECT count(*) AS total FROM message_tail_packed_v1_payload')
         .get()?.['total']
     } finally {
       db.close()
@@ -3427,4 +3434,499 @@ test.each(
   expect(
     entries.map(entry => (entry.type === 'message.user' ? entry.text : ''))
   ).toEqual(Array.from({ length: 20 }, (_, i) => text(version, i + 20)))
+})
+
+test('packed pages return all requested ranges by default and resume after a byte limit', async () => {
+  const { append, reader, view, host } = fixture()
+  const notices = Array.from({ length: 4 }, (_, i) =>
+    item(`sparse-${i}`, { type: 'notice', message: `range ${i}` })
+  )
+  for (const notice of notices) {
+    append(
+      notice.id,
+      data([...Array.from({ length: 320 }, (_, i) => message(i)), notice])
+    )
+  }
+  const snapshot = view()
+  const tail = reader()
+  try {
+    tail.requestReleases(snapshot)
+    const uncapped = await vi.waitFor(async () => {
+      const result = await tail.readEntries(
+        snapshot,
+        20,
+        ['notice'],
+        undefined,
+        false
+      )
+      expect(result).toBeDefined()
+      return result!
+    })
+    expect(uncapped.entries.map(e => e.id)).toEqual(notices.map(e => e.id))
+    expect(uncapped).toMatchObject({ older: false, newer: false })
+
+    const limit = 1024 * 1024
+    const first = await vi.waitFor(async () => {
+      const result = await tail.readEntries(
+        snapshot,
+        20,
+        ['notice'],
+        undefined,
+        false,
+        limit
+      )
+      expect(result).toBeDefined()
+      return result!
+    })
+    expect(first.entries.map(e => e.id)).toEqual(['sparse-2', 'sparse-3'])
+    expect(first.older).toBe(true)
+    const second = await tail.readEntries(
+      snapshot,
+      20,
+      ['notice'],
+      first.entries[0]!.seq,
+      false,
+      limit
+    )
+    expect(second?.entries.map(e => e.id)).toEqual(['sparse-0', 'sparse-1'])
+    expect(second).toMatchObject({ older: false, newer: true })
+    const history = vi.spyOn(host, 'messageTailPages')
+    try {
+      expect(
+        await tail.readEntries(
+          snapshot,
+          20,
+          ['approval.requested'],
+          undefined,
+          false
+        )
+      ).toEqual({ entries: [], older: false, newer: false })
+      expect(history).not.toHaveBeenCalled()
+    } finally {
+      history.mockRestore()
+    }
+  } finally {
+    await tail.close()
+  }
+})
+
+test('a packed page delivers the newest match in a huge release before shortening the page', async () => {
+  const { directory, view, reader, host } = fixture()
+  const store = DurableSessionStore.open(directory)
+  try {
+    await store.commit({
+      savedSeq: 1,
+      activeTurnId: null,
+      resume: undefined,
+      ends: [],
+      raw: [],
+      display: Array.from({ length: 1030 }, (_, i) => ({
+        type: 'event',
+        key: `large-release-${i}` as SourceKey,
+        event: {
+          type: 'notice',
+          at: 2,
+          message: i === 1029 ? 'last'.repeat(300_000) : String(i)
+        }
+      }))
+    })
+  } finally {
+    store.close()
+  }
+
+  const snapshot = view()
+  const canonical = createSequencedProjection(() =>
+    createSharedProjection(sessionId)
+  )
+  const entries = [...host.historyPages(snapshot)]
+    .flatMap(rows => [...canonical.iterate({ ...snapshot, entries: rows })])
+    .filter(entry => entry.type === 'notice')
+  const published = Promise.withResolvers<void>()
+  const tail = reader(undefined, message => {
+    if (message.includes('state=complete')) published.resolve()
+    if (message.startsWith('Could not')) published.reject(new Error(message))
+  })
+  try {
+    tail.requestReleases(snapshot)
+    await published.promise
+    const create = tailSave.createMessageTailSaver
+    let decodes = 0
+    let responsive = false
+    const probe = vi
+      .spyOn(tailSave, 'createMessageTailSaver')
+      .mockImplementation(() => {
+        const saver = create()
+        return {
+          ...saver,
+          async decode<T>(bytes: Uint8Array, pause: () => Promise<void>) {
+            decodes++
+            void setImmediate().then(() => {
+              responsive = true
+            })
+            return saver.decode<T>(bytes, pause)
+          }
+        }
+      })
+    onTestFinished(() => probe.mockRestore())
+    const last = await tail.readEntries(
+      snapshot,
+      1,
+      ['notice'],
+      undefined,
+      false
+    )
+    expect(last).toEqual({
+      entries: entries.slice(-1),
+      older: true,
+      newer: false
+    })
+    expect(decodes).toBe(1)
+    expect(responsive).toBe(true)
+    const previous = await tail.readEntries(
+      snapshot,
+      1,
+      ['notice'],
+      last!.entries[0]!.seq,
+      false
+    )
+    expect(previous).toEqual({
+      entries: entries.slice(-2, -1),
+      older: true,
+      newer: true
+    })
+  } finally {
+    await tail.close()
+  }
+})
+
+test('a small raw release recovers its canonical envelope without reading its oversized source row', async () => {
+  const { directory, view, reader, host } = fixture()
+  const store = DurableSessionStore.open(directory)
+  try {
+    await store.commit({
+      savedSeq: 1,
+      activeTurnId: null,
+      resume: undefined,
+      ends: [],
+      display: [],
+      raw: [
+        {
+          type: 'raw',
+          key: 'large' as SourceKey,
+          at: 4,
+          frame: { text: 'x'.repeat(300 * 1024) }
+        },
+        {
+          type: 'raw',
+          key: 'small' as SourceKey,
+          at: 5,
+          label: 'note',
+          frame: { text: 'small' }
+        }
+      ]
+    })
+  } finally {
+    store.close()
+  }
+  const snapshot = view()
+  const canonical = createSequencedProjection(() =>
+    createSharedProjection(sessionId)
+  )
+  const expected = [...host.historyPages(snapshot, { raw: true })]
+    .flatMap(rows => [...canonical.iterate({ ...snapshot, entries: rows })])
+    .filter(entry => entry.type === 'raw')
+  const published = Promise.withResolvers<void>()
+  const tail = reader(undefined, message => {
+    if (message.includes('state=complete')) published.resolve()
+    if (message.startsWith('Could not')) published.reject(new Error(message))
+  })
+  try {
+    tail.requestReleases(snapshot)
+    await published.promise
+    const source = vi.spyOn(host, 'messageTailPages')
+    try {
+      expect(
+        await tail.readEntries(snapshot, 1, ['raw'], undefined, true)
+      ).toEqual({ entries: expected.slice(-1), older: true, newer: false })
+      expect(source).not.toHaveBeenCalled()
+      expect(
+        await tail.readEntries(snapshot, 1, ['raw'], undefined, false)
+      ).toEqual({ entries: [], older: false, newer: false })
+    } finally {
+      source.mockRestore()
+    }
+  } finally {
+    await tail.close()
+  }
+})
+
+test.each([
+  false,
+  true
+])('packed continuation preserves an unknown checkpoint budget after append (restart: %s)', async restart => {
+  const { append, host, reader, view } = fixture()
+  append(
+    'large-prefix',
+    data(
+      Array.from({ length: 200 }, (_, i) =>
+        item(`large-prefix-${i}`, {
+          type: 'message.user',
+          text: 'x'.repeat(3000),
+          steer: false
+        })
+      )
+    )
+  )
+  const initial = view()
+  let tail = reader()
+  const ready = async (
+    snapshot: ReturnType<typeof view>,
+    type: 'message.user' | 'notice'
+  ) => {
+    tail.requestReleases(snapshot)
+    return vi.waitFor(async () => {
+      const result = await tail.readEntries(
+        snapshot,
+        1,
+        [type],
+        undefined,
+        false
+      )
+      expect(result).toBeDefined()
+      return result!
+    })
+  }
+  try {
+    await ready(initial, 'message.user')
+    expect(
+      host.withRecent(sessionId, store =>
+        store.messageTailIndex().at(releaseCoverageSlot).head()
+      )
+    ).toMatchObject({ cursor: 192, savedCheckpoint: 0 })
+    if (restart) {
+      await tail.close()
+      tail = reader()
+    }
+    append(
+      'notice',
+      data([item('small-latest', { type: 'notice', message: 'ready' })])
+    )
+    const updated = view()
+    await ready(updated, 'notice')
+    const history = vi.spyOn(host, 'messageTailPages')
+    try {
+      const page = await tail.readEntries(
+        updated,
+        1,
+        ['notice'],
+        undefined,
+        false
+      )
+      expect(page?.entries).toMatchObject([{ id: 'small-latest' }])
+      expect(history).not.toHaveBeenCalled()
+    } finally {
+      history.mockRestore()
+    }
+  } finally {
+    await tail.close()
+  }
+})
+
+test('first packed writes yield to queued reads, sends and commits between stores', async () => {
+  const { append, files, host, view } = fixture()
+  const second = 'second-schema-session' as SessionId
+  DurableSessionStore.create<JsonValue>(
+    files.root(second),
+    fixtureDefinition(second, incarnation, {}, { hash: '', tools: [] })
+  ).close()
+  append(
+    'first',
+    data([item('schema-first', { type: 'notice', message: 'first' })])
+  )
+  append(
+    'second',
+    data([
+      makeEntry(
+        second,
+        { type: 'notice', message: 'second' },
+        'schema-second',
+        1
+      )
+    ]),
+    files.root(second)
+  )
+
+  const first = view()
+  const other = host.historySnapshot(second)
+  const firstPark = Promise.withResolvers<void>()
+  const afterOrdinary = Promise.withResolvers<void>()
+  let attempts = 0
+  const tail = createMessageTail(
+    host,
+    undefined,
+    undefined,
+    () => {},
+    (note, id) => {
+      if (id !== sessionId || !note.startsWith('typed-release-coverage build '))
+        return
+      if (++attempts === 1) firstPark.resolve()
+      if (attempts === 2) afterOrdinary.resolve()
+    }
+  )
+  const admitted = Promise.withResolvers<void>()
+  const releaseRead = Promise.withResolvers<void>()
+  const releaseSend = Promise.withResolvers<void>()
+  const releaseCommit = Promise.withResolvers<void>()
+  const secondWrite = Promise.withResolvers<void>()
+  const order: string[] = []
+  const clear = vi.spyOn(MessageTailStore.prototype, 'beginClear')
+  const initialize = MessageTailStore.prototype.initializePackedSchema
+  const schema = vi
+    .spyOn(MessageTailStore.prototype, 'initializePackedSchema')
+    .mockImplementation(function (this: MessageTailStore, beforeWrite) {
+      const result = initialize.call(this, beforeWrite)
+      if (result === undefined) return result
+      if (order.length === 0) {
+        order.push('first schema commit')
+        void setImmediate().then(() => {
+          const endRead = tail.foreground(sessionId)
+          const endSend = tail.foregroundSend()
+          const endCommit = tail.foreground(sessionId)
+          admitted.resolve()
+          void releaseRead.promise.then(() => {
+            order.push('read')
+            endRead()
+          })
+          void releaseSend.promise.then(() => {
+            order.push('send')
+            endSend()
+          })
+          void releaseCommit.promise.then(() => {
+            append(
+              'durable',
+              data([item('durable', { type: 'notice', message: 'saved' })])
+            )
+            tail.committed(sessionId)
+            order.push('commit')
+            endCommit()
+          })
+        })
+      } else {
+        order.push('second schema commit')
+        secondWrite.resolve()
+      }
+      return result
+    })
+
+  try {
+    tail.requestReleases(first)
+    tail.requestReleases(other)
+    expect(
+      await tail.readEntries(other, 1, ['notice'], undefined, false)
+    ).toBeUndefined()
+    expect(order).toEqual([])
+    await admitted.promise
+    await firstPark.promise
+    releaseRead.resolve()
+    releaseCommit.resolve()
+    await afterOrdinary.promise
+    expect(order).toEqual(['first schema commit', 'read', 'commit'])
+    expect(clear).not.toHaveBeenCalled()
+    releaseSend.resolve()
+    await secondWrite.promise
+    expect(order).toEqual([
+      'first schema commit',
+      'read',
+      'commit',
+      'send',
+      'second schema commit'
+    ])
+  } finally {
+    releaseRead.resolve()
+    releaseSend.resolve()
+    releaseCommit.resolve()
+    await tail.close()
+    clear.mockRestore()
+    schema.mockRestore()
+  }
+})
+
+test('legacy release retirement yields and parks for foreground work between commits', async () => {
+  const { append, directory, reader, view } = fixture()
+  append(
+    'retirement',
+    data([item('retirement', { type: 'notice', message: 'saved' })])
+  )
+  const snapshot = view()
+  const store = DurableSessionStore.open(directory)
+  try {
+    const tail = store.messageTailIndex()
+    const old = tail.releases()
+    const packed = tail.at(releaseCoverageSlot)
+    packed.initializePackedSchema(() => {})
+    old.ensure()
+    const publication = {
+      epoch: snapshot.epoch,
+      through: rowEndSequence(snapshot.historyRevision)!,
+      entries: Array.from({ length: 64 }, (_, i) => ({
+        seq: entrySequence(1, i)!,
+        type: 'notice' as const,
+        visible: true,
+        mode: 'replay' as const,
+        value: null,
+        provider: null
+      }))
+    }
+    old.publish(publication)
+    packed.releases().publish({ ...publication, entries: [] })
+  } finally {
+    store.close()
+  }
+
+  const admitted = Promise.withResolvers<void>()
+  const resumed = Promise.withResolvers<void>()
+  let release: (() => void) | undefined
+  const batches: string[] = []
+  const tail = reader(undefined, note => {
+    if (!note.startsWith('typed-release-coverage retirement ')) return
+    batches.push(note)
+    if (batches.length === 1) {
+      void setImmediate().then(() => {
+        release = tail.foregroundSend()
+        admitted.resolve()
+      })
+    } else resumed.resolve()
+  })
+  const retire = MessageTailStore.prototype.retireLegacyReleases
+  const timed = vi
+    .spyOn(MessageTailStore.prototype, 'retireLegacyReleases')
+    .mockImplementation(function (this: MessageTailStore, beforeWrite) {
+      let time = 0
+      const clock = vi.spyOn(performance, 'now').mockImplementation(() => {
+        time += 15
+        return time
+      })
+      try {
+        return retire.call(this, beforeWrite)
+      } finally {
+        clock.mockRestore()
+      }
+    })
+  try {
+    tail.requestReleases(snapshot)
+    await admitted.promise
+    await setImmediate()
+    await setImmediate()
+    expect(batches).toHaveLength(1)
+    expect(batches[0]).toMatch(
+      /chunks=1 sqlMs=\d+\.\d sqlCpuMs=\d+\.\d commitMs=\d+\.\d$/u
+    )
+    release?.()
+    release = undefined
+    await resumed.promise
+  } finally {
+    release?.()
+    await tail.close()
+    timed.mockRestore()
+  }
 })

@@ -550,11 +550,13 @@ export type SessionManager = {
           before?: string
           messages?: number
           entries?: never
+          maxDecodeBytes?: never
           types?: readonly PublicEntry['type'][]
         }
       | {
           entries: number
           after: ConversationCursor
+          maxDecodeBytes?: never
           before?: never
           messages?: never
           types?: readonly PublicEntry['type'][]
@@ -562,6 +564,8 @@ export type SessionManager = {
       | {
           entries: number
           before?: ConversationCursor
+          /** Optional byte budget for reconstructing this typed entry window. */
+          maxDecodeBytes?: number
           types: readonly [PublicEntry['type'], ...PublicEntry['type'][]]
           messages?: never
           after?: never

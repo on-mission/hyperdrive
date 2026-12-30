@@ -413,8 +413,13 @@ export const createKeeperHost = (options: KeeperHostOptions) => {
         }
       )
     },
-    messageTailSourcePath(sessionId: SessionId, source: Incarnation) {
-      return join(files.incarnation(sessionId, source), 'session.sqlite')
+    messageTailSourcePath(sessionId: SessionId, source?: Incarnation) {
+      return join(
+        source === undefined
+          ? files.root(sessionId)
+          : files.incarnation(sessionId, source),
+        'session.sqlite'
+      )
     },
     extendHistorySnapshot: history.extendSnapshot,
     historyPagesTyped: history.typedPages,

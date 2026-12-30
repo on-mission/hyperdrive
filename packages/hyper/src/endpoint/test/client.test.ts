@@ -3,13 +3,18 @@ import { chmod, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { expect, test, vi } from 'vitest'
+import { z } from 'zod'
 import type { HistoryVersion } from '../../events/values.js'
 import { failureFields, HyperFailure } from '../../failure.js'
 import type * as Platform from '../../platform/index.js'
 import { Catalogue } from '../../providers/catalogue.js'
 import { connectSessionManager } from '../client.js'
 import { serveSessionManager } from '../server.js'
-import { serveResponseSchemas, streamEndSchema } from '../wire.js'
+import {
+  serveRequestSchema,
+  serveResponseSchemas,
+  streamEndSchema
+} from '../wire.js'
 
 // The endpoint's token file and process checks go through platform helpers
 // that only run on macOS. Stub just those three so this file runs on any
@@ -320,6 +325,56 @@ endpointTest(
         }
       }
     )
+  }
+)
+
+endpointTest(
+  'an older endpoint refuses a budgeted typed window before dispatching a read',
+  async () => {
+    // The older request parser accepts readEntries and strips unknown fields.
+    const oldWindow = z.object({
+      operation: z.literal('readEntries'),
+      sessionId: z.string(),
+      entries: z.number().int().positive(),
+      types: z.tuple([z.string()]).rest(z.string())
+    })
+    const parse = vi
+      .spyOn(serveRequestSchema, 'safeParse')
+      .mockImplementation(input => oldWindow.safeParse(input))
+    const read = vi.fn<Manager['read']>(async () => ({
+      older: false,
+      newer: false,
+      ready: true
+    }))
+    try {
+      await withEndpoint(
+        { install: unused, cancelInstall: unused },
+        async client => {
+          const input = {
+            sessionId: 'session-1',
+            entries: 2,
+            types: ['notice'] as const
+          }
+          const delivered = vi.fn()
+          await expect(
+            client.read({ ...input, maxDecodeBytes: 1024 }, delivered)
+          ).rejects.toMatchObject({ kind: 'invalid-request' })
+          expect(read).not.toHaveBeenCalled()
+          expect(delivered).not.toHaveBeenCalled()
+          await expect(client.read(input, delivered)).resolves.toMatchObject({
+            ready: true
+          })
+          expect(read).toHaveBeenCalledTimes(1)
+          expect(read.mock.calls[0]?.[0]).toEqual(input)
+        },
+        unused,
+        unused,
+        unused,
+        { read }
+      )
+    } finally {
+      parse.mockRestore()
+    }
   }
 )
 
