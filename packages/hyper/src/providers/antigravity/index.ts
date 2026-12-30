@@ -2,6 +2,7 @@ import { acpCommandList } from '../acp-commands.js'
 import type { Catalogue } from '../catalogue.js'
 import type { BuiltInProvider, ProviderAgent } from '../contract.js'
 import type { ProviderOptions, ProviderSupport } from '../index.js'
+import { providerReport } from '../report.js'
 import { antigravityStartsCommand } from './commands.js'
 import { createDriver } from './driver.js'
 import { createFold } from './fold.js'
@@ -51,7 +52,7 @@ const support = {
     text: true
   },
   approvalNotes: false,
-  messageKinds: ['user'],
+  messageRoles: ['user'],
   compaction: false,
   goals: false,
   commandsFromText: true,
@@ -125,11 +126,12 @@ const offerPlan = (catalogue: Catalogue): Catalogue => ({
 
 /** Configure the Antigravity harness and its services. */
 export const antigravity = (
-  options: AntigravityOptions = { clientName: 'Hyper' }
+  options: AntigravityOptions
 ): BuiltInProvider<State, Body> => {
+  const reports = providerReport(antigravityProviderId)
   let services: ReturnType<typeof createAntigravityServices> | undefined
   const current = () => {
-    services ??= createAntigravityServices(options)
+    services ??= createAntigravityServices(options, reports.line)
     return services
   }
   return {
@@ -139,6 +141,7 @@ export const antigravity = (
     support,
     queuedPromptFormat: 'content-blocks',
     startsCommand: antigravityStartsCommand,
+    configure: ({ report }) => reports.use(report),
     agent: createAgent(options),
     setup: {
       read: () => current().setup,
@@ -167,8 +170,6 @@ export const antigravity = (
   }
 }
 
-export const createAntigravityProvider = antigravity
-
 export const antigravityProvider = {
   versions,
   id: antigravityMetadata.id,
@@ -179,7 +180,7 @@ export const antigravityProvider = {
   get setup() {
     return antigravityMetadata.setup
   },
-  create: createAntigravityProvider
+  create: antigravity
 }
 
 export type { Body } from './state.js'

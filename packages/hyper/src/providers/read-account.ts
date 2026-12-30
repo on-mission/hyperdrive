@@ -1,3 +1,5 @@
+import type { AccountLimits } from '../events/schema.js'
+import { HyperFailure } from '../failure.js'
 import { currentHost, hostIn } from '../platform/index.js'
 import type { ProviderSetup } from './contract.js'
 import type { ProviderAccount, ProviderUpdate } from './index.js'
@@ -39,4 +41,29 @@ export const checkForUpdate = async <Method extends string>(
   if (result.kind === 'not-reported') return null
   const { kind: _, ...update } = result
   return update
+}
+
+/** The plan's limits, read now; null means there are none to report. */
+export const readProviderLimits = async <Method extends string>(
+  provider: { id: string; account: ProviderAccount<Method> },
+  signal: AbortSignal
+): Promise<AccountLimits | null> => {
+  const answer = await provider.account.limits?.(signal)
+  switch (answer?.kind) {
+    case undefined:
+    case 'not-reported':
+      return null
+    case 'read':
+      return answer.limits
+    case 'signed-out':
+      throw new HyperFailure('signed-out', 'The provider is not signed in.', {
+        provider: provider.id
+      })
+    case 'not-installed':
+      throw new HyperFailure(
+        'not-installed',
+        'The provider is not installed.',
+        { provider: provider.id }
+      )
+  }
 }

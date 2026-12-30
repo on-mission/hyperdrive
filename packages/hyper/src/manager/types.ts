@@ -1,3 +1,4 @@
+import type { AskInput, AskResult } from '../conversation/ask.js'
 import type {
   HandoffResult,
   SwitchPlan,
@@ -23,10 +24,10 @@ import type {
   CompactResult,
   ContinueTurnResult,
   GoalResult,
+  PublicEntry,
   ReleaseQueueResult,
   RestoreResult,
   SendRoute,
-  SharedEntry,
   StopResult,
   SummarizeResult
 } from '../events/schema.js'
@@ -86,7 +87,7 @@ export type SubscribeInput = {
    * Only entries of these types. The same list `read` takes. Live entries
    * are filtered the same way.
    */
-  types?: readonly SharedEntry['type'][]
+  types?: readonly PublicEntry['type'][]
   /** Called with sequence admission metadata before any entries. */
   onPosition?: (position: SequencePosition) => void | Promise<void>
   onDrop?: (drop: SubscriberDrop) => void
@@ -113,39 +114,39 @@ export type SessionManager = {
    * this machine. Changes nothing.
    */
   setup: (input: {
-    providerId: string
+    provider: string
     signal?: AbortSignal
   }) => Promise<ResolvedProviderSetup>
   /** Installs a provider. `run.result` says how it ended. */
   install: (input: {
-    providerId: string
+    provider: string
     signal?: AbortSignal
   }) => Promise<InstallStart>
   /** Cancels a running install. */
-  cancelInstall: (input: { providerId: string; runId: string }) => Promise<void>
+  cancelInstall: (input: { provider: string; runId: string }) => Promise<void>
   /**
    * Asks whether a newer version exists. Installs nothing. Null: the
    * provider cannot say.
    */
   checkForUpdate: (input: {
-    providerId: string
+    provider: string
     signal?: AbortSignal
   }) => Promise<ProviderUpdate | null>
   /** Asks the provider now whether it is installed and signed in. */
   status: (input: {
-    providerId: string
+    provider: string
     signal?: AbortSignal
   }) => Promise<ProviderStatus>
   /** Starts a sign-in and returns the link or code to show. */
   startSignIn: (
-    input: SignInRequest & { providerId: string; signal?: AbortSignal }
+    input: SignInRequest & { provider: string; signal?: AbortSignal }
   ) => Promise<SignIn>
   /**
    * Hands a running sign-in what its vendor asks for after the link, such as
    * a code.
    */
   submitSignIn: (input: {
-    providerId: string
+    provider: string
     inputs: Record<string, string>
     signal?: AbortSignal
   }) => Promise<void>
@@ -154,7 +155,7 @@ export type SessionManager = {
    * again.
    */
   listCatalogue: (input: {
-    providerId: string
+    provider: string
     refresh?: boolean
     signal?: AbortSignal
   }) => Promise<Catalogue>
@@ -170,7 +171,7 @@ export type SessionManager = {
   }) => Promise<UsageHistory>
   /** The plan's limits, read now; null means there are no plan limits to report. */
   planLimits: (input: {
-    providerId: string
+    provider: string
     signal?: AbortSignal
   }) => Promise<AccountLimits | null>
   /**
@@ -178,7 +179,7 @@ export type SessionManager = {
    * copy. With `sessionId`: the session's list. A harness that only
    * announces its list to a running session (Grok, Antigravity) needs the
    * session's agent, which is started if it isn't running; no turn starts.
-   * With `providerId` and `folder`: a folder's list with no session, where
+   * With `provider` and `folder`: a folder's list with no session, where
    * `support.commands.withoutSession` is true. Throws
    * `unsupported-by-provider` with capability `commands` when the provider
    * lists nothing, and `commands.withoutSession` when it cannot list
@@ -266,7 +267,7 @@ export type SessionManager = {
     signal?: AbortSignal
   }) => Promise<WorkReply>
   /**
-   * Starts a session: one conversation with one agent in one folder. `text`
+   * Starts a session: one conversation with one agent in one folder. `prompt`
    * is its first message.
    */
   startSession: (input: StartSessionInput) => Promise<{ sessionId: string }>
@@ -314,11 +315,16 @@ export type SessionManager = {
     historyVersion?: HistoryVersion
   }>
   /**
-   * Sends a message, waits for its turn to end and returns the answer's
-   * text. The message and the answer stay in the conversation. Needs an idle
-   * session.
+   * Asks a side question: with the conversation's context, and without
+   * changing it. It is asked in a temporary fork that is deleted afterwards,
+   * or in a temporary new conversation given the handoff text where the
+   * conversation can't be forked. A stopped agent is not started for it.
+   * Refused with `turn-running` while the
+   * session is busy. The fork has the session's tools and folder; a host tool
+   * it calls gets this session's id and `turnId: null`. Throws when it asks a
+   * question or for permission.
    */
-  ask: (input: { sessionId: string; text: string }) => Promise<string>
+  ask: (input: AskInput) => Promise<AskResult>
   /**
    * Moves the session to another provider. It is refused, with nothing
    * changed, until the switch is logged; once it is, it resolves. A handoff
@@ -368,7 +374,10 @@ export type SessionManager = {
    * Interrupts the open turn and returns `stopped`, or `idle` when there
    * was none. A repeat of the same `commandId` returns the first result.
    */
-  stop: (input: { sessionId: string; commandId: string }) => Promise<StopResult>
+  stop: (input: {
+    sessionId: string
+    commandId?: string
+  }) => Promise<StopResult>
   /**
    * Clears Stop and reopen/failure holds so waiting queued messages can
    * deliver again, returning `released` or `idle` when nothing was held.
@@ -376,7 +385,7 @@ export type SessionManager = {
    */
   releaseQueue: (input: {
     sessionId: string
-    commandId: string
+    commandId?: string
   }) => Promise<ReleaseQueueResult>
   /**
    * Asks the harness to carry on the session's last turn with no new
@@ -473,7 +482,7 @@ export type SessionManager = {
     input: {
       sessionId: string
       approvalId: string
-      commandId: string
+      commandId?: string
     } & (
       | { choiceId: string; note?: string; response?: never }
       | { response: JsonValue; choiceId?: never; note?: never }
@@ -516,7 +525,7 @@ export type SessionManager = {
         lastSeq?: number | null
         epoch?: string
         lastEntryId: string | null
-        lastTurn: Extract<SharedEntry, { type: 'turn.completed' }> | null
+        lastTurn: Extract<PublicEntry, { type: 'turn.completed' }> | null
       })
   >
   /** Every session in the data folder. Reads no history. */
@@ -541,17 +550,24 @@ export type SessionManager = {
           before?: string
           messages?: number
           entries?: never
-          types?: readonly SharedEntry['type'][]
+          types?: readonly PublicEntry['type'][]
+        }
+      | {
+          entries: number
+          after: ConversationCursor
+          before?: never
+          messages?: never
+          types?: readonly PublicEntry['type'][]
         }
       | {
           entries: number
           before?: ConversationCursor
-          types: readonly [SharedEntry['type'], ...SharedEntry['type'][]]
+          types: readonly [PublicEntry['type'], ...PublicEntry['type'][]]
           messages?: never
           after?: never
         }
     ),
-    onEntry: (entry: SharedEntry) => void | Promise<void>
+    onEntry: (entry: PublicEntry) => void | Promise<void>
   ) => Promise<
     {
       older: boolean
@@ -569,7 +585,7 @@ export type SessionManager = {
    */
   subscribe: (
     input: SubscribeInput,
-    listener: (entry: SharedEntry) => void | Promise<void>
+    listener: (entry: PublicEntry) => void | Promise<void>
   ) => Promise<SubscriptionStop>
   /** Stops every agent. The manager stays open. */
   stopEverything: (options?: StopWait) => Promise<void>

@@ -1,6 +1,13 @@
 import assert from 'node:assert/strict'
 import type { SessionManager, SharedEntry } from '../index.js'
-import { open, processes, startSelection, until, word } from './fixture.js'
+import {
+  noTools,
+  open,
+  processes,
+  startSelection,
+  until,
+  word
+} from './fixture.js'
 import { providers } from './providers.js'
 
 const background: Readonly<Record<string, string>> = {
@@ -29,7 +36,7 @@ const steerTurn = async (
   const input = {
     sessionId,
     commandId: 'steer',
-    text: `Reply with only ${answer}.`,
+    prompt: noTools(`Reply with only ${answer}.`),
     queue: false
   }
   const outcome = await manager.send(input)
@@ -245,7 +252,7 @@ export const steering = async (root: string, id: string, vendor: boolean) => {
       // Full: the steer lands while a shell command runs, unapproved.
       ...(await startSelection(manager, id)),
       commandId: 'main',
-      text:
+      prompt:
         backgroundPrompt !== undefined && vendor
           ? backgroundPrompt
           : 'Run exactly one foreground shell command `node wait.mjs 20 READY`. Then reply with only OLD unless a newer user message gives you a different word.'

@@ -35,7 +35,7 @@ A host the vendor ships but this provider can't run on yet is left out.
 
 #### methods
 
-> **methods**: `Partial`\<`Record`\<`"macos"` \| `"linux"` \| `"windows"`, \{ `changes`: `string`[]; `command`: `string`; `env?`: `Record`\<`string`, `string`\>; `kind?`: `"shell"` \| `"in-process"`; `rerunsUpgrade`: `boolean`; `source`: `string`; \}\>\>
+> **methods**: `Partial`\<`Record`\<`"windows"` \| `"macos"` \| `"linux"`, \{ `changes`: `string`[]; `command`: `string`; `env?`: `Record`\<`string`, `string`\>; `kind?`: `"shell"` \| `"in-process"`; `rerunsUpgrade`: `boolean`; `source`: `string`; \}\>\>
 
 #### notOffered?
 
@@ -55,7 +55,7 @@ A host the vendor ships but this provider can't run on yet is left out.
 
 ### offer
 
-> **offer**: \{ `method`: \{ `changes`: `string`[]; `command`: `string`; `env?`: `Record`\<`string`, `string`\>; `kind?`: `"shell"` \| `"in-process"`; `rerunsUpgrade`: `boolean`; `source`: `string`; \}; `offered`: `true`; `platform`: `"macos"` \| `"linux"` \| `"windows"`; \} \| \{ `offered`: `false`; `reason`: `string`; \} = `installOfferSchema`
+> **offer**: \{ `method`: \{ `changes`: `string`[]; `command`: `string`; `env?`: `Record`\<`string`, `string`\>; `kind?`: `"shell"` \| `"in-process"`; `rerunsUpgrade`: `boolean`; `source`: `string`; \}; `offered`: `true`; `platform`: `"windows"` \| `"macos"` \| `"linux"`; \} \| \{ `offered`: `false`; `reason`: `string`; \} = `installOfferSchema`
 
 ***
 

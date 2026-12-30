@@ -29,7 +29,7 @@ test('a real Codex helper turn starts and ends without settling the root turn', 
   const rootTurn = collab.params['turnId'] as string
   const incarnation = 'helper-fixture' as Incarnation
   const connection = 'stdio#0' as ConnectionId
-  const provider = codex()
+  const provider = codex({ clientName: 'Hyper' })
   let { state } = provider.agent.fold.initial({
     nodeBinary: process.execPath,
     mode: 'continue',

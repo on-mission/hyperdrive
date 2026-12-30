@@ -22,7 +22,7 @@ const anchorAt = (entry: { stamp: { seq: number } }, byteOffset: number) =>
   }) satisfies MessageAnchor
 
 test('new agent reports vendor-session on first outbound prompt, not on opened', () => {
-  const fold = cursor().agent.fold
+  const fold = cursor({ clientName: 'Hyper' }).agent.fold
   let state = fold.initial({
     nodeBinary: process.execPath,
     ...base,
@@ -48,7 +48,7 @@ test('new agent reports vendor-session on first outbound prompt, not on opened',
   expect(opened.state.agentId).toBe('agent-1')
   state = { ...opened.state, opened: true }
   const keeper = new FakeKeeper()
-  const encoded = cursor().agent.driver.encode(
+  const encoded = cursor({ clientName: 'Hyper' }).agent.driver.encode(
     state,
     { type: 'prompt', text: 'hi' },
     't1'
@@ -78,7 +78,7 @@ test('new agent reports vendor-session on first outbound prompt, not on opened',
 })
 
 test('resume by id reports vendor-session on opened', () => {
-  const fold = cursor().agent.fold
+  const fold = cursor({ clientName: 'Hyper' }).agent.fold
   const state = fold.initial({
     nodeBinary: process.execPath,
     ...base,

@@ -5,7 +5,7 @@ import { claude } from '../index.js'
 import { notificationCause } from '../work.js'
 
 const start = () => {
-  const provider = claude()
+  const provider = claude({ clientName: 'Hyper' })
   const { state } = provider.agent.fold.initial({
     nodeBinary: process.execPath,
     mode: 'new',

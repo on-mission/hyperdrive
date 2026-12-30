@@ -61,27 +61,26 @@ the same input returns the first result and never sends twice.
 
 ### ask
 
-> **ask**: (`input`) => `Promise`\<`string`\>
+> **ask**: (`input`) => `Promise`\<[`AskResult`](AskResult.md)\>
 
-Sends a message, waits for its turn to end and returns the answer's
-text. The message and the answer stay in the conversation. Needs an idle
-session.
+Asks a side question: with the conversation's context, and without
+changing it. It is asked in a temporary fork that is deleted afterwards,
+or in a temporary new conversation given the handoff text where the
+conversation can't be forked. A stopped agent is not started for it.
+Refused with `turn-running` while the
+session is busy. The fork has the session's tools and folder; a host tool
+it calls gets this session's id and `turnId: null`. Throws when it asks a
+question or for permission.
 
 #### Parameters
 
 ##### input
 
-###### sessionId
-
-`string`
-
-###### text
-
-`string`
+[`AskInput`](AskInput.md)
 
 #### Returns
 
-`Promise`\<`string`\>
+`Promise`\<[`AskResult`](AskResult.md)\>
 
 ***
 
@@ -144,7 +143,7 @@ Cancels a running install.
 
 ##### input
 
-###### providerId
+###### provider
 
 `string`
 
@@ -199,7 +198,7 @@ Changes the session's model, settings or harness options.
 
 ##### input
 
-[`ChangeSelectionInput`](../../referenced-types/type-aliases/ChangeSelectionInput.md)
+[`ChangeSelectionInput`](ChangeSelectionInput.md)
 
 #### Returns
 
@@ -218,7 +217,7 @@ provider cannot say.
 
 ##### input
 
-###### providerId
+###### provider
 
 `string`
 
@@ -380,7 +379,7 @@ Stops the session's agent and deletes the session.
 
 ##### input
 
-[`DeleteSessionInput`](../../referenced-types/type-aliases/DeleteSessionInput.md) & [`StopWait`](StopWait.md)
+[`DeleteSessionInput`](DeleteSessionInput.md) & [`StopWait`](StopWait.md)
 
 #### Returns
 
@@ -433,7 +432,7 @@ again to take them back.
 
 ### forkSession
 
-> **forkSession**: (`input`) => `Promise`\<[`ForkSessionResult`](../../referenced-types/type-aliases/ForkSessionResult.md)\>
+> **forkSession**: (`input`) => `Promise`\<[`ForkSessionResult`](ForkSessionResult.md)\>
 
 Copies the conversation into a new session, through a finished turn or
 as it stands now.
@@ -442,17 +441,17 @@ as it stands now.
 
 ##### input
 
-[`ForkSessionInput`](../../referenced-types/type-aliases/ForkSessionInput.md)
+[`ForkSessionInput`](ForkSessionInput.md)
 
 #### Returns
 
-`Promise`\<[`ForkSessionResult`](../../referenced-types/type-aliases/ForkSessionResult.md)\>
+`Promise`\<[`ForkSessionResult`](ForkSessionResult.md)\>
 
 ***
 
 ### getSession
 
-> **getSession**: (`input`) => `Promise`\<[`UnreadableSession`](../../referenced-types/type-aliases/UnreadableSession.md) & `object` \| [`SessionView`](../../referenced-types/type-aliases/SessionView.md) & `object`\>
+> **getSession**: (`input`) => `Promise`\<[`UnreadableSession`](UnreadableSession.md) & `object` \| [`SessionView`](SessionView.md) & `object`\>
 
 The session's current state. Reads no history.
 
@@ -466,7 +465,7 @@ The session's current state. Reads no history.
 
 #### Returns
 
-`Promise`\<[`UnreadableSession`](../../referenced-types/type-aliases/UnreadableSession.md) & `object` \| [`SessionView`](../../referenced-types/type-aliases/SessionView.md) & `object`\>
+`Promise`\<[`UnreadableSession`](UnreadableSession.md) & `object` \| [`SessionView`](SessionView.md) & `object`\>
 
 ***
 
@@ -513,7 +512,7 @@ Installs a provider. `run.result` says how it ended.
 
 ##### input
 
-###### providerId
+###### provider
 
 `string`
 
@@ -551,7 +550,7 @@ again.
 
 ##### input
 
-###### providerId
+###### provider
 
 `string`
 
@@ -577,7 +576,7 @@ The commands and skills the harness lists, asked now; Hyper keeps no
 copy. With `sessionId`: the session's list. A harness that only
 announces its list to a running session (Grok, Antigravity) needs the
 session's agent, which is started if it isn't running; no turn starts.
-With `providerId` and `folder`: a folder's list with no session, where
+With `provider` and `folder`: a folder's list with no session, where
 `support.commands.withoutSession` is true. Throws
 `unsupported-by-provider` with capability `commands` when the provider
 lists nothing, and `commands.withoutSession` when it cannot list
@@ -666,7 +665,7 @@ the harness has no pause. Otherwise as `setGoal()`, at any time.
 
 ### planLimits
 
-> **planLimits**: (`input`) => `Promise`\<[`AccountLimits`](../../referenced-types/type-aliases/AccountLimits.md) \| `null`\>
+> **planLimits**: (`input`) => `Promise`\<[`AccountLimits`](AccountLimits.md) \| `null`\>
 
 The plan's limits, read now; null means there are no plan limits to report.
 
@@ -674,7 +673,7 @@ The plan's limits, read now; null means there are no plan limits to report.
 
 ##### input
 
-###### providerId
+###### provider
 
 `string`
 
@@ -684,7 +683,7 @@ The plan's limits, read now; null means there are no plan limits to report.
 
 #### Returns
 
-`Promise`\<[`AccountLimits`](../../referenced-types/type-aliases/AccountLimits.md) \| `null`\>
+`Promise`\<[`AccountLimits`](AccountLimits.md) \| `null`\>
 
 ***
 
@@ -728,7 +727,7 @@ filtered to that list: same snapshot, order, ids, and anchors.
 
 ##### input
 
-`object` & (\{ `after?`: `string` \| [`ConversationCursor`](ConversationCursor.md) \| `null`; `before?`: `string`; `entries?`: `never`; `messages?`: `number`; `types?`: readonly [`SharedEntry`](SharedEntry.md)\[`"type"`\][]; \} \| \{ `after?`: `never`; `before?`: [`ConversationCursor`](ConversationCursor.md); `entries`: `number`; `messages?`: `never`; `types`: readonly \[[`SharedEntry`](SharedEntry.md)\[`"type"`\], `...(...)[(...)][]`\]; \})
+`object` & (\{ `after?`: `string` \| [`ConversationCursor`](ConversationCursor.md) \| `null`; `before?`: `string`; `entries?`: `never`; `messages?`: `number`; `types?`: readonly [`SharedEntry`](SharedEntry.md)\[`"type"`\][]; \} \| \{ `after`: [`ConversationCursor`](ConversationCursor.md); `before?`: `never`; `entries`: `number`; `messages?`: `never`; `types?`: readonly [`SharedEntry`](SharedEntry.md)\[`"type"`\][]; \} \| \{ `after?`: `never`; `before?`: [`ConversationCursor`](ConversationCursor.md); `entries`: `number`; `messages?`: `never`; `types`: readonly \[[`SharedEntry`](SharedEntry.md)\[`"type"`\], `...(...)[(...)][]`\]; \})
 
 ##### onEntry
 
@@ -742,7 +741,7 @@ filtered to that list: same snapshot, order, ids, and anchors.
 
 ### readConversation
 
-> **readConversation**: (`input`) => `Promise`\<\{ `historyVersion?`: [`HistoryVersion`](HistoryVersion.md); `items`: [`ConversationItem`](ConversationItem.md)[]; `turns`: [`ConversationTurn`](../../referenced-types/type-aliases/ConversationTurn.md)[]; \}\>
+> **readConversation**: (`input`) => `Promise`\<\{ `historyVersion?`: [`HistoryVersion`](HistoryVersion.md); `items`: [`ConversationItem`](ConversationItem.md)[]; `turns`: [`ConversationTurn`](ConversationTurn.md)[]; \}\>
 
 Reads a conversation, or the turns from `fromTurn` to `toTurn`, into
 memory. For a long conversation use `read()` with `messages`, or
@@ -766,7 +765,7 @@ memory. For a long conversation use `read()` with `messages`, or
 
 #### Returns
 
-`Promise`\<\{ `historyVersion?`: [`HistoryVersion`](HistoryVersion.md); `items`: [`ConversationItem`](ConversationItem.md)[]; `turns`: [`ConversationTurn`](../../referenced-types/type-aliases/ConversationTurn.md)[]; \}\>
+`Promise`\<\{ `historyVersion?`: [`HistoryVersion`](HistoryVersion.md); `items`: [`ConversationItem`](ConversationItem.md)[]; `turns`: [`ConversationTurn`](ConversationTurn.md)[]; \}\>
 
 ***
 
@@ -852,7 +851,7 @@ Never sends a message or answers an open question.
 
 ##### input
 
-###### commandId
+###### commandId?
 
 `string`
 
@@ -965,7 +964,7 @@ Resumes a paused goal, which starts work again. Refused as
 
 ### send
 
-> **send**: (`input`) => `Promise`\<[`SendRoute`](../../referenced-types/type-aliases/SendRoute.md)\>
+> **send**: (`input`) => `Promise`\<[`SendRoute`](SendRoute.md)\>
 
 Sends one message: it answers the open question, steers the running
 turn, or hands over a prompt, and returns what is known. One sent with
@@ -981,7 +980,7 @@ can advance from queued to handed-over to started as evidence arrives.
 
 #### Returns
 
-`Promise`\<[`SendRoute`](../../referenced-types/type-aliases/SendRoute.md)\>
+`Promise`\<[`SendRoute`](SendRoute.md)\>
 
 ***
 
@@ -1062,7 +1061,7 @@ this machine. Changes nothing.
 
 ##### input
 
-###### providerId
+###### provider
 
 `string`
 
@@ -1080,14 +1079,14 @@ this machine. Changes nothing.
 
 > **startSession**: (`input`) => `Promise`\<\{ `sessionId`: `string`; \}\>
 
-Starts a session: one conversation with one agent in one folder. `text`
+Starts a session: one conversation with one agent in one folder. `prompt`
 is its first message.
 
 #### Parameters
 
 ##### input
 
-[`StartSessionInput`](../../referenced-types/type-aliases/StartSessionInput.md)
+[`StartSessionInput`](StartSessionInput.md)
 
 #### Returns
 
@@ -1105,7 +1104,7 @@ Starts a sign-in and returns the link or code to show.
 
 ##### input
 
-[`SignInRequest`](../../referenced-types/type-aliases/SignInRequest.md) & `object`
+[`SignInRequest`](SignInRequest.md) & `object`
 
 #### Returns
 
@@ -1149,7 +1148,7 @@ Asks the provider now whether it is installed and signed in.
 
 ##### input
 
-###### providerId
+###### provider
 
 `string`
 
@@ -1165,7 +1164,7 @@ Asks the provider now whether it is installed and signed in.
 
 ### stop
 
-> **stop**: (`input`) => `Promise`\<[`StopResult`](../../referenced-types/type-aliases/StopResult.md)\>
+> **stop**: (`input`) => `Promise`\<[`StopResult`](StopResult.md)\>
 
 Interrupts the open turn and returns `stopped`, or `idle` when there
 was none. A repeat of the same `commandId` returns the first result.
@@ -1174,7 +1173,7 @@ was none. A repeat of the same `commandId` returns the first result.
 
 ##### input
 
-###### commandId
+###### commandId?
 
 `string`
 
@@ -1184,7 +1183,7 @@ was none. A repeat of the same `commandId` returns the first result.
 
 #### Returns
 
-`Promise`\<[`StopResult`](../../referenced-types/type-aliases/StopResult.md)\>
+`Promise`\<[`StopResult`](StopResult.md)\>
 
 ***
 
@@ -1221,7 +1220,7 @@ a code.
 
 `Record`\<`string`, `string`\>
 
-###### providerId
+###### provider
 
 `string`
 
@@ -1247,7 +1246,7 @@ delivered once the listener has finished with the one before.
 
 ##### input
 
-[`SubscribeInput`](../../referenced-types/type-aliases/SubscribeInput.md)
+[`SubscribeInput`](SubscribeInput.md)
 
 ##### listener
 
@@ -1311,7 +1310,7 @@ it. `throughEventId` is the last entry the handoff depends on
 
 ##### input
 
-[`SwitchSessionInput`](../../referenced-types/type-aliases/SwitchSessionInput.md) & [`StopWait`](StopWait.md)
+[`SwitchSessionInput`](SwitchSessionInput.md) & [`StopWait`](StopWait.md)
 
 #### Returns
 

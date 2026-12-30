@@ -53,7 +53,7 @@ test('metadata stays out of prompt and answer commands', () => {
       metadata: { a: 1 },
       kind: 'system'
     })
-  ).toEqual({ type: 'prompt', text: 'status', kind: 'system' })
+  ).toEqual({ type: 'prompt', text: 'status', role: 'system' })
   expect(
     providerCommandOf({
       type: 'answer',

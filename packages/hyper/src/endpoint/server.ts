@@ -7,10 +7,10 @@ import {
 } from 'node:http'
 import { omit, tryit } from 'radash'
 import type { z } from 'zod'
+import { summaryPointOf } from '../conversation/summarize.js'
 import type { ConversationPart } from '../conversation/turns.js'
 import { parseJsonText } from '../events/json.js'
-import { outgoingTextOf } from '../events/outgoing-text.js'
-import type { SharedEntry } from '../events/schema.js'
+import type { PublicEntry } from '../events/schema.js'
 import type { SequencePosition } from '../events/sequence.js'
 import { type SubscriberDrop, startFields } from '../events/session-types.js'
 import {
@@ -22,6 +22,7 @@ import {
   unreachable
 } from '../failure.js'
 import type { SessionManager } from '../manager/index.js'
+import type { Diagnostic } from '../manager/public.js'
 import { dataFolder } from '../platform/data-folder.js'
 import { writeAtomic } from '../platform/file-io.js'
 import {
@@ -89,6 +90,8 @@ const statusFor = (kind: FailureKind): number => {
 
 const unfinished = 'The session manager could not finish that request.'
 
+type Report = (diagnostic: Diagnostic) => void
+
 /** What a failed request was, as far as it was read. */
 type RequestSeen = {
   operation: string | null
@@ -96,26 +99,38 @@ type RequestSeen = {
 }
 
 // An internal failure, or one that is not a HyperFailure, is a defect the
-// caller cannot act on: `hyper serve` writes it to its stderr, its local
-// log, in one line. Expected failures go to the caller only.
-const reportInternal = (error: Error, seen: RequestSeen): void => {
+// caller cannot act on, so the process that serves is told in one line.
+// Expected failures go to the caller only.
+const reportInternal = (
+  error: Error,
+  seen: RequestSeen,
+  report: Report | undefined
+): void => {
+  if (report === undefined) return
   if (error instanceof HyperFailure && error.kind !== 'other') return
   const detail = describeFailure(error)
   const sessionId =
     (error instanceof HyperFailure ? error.sessionId : undefined) ??
     seen.sessionId ??
-    '-'
-  const provider =
-    (error instanceof HyperFailure ? error.provider : undefined) ?? '-'
-  const line = `hyper serve: op=${seen.operation ?? '-'} session=${sessionId} provider=${provider} kind=${detail.kind}: ${detail.message}; cause=${detail.cause ?? '-'}`
-  tryit(() => process.stderr.write(`${line}\n`))()
+    undefined
+  const provider = error instanceof HyperFailure ? error.provider : undefined
+  const message = `hyper serve: op=${seen.operation ?? '-'} session=${sessionId ?? '-'} provider=${provider ?? '-'} kind=${detail.kind}: ${detail.message}; cause=${detail.cause ?? '-'}`
+  tryit(() =>
+    report({
+      message,
+      error,
+      ...(sessionId === undefined ? {} : { sessionId }),
+      ...(provider === undefined ? {} : { provider })
+    })
+  )()
 }
 
 const failureBody = (
   error: Error,
-  seen: RequestSeen
+  seen: RequestSeen,
+  report: Report | undefined
 ): { status: number; failure: HyperFailureFields } => {
-  reportInternal(error, seen)
+  reportInternal(error, seen, report)
   if (error instanceof HyperFailure) {
     return { status: statusFor(error.kind), failure: failureFields(error) }
   }
@@ -154,14 +169,15 @@ const writeSuccess = <Operation extends ServeOperation>(
 const writeFailure = (
   response: ServerResponse,
   error: Error,
-  seen: RequestSeen
+  seen: RequestSeen,
+  report: Report | undefined
 ): void => {
   if (response.headersSent) {
-    reportInternal(error, seen)
+    reportInternal(error, seen, report)
     response.end()
     return
   }
-  const { status, failure } = failureBody(error, seen)
+  const { status, failure } = failureBody(error, seen, report)
   writeJson(response, status, { ok: false, failure })
 }
 
@@ -314,7 +330,14 @@ const listen = (server: ReturnType<typeof createServer>): Promise<void> =>
 
 /** Serves a session manager to other processes on this machine. */
 export const serveSessionManager = async (
-  manager: SessionManager
+  manager: SessionManager,
+  options: {
+    /**
+     * Told of a request that failed for a reason its caller can't act on.
+     * Without it, nothing is said: Hyper never prints.
+     */
+    report?: Report
+  } = {}
 ): Promise<ServedManager> => {
   const dataDirectory = manager.dataDirectory
   const file = dataFolder.endpoint(dataDirectory)
@@ -349,7 +372,14 @@ export const serveSessionManager = async (
     { controller: AbortController; done: Promise<void> }
   >()
   const server = createServer((request, response) => {
-    void handle(manager, tokenFile.token, request, response, signIns)
+    void handle(
+      manager,
+      tokenFile.token,
+      request,
+      response,
+      signIns,
+      options.report
+    )
   })
   server.requestTimeout = 0
   await listen(server)
@@ -401,7 +431,8 @@ const handle = async (
   token: string,
   request: IncomingMessage,
   response: ServerResponse,
-  signIns: Map<string, { controller: AbortController; done: Promise<void> }>
+  signIns: Map<string, { controller: AbortController; done: Promise<void> }>,
+  report: Report | undefined
 ): Promise<void> => {
   // Filled once the body is read, so a failure names what was asked.
   const seen: RequestSeen = { operation: null, sessionId: null }
@@ -441,7 +472,14 @@ const handle = async (
         : null
     const controller = new AbortController()
     response.once('close', () => controller.abort())
-    await dispatch(manager, parsed.data, response, controller.signal, signIns)
+    await dispatch(
+      manager,
+      parsed.data,
+      response,
+      controller.signal,
+      signIns,
+      report
+    )
   } catch (error) {
     // A thrown value that is not an Error carries nothing safe to read.
     writeFailure(
@@ -451,7 +489,8 @@ const handle = async (
         : new HyperFailure('other', unfinished, {
             cause: error
           }),
-      seen
+      seen,
+      report
     )
   }
 }
@@ -461,21 +500,22 @@ const dispatch = async (
   body: ReturnType<typeof serveRequestSchema.parse>,
   response: ServerResponse,
   signal: AbortSignal,
-  signIns: Map<string, { controller: AbortController; done: Promise<void> }>
+  signIns: Map<string, { controller: AbortController; done: Promise<void> }>,
+  report: Report | undefined
 ): Promise<void> => {
   switch (body.operation) {
     case 'checkForUpdate':
       writeSuccess(
         response,
         body.operation,
-        await manager.checkForUpdate({ providerId: body.providerId, signal })
+        await manager.checkForUpdate({ provider: body.provider, signal })
       )
       return
     case 'status':
       writeSuccess(
         response,
         body.operation,
-        await manager.status({ providerId: body.providerId, signal })
+        await manager.status({ provider: body.provider, signal })
       )
       return
     case 'listCatalogue':
@@ -483,7 +523,7 @@ const dispatch = async (
         response,
         body.operation,
         await manager.listCatalogue({
-          providerId: body.providerId,
+          provider: body.provider,
           signal,
           ...(body.refresh === undefined ? {} : { refresh: body.refresh })
         })
@@ -503,7 +543,7 @@ const dispatch = async (
       writeSuccess(
         response,
         body.operation,
-        await manager.planLimits({ providerId: body.providerId, signal })
+        await manager.planLimits({ provider: body.provider, signal })
       )
       return
     case 'readResource':
@@ -611,7 +651,7 @@ const dispatch = async (
           'sessionId' in body.input
             ? { sessionId: body.input.sessionId, signal }
             : {
-                providerId: body.input.providerId,
+                provider: body.input.provider,
                 folder: body.input.folder,
                 signal
               }
@@ -636,21 +676,22 @@ const dispatch = async (
       return
     case 'read':
     case 'readEntries':
+    case 'readAfterEntries':
     case 'readTurns':
-      await writeRead(manager, body, response)
+      await writeRead(manager, body, response, report)
       return
     case 'stopEverything':
       await manager.stopEverything({ signal })
       writeSuccess(response, body.operation, null)
       return
     case 'startSignIn': {
-      const previous = signIns.get(body.providerId)
+      const previous = signIns.get(body.provider)
       previous?.controller.abort()
       const controller = new AbortController()
       const started = (async () => {
         await previous?.done
         return manager.startSignIn({
-          providerId: body.providerId,
+          provider: body.provider,
           signal: controller.signal,
           ...(body.lane === undefined ? {} : { lane: body.lane }),
           ...(body.inputs === undefined ? {} : { inputs: body.inputs })
@@ -665,17 +706,16 @@ const dispatch = async (
             () => undefined
           )
       }
-      signIns.set(body.providerId, entry)
+      signIns.set(body.provider, entry)
       void entry.done.then(() => {
-        if (signIns.get(body.providerId) === entry)
-          signIns.delete(body.providerId)
+        if (signIns.get(body.provider) === entry) signIns.delete(body.provider)
       })
       writeSuccess(response, body.operation, await started)
       return
     }
     case 'submitSignIn':
       await manager.submitSignIn({
-        providerId: body.providerId,
+        provider: body.provider,
         inputs: body.inputs,
         signal
       })
@@ -685,18 +725,18 @@ const dispatch = async (
       writeSuccess(
         response,
         body.operation,
-        await manager.setup({ providerId: body.providerId, signal })
+        await manager.setup({ provider: body.provider, signal })
       )
       return
     case 'cancelInstall':
       await manager.cancelInstall({
-        providerId: body.providerId,
+        provider: body.provider,
         runId: body.runId
       })
       writeSuccess(response, body.operation, null)
       return
     case 'install':
-      await writeInstall(manager, body.providerId, response)
+      await writeInstall(manager, body.provider, response)
       return
     case 'send':
       writeSuccess(
@@ -704,7 +744,10 @@ const dispatch = async (
         body.operation,
         await manager.send({
           sessionId: body.sessionId,
-          ...outgoingTextOf(body),
+          prompt: body.prompt,
+          ...(body.images === undefined ? {} : { images: body.images }),
+          ...(body.metadata === undefined ? {} : { metadata: body.metadata }),
+          ...(body.role === undefined ? {} : { role: body.role }),
           ...(body.commandId === undefined
             ? {}
             : { commandId: body.commandId }),
@@ -718,7 +761,7 @@ const dispatch = async (
         body.operation,
         await manager.stop({
           sessionId: body.sessionId,
-          commandId: body.commandId
+          ...(body.commandId === undefined ? {} : { commandId: body.commandId })
         })
       )
       return
@@ -728,7 +771,7 @@ const dispatch = async (
         body.operation,
         await manager.releaseQueue({
           sessionId: body.sessionId,
-          commandId: body.commandId
+          ...(body.commandId === undefined ? {} : { commandId: body.commandId })
         })
       )
       return
@@ -788,7 +831,7 @@ const dispatch = async (
                 choiceId: body.choiceId,
                 ...(body.note === undefined ? {} : { note: body.note })
               }),
-          commandId: body.commandId
+          ...(body.commandId === undefined ? {} : { commandId: body.commandId })
         })
       )
       return
@@ -860,8 +903,7 @@ const dispatch = async (
           ...(body.commandId === undefined
             ? {}
             : { commandId: body.commandId }),
-          direction: body.direction,
-          at: body.at,
+          ...summaryPointOf(body),
           ...(body.summary === undefined ? {} : { summary: body.summary }),
           ...(body.instructions === undefined
             ? {}
@@ -872,18 +914,7 @@ const dispatch = async (
           ...(body.writeTranscriptFile === undefined
             ? {}
             : { writeTranscriptFile: body.writeTranscriptFile }),
-          ...(body.prompt === undefined
-            ? {}
-            : {
-                prompt: {
-                  ...(body.prompt.system === undefined
-                    ? {}
-                    : { system: body.prompt.system }),
-                  ...(body.prompt.template === undefined
-                    ? {}
-                    : { template: body.prompt.template })
-                }
-              }),
+          ...(body.prompt === undefined ? {} : { prompt: body.prompt }),
           ...(body.summarizer === undefined
             ? {}
             : {
@@ -963,7 +994,11 @@ const dispatch = async (
       )
       return
     case 'ask':
-      writeSuccess(response, body.operation, await manager.ask(body))
+      writeSuccess(
+        response,
+        body.operation,
+        await manager.ask({ ...omit(body, ['operation']), signal })
+      )
       return
     case 'switchSession':
       writeSuccess(
@@ -1033,7 +1068,7 @@ const writeInstall = async (
     void connection.iterator?.return?.()
     gate.end()
   })
-  const started = await manager.install({ providerId })
+  const started = await manager.install({ provider: providerId })
   if (connection.closed || response.destroyed) {
     if (started.outcome === 'started')
       await started.run.events()[Symbol.asyncIterator]().return?.()
@@ -1158,9 +1193,10 @@ const writeRead = async (
   manager: SessionManager,
   body: Extract<
     ReturnType<typeof serveRequestSchema.parse>,
-    { operation: 'read' | 'readEntries' | 'readTurns' }
+    { operation: 'read' | 'readEntries' | 'readAfterEntries' | 'readTurns' }
   >,
-  response: ServerResponse
+  response: ServerResponse,
+  report: Report | undefined
 ): Promise<void> => {
   const gate = streamGate<ReadLine>(response)
   const stream = lazyOpen(gate)
@@ -1192,11 +1228,24 @@ const writeRead = async (
           sessionId: body.sessionId,
           entries: body.entries,
           types: body.types as readonly [
-            SharedEntry['type'],
-            ...SharedEntry['type'][]
+            PublicEntry['type'],
+            ...PublicEntry['type'][]
           ],
           ...(body.before === undefined ? {} : { before: body.before }),
           ...(body.raw === undefined ? {} : { raw: body.raw })
+        },
+        push
+      )
+    if (body.operation === 'readAfterEntries')
+      return manager.read(
+        {
+          sessionId: body.sessionId,
+          after: body.after,
+          entries: body.entries,
+          ...(body.raw === undefined ? {} : { raw: body.raw }),
+          ...(body.types === undefined
+            ? {}
+            : { types: body.types as readonly PublicEntry['type'][] })
         },
         push
       )
@@ -1220,10 +1269,14 @@ const writeRead = async (
   })()
   if (error !== undefined) {
     if (!stream.opened()) throw error
-    const { failure } = failureBody(error, {
-      operation: body.operation,
-      sessionId: body.sessionId
-    })
+    const { failure } = failureBody(
+      error,
+      {
+        operation: body.operation,
+        sessionId: body.sessionId
+      },
+      report
+    )
     await gate.push({ stream: 'failure', failure })
     gate.end()
     return

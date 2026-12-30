@@ -7,7 +7,7 @@ import { claudeLaunch } from '../launch.js'
 import { required } from './required.js'
 
 test('an unknown host-tool outcome is returned as an MCP error without re-execution', () => {
-  const bundle = claude()
+  const bundle = claude({ clientName: 'Hyper' })
   const { state } = bundle.agent.fold.initial({
     nodeBinary: process.execPath,
     mode: 'new',
@@ -81,7 +81,7 @@ test('an unknown host-tool outcome is returned as an MCP error without re-execut
 })
 
 test('model and permission changes encode separately and persist only when acknowledged', () => {
-  const bundle = claude()
+  const bundle = claude({ clientName: 'Hyper' })
   const state = bundle.agent.fold.initial({
     nodeBinary: process.execPath,
     mode: 'new',
@@ -176,7 +176,7 @@ test('model and permission changes encode separately and persist only when ackno
 })
 
 test('a permission control response is accepted without inventing a confirmation rule', () => {
-  const bundle = claude()
+  const bundle = claude({ clientName: 'Hyper' })
   const state = bundle.agent.fold.initial({
     nodeBinary: process.execPath,
     mode: 'new',
@@ -241,7 +241,7 @@ test('a permission control response is accepted without inventing a confirmation
 })
 
 test('a permission response without a mode does not invent a reported mode', () => {
-  const bundle = claude(),
+  const bundle = claude({ clientName: 'Hyper' }),
     keeper = new FakeKeeper()
   const state = bundle.agent.fold.initial({
     nodeBinary: process.execPath,
@@ -277,7 +277,7 @@ test('a permission response without a mode does not invent a reported mode', () 
 })
 
 test('an unfamiliar reported permission mode is saved and reused', () => {
-  const bundle = claude()
+  const bundle = claude({ clientName: 'Hyper' })
   const state = bundle.agent.fold.initial({
     nodeBinary: process.execPath,
     mode: 'new',
@@ -328,7 +328,7 @@ test('an unfamiliar reported permission mode is saved and reused', () => {
 })
 
 test('the worker name follows its recorded start and changes only on a new process', () => {
-  const provider = claude()
+  const provider = claude({ clientName: 'Hyper' })
   const tool = {
     name: 'echo',
     description: 'Echo',
@@ -478,7 +478,7 @@ test.each([
   ['acme_tools', 'mcp__acme_tools__echo'],
   ['acme.tools', 'mcp__acme_tools__echo']
 ])('matches Claude tool names for %s', (server, qualified) => {
-  const provider = claude()
+  const provider = claude({ clientName: 'Hyper' })
   const tool = {
     name: 'echo',
     description: 'Echo',
@@ -536,7 +536,7 @@ test.each([
 })
 
 test('an empty selection remembers its conflicting server name on replay', () => {
-  const provider = claude()
+  const provider = claude({ clientName: 'Hyper' })
   const common = {
     nodeBinary: process.execPath,
     folder: '/',
@@ -623,7 +623,7 @@ test('host tools are refused beside a configured server Claude names the same', 
       tools
     })
   ).toThrow(expect.objectContaining({ message }))
-  const provider = claude()
+  const provider = claude({ clientName: 'Hyper' })
   const { state } = provider.agent.fold.initial({
     nodeBinary: process.execPath,
     mode: 'new',
@@ -649,7 +649,7 @@ test("two of the consumer's own servers that Claude names the same pass through"
     'docs.search': { command: '/bin/node' },
     docs_search: { command: '/bin/node' }
   }
-  const { out } = claude().agent.fold.initial({
+  const { out } = claude({ clientName: 'Hyper' }).agent.fold.initial({
     nodeBinary: process.execPath,
     mode: 'new',
     folder: '/',

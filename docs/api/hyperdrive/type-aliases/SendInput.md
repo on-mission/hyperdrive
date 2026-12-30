@@ -24,19 +24,17 @@ What a send takes.
 
 ***
 
-### kind?
-
-> `optional` **kind?**: [`MessageKind`](../../referenced-types/type-aliases/MessageKind.md)
-
-The message's role, as models know it. Default 'user'.
-
-***
-
 ### metadata?
 
 > `optional` **metadata?**: `JsonObject`
 
 Opaque consumer data, recorded and returned with the message.
+
+***
+
+### prompt
+
+> **prompt**: `string`
 
 ***
 
@@ -51,12 +49,14 @@ running turn, or starting one.
 
 ***
 
-### sessionId
+### role?
 
-> **sessionId**: `string`
+> `optional` **role?**: [`MessageRole`](MessageRole.md)
+
+The message's role, as models know it. Default 'user'.
 
 ***
 
-### text
+### sessionId
 
-> **text**: `string`
+> **sessionId**: `string`

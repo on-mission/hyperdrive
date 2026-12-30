@@ -130,7 +130,7 @@ test.skipIf(keeperBinary === null)(
         provider: 'grok-cli',
         folder,
         model: 'grok-4.7',
-        text: 'Hello'
+        prompt: 'Hello'
       })
       const session = { sessionId }
       await vi.waitFor(
@@ -142,10 +142,10 @@ test.skipIf(keeperBinary === null)(
         { timeout: 15_000 }
       )
       expect(
-        await manager.send({ ...session, commandId: 'one', text: 'one' })
+        await manager.send({ ...session, commandId: 'one', prompt: 'one' })
       ).toBe('queued')
       expect(
-        await manager.send({ ...session, commandId: 'two', text: 'two' })
+        await manager.send({ ...session, commandId: 'two', prompt: 'two' })
       ).toBe('queued')
       await writeFile(release, '1')
       await vi.waitFor(
@@ -165,7 +165,7 @@ test.skipIf(keeperBinary === null)(
       )
       expect(batched?.map(item => item.text)).toEqual(['one', 'two'])
       expect(
-        await manager.send({ ...session, commandId: 'solo', text: 'solo' })
+        await manager.send({ ...session, commandId: 'solo', prompt: 'solo' })
       ).toBe('queued')
       await vi.waitFor(
         async () => {
@@ -219,7 +219,7 @@ test.skipIf(keeperBinary === null)(
         provider: 'grok-cli',
         folder,
         model: 'grok-4.7',
-        text: 'Hello'
+        prompt: 'Hello'
       })
       const session = { sessionId }
       await vi.waitFor(
@@ -231,10 +231,10 @@ test.skipIf(keeperBinary === null)(
         { timeout: 15_000 }
       )
       expect(
-        await manager.send({ ...session, commandId: 'one', text: 'one' })
+        await manager.send({ ...session, commandId: 'one', prompt: 'one' })
       ).toBe('queued')
       expect(
-        await manager.send({ ...session, commandId: 'two', text: 'two' })
+        await manager.send({ ...session, commandId: 'two', prompt: 'two' })
       ).toBe('queued')
       await new Promise(resolve => setTimeout(resolve, 400))
       const entries = await readEntries(manager, sessionId)

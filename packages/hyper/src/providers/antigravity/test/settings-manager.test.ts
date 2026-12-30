@@ -58,7 +58,7 @@ it('a model change agy takes, with its mode refused, shows the model applied and
         interaction: 'default'
       },
       commandId: 'first',
-      text: 'Reply with only ONE.'
+      prompt: 'Reply with only ONE.'
     })
     await expect(
       manager.changeSelection({

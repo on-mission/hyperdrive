@@ -6,6 +6,9 @@ import { createSessionManager, type SessionManager } from '../index.js'
 import { standardKeeper } from './keeper.js'
 import { alive, type ProcessRecord, parentOf, recordOf, treeOf } from './os.js'
 import { providers } from './providers.js'
+import { type RequestPolicy, watchCaseRequests } from './requests.js'
+
+export const noTools = (text: string): string => `Use no tools. ${text}`
 
 /** The host-tool server name the providers in this run need; the first one that names it. */
 export const hostServerOf = (ids: readonly string[]): string =>
@@ -61,7 +64,8 @@ export const open = async (
   dataDirectory: string,
   ids: readonly string[],
   hostWord: string,
-  hostCall: (_tool: string) => string | Promise<string> = () => hostWord
+  hostCall: (_tool: string) => string | Promise<string> = () => hostWord,
+  requests: RequestPolicy = {}
 ) => {
   const manager = await createSessionManager({
     dataDirectory,
@@ -89,7 +93,7 @@ export const open = async (
       call: async ({ tool }) => ({ text: await hostCall(tool) })
     }
   })
-  return withTreeReports(manager)
+  return watchCaseRequests(withTreeReports(manager), requests)
 }
 
 export const count = (
@@ -135,7 +139,7 @@ export const promptTurn = async (
   commandId: string,
   text: string
 ) => {
-  await manager.send({ queue: false, sessionId, commandId, text })
+  await manager.send({ queue: false, sessionId, commandId, prompt: text })
   return until(manager, sessionId, entries => {
     const message = entries.findIndex(
       entry => entry.type === 'message.user' && entry.messageId === commandId
@@ -184,7 +188,7 @@ export const assertHistory = (
 export const catalogueFor = async (manager: SessionManager, id: string) => {
   const entry = providers[id]
   assert.ok(entry)
-  const catalogue = await manager.listCatalogue({ providerId: id })
+  const catalogue = await manager.listCatalogue({ provider: id })
   const { models } = catalogue
   const model = models.find(({ id }) =>
     typeof entry.model === 'string' ? id === entry.model : entry.model.test(id)
@@ -280,7 +284,7 @@ export const startSelection = async (manager: SessionManager, id: string) => {
 /**
  * The lowest permission level the model offers, with the entry's effort.
  * For a case whose turn runs no tool, or only its own tools with
- * `approveOwnTools` answering their approvals. Full only when the model
+ * the fixture answering their expected approvals. Full only when the model
  * offers nothing else.
  */
 export const lowestSelection = async (manager: SessionManager, id: string) => {
@@ -299,39 +303,6 @@ export const lowestSelection = async (manager: SessionManager, id: string) => {
     }
   }
 }
-
-/**
- * Answers a session's approvals for a case at the lowest level: approves,
- * once, a request that names one of the case's own tools (`own`, matched
- * against the request and its summary), and declines, once, every other.
- * Returns the unsubscribe.
- */
-export const approveOwnTools = (
-  manager: SessionManager,
-  sessionId: string,
-  own: RegExp
-) =>
-  manager.subscribe({ sessionId, after: null }, entry => {
-    if (entry.type !== 'approval.requested') return
-    const mine = own.test(
-      JSON.stringify({ subject: entry.subject, request: entry.request })
-    )
-    const choice = entry.choices.find(
-      next =>
-        next.effect === (mine ? 'approve' : 'decline') &&
-        next.scope === 'once' &&
-        next.unavailable === undefined
-    )
-    if (choice === undefined) return
-    void manager
-      .answerApproval({
-        sessionId,
-        approvalId: entry.approvalId,
-        choiceId: choice.id,
-        commandId: `own-${randomUUID()}`
-      })
-      .catch(() => undefined)
-  })
 
 export const processes = async (manager: SessionManager, sessionId: string) => {
   const view = await manager.getSession({ sessionId })

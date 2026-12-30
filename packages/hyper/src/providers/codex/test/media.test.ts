@@ -9,7 +9,7 @@ import type { FoldContext } from '../../contract.js'
 import { codex } from '../index.js'
 
 const project = (frames: readonly unknown[]) => {
-  const provider = codex()
+  const provider = codex({ clientName: 'Hyper' })
   const incarnation = 'media' as Incarnation
   const connection = 'stdio#0' as ConnectionId
   const { state } = provider.agent.fold.initial({

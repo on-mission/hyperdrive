@@ -34,7 +34,7 @@ test('recorded root, overlapping root/helper and failed MCP calls project once',
     helpers: number
   } = { starts: 0, ends: 0, failed: 0, helpers: 0 }
   for (const [groupIndex, records] of groups.entries()) {
-    const provider = codex()
+    const provider = codex({ clientName: 'Hyper' })
     const incarnation = `capture-${groupIndex}` as Incarnation
     const { state } = provider.agent.fold.initial({
       nodeBinary: process.execPath,

@@ -6,15 +6,15 @@
 
 # Function: cursor()
 
-> **cursor**(`options?`): [`BuiltInProvider`](../../referenced-types/type-aliases/BuiltInProvider.md)\<`State`, `Body`\>
+> **cursor**(`options`): [`BuiltInProvider`](../../referenced-types/type-aliases/BuiltInProvider.md)\<`State`, `Body`\>
 
 Configure the Cursor harness and its optional setup and account services.
 
 ## Parameters
 
-### options?
+### options
 
-[`ProviderOptions`](../type-aliases/ProviderOptions.md) = `...`
+[`ProviderOptions`](../type-aliases/ProviderOptions.md)
 
 ## Returns
 

@@ -16,6 +16,7 @@ import type {
   WorkResult
 } from '../providers/contract.js'
 import { findProvider } from '../providers/contract.js'
+import { noteProgress } from './agent/ended-or-wait.js'
 import {
   createAgentRunner,
   type GoalReplies,
@@ -163,7 +164,7 @@ export const createKeeperHost = (options: KeeperHostOptions) => {
     carryOut,
     abandonment
   })
-  const deleteScratch = createScratch(context, takeAway)
+  const deleteScratch = createScratch(context, attach, takeAway)
   const deletion = createDelete({ context, change, takeAway })
   const allSessions = createAllSessions({
     sessionsRoot,
@@ -188,6 +189,12 @@ export const createKeeperHost = (options: KeeperHostOptions) => {
     return live === undefined
       ? files.withActive(sessionId, read)
       : read(live.store)
+  }
+
+  /** Has sends waiting on the agent look again, after a Stop or a hold. */
+  const recheckWaits = (sessionId: SessionId): void => {
+    const live = roster.get(sessionId)
+    if (live !== undefined) noteProgress(live)
   }
 
   const releaseHeldQueue = (sessionId: SessionId): void => {
@@ -256,7 +263,10 @@ export const createKeeperHost = (options: KeeperHostOptions) => {
 
   const attachDeferred = (sessionId: SessionId) =>
     lifecycle.phase() === 'live' && attach.deferred(sessionId)
-      ? attach.attachOne(sessionId, lifecycle.hostSignal())
+      ? // Shared by every call that needs it, so no one call's signal ends it.
+        lifecycle.runWith(lifecycle.hostSignal(), () =>
+          attach.attachOne(sessionId, lifecycle.hostSignal())
+        )
       : undefined
 
   // Unlike ensureAgent, this only connects to a Keeper that was left
@@ -323,7 +333,9 @@ export const createKeeperHost = (options: KeeperHostOptions) => {
     },
     holdQueue(sessionId: SessionId, reason?: 'stop'): void {
       gates.hold(sessionId, reason)
+      recheckWaits(sessionId)
     },
+    recheckWaits,
     async releaseQueue(sessionId: SessionId): Promise<void> {
       const available = await ensureAgent(sessionId, true)
       if ('refused' in available)
@@ -439,6 +451,15 @@ export const createKeeperHost = (options: KeeperHostOptions) => {
     continueConversationReplacement:
       replacement.continueConversationReplacement,
     createSession,
+    /** Whether the conversation can be forked without starting its agent. */
+    async forksAsItIs(sessionId: SessionId): Promise<boolean> {
+      await lifecycle.duringWork(async () => reattachDeferred(sessionId))
+      return (
+        roster.get(sessionId)?.ready === true ||
+        providerFor(savedSnapshot(files, sessionId).definition.providerId)
+          ?.agent.forkRunsIn === 'candidate'
+      )
+    },
     deleteScratch,
     deleteSession: deletion.deleteSession,
     stopAgent: deletion.stopAgent,

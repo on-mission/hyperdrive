@@ -27,6 +27,10 @@ const pages = {
   'writing-a-provider': 'docs/writing-a-provider.md'
 }
 const relativeLink = /\]\((?!https?:|#)([^)#]+)/g
+const relativeImageSource = /(<img\b[^>]*?\ssrc\s*=\s*["'])(?!https?:|\/\/|#)([^"']+)/gi
+const imageFile = /\.(?:avif|gif|jpe?g|png|svg|webp)$/i
+const blobRoot = 'https://github.com/on-mission/hyperdrive/blob/main'
+const rawRoot = 'https://raw.githubusercontent.com/on-mission/hyperdrive/main'
 const read = file => readFileSync(file, 'utf8').replaceAll('\r\n', '\n')
 
 process.chdir(hyper)
@@ -37,6 +41,9 @@ for (const [name, page] of Object.entries(pages)) {
   for (const [, link] of text.matchAll(relativeLink))
     if (!existsSync(resolve(root, dirname(page), link)))
       throw new Error(`${page} links to ${link}, which does not exist.`)
+  for (const [, , source] of text.matchAll(relativeImageSource))
+    if (!existsSync(resolve(root, dirname(page), source)))
+      throw new Error(`${page} uses image ${source}, which does not exist.`)
   let inside = false
   let samples = 0
   const lines = text.split('\n').map(line => {
@@ -81,10 +88,13 @@ const outdated = write
       .map(file => join('docs/api', file))
 
 const npmReadme = join(hyper, 'README.md')
-const npmText = read(join(root, 'README.md')).replaceAll(
-  relativeLink,
-  '](https://github.com/on-mission/hyperdrive/blob/main/$1'
-)
+const npmText = read(join(root, 'README.md'))
+  .replaceAll(relativeLink, (_, link) =>
+    `](${imageFile.test(link) ? rawRoot : blobRoot}/${link}`
+  )
+  .replaceAll(relativeImageSource, (_, prefix, source) =>
+    `${prefix}${rawRoot}/${source}`
+  )
 if (write) writeFileSync(npmReadme, npmText)
 else if (read(npmReadme) !== npmText) outdated.push('packages/hyper/README.md')
 

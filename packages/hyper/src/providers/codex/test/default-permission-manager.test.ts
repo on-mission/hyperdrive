@@ -1,7 +1,7 @@
 import { mkdtemp, readFile, rm } from 'node:fs/promises'
 import { join } from 'node:path'
 import { expect, inject, test, vi } from 'vitest'
-import type { SharedEntry } from '../../../events/schema.js'
+import type { PublicEntry } from '../../../events/schema.js'
 import { createTestSessionManager } from '../../../test/session-manager.js'
 import {
   testAgentEnvironment,
@@ -53,7 +53,6 @@ test.skipIf(binary === null).each(['listed', 'unlisted'] as const)(
                 family: null,
                 version: null,
                 displayName: 'Model',
-                recommended: true,
                 contextWindow: null,
                 options: [
                   {
@@ -88,7 +87,7 @@ test.skipIf(binary === null).each(['listed', 'unlisted'] as const)(
     const session = { sessionId: 'session' }
     const waitTurn = async (count: number) =>
       vi.waitFor(async () => {
-        const entries: SharedEntry[] = []
+        const entries: PublicEntry[] = []
         await manager.read(session, entry => {
           entries.push(entry)
         })
@@ -102,7 +101,7 @@ test.skipIf(binary === null).each(['listed', 'unlisted'] as const)(
         provider: 'codex',
         model: modelId,
         folder: root,
-        text: 'first',
+        prompt: 'first',
         commandId: 'first',
         settings: { permission: 'supervised' }
       })
@@ -122,7 +121,7 @@ test.skipIf(binary === null).each(['listed', 'unlisted'] as const)(
       await manager.send({
         queue: false,
         ...session,
-        text: 'second',
+        prompt: 'second',
         commandId: 'second'
       })
       await waitTurn(2)
@@ -134,7 +133,7 @@ test.skipIf(binary === null).each(['listed', 'unlisted'] as const)(
       await manager.send({
         queue: false,
         ...session,
-        text: 'third',
+        prompt: 'third',
         commandId: 'third'
       })
       await waitTurn(3)

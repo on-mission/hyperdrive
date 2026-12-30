@@ -51,7 +51,7 @@ const goal = (status: string, tokensUsed: number) => ({
 })
 
 test("Codex's goal frames: the call's answer, each report as one event, a refusal in Codex's words", () => {
-  const provider = codex()
+  const provider = codex({ clientName: 'Hyper' })
   const { state } = provider.agent.fold.initial({
     nodeBinary: process.execPath,
     mode: 'continue',

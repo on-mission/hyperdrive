@@ -87,7 +87,7 @@ async function replay(name: string) {
     }
   }
   await writer.release(lease)
-  const base = codex()
+  const base = codex({ clientName: 'Hyper' })
   const observed: Array<
     ReturnType<typeof base.agent.fold.apply>['out'][number]
   > = []

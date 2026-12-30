@@ -1,5 +1,6 @@
 import type { GoalResult } from '../../events/schema.js'
 import type { Failure, JsonValue, SessionId } from '../../events/values.js'
+import { operationFailure } from '../../failure.js'
 import type { KeeperClient } from '../../keeper/client.js'
 import type {
   Incarnation,
@@ -31,10 +32,10 @@ import type { Gates } from '../gates.js'
 import type { Lifecycle } from '../lifecycle.js'
 import type { McpOutput, PumpEffects } from '../pump.js'
 import type { Roster, Slot } from '../roster.js'
-import type {
+import {
   DurableSessionStore,
-  HistoryBatch,
-  HistorySummary
+  type HistoryBatch,
+  type HistorySummary
 } from '../session-store.js'
 import { createAppTools } from './app-tools.js'
 
@@ -53,6 +54,7 @@ export const goalReplyKey = (sessionId: string, commandId: string): string =>
 
 import { drive } from './drive.js'
 import { createEffects } from './effects.js'
+import { noteProgress } from './ended-or-wait.js'
 import { createOpenPrompts } from './open-prompts.js'
 import { createOpenSteers } from './open-steers.js'
 import type { KeeperProcesses } from './process.js'
@@ -60,7 +62,6 @@ import { forkSupportFor } from './start-input.js'
 
 type Tool = Extract<OpenRequest, { kind: 'tool-call' }>
 type Exit = Extract<RecordEntry, { kind: 'exit' }>
-const shutdownFlushMs = 1_000
 export type HostHooks = {
   onAgentGone?(
     sessionId: SessionId,
@@ -122,7 +123,16 @@ export type LiveAgent = {
   readonly commands: CommandInbox
   readonly queueHeld: () => boolean
   readonly promptBlocked: () => 'held' | 'hidden' | null
+  /** Lets go of the Keeper at once. The next attachment replays the rest. */
   readonly controller: AbortController
+  /**
+   * Set before an abort by whoever ends this agent for good: no later
+   * attachment will replay, so the pump saves the rest of Keeper's record
+   * over this fresh connection. Null when the Keeper is gone.
+   */
+  lastKeeper?: Promise<KeeperClient | null>
+  /** The pump saved all of it. Otherwise `saveRest` still has to. */
+  recordSaved?: true
   readonly tools: ReturnType<typeof createAppTools>
   readonly requests: Map<RequestId, OpenRequest>
   /** Requests the fold has opened and not closed, before the pump exposes them. */
@@ -135,6 +145,8 @@ export type LiveAgent = {
   readonly prompts: ReturnType<typeof createOpenPrompts>
   readonly steers: ReturnType<typeof createOpenSteers>
   readonly stopWaiters: Set<() => void>
+  /** Counts what `stopWaiters` were woken for, so no wake is missed. */
+  progress: number
   readonly settingsReplies: Map<string, (result: SettingsResult) => void>
   readonly hostToolsReplies: Map<string, (result: HostToolsResult) => void>
   readonly hostToolsWaiters: Set<() => void>
@@ -175,29 +187,27 @@ export const createAgentRunner = ({
   nodeBinary: string
   goalReplies: GoalReplies
 }) => {
-  const start = async (
-    store: DurableSessionStore<JsonValue>,
-    keeper: KeeperClient,
-    provider: Provider,
-    cleanup: {
-      closeKeeper: () => void
-      dispose: () => void
-      registered: () => void
-    },
-    publish: boolean,
-    attachSignal: AbortSignal = lifecycle.signal()
-  ): Promise<Failed | null> => {
+  const createLive = ({
+    store,
+    keeper,
+    provider,
+    visible,
+    dispose,
+    prompts
+  }: {
+    store: DurableSessionStore<JsonValue>
+    keeper: KeeperClient
+    provider: Provider
+    visible: boolean
+    dispose: () => void
+    prompts: Parameters<typeof createOpenPrompts>[0]
+  }): LiveAgent => {
     const { sessionId } = store.definition
-    if (lifecycle.phase() === 'releasing')
-      return failure('host-releasing', 'The Keeper host is releasing.', {
-        sessionId
-      })
-    if (publish) loadLegacyHandoff(files, store)
-    const outstanding = store.submittedPromptsAwaitingStart()
+    const scratchSource = store.scratchSource()
     const live: LiveAgent = {
       store,
       keeper,
-      dispose: cleanup.dispose,
+      dispose,
       commands: new CommandInbox(),
       queueHeld: () => !live.visible || gates.isHeld(sessionId),
       promptBlocked: () =>
@@ -205,7 +215,19 @@ export const createAgentRunner = ({
       controller: new AbortController(),
       tools: createAppTools({
         // A call only gets here when the app gave a runTool.
-        run: (id, call, signal) => hooks.runTool!(sessionId, id, call, signal),
+        // The app knows a scratch session only as the one it works for.
+        run: (id, call, signal) =>
+          scratchSource === undefined
+            ? hooks.runTool!(sessionId, id, call, signal)
+            : hooks.runTool!(
+                scratchSource,
+                id,
+                {
+                  ...call,
+                  origin: { ...call.origin, turnId: null, owningTurnId: null }
+                },
+                signal
+              ),
         declaredTool: name =>
           store.definition.declaredTools.tools.find(tool => tool.name === name),
         finish: (id, result) => store.ledger.finishTool(id, result),
@@ -223,7 +245,7 @@ export const createAgentRunner = ({
       exposureWaiters: new Map(),
       closeWaiters: new Map(),
       forkSupport: forkSupportFor(provider),
-      prompts: createOpenPrompts(outstanding.pending),
+      prompts: createOpenPrompts(prompts),
       steers: createOpenSteers({
         hasCompletedTurn: id => store.hasCompletedTurn(id),
         mayStaySilent: provider.agent.steerMayStaySilent === true
@@ -238,14 +260,43 @@ export const createAgentRunner = ({
       mcpReplies: new Map(),
       workReplies: new Map(),
       stateWaiters: new Set(),
-      visible: publish,
+      progress: 0,
+      visible,
       child: null,
       ready: false,
       result: Promise.resolve(null)
     }
-    const notifyStopWaiters = () => {
-      for (const wake of live.stopWaiters) wake()
-    }
+    return live
+  }
+
+  const start = async (
+    store: DurableSessionStore<JsonValue>,
+    keeper: KeeperClient,
+    provider: Provider,
+    cleanup: {
+      closeKeeper: (reason?: unknown) => void
+      dispose: () => void
+      registered: () => void
+    },
+    publish: boolean,
+    attachSignal: AbortSignal = lifecycle.signal()
+  ): Promise<Failed | null> => {
+    const { sessionId } = store.definition
+    if (lifecycle.phase() === 'releasing')
+      return failure('host-releasing', 'The Keeper host is releasing.', {
+        sessionId
+      })
+    if (publish) loadLegacyHandoff(files, store)
+    const outstanding = store.submittedPromptsAwaitingStart()
+    const live = createLive({
+      store,
+      keeper,
+      provider,
+      visible: publish,
+      dispose: cleanup.dispose,
+      prompts: outstanding.pending
+    })
+    const notifyStopWaiters = () => noteProgress(live)
     for (const id of outstanding.unreadable) {
       hooks.report?.({
         message: `${sessionId}: The saved prompt ${id} could not be read or its delivery is unknown.`,
@@ -256,14 +307,10 @@ export const createAgentRunner = ({
     const ready = Promise.withResolvers<'ready'>()
     let exitFailure: Failure | undefined
     let pumpError: { error: unknown } | undefined
-    // Give the pump a chance to flush durable input and release its lease.
-    // Closing the client at the deadline interrupts even a withheld control
-    // reply. The store stays open until the pump has finished.
-    let shutdownTimer: ReturnType<typeof setTimeout> | undefined
-    const stopWaitingForKeeper = () => {
-      shutdownTimer = setTimeout(cleanup.closeKeeper, shutdownFlushMs)
-    }
-    live.controller.signal.addEventListener('abort', stopWaitingForKeeper, {
+    // Control EOF releases the lease and interrupts any in-flight reply.
+    // The pump still saves its folded input before teardown closes the store.
+    const abortKeeper = () => cleanup.closeKeeper(live.controller.signal.reason)
+    live.controller.signal.addEventListener('abort', abortKeeper, {
       once: true
     })
     live.result = drive(provider, {
@@ -316,9 +363,15 @@ export const createAgentRunner = ({
         handoffDelivered(files, sessionId, handoff),
       canDispatchTool: () =>
         lifecycle.phase() !== 'releasing' && !gates.isChanging(sessionId),
+      notifyStopWaiters,
       effects: createEffects({ live, hooks, notifyStopWaiters })
     })
       .catch(error => {
+        if (
+          live.controller.signal.aborted &&
+          error === live.controller.signal.reason
+        )
+          return null
         pumpError = { error }
         return failure('pump-failed', String(error))
       })
@@ -367,11 +420,7 @@ export const createAgentRunner = ({
               : { failure: exitFailure, options: ['restart-agent'] as const })
           )
         } finally {
-          clearTimeout(shutdownTimer)
-          live.controller.signal.removeEventListener(
-            'abort',
-            stopWaitingForKeeper
-          )
+          live.controller.signal.removeEventListener('abort', abortKeeper)
         }
       })
     const slot: Slot = publish ? 'active' : 'candidate'
@@ -429,10 +478,10 @@ export const createAgentRunner = ({
     attachSignal?: AbortSignal
   ): Promise<Failed | null> => {
     let keeperClosed = false
-    const closeKeeper = () => {
+    const closeKeeper = (reason?: unknown) => {
       if (keeperClosed) return
       keeperClosed = true
-      keeper.close()
+      keeper.close(reason)
     }
     let disposed = false
     const dispose = () => {
@@ -482,7 +531,87 @@ export const createAgentRunner = ({
     hooks.onSteer?.(sessionId)
   }
 
-  return { run, gone }
+  /**
+   * Saves what Keeper recorded and its store does not have yet, for an agent
+   * that is about to be ended and has no pump that did. The fold's state went
+   * with the pump, so it starts from the last settled turn, as an attachment
+   * does. With nothing left to save it reads no record at all. Throws when the
+   * connection fails: the rows are still there for a later try. Any other
+   * failure would only repeat, and the agent must still end, so it is reported.
+   */
+  const saveRest = async ({
+    sessionId,
+    directory,
+    keeper,
+    provider,
+    visible
+  }: {
+    sessionId: SessionId
+    directory: string
+    keeper: KeeperClient
+    provider: Provider
+    visible: () => boolean
+  }): Promise<void> => {
+    // The lease first: a write from an older connection is either in the
+    // record by now or refused, so nothing can land behind the sample.
+    const { maxEpochSeen, protocolVersion } = await keeper.identify()
+    await keeper.acquire(maxEpochSeen + 1, protocolVersion)
+    const { durableSeq } = await keeper.identify()
+    const save = async (): Promise<Failed | null> => {
+      let store = DurableSessionStore.open<JsonValue>(directory)
+      try {
+        const { savedSeq } = store.state()
+        if (durableSeq === null || durableSeq <= (savedSeq ?? -1)) return null
+        if (store.pendingHistoryRepairs().includes('grok-finished-tools')) {
+          store.close()
+          await files.prepareHistory(sessionId, lifecycle.hostSignal())
+          store = DurableSessionStore.open<JsonValue>(directory)
+        }
+        const live = createLive({
+          store,
+          keeper,
+          provider,
+          visible: visible(),
+          dispose() {},
+          prompts: store.submittedPromptsAwaitingStart().pending
+        })
+        const notifyStopWaiters = () => noteProgress(live)
+        // Aborted from the start: the pump folds and saves, and never acts.
+        live.lastKeeper = Promise.resolve(keeper)
+        live.controller.abort()
+        return await drive(provider, {
+          socketRoot,
+          nodeBinary,
+          live,
+          report: hooks.report,
+          epoch: lifecycle.epoch(),
+          onCommitActivity: hooks.onCommitActivity,
+          onReady() {},
+          onExited: () => undefined,
+          onHandoffDelivered: handoff =>
+            handoffDelivered(files, sessionId, handoff),
+          canDispatchTool: () => false,
+          notifyStopWaiters,
+          effects: createEffects({ live, hooks, notifyStopWaiters })
+        })
+      } finally {
+        store.close()
+      }
+    }
+    const result = await save().catch(error =>
+      failure('pump-failed', String(error))
+    )
+    if (result === null) return
+    if (result.failure.code === 'watch-closed')
+      throw operationFailure(result.failure, { sessionId })
+    hooks.report?.({
+      message: `${sessionId}: The agent is ended without the last of its record: ${result.failure.message}`,
+      sessionId,
+      provider: provider.id
+    })
+  }
+
+  return { run, gone, saveRest }
 }
 
 export type AgentRunner = ReturnType<typeof createAgentRunner>

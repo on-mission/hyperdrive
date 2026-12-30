@@ -1,5 +1,5 @@
 import type { SharedProjectionCheckpoint } from './projection.js'
-import type { SharedEntry } from './schema.js'
+import type { PublicEntry, SharedEntry } from './schema.js'
 
 export type RecentSection = {
   count: number
@@ -8,12 +8,12 @@ export type RecentSection = {
   ids: readonly string[]
 }
 
-export const isMessage = (entry: SharedEntry): boolean =>
+export const isMessage = (entry: Pick<SharedEntry, 'type'>): boolean =>
   entry.type === 'message.user' || entry.type === 'text.completed'
 
 /** Cut a fully projected feed at message boundaries. */
-export const recentPart = (
-  entries: readonly SharedEntry[],
+export const recentPart = <Entry extends SharedEntry | PublicEntry>(
+  entries: readonly Entry[],
   count: number,
   direction: { before?: string; after?: string | null }
 ) => {

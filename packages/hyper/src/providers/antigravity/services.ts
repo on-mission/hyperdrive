@@ -15,6 +15,7 @@ import type {
   ProviderSupport
 } from '../index.js'
 import { installRecipe } from '../install.js'
+import { type ReportLine, silent } from '../report.js'
 import { limitsFrom, planFrom } from './account.js'
 import { AntigravityCatalog } from './catalog.js'
 import { createAntigravityConnections } from './connection.js'
@@ -55,9 +56,6 @@ const sameIdentity = (left: ExecutableIdentity, right: ExecutableIdentity) =>
   left.ino === right.ino &&
   left.size === right.size &&
   left.mtimeMs === right.mtimeMs
-const noteSkipped = (detail: string): void => {
-  process.stderr.write(`hyper antigravity: diagnostic: skipped ${detail}\n`)
-}
 
 /** The outcome of the local install check. */
 type Install =
@@ -68,8 +66,11 @@ type Install =
       missing: HyperFailure
     }
 
-export const createAntigravityServices = (options: ProviderOptions) => {
-  const installs = newInstallRegistry(antigravityProviderId)
+export const createAntigravityServices = (
+  options: ProviderOptions,
+  report: ReportLine = silent
+) => {
+  const installs = newInstallRegistry(antigravityProviderId, report)
   if (options.clientName.length === 0)
     throw new HyperFailure('invalid-request', 'The client name is not valid.', {
       provider: antigravityProviderId
@@ -597,7 +598,7 @@ export const createAntigravityServices = (options: ProviderOptions) => {
           session,
           planFrom(session),
           Date.now(),
-          noteSkipped
+          detail => report(`hyper antigravity: diagnostic: skipped ${detail}`)
         )
       }
     } catch (error) {

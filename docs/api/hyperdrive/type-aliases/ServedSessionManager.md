@@ -20,7 +20,7 @@ A session manager reached from another process.
 
 ##### input
 
-[`SignInRequest`](../../referenced-types/type-aliases/SignInRequest.md) & `object`
+[`SignInRequest`](SignInRequest.md) & `object`
 
 #### Returns
 

@@ -42,6 +42,7 @@ import type {
 import { signInResult } from '../index.js'
 import { createInstallRegistry, installRecipe } from '../install.js'
 import { supportsSignIn } from '../options.js'
+import { type ReportLine, silent } from '../report.js'
 import {
   collectUrl,
   stopQuiet,
@@ -55,11 +56,11 @@ type ClaudeEvidence = AccountEvidence<Method>
 import { harnessOptionsFor } from '../harness-options.js'
 import {
   inputRequired,
-  type ProviderSetup,
   type ResolvedProviderSetup,
   resolveAfterLinkInputs,
   resolveLaunchLane,
   resolveSignInLane,
+  type SetupInfo,
   type SignInLane
 } from '../setup.js'
 import type { AuthStatus } from './account.js'
@@ -110,6 +111,7 @@ const probeExitText = (exit: ProcessExit | null): string => {
   return exit.signal ?? 'unknown'
 }
 const reportProbeFolder = (
+  report: ReportLine,
   problem: ProbeFolderProblem,
   folder: string,
   child?: ProbeChild
@@ -119,26 +121,21 @@ const reportProbeFolder = (
       child === undefined
         ? ''
         : ` pid=${child.pid() ?? 'none'} exit=${probeExitText(child.exit())}`
-    const line = `hyper claude: check folder cleanup: ${problem} (folder=${folder}${detail})`
-    process.stderr.write(`${line}\n`)
-  })()
-}
-
-// A probe's start handler that threw, written to the same stderr log.
-// Never throws: it runs where no caller can catch.
-const reportProbeStartFailed = (): void => {
-  tryit(() => {
-    const line = 'hyper claude: account probe: start handler failed'
-    process.stderr.write(`${line}\n`)
+    report(
+      `hyper claude: check folder cleanup: ${problem} (folder=${folder}${detail})`
+    )
   })()
 }
 
 // Removes a probe's or sign-in's folder. Its remove() never rejects: a
 // removal that failed comes back in the result, and is reported here as
 // `remove-failed`. Never rejects.
-const removeFolder = async (folder: PrivateFolder): Promise<void> => {
+const removeFolder = async (
+  report: ReportLine,
+  folder: PrivateFolder
+): Promise<void> => {
   const removal = await folder.remove()
-  if (!removal.removed) reportProbeFolder('remove-failed', folder.path)
+  if (!removal.removed) reportProbeFolder(report, 'remove-failed', folder.path)
 }
 
 // `running` is the login process while it is held, with its exit, so a stop
@@ -184,13 +181,14 @@ type ProbeListener =
 
 const probeProcess = (
   env: Record<string, string>,
-  stderr: (chunk: Buffer | string) => void
+  stderr: (chunk: Buffer | string) => void,
+  report: ReportLine
 ): ProbeProcess => {
   const exits: Array<Promise<void>> = []
   const last: ProbeChild = { exit: () => null, pid: () => null }
   return {
     spawn: options => {
-      const started = spawnProbe(options, env, stderr)
+      const started = spawnProbe(options, env, stderr, report)
       exits.push(started.exited)
       last.exit = started.exit
       last.pid = started.pid
@@ -222,7 +220,8 @@ const endedWithin = (stream: Readable, ms: number): Promise<void> =>
 const spawnProbe = (
   options: SpawnOptions,
   env: Record<string, string>,
-  stderr: (chunk: Buffer | string) => void
+  stderr: (chunk: Buffer | string) => void,
+  report: ReportLine
 ): ProbeChild & { process: SpawnedProcess; exited: Promise<void> } => {
   const stdin = new PassThrough()
   const stdout = new PassThrough()
@@ -318,7 +317,9 @@ const spawnProbe = (
     })
     // Either branch can throw, as when the SDK's 'error' listener does.
     // `exited` still settles: the failure is reported, never rethrown.
-    .catch(reportProbeStartFailed)
+    .catch(() => {
+      tryit(report)('hyper claude: account probe: start handler failed')
+    })
   const spawned: SpawnedProcess = {
     stdin,
     stdout,
@@ -477,7 +478,7 @@ const sdkOnlyMethod = {
   source: installUrl
 }
 
-const sdkOnlyRecipe: ProviderSetup = {
+const sdkOnlyRecipe: SetupInfo = {
   ...claudeSetup,
   install: {
     hosts: claudeSetup.install.hosts,
@@ -575,7 +576,7 @@ export const claudeSupport = {
     text: true
   },
   approvalNotes: true,
-  messageKinds: ['user'],
+  messageRoles: ['user'],
   compaction: { instructions: true, whileTurnRuns: 'waits' },
   goals: {
     setStartsTurn: true,
@@ -606,18 +607,21 @@ const createClaude = (input: {
   explicitPath?: string
   home?: string
   directory: string | null
+  report: ReportLine
 }) => {
-  const { clientName, explicitPath, home, directory } = input
+  const { clientName, explicitPath, home, directory, report } = input
   const installs = createInstallRegistry(claudeSetup, claudeProviderId, {
+    report,
     ...(directory === null ? {} : { afterShell: installSdk(directory) })
   })
   const sdkInstalls =
     directory === null
       ? null
       : createInstallRegistry(sdkOnlyRecipe, claudeProviderId, {
+          report,
           runInProcess: installSdk(directory)
         })
-  const installed = (): boolean => directory === null || sdkInstalled(directory)
+  const installed = (): boolean => directory !== null && sdkInstalled(directory)
   const signIns = new Set<Promise<void>>()
   const checks = new AbortController()
   const observed: Observed = {
@@ -705,11 +709,11 @@ const createClaude = (input: {
         clearTimeout(clock.timer)
         if (ended === 'deadline') {
           tryit(closing.stop)()
-          reportProbeFolder('shutdown-deadline', folder.path, closing)
+          reportProbeFolder(report, 'shutdown-deadline', folder.path, closing)
         }
       }
-      await removeFolder(folder)
-    })().catch(() => reportProbeFolder('remove-failed', folder.path))
+      await removeFolder(report, folder)
+    })().catch(() => reportProbeFolder(report, 'remove-failed', folder.path))
     probeFolderRemovals.add(removal)
     void removal.then(() => probeFolderRemovals.delete(removal))
   }
@@ -770,7 +774,7 @@ const createClaude = (input: {
     inputSignal.throwIfAborted()
     const probeStderr = keepTail()
     const env = childEnv()
-    const child = probeProcess(env, probeStderr.add)
+    const child = probeProcess(env, probeStderr.add, report)
     const session = query({
       prompt,
       options: {
@@ -1092,7 +1096,7 @@ const createClaude = (input: {
         })
         attempt.running = running
         void running.exited.then(() => {
-          attempt.exitReset = removeFolder(folder)
+          attempt.exitReset = removeFolder(report, folder)
         })
         current.running = running
         drain(running.stderr)
@@ -1167,7 +1171,7 @@ const createClaude = (input: {
         if (observed.signing === current) observed.signing = null
         await stopQuiet(held)
         if (attempt.running === null && attempt.folder !== null) {
-          await removeFolder(attempt.folder)
+          await removeFolder(report, attempt.folder)
         }
         if (attempt.failure !== null && !attempt.urlSettled) {
           attempt.failUrl(attempt.failure)
@@ -1287,8 +1291,10 @@ const createClaude = (input: {
   }
 
   const install: Provider['install'] = async options => {
+    // Without a data folder there is nowhere to put the SDK, so only the CLI
+    // counts here: installing it again would not help.
     const state = async () =>
-      typeof locate() !== 'string' || !installed()
+      typeof locate() !== 'string' || (directory !== null && !installed())
         ? ('missing' as const)
         : ('current' as const)
     if (installs.isRunning()) {
@@ -1465,11 +1471,15 @@ const createClaude = (input: {
 const hasManagedMcpConfig = (): boolean => existsSync(claudeManagedMcpPath())
 
 /** @internal Construct the harness services without registration. */
-export const createClaudeServices = (options: ProviderOptions) => {
+export const createClaudeServices = (
+  options: ProviderOptions,
+  report: ReportLine = silent
+) => {
   if (options.clientName.length === 0) {
     throw claudeFailure('invalid-request', 'The client name is not valid.')
   }
   return createClaude({
+    report,
     clientName: options.clientName,
     ...(options.executable === undefined
       ? {}

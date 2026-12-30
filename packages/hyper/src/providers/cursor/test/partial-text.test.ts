@@ -8,7 +8,7 @@ test.each([
   'fail',
   'exit'
 ] as const)('a Cursor %s keeps the partial answer', terminal => {
-  const { fold } = cursor().agent
+  const { fold } = cursor({ clientName: 'Hyper' }).agent
   let { state } = fold.initial({
     nodeBinary: process.execPath,
     mode: 'new',

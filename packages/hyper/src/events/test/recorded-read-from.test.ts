@@ -33,7 +33,7 @@ const lines = (path: string) =>
 const cases = [
   {
     name: 'claude',
-    provider: claude(),
+    provider: claude({ clientName: 'Hyper' }),
     frames: () => [
       {
         dir: 'out' as const,
@@ -59,7 +59,7 @@ const cases = [
   },
   {
     name: 'codex',
-    provider: codex(),
+    provider: codex({ clientName: 'Hyper' }),
     frames: () =>
       lines('../../providers/codex/test/fixtures/01-new-thread.jsonl')
         .filter(row => row['kind'] === 'bytes')
@@ -70,7 +70,7 @@ const cases = [
   },
   {
     name: 'cursor',
-    provider: cursor(),
+    provider: cursor({ clientName: 'Hyper' }),
     frames: () =>
       lines('../../providers/cursor/test/fixtures/real-tool-turn.jsonl')
         .filter(row => row['kind'] === 'bytes')
@@ -81,7 +81,7 @@ const cases = [
   },
   {
     name: 'antigravity',
-    provider: antigravity(),
+    provider: antigravity({ clientName: 'Hyper' }),
     frames: () =>
       lines('../../providers/antigravity/test/live-host-tool.jsonl').map(
         row => ({

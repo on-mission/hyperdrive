@@ -25,7 +25,7 @@ const frame = (writes: unknown) => {
 }
 
 test('each provider encodes the image in its own prompt format', () => {
-  const a = antigravity()
+  const a = antigravity({ clientName: 'Hyper' })
   const agy = a.agent.fold.initial(start).state
   agy.ready = true
   agy.vendorSessionId = 'v'
@@ -48,7 +48,7 @@ test('each provider encodes the image in its own prompt format', () => {
       .params.prompt
   ).toEqual([{ type: 'image', data: 'aGVsbG8=', mimeType: 'image/png' }])
 
-  const c = codex()
+  const c = codex({ clientName: 'Hyper' })
   const cs = c.agent.fold.initial(start).state
   cs.thread = 'v'
   const input = frame(
@@ -72,7 +72,7 @@ test('each provider encodes the image in its own prompt format', () => {
       .params.input
   ).toEqual([{ type: 'image', url: 'data:image/png;base64,aGVsbG8=' }])
 
-  const cl = claude()
+  const cl = claude({ clientName: 'Hyper' })
   const cls = cl.agent.fold.initial(start).state
   cls.ready = true
   cls.session = 'v'
@@ -98,7 +98,7 @@ test('each provider encodes the image in its own prompt format', () => {
     }
   ])
 
-  const cu = cursor()
+  const cu = cursor({ clientName: 'Hyper' })
   const cus = cu.agent.fold.initial(start).state
   cus.opened = true
   expect(

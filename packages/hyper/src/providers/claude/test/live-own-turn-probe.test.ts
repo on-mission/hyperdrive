@@ -2,7 +2,7 @@ import { access, mkdir, mkdtemp, rm, symlink } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { expect, test, vi } from 'vitest'
-import type { SharedEntry } from '../../../events/schema.js'
+import type { PublicEntry } from '../../../events/schema.js'
 import { createSessionManager } from '../../../manager/public.js'
 import { claude } from '../index.js'
 import { useBuiltWorker } from './built-worker.js'
@@ -32,7 +32,7 @@ test.skipIf(process.env['HYPER_CLAUDE_LIVE'] !== '1')(
       providers: [provider],
       keeperBinary: required(process.env['HYPER_KEEPER_BINARY'])
     })
-    const entries: SharedEntry[] = []
+    const entries: PublicEntry[] = []
     try {
       const session = await manager.startSession({
         provider: 'claude',
@@ -40,7 +40,7 @@ test.skipIf(process.env['HYPER_CLAUDE_LIVE'] !== '1')(
         model: 'claude-haiku-5-5',
         settings: { permission: 'full' },
         commandId: 'first',
-        text: `Start a background Bash command \`sleep 3; printf READY\` using run_in_background true. Say WAIT immediately. When it finishes, run \`sleep 8; printf WAKEDONE > $join(root, 'marker')\` in foreground and then say WAKEFINISHED.`
+        prompt: `Start a background Bash command \`sleep 3; printf READY\` using run_in_background true. Say WAIT immediately. When it finishes, run \`sleep 8; printf WAKEDONE > $join(root, 'marker')\` in foreground and then say WAKEFINISHED.`
       })
       const unsubscribe = await manager.subscribe(
         { ...session, after: null },

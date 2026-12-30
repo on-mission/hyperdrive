@@ -225,6 +225,7 @@ export const createRestart = ({
         if (result !== null) return { refused: result.failure }
         const newLive = roster.get(input.sessionId)!
         for (;;) {
+          const observed = newLive.progress
           const resumed = store.state()
           if (
             plan.resume === undefined ||
@@ -244,7 +245,7 @@ export const createRestart = ({
                 ? { resumeMissing: true }
                 : {})
             }
-          const ended = await endedOrWait(newLive)
+          const ended = await endedOrWait(newLive, observed, lifecycle.signal())
           if (ended !== 'waiting')
             return {
               refused:

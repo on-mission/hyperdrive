@@ -69,7 +69,7 @@ it("a permission request reaches the consumer once, with agy's request, and the 
       model: 'gemini-4-carbon',
       settings: { effort: 'medium' },
       commandId: 'ask',
-      text: 'PERMISSION please'
+      prompt: 'PERMISSION please'
     })
     const entries = await until(
       manager,
