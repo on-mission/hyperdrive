@@ -251,6 +251,112 @@ test('deleting the session cancels the guard without leaving a connection', asyn
   }
 })
 
+test('a held guard reborrows when the attached store is replaced', async () => {
+  const { files, directory } = setup()
+  let attached = DurableSessionStore.open(directory)
+  const history = createSessionHistory(files, undefined, () => attached)
+  const epoch = history.epoch(sessionId)
+  const guard = history.guardEpoch(sessionId, epoch)
+  try {
+    expect(guard.check()).toBe(true)
+    expect(openSessionStoreCount()).toBe(1)
+    attached.close()
+    attached = DurableSessionStore.open(directory)
+    await Promise.resolve()
+    expect(guard.check()).toBe(true)
+    expect(openSessionStoreCount()).toBe(1)
+    const db = new DatabaseSync(join(directory, 'session.sqlite'))
+    try {
+      db.exec(
+        'UPDATE history SET value = value WHERE position = (SELECT MIN(position) FROM history)'
+      )
+    } finally {
+      db.close()
+    }
+    await Promise.resolve()
+    expect(guard.check()).toBe(false)
+    expect(openSessionStoreCount()).toBe(1)
+  } finally {
+    guard.close()
+    attached.close()
+  }
+  expect(openSessionStoreCount()).toBe(0)
+})
+
+test('a held guard refreshes on promotion and sees a rewrite in the new child', async () => {
+  const { files } = setup()
+  const history = createSessionHistory(files)
+  const epoch = history.epoch(sessionId)
+  const guard = history.guardEpoch(sessionId, epoch)
+  const next = 'child' as Incarnation
+  try {
+    expect(guard.check()).toBe(true)
+    expect(openSessionStoreCount()).toBe(1)
+    const current = history.snapshot(sessionId)
+    const definition = { ...current.definition, incarnation: next }
+    const candidate = DurableSessionStore.create(
+      files.incarnation(sessionId, next),
+      definition
+    )
+    candidate.close()
+    files.withIndex(sessionId, index =>
+      files.promoteReplacement(
+        index,
+        {
+          input: {
+            sessionId,
+            operationId: next,
+            expected: {
+              incarnation,
+              historyRevision: current.historyRevision
+            },
+            mode: { kind: 'fresh' },
+            historyChange: { kind: 'replacement' }
+          },
+          definition,
+          result: { from: incarnation, to: next, status: 'confirmed' },
+          step: 'committed'
+        },
+        current.historyRevision + 1,
+        false
+      )
+    )
+    await Promise.resolve()
+    expect(guard.check()).toBe(true)
+    expect(history.epoch(sessionId)).toBe(epoch)
+    expect(openSessionStoreCount()).toBe(2)
+    const childDir = files.incarnation(sessionId, next)
+    const child = DurableSessionStore.open(childDir)
+    try {
+      child.appendHistory('child-row', [
+        makeEntry(
+          sessionId,
+          { type: 'notice', message: 'child' },
+          'child',
+          1
+        ) as JsonValue
+      ])
+    } finally {
+      child.close()
+    }
+    expect(guard.check()).toBe(true)
+    const db = new DatabaseSync(join(childDir, 'session.sqlite'))
+    try {
+      db.exec(
+        'UPDATE history SET value = value WHERE position = (SELECT MIN(position) FROM history)'
+      )
+    } finally {
+      db.close()
+    }
+    await Promise.resolve()
+    expect(guard.check()).toBe(false)
+    expect(openSessionStoreCount()).toBe(0)
+  } finally {
+    guard.close()
+  }
+  expect(openSessionStoreCount()).toBe(0)
+})
+
 test('releasing the folder cancels the guard and refuses another', () => {
   const { files } = setup()
   const history = createSessionHistory(files)

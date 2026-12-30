@@ -454,15 +454,22 @@ export const createSessionHistory = (
   /**
    * Watch one epoch. Checks keep the stores they open, so a read or a
    * catch-up pays for one open. `release` drops those handles while a watch
-   * is waiting; the next check opens them again. An attached agent's store
-   * is reused, never closed here. Deletion and folder release still cancel
-   * the registration and close whatever this guard has open.
+   * is waiting; the next check opens them again. A borrowed agent store is
+   * reused and never closed here. Each check confirms the roster still
+   * returns that same object and that the promotion token is unchanged.
+   * Either change drops the pair and opens the current one before the epoch
+   * is memoized, so a restarted agent or an extending promotion cannot be
+   * read from a store that has already been closed or replaced. Deletion
+   * and folder release still cancel the registration and close whatever
+   * this guard has open.
    */
   const guardEpoch = (sessionId: SessionId, expected: string) => {
     let held: ReturnType<typeof openForCheck> | undefined
+    let heldToken: symbol | null | undefined
     const dropHeld = (): void => {
       const opened = held
       held = undefined
+      heldToken = undefined
       opened?.close()
     }
     const reader = files.pinHistoryReader(sessionId, dropHeld)
@@ -486,6 +493,7 @@ export const createSessionHistory = (
             index: borrowed,
             store: borrowed,
             promotion,
+            borrowed,
             close: once(() => {})
           }
         const store = files.open(sessionId, promotion.incarnation)
@@ -493,6 +501,7 @@ export const createSessionHistory = (
           index: borrowed,
           store,
           promotion,
+          borrowed,
           close: once(() => store.close())
         }
       }
@@ -509,6 +518,7 @@ export const createSessionHistory = (
               index,
               store: borrowed,
               promotion,
+              borrowed,
               close: once(() => index.close())
             }
           const store =
@@ -519,6 +529,7 @@ export const createSessionHistory = (
             index,
             store,
             promotion,
+            borrowed,
             close: once(() => {
               if (store !== index) store.close()
               index.close()
@@ -530,12 +541,25 @@ export const createSessionHistory = (
         }
       }
       const opened = files.openActive(sessionId)
-      return { ...opened, close: once(() => opened.close()) }
+      return { ...opened, borrowed, close: once(() => opened.close()) }
     }
+    // Reopen when the roster store or the promotion token changed. The
+    // epoch memo keys off the stores passed in, so a stale pair would
+    // record the new child as an archive and then miss a rewrite there.
     const ensure = () => {
-      if (held !== undefined) return held
-      held = openForCheck()
-      return held
+      const token = files.historyCacheToken(sessionId)
+      const borrowedNow = borrowActive?.(sessionId)
+      if (
+        held !== undefined &&
+        held.borrowed === borrowedNow &&
+        heldToken === token
+      )
+        return held
+      dropHeld()
+      const opened = openForCheck()
+      held = opened
+      heldToken = token
+      return opened
     }
     return {
       assertOpen: reader.assertOpen,
@@ -546,7 +570,26 @@ export const createSessionHistory = (
           dropHeld()
           return false
         }
-        const opened = ensure()
+        let opened = ensure()
+        // Opening can race a promotion. Do not memoize that pair.
+        let attempts = 2
+        while (attempts > 0) {
+          attempts -= 1
+          const tokenNow = files.historyCacheToken(sessionId)
+          if (
+            tokenNow !== undefined &&
+            tokenNow === heldToken &&
+            borrowActive?.(sessionId) === opened.borrowed
+          )
+            break
+          dropHeld()
+          if (files.historyCacheToken(sessionId) === undefined) return false
+          opened = ensure()
+        }
+        if (files.historyCacheToken(sessionId) === undefined) {
+          dropHeld()
+          return false
+        }
         try {
           reader.assertOpen()
           current =
