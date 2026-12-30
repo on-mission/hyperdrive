@@ -4314,6 +4314,9 @@ export const createSessionManagerForKeeper = async (
             error
           })
         },
+        onIdle() {
+          epochGuard?.release()
+        },
         remove() {
           removed = true
           epochGuard?.close()

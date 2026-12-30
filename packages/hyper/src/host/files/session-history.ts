@@ -344,6 +344,42 @@ export const createSessionHistory = (
   }
   const clearEpochs = (): void => epochs.clear()
 
+  /**
+   * The archive chain for these open stores. A generation key fences the
+   * shared memo: appends keep the key, so a later check does not walk again.
+   */
+  const rememberedChain = (
+    sessionId: SessionId,
+    index: DurableSessionStore<JsonValue>,
+    store: DurableSessionStore<JsonValue>,
+    promotion: ReturnType<SessionFiles['openActive']>['promotion']
+  ): CachedSequenceChain => {
+    const root = index.historyGeneration()
+    const active = promotion?.incarnation
+    const local = store === index ? root : store.historyGeneration()
+    const rootRows = store === index ? 0 : index.historyRevision()
+    const key = JSON.stringify([root, active, rootRows, local])
+    const token = files.historyCacheToken(sessionId)
+    const cached = epochs.get(sessionId)
+    if (token !== undefined && cached?.key === key && cached.token === token)
+      return cached
+    const prefix: string[] = []
+    const { epoch, base } = boundedChain(
+      sessionId,
+      index,
+      store,
+      promotion,
+      (segment, _start, _last, plan) => {
+        if (plan !== undefined) prefix.push(plan.result.to)
+        if (segment !== store) prefix.push(segment.historyVersion())
+      }
+    )
+    const chain = { key, token: token ?? null, epoch, base, prefix }
+    if (token !== undefined) epochs.set(sessionId, chain)
+    else forgetEpoch(sessionId)
+    return chain
+  }
+
   /** Check the mutable stores and reuse the effective base of their archive chain. */
   const sequenceHead = (
     sessionId: SessionId
@@ -354,31 +390,8 @@ export const createSessionHistory = (
   } => {
     const { index, store, promotion, close } = files.openActive(sessionId)
     try {
-      const root = index.historyGeneration()
-      const active = promotion?.incarnation
-      const local = store === index ? root : store.historyGeneration()
+      const chain = rememberedChain(sessionId, index, store, promotion)
       const physical = store.historyTail()
-      const rootRows = store === index ? 0 : index.historyRevision()
-      const key = JSON.stringify([root, active, rootRows, local])
-      const token = files.historyCacheToken(sessionId)
-      const cached = epochs.get(sessionId)
-      let chain = cached
-      if (token === undefined || chain?.key !== key || chain.token !== token) {
-        const prefix: string[] = []
-        const { epoch, base } = boundedChain(
-          sessionId,
-          index,
-          store,
-          promotion,
-          (segment, _start, _last, plan) => {
-            if (plan !== undefined) prefix.push(plan.result.to)
-            if (segment !== store) prefix.push(segment.historyVersion())
-          }
-        )
-        chain = { key, token: token ?? null, epoch, base, prefix }
-        if (token !== undefined) epochs.set(sessionId, chain)
-        else forgetEpoch(sessionId)
-      }
       const tail = { ...physical, entry: chain.base + physical.position }
       return {
         epoch: chain.epoch,
@@ -396,19 +409,20 @@ export const createSessionHistory = (
   const epoch = (sessionId: SessionId): string => sequenceHead(sessionId).epoch
 
   /**
-   * Watch one epoch without holding SQLite between checks. A check opens the
-   * mutable stores, reads their generation rows, and closes them before it
-   * returns. An attached agent's store is reused, so a watch does not open
-   * that file a second time. Deletion and folder release still cancel the
-   * registration, which closes a check that is in progress.
+   * Watch one epoch. Checks keep the stores they open, so a read or a
+   * catch-up pays for one open. `release` drops those handles while a watch
+   * is waiting; the next check opens them again. An attached agent's store
+   * is reused, never closed here. Deletion and folder release still cancel
+   * the registration and close whatever this guard has open.
    */
   const guardEpoch = (sessionId: SessionId, expected: string) => {
-    let inflightClose: (() => void) | undefined
-    const reader = files.pinHistoryReader(sessionId, () => {
-      inflightClose?.()
-    })
-    let token: ReturnType<SessionFiles['historyCacheToken']>
-    let savedGeneration: string | undefined
+    let held: ReturnType<typeof openForCheck> | undefined
+    const dropHeld = (): void => {
+      const opened = held
+      held = undefined
+      opened?.close()
+    }
+    const reader = files.pinHistoryReader(sessionId, dropHeld)
     let current = true
     let closed = false
     const once = (close: () => void) => {
@@ -475,51 +489,46 @@ export const createSessionHistory = (
       const opened = files.openActive(sessionId)
       return { ...opened, close: once(() => opened.close()) }
     }
-    const generationOf = (opened: ReturnType<typeof openForCheck>): string => {
-      const root = opened.index.historyGeneration()
-      const active =
-        opened.store === opened.index ? root : opened.store.historyGeneration()
-      return JSON.stringify([root, active])
+    const ensure = () => {
+      if (held !== undefined) return held
+      held = openForCheck()
+      return held
     }
     return {
       assertOpen: reader.assertOpen,
       check() {
         reader.assertOpen()
         if (closed || !current) return false
-        const nextToken = files.historyCacheToken(sessionId)
-        if (nextToken === undefined) return false
-        const opened = openForCheck()
-        inflightClose = opened.close
+        if (files.historyCacheToken(sessionId) === undefined) {
+          dropHeld()
+          return false
+        }
+        const opened = ensure()
         try {
           reader.assertOpen()
-          const generation = generationOf(opened)
-          if (
-            savedGeneration !== undefined &&
-            nextToken === token &&
-            generation === savedGeneration
-          ) {
-            reader.assertOpen()
-            return true
-          }
           current =
-            boundedChain(
+            rememberedChain(
               sessionId,
               opened.index,
               opened.store,
               opened.promotion
             ).epoch === expected
-          token = nextToken
-          savedGeneration = generation
           reader.assertOpen()
+          if (!current) dropHeld()
           return current
-        } finally {
-          opened.close()
-          if (inflightClose === opened.close) inflightClose = undefined
+        } catch (error) {
+          dropHeld()
+          throw error
         }
+      },
+      /** Drop the stores opened for checks. The next check opens them again. */
+      release() {
+        if (!closed) dropHeld()
       },
       close() {
         if (closed) return
         closed = true
+        dropHeld()
         reader.close()
       }
     }

@@ -58,7 +58,12 @@ test('an idle epoch guard holds no store connection', () => {
   try {
     expect(openSessionStoreCount()).toBe(0)
     expect(guard.check()).toBe(true)
+    expect(guard.check()).toBe(true)
+    expect(openSessionStoreCount()).toBe(1)
+    guard.release()
     expect(openSessionStoreCount()).toBe(0)
+    expect(guard.check()).toBe(true)
+    expect(openSessionStoreCount()).toBe(1)
   } finally {
     guard.close()
   }
@@ -133,7 +138,10 @@ test('a promoted session does not reopen the attached incarnation', () => {
     try {
       expect(guard.check()).toBe(true)
       expect(guard.check()).toBe(true)
-      expect(opens).toEqual(['root', 'root'])
+      expect(opens).toEqual(['root'])
+      expect(openSessionStoreCount()).toBe(2)
+      guard.release()
+      expect(opens).toEqual(['root'])
       expect(openSessionStoreCount()).toBe(1)
     } finally {
       guard.close()
@@ -142,6 +150,63 @@ test('a promoted session does not reopen the attached incarnation', () => {
     attached.close()
   }
   expect(openSessionStoreCount()).toBe(0)
+})
+
+test('a warm epoch is reused without opening the archive again', () => {
+  const { files } = setup()
+  const open = files.open.bind(files)
+  let archived = 0
+  files.open = (id, value) => {
+    if (value === 'archived') archived += 1
+    return open(id, value)
+  }
+  const history = createSessionHistory(files)
+  const promote = (from: Incarnation, to: Incarnation) => {
+    const current = history.snapshot(sessionId)
+    const definition = { ...current.definition, incarnation: to }
+    const candidate = DurableSessionStore.create(
+      files.incarnation(sessionId, to),
+      definition
+    )
+    candidate.close()
+    files.withIndex(sessionId, index =>
+      files.promoteReplacement(
+        index,
+        {
+          input: {
+            sessionId,
+            operationId: to,
+            expected: {
+              incarnation: from,
+              historyRevision: current.historyRevision
+            },
+            mode: { kind: 'fresh' },
+            historyChange: { kind: 'replacement' }
+          },
+          definition,
+          result: { from, to, status: 'confirmed' },
+          step: 'committed'
+        },
+        current.historyRevision + 1,
+        false
+      )
+    )
+  }
+  promote(incarnation, 'archived' as Incarnation)
+  promote('archived' as Incarnation, 'active' as Incarnation)
+  expect(history.epoch(sessionId)).toBeTypeOf('string')
+  const warmed = archived
+  expect(warmed).toBeGreaterThan(0)
+  expect(history.epoch(sessionId)).toBeTypeOf('string')
+  expect(archived).toBe(warmed)
+  const guard = history.guardEpoch(sessionId, history.epoch(sessionId))
+  try {
+    expect(guard.check()).toBe(true)
+    expect(guard.check()).toBe(true)
+    expect(archived).toBe(warmed)
+  } finally {
+    guard.close()
+  }
 })
 
 test('a rewrite fails the epoch check and leaves no connection', () => {

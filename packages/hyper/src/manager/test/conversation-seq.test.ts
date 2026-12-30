@@ -967,6 +967,46 @@ test('an idle end watch holds no store connection', async () => {
   expect(openSessionStoreCount()).toBe(0)
 })
 
+test('an end watch keeps one store open across a delivery and releases it after', async () => {
+  const { publish } = observeEndWatch()
+  const { manager, path } = await fixture()
+  const seen: number[] = []
+  const received: string[] = []
+  const stop = await manager.subscribe({ sessionId, after: 'end' }, entry => {
+    seen.push(openSessionStoreCount())
+    received.push(entry.id)
+  })
+  try {
+    expect(openSessionStoreCount()).toBe(0)
+    const store = DurableSessionStore.open(path)
+    try {
+      for (const id of ['one', 'two', 'three'])
+        store.appendHistory(id, [
+          makeEntry(
+            sessionId,
+            { type: 'notice', message: id },
+            id,
+            2
+          ) as JsonValue
+        ])
+    } finally {
+      store.close()
+    }
+    publish()
+    await expect.poll(() => received).toEqual(['one', 'two', 'three'])
+    // The first entry can overlap the publish read. Later entries keep the
+    // same pinned guard, and the watch releases it once the queue is empty.
+    expect(seen.length).toBe(3)
+    expect(seen.every(count => count > 0)).toBe(true)
+    expect(seen[1]).toBeLessThanOrEqual(seen[0] ?? 0)
+    expect(seen[2]).toBe(seen[1])
+    await expect.poll(() => openSessionStoreCount()).toBe(0)
+  } finally {
+    stop()
+  }
+  expect(openSessionStoreCount()).toBe(0)
+})
+
 test('an end watch drops on epoch change even without a matching entry', async () => {
   const { publish } = observeEndWatch()
   const { manager, path } = await fixture()
