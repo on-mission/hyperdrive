@@ -498,14 +498,6 @@ export const createSessionManagerForKeeper = async (
         }
       },
       begin,
-      checkpoint<T>(work: () => T): T {
-        const end = begin('checkpoint')
-        try {
-          return work()
-        } finally {
-          end()
-        }
-      },
       finish(path: 'prepared-index' | 'readRecent' | 'whole-walk') {
         const wallMs = performance.now() - started.clock
         if (wallMs < 500) return
@@ -766,7 +758,7 @@ export const createSessionManagerForKeeper = async (
     count: number,
     first: ReturnType<KeeperHost['historySnapshot']>,
     pageStarted: { wall: number; clock: number } | undefined,
-    onEntry: Parameters<SessionManager['read']>[1]
+    onEntry: (entry: SharedEntry) => void | Promise<void>
   ) => {
     const id = first.sessionId
     for (let view = first; ; view = host.historySnapshot(id)) {
@@ -800,7 +792,7 @@ export const createSessionManagerForKeeper = async (
         if (part === null) {
           const endReplay = measured?.begin('windowReplay')
           try {
-            // Keep using the untyped recent cache while the tail index catches up.
+            // A short session folds quickly while the tail index catches up.
             path = 'readRecent'
             part =
               indexed.raw || indexed.types !== undefined
@@ -811,12 +803,7 @@ export const createSessionManagerForKeeper = async (
                     count,
                     indexed,
                     nameModel,
-                    reportRejectedEvent,
-                    report,
-                    undefined,
-                    undefined,
-                    false,
-                    measured?.checkpoint
+                    reportRejectedEvent
                   )
             if (part === undefined) {
               path = 'whole-walk'

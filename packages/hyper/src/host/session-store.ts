@@ -25,11 +25,9 @@ import {
   affectsSessionState,
   eventId,
   type HistoryState,
-  initialHistoryState,
-  projectionVersion
+  initialHistoryState
 } from '../events/projection.js'
 import { type ReaderCache, validReaderCache } from '../events/reader-cache.js'
-import type { RecentSection } from '../events/recent.js'
 import {
   type Goal,
   type HeldWork,
@@ -2013,88 +2011,6 @@ export class DurableSessionStore<Body extends JsonValue> {
     } catch {
       return
     }
-  }
-
-  recentSection(
-    number: number,
-    side: 'before' | 'after'
-  ): RecentSection | undefined {
-    try {
-      const operator = side === 'before' ? '<' : '>='
-      const order = side === 'before' ? 'DESC' : 'ASC'
-      const row = this.db
-        .prepare(`SELECT number, position, state FROM recent_messages
-        WHERE version = ? AND kind = 1 AND number ${operator} ? ORDER BY number ${order} LIMIT 1`)
-        .get(projectionVersion, number)
-      return row === undefined
-        ? undefined
-        : {
-            count: Number(row['number']),
-            position: Number(row['position']),
-            checkpoint: deserialize(row['state'] as Uint8Array),
-            ids: []
-          }
-    } catch {
-      return undefined
-    }
-  }
-
-  recentNumber(id: string): number | undefined {
-    try {
-      const row = this.db
-        .prepare(
-          'SELECT number FROM recent_messages WHERE version = ? AND kind = 0 AND id = ? ORDER BY number DESC LIMIT 1'
-        )
-        .get(projectionVersion, id)
-      return row === undefined ? undefined : Number(row['number'])
-    } catch {
-      return undefined
-    }
-  }
-
-  saveRecent(sections: readonly RecentSection[], reset: boolean): void {
-    const state = this.state()
-    if (
-      sections.length === 0 ||
-      (state.forkBase !== undefined && state.resume === undefined)
-    )
-      return
-    this.transaction(() => {
-      this.db.exec(
-        'CREATE TABLE IF NOT EXISTS recent_messages (version INTEGER NOT NULL, kind INTEGER NOT NULL, number INTEGER NOT NULL, id TEXT, position INTEGER, state BLOB, PRIMARY KEY(version, kind, number)); CREATE INDEX IF NOT EXISTS recent_message_id ON recent_messages(version, kind, id, number)'
-      )
-      if (reset)
-        this.db
-          .prepare('DELETE FROM recent_messages WHERE version = ?')
-          .run(projectionVersion)
-      const save = this.db.prepare(
-        'INSERT OR REPLACE INTO recent_messages VALUES (?, ?, ?, ?, ?, ?)'
-      )
-      for (const section of sections) {
-        for (const [index, id] of section.ids.entries())
-          save.run(
-            projectionVersion,
-            0,
-            section.count - section.ids.length + index + 1,
-            id,
-            null,
-            null
-          )
-        save.run(
-          projectionVersion,
-          1,
-          section.count,
-          null,
-          section.position,
-          serialize(section.checkpoint)
-        )
-      }
-    })
-  }
-
-  recentAllowed(): boolean {
-    const state = this.state()
-    return state.forkBase === undefined || state.resume !== undefined
   }
 
   messageTailIndex(): MessageTailStore {

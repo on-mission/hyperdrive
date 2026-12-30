@@ -2187,17 +2187,6 @@ test('a first idle message read serves the recent result before preparation', as
     host.withRecent(sessionId, store =>
       store.messageTailIndex().open(snapshot.version)
     )
-  const recentSection = DurableSessionStore.prototype.recentSection
-  let usedRecentBeforePreparation = false
-  const recent = vi
-    .spyOn(DurableSessionStore.prototype, 'recentSection')
-    .mockImplementation(function (
-      this: DurableSessionStore<JsonValue>,
-      ...args
-    ) {
-      if (indexed() === undefined) usedRecentBeforePreparation = true
-      return recentSection.apply(this, args)
-    })
   try {
     expect(indexed()).toBeUndefined()
     const entries: PublicEntry[] = []
@@ -2210,10 +2199,8 @@ test('a first idle message read serves the recent result before preparation', as
       }
     )
     expect({ entries, older, newer }).toEqual(recentPart(full(), 5, {}))
-    expect(usedRecentBeforePreparation).toBe(true)
     await expect.poll(() => indexed()?.messages).toBe(600)
   } finally {
-    recent.mockRestore()
     await manager.close()
   }
 })
@@ -3315,7 +3302,7 @@ test.each(
     slicedClock += 20
     return slicedClock
   })
-  const entries: SharedEntry[] = []
+  const entries: PublicEntry[] = []
   try {
     const { older, newer } = await manager.read(
       { sessionId, messages: 40, raw, ...direction },
@@ -3415,7 +3402,7 @@ test.each(
     slicedClock += 20
     return slicedClock
   })
-  const entries: SharedEntry[] = []
+  const entries: PublicEntry[] = []
   let result: Awaited<ReturnType<typeof manager.read>>
   try {
     result = await manager.read({ sessionId, messages: 20, raw }, entry => {
