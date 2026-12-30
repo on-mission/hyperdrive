@@ -2,16 +2,20 @@ import { AsyncLocalStorage } from 'node:async_hooks'
 import { basename, dirname, relative, sep } from 'node:path'
 
 /**
- * Phases of `createSessionManager`, in report order. `keeper-catch-up` is the
- * wait until a live Keeper's pump is ready, after the connect and identify
- * handshake. Totals sum every sample. `maxMs` is the slowest session's sum,
- * or the largest span that has no session when that span is slower.
+ * Phases of `createSessionManager`, in report order. Reattach is split per
+ * session: `keeper-connect` is the descriptor read and socket connect,
+ * `keeper-identify` is every identify, and `keeper-acquire` is the lease.
+ * `keeper-catch-up` is the wait until a live Keeper's pump is ready after
+ * that. Totals sum every sample. `maxMs` is the slowest session's sum, or
+ * the largest span that has no session when that span is slower.
  */
 export const startupPhaseNames = [
   'folder-lease',
   'store-enumeration',
   'store-open',
-  'keeper-reattach',
+  'keeper-connect',
+  'keeper-identify',
+  'keeper-acquire',
   'keeper-catch-up',
   'index-metadata',
   'incarnation-scan',

@@ -32,8 +32,10 @@ test('startup phases sum per session and name the slowest', async () => {
   phases.add('store-open', 2, 'slow')
   phases.add('store-open', 3, 'fast')
   phases.add('folder-lease', 4)
-  phases.add('keeper-reattach', 5, 'first')
-  phases.add('keeper-reattach', 5, 'second')
+  phases.add('keeper-connect', 5, 'first')
+  phases.add('keeper-connect', 5, 'second')
+  phases.add('keeper-identify', 4, 'live')
+  phases.add('keeper-identify', 6, 'live')
   phases.add('incarnation-scan', 30)
   phases.add('incarnation-scan', 5, 'small')
   phases.add('store-enumeration', 1, 'bad id')
@@ -45,8 +47,11 @@ test('startup phases sum per session and name the slowest', async () => {
   expect(clause(message, 'folder-lease')).toBe(
     'folder-lease totalMs=4.0 maxMs=4.0'
   )
-  expect(clause(message, 'keeper-reattach')).toBe(
-    'keeper-reattach totalMs=10.0 maxMs=5.0 slowest=first'
+  expect(clause(message, 'keeper-connect')).toBe(
+    'keeper-connect totalMs=10.0 maxMs=5.0 slowest=first'
+  )
+  expect(clause(message, 'keeper-identify')).toBe(
+    'keeper-identify totalMs=10.0 maxMs=10.0 slowest=live'
   )
   expect(clause(message, 'incarnation-scan')).toBe(
     'incarnation-scan totalMs=35.0 maxMs=30.0'

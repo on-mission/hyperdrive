@@ -1,7 +1,7 @@
 import type { JsonValue, SessionId } from '../../events/values.js'
 import { type Failed, failure } from '../failed.js'
 import { DurableSessionStore, type RestartPlan } from '../session-store.js'
-import { beginStartup, timeStartup } from '../startup-phases.js'
+import { timeStartup } from '../startup-phases.js'
 import { storeOpenFailure } from '../store-migrations/stores.js'
 import { slowWork } from '../store-work.js'
 import type { AbandonReplacement } from './abandon-replacement.js'
@@ -62,18 +62,12 @@ export const createAttach = (
           ),
           provider: definition.providerId
         }
-      const endConnect = beginStartup('keeper-reattach', definition.sessionId)
-      let keeper: Awaited<ReturnType<typeof processes.connect>>
-      try {
-        keeper = await slowWork(
-          hooks.report,
-          'connect',
-          definition.sessionId,
-          () => processes.connect(directory, signal)
-        )
-      } finally {
-        endConnect?.()
-      }
+      const keeper = await slowWork(
+        hooks.report,
+        'connect',
+        definition.sessionId,
+        () => processes.connect(directory, signal)
+      )
       if (keeper === null) {
         await agentGone(store)
         return failure(

@@ -48,7 +48,7 @@ export const drive = async (
   if ('failure' in start) return start
   // Reattaching within one host tenure still requires a new Keeper lease.
   const endIdentify = beginStartup(
-    'keeper-reattach',
+    'keeper-identify',
     store.definition.sessionId
   )
   let identity: Awaited<ReturnType<typeof keeper.identify>>

@@ -313,7 +313,7 @@ export const pump = async <
   if ((commands === undefined) !== (ledger === undefined))
     throw new Error('Commands and ledger must be supplied together.')
   const incarnation: Incarnation = start.incarnation
-  const endBefore = beginStartup('keeper-reattach', start.sessionId)
+  const endBefore = beginStartup('keeper-identify', start.sessionId)
   let before: Awaited<ReturnType<typeof keeper.identify>>
   try {
     before = await keeper.identify()
@@ -333,7 +333,7 @@ export const pump = async <
     }
   }
   let lease: Awaited<ReturnType<KeeperPort['acquire']>>
-  const endLease = beginStartup('keeper-reattach', start.sessionId)
+  const endLease = beginStartup('keeper-acquire', start.sessionId)
   try {
     lease = await keeper.acquire(input.epoch, before.protocolVersion)
   } catch (error) {
@@ -368,7 +368,7 @@ export const pump = async <
     catchUpStarted = undefined
   }
   try {
-    const endHead = beginStartup('keeper-reattach', start.sessionId)
+    const endHead = beginStartup('keeper-identify', start.sessionId)
     let head: Awaited<ReturnType<typeof keeper.identify>>
     try {
       head = await keeper.identify()
