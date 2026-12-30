@@ -38,7 +38,12 @@ test.each([
     const diagnostic = { message: 'a problem', provider: provider.id }
     report?.(diagnostic)
     expect(report).toBeDefined()
-    expect(heard).toEqual(given ? [diagnostic] : [])
+    expect(
+      heard.filter(item => !item.message.startsWith('Startup phases '))
+    ).toEqual(given ? [diagnostic] : [])
+    expect(
+      heard.filter(item => item.message.startsWith('Startup phases '))
+    ).toHaveLength(given ? 1 : 0)
     expect(printed).not.toHaveBeenCalled()
   } finally {
     printed.mockRestore()
