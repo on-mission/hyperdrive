@@ -235,6 +235,42 @@ const knownItemSchema = z.discriminatedUnion('type', [
     arguments: jsonValueSchema,
     contentItems: z.array(dynamicContentSchema).nullish()
   }),
+  z
+    .object({
+      type: z.literal('sleep'),
+      id: itemIdSchema,
+      durationMs: z.number().nonnegative()
+    })
+    .catchall(jsonValueSchema),
+  z
+    .object({
+      type: z.literal('hookPrompt'),
+      id: itemIdSchema,
+      fragments: z.array(jsonValueSchema)
+    })
+    .catchall(jsonValueSchema),
+  z
+    .object({
+      type: z.literal('functionCallOutput'),
+      id: itemIdSchema,
+      name: z.string(),
+      output: jsonValueSchema
+    })
+    .catchall(jsonValueSchema),
+  z
+    .object({
+      type: z.literal('enteredReviewMode'),
+      id: itemIdSchema,
+      review: z.string()
+    })
+    .catchall(jsonValueSchema),
+  z
+    .object({
+      type: z.literal('exitedReviewMode'),
+      id: itemIdSchema,
+      review: z.string()
+    })
+    .catchall(jsonValueSchema),
   z.object({
     type: z.literal('imageView'),
     id: itemIdSchema,
@@ -325,6 +361,11 @@ export type ToolItem = Extract<
       | 'webSearch'
       | 'mcpToolCall'
       | 'dynamicToolCall'
+      | 'sleep'
+      | 'hookPrompt'
+      | 'functionCallOutput'
+      | 'enteredReviewMode'
+      | 'exitedReviewMode'
   }
 >
 
@@ -583,6 +624,7 @@ export type DescribedTool = {
   tool: ToolStart
   exitCode: number | null
   status: ToolItemStatus
+  nativeActivity?: true
 } & ToolBody
 
 export const isToolItem = (item: ThreadItem): item is ToolItem => {
@@ -592,6 +634,11 @@ export const isToolItem = (item: ThreadItem): item is ToolItem => {
     case 'webSearch':
     case 'mcpToolCall':
     case 'dynamicToolCall':
+    case 'sleep':
+    case 'hookPrompt':
+    case 'functionCallOutput':
+    case 'enteredReviewMode':
+    case 'exitedReviewMode':
       return true
     case 'userMessage':
     case 'agentMessage':
@@ -734,6 +781,46 @@ export const toolOf = (item: ToolItem): DescribedTool => {
         ...(content.images === undefined ? {} : { images: content.images })
       }
     }
+    case 'sleep':
+      return {
+        tool: {
+          name: item.type,
+          kind: 'other',
+          input: '',
+          output: [],
+          processId: null
+        },
+        nativeActivity: true,
+        durationMs: item.durationMs,
+        structured: item,
+        exitCode: null,
+        status: 'completed'
+      }
+    case 'hookPrompt':
+    case 'functionCallOutput':
+    case 'enteredReviewMode':
+    case 'exitedReviewMode':
+      return {
+        tool: {
+          name: item.type,
+          kind: 'other',
+          input: '',
+          output: [
+            item.type === 'hookPrompt'
+              ? jsonText(item.fragments)
+              : item.type === 'functionCallOutput'
+                ? typeof item.output === 'string'
+                  ? item.output
+                  : jsonText(item.output)
+                : item.review
+          ],
+          processId: null
+        },
+        nativeActivity: true,
+        structured: item,
+        exitCode: null,
+        status: 'completed'
+      }
     default:
       return unreachable(item)
   }

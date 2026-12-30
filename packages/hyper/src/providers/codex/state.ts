@@ -190,6 +190,8 @@ export type State = {
       started: boolean
       turnId: string
       digest?: string
+      durationMs?: number
+      nativeActivity?: true
       processId?: string
       command?: boolean
       stopFailed?: boolean

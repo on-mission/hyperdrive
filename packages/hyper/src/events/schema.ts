@@ -935,6 +935,7 @@ const toolStartedFields = {
   toolCallId: z.string().min(1),
   name: z.string().min(1),
   input: z.string(),
+  durationMs: z.number().nonnegative().exactOptional(),
   subject: z.string().min(1).exactOptional()
 }
 // A tool the app itself gave the models. `name` is the app's own name for
@@ -966,11 +967,13 @@ const toolOutputSchema = z.object({
  * fails to compile until it is carried and merged.
  */
 const toolBodySchema = z.object({
+  /** A duration supplied by the harness, with the harness's own meaning. */
+  durationMs: z.number().nonnegative().exactOptional(),
   changes: z.array(fileChangeSchema).exactOptional(),
   hits: z.array(searchHitSchema).exactOptional(),
   images: z.array(imageRefSchema).exactOptional(),
   resources: z.array(resourceSchema).exactOptional(),
-  /** An MCP result's `structuredContent`, as the harness passed it. */
+  /** An MCP result's `structuredContent` or a native activity item, as the harness supplied it. */
   structured: jsonValueSchema.exactOptional(),
   /** An MCP result's `_meta`, as the harness passed it. */
   resultMeta: jsonValueSchema.exactOptional(),

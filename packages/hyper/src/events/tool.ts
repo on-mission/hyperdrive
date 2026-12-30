@@ -26,6 +26,7 @@ type MergedBody = { [Key in keyof ToolBody]-?: ToolBody[Key] | undefined }
  */
 export const toolBody = (next: ToolBody, previous: ToolBody = {}): ToolBody => {
   const merged: MergedBody = {
+    durationMs: next.durationMs ?? previous.durationMs,
     changes: next.changes ?? previous.changes,
     hits: next.hits ?? previous.hits,
     images: next.images ?? previous.images,

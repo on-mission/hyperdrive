@@ -418,6 +418,7 @@ export const stopOpenTool = (
     toolCallId,
     status: 'stopped',
     output: output.join(''),
+    ...(start.durationMs === undefined ? {} : { durationMs: start.durationMs }),
     ...(turnId === undefined ? {} : { turnId }),
     ...(helperId === undefined ? {} : { helperId })
   }

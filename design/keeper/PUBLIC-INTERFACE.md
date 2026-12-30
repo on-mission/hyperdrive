@@ -563,6 +563,12 @@ A harness loads the person's own hooks, and Hyper does not manage them. What the
 
 Only Grok sends these (seen in 1.0.116). While a session opens it may say `Hooks loaded with 1 error. See /hooks or grok inspect.` with `vendorKind: 'load_errors'` and no list. The list comes when Grok reports that its hooks changed, such as after the folder is trusted: `errors: ["plugin stripe: skipped unsupported event 'PostToolBatch'"]`, with `vendorKind: 'hooks_changed'`, and `message` those errors, one per line. A clean report is the same notice with `message: 'hooks_changed'`, `vendorKind: 'hooks_changed'`, and `errors: []`, whether Grok omitted `load_errors` or sent an empty list. There is one notice per report, and Grok can report the same list twice. `vendorKind` and `errors` are optional fields, so an older Hyper reading the same log still gives the notice with its `message`.
 
+### Codex wait and review activity
+
+Codex's native `sleep` item appears as `tool.started` and `tool.completed` with the item and turn IDs Codex supplied. Both events carry Codex's `durationMs`. It is the requested sleep duration, including when the wait ends early. Codex's hook prompts, function call outputs and review markers also appear as tool activity. When Codex reports a native activity completion before the turn closes it, its completed event carries the original item in `structured`. A later completion for an activity already closed at turn end is available in raw history.
+
+If an older Hyper takes over during an open Codex sleep, the saved tool can stay open after the turn and make `setHostTools` report the agent as busy until that agent exits.
+
 ### What a harness says about its MCP servers
 
 When the harness reports the status of its MCP servers, Hyper writes one `notice` with no `kind`. It is never a failure and changes no state. A server that failed to start, or that needs a sign-in, is still also an `error`, as before.
