@@ -1,3 +1,4 @@
+import type { Dirent } from 'node:fs'
 import { mkdir, readdir, stat } from 'node:fs/promises'
 import { dirname, join, relative, sep } from 'node:path'
 import type { SessionId } from '../events/values.js'
@@ -145,7 +146,7 @@ export const createAllSessions = ({
           unmigrated.set(sessionId as SessionId, error)
       }
       const endEntries = beginStartup('store-enumeration')
-      let entries: Awaited<ReturnType<typeof readdir>>
+      let entries: Dirent<string>[]
       try {
         entries = await readdir(sessionsRoot, { withFileTypes: true })
       } finally {

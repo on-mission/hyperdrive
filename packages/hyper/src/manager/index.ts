@@ -1,4 +1,4 @@
-import { existsSync } from 'node:fs'
+import { type Dirent, existsSync } from 'node:fs'
 import { readdir, stat } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
@@ -2169,7 +2169,7 @@ export const createSessionManagerForKeeper = async (
   const ids = async (): Promise<SessionId[]> => {
     const directory = join(dataDirectory, 'sessions')
     const endEntries = beginStartup('store-enumeration')
-    let entries: Awaited<ReturnType<typeof readdir>>
+    let entries: Dirent<string>[]
     try {
       entries = await readdir(directory, { withFileTypes: true })
     } finally {
