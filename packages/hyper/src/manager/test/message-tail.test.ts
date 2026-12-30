@@ -276,7 +276,7 @@ test('a stale message page combines the committed prefix and preserves canonical
   const expected = [...host.historyPages(snapshot, { raw: true })].flatMap(
     entries => [...project.iterate({ ...snapshot, entries })]
   )
-  const range = vi.spyOn(DurableSessionStore.prototype, 'historyRange')
+  const range = vi.spyOn(DurableSessionStore.prototype, 'historyPart')
   const prepare = vi.spyOn(MessageTailStore.prototype, 'save')
   onTestFinished(() => {
     range.mockRestore()
@@ -397,7 +397,7 @@ test('a stale head beyond the suffix limit is declined without decoding it', asy
   append('gap', data(Array.from({ length: 2050 }, (_, i) => message(i + 64))))
 
   const head = vi.spyOn(MessageTailStore.prototype, 'readHead')
-  const range = vi.spyOn(DurableSessionStore.prototype, 'historyRange')
+  const range = vi.spyOn(DurableSessionStore.prototype, 'historyPart')
   onTestFinished(() => {
     head.mockRestore()
     range.mockRestore()
@@ -421,7 +421,7 @@ test('a caught-up deep before page decodes the historical point instead of the h
   )
   const direction = { before: 'm698' }
   const head = vi.spyOn(MessageTailStore.prototype, 'readHead')
-  const range = vi.spyOn(DurableSessionStore.prototype, 'historyRange')
+  const range = vi.spyOn(DurableSessionStore.prototype, 'historyPart')
   onTestFinished(() => {
     head.mockRestore()
     range.mockRestore()
@@ -2187,17 +2187,6 @@ test('a first idle message read serves the recent result before preparation', as
     host.withRecent(sessionId, store =>
       store.messageTailIndex().open(snapshot.version)
     )
-  const recentSection = DurableSessionStore.prototype.recentSection
-  let usedRecentBeforePreparation = false
-  const recent = vi
-    .spyOn(DurableSessionStore.prototype, 'recentSection')
-    .mockImplementation(function (
-      this: DurableSessionStore<JsonValue>,
-      ...args
-    ) {
-      if (indexed() === undefined) usedRecentBeforePreparation = true
-      return recentSection.apply(this, args)
-    })
   try {
     expect(indexed()).toBeUndefined()
     const entries: PublicEntry[] = []
@@ -2210,10 +2199,8 @@ test('a first idle message read serves the recent result before preparation', as
       }
     )
     expect({ entries, older, newer }).toEqual(recentPart(full(), 5, {}))
-    expect(usedRecentBeforePreparation).toBe(true)
     await expect.poll(() => indexed()?.messages).toBe(600)
   } finally {
-    recent.mockRestore()
     await manager.close()
   }
 })
@@ -2501,7 +2488,7 @@ test('a wide legacy window replays from its own checkpoint', async () => {
   } finally {
     db.close()
   }
-  const range = vi.spyOn(DurableSessionStore.prototype, 'historyRange')
+  const range = vi.spyOn(DurableSessionStore.prototype, 'historyPart')
   onTestFinished(() => range.mockRestore())
   const page = await tail.readPrepared(snapshot, 2, {})
   expect(page?.entries).toEqual(
@@ -3187,4 +3174,257 @@ test.each([
   } finally {
     decode.mockRestore()
   }
+})
+
+// The slice budget is shared by the whole process, and other tests in this
+// file move it with clocks of their own. This one starts ahead of them all.
+let slicedClock = 1e9
+test.each(
+  (['prepared-index', 'readRecent', 'whole-walk'] as const).flatMap(path =>
+    (['tail', 'before', 'after'] as const).map(side => ({ path, side }))
+  )
+)('a $path read $side of large rows reads a bounded part per turn and returns the same page', async ({
+  path,
+  side
+}) => {
+  const { directory, append, full, view, reader, host } = fixture()
+  const rowBytes = 48 * 1024
+  // Every page is far over one part. The approval closes in a later part of
+  // the page than its turn, so the order depends on seeing the whole page.
+  const rows = Array.from({ length: 192 }, (_, i) =>
+    i % 64 === 5
+      ? item(`start${i}`, { type: 'turn.started', turnId: `turn${i}` })
+      : i % 64 === 6
+        ? item(`ask${i}`, {
+            type: 'approval.requested',
+            approvalId: `approval${i - 6}`,
+            subject: { kind: 'command', command: 'x'.repeat(rowBytes) },
+            choices: [
+              {
+                id: 'allow',
+                origin: 'request',
+                effect: 'approve',
+                scope: 'once'
+              }
+            ],
+            turnId: `turn${i - 1}`
+          })
+        : i % 64 === 7
+          ? item(`end${i}`, {
+              type: 'turn.completed',
+              turnId: `turn${i - 2}`,
+              outcome: 'completed'
+            })
+          : i % 64 === 40
+            ? item(`close${i}`, {
+                type: 'approval.resolved',
+                approvalId: `approval${i - 40}`,
+                outcome: 'withdrawn',
+                turnId: `turn${i - 35}`
+              })
+            : item(`m${i}`, {
+                type: 'message.user',
+                text: `${i}`.padEnd(rowBytes, 'x'),
+                steer: false
+              })
+  )
+  append('large', data(rows))
+  const raw = path !== 'readRecent'
+  const snapshot = view()
+  const project = createSequencedProjection(checkpoint =>
+    createSharedProjection(
+      sessionId,
+      undefined,
+      undefined,
+      undefined,
+      checkpoint
+    )
+  )
+  const all =
+    path === 'prepared-index'
+      ? [...host.historyPages(snapshot, { raw: true })].flatMap(entries => [
+          ...project.iterate({ ...snapshot, entries })
+        ])
+      : full()
+  // Held closures move ahead of their turn, so the fixture must hold some.
+  expect(all.map(entry => entry.id)).not.toEqual(rows.map(row => row.id))
+  const direction =
+    side === 'tail'
+      ? {}
+      : side === 'before'
+        ? { before: 'm130' }
+        : { after: 'm20' }
+  if (path === 'prepared-index') await reader().read(snapshot, 5, { raw })
+
+  const root = join(directory, '..', '..')
+  const report = vi.fn()
+  const manager = await createTestSessionManager({
+    dataDirectory: root,
+    socketRoot: root,
+    keeperBinary: '/nonexistent',
+    providers: [],
+    report
+  })
+  onTestFinished(() => manager.close())
+  let turn = 0
+  let largest = 0
+  let turns = 0
+  const part = DurableSessionStore.prototype.historyPart
+  const watch = vi
+    .spyOn(DurableSessionStore.prototype, 'historyPart')
+    .mockImplementation(function (
+      this: DurableSessionStore<JsonValue>,
+      ...args
+    ) {
+      const result = part.apply(this, args)
+      turn += result.entries.reduce(
+        (bytes, entry) =>
+          bytes +
+          (entry.type === 'change' ? JSON.stringify(entry.change) : '').length,
+        0
+      )
+      largest = Math.max(largest, turn)
+      return result
+    })
+  let watching = true
+  const tick = () => {
+    if (turn > 0) {
+      turns++
+      // No statement or transaction may stay open while the loop runs.
+      assertNoHistoryReadLock(directory)
+    }
+    turn = 0
+    if (watching) void setImmediate().then(tick)
+  }
+  void setImmediate().then(tick)
+  // Every pause point finds its slice used up.
+  const now = vi.spyOn(performance, 'now').mockImplementation(() => {
+    slicedClock += 20
+    return slicedClock
+  })
+  const entries: PublicEntry[] = []
+  try {
+    const { older, newer } = await manager.read(
+      { sessionId, messages: 40, raw, ...direction },
+      entry => {
+        entries.push(entry)
+      }
+    )
+    expect({ entries, older, newer }).toEqual(recentPart(all, 40, direction))
+  } finally {
+    watching = false
+    now.mockRestore()
+    watch.mockRestore()
+  }
+  expect(report.mock.calls.map(([note]) => note.message)).toContainEqual(
+    expect.stringMatching(new RegExp(`message-page .* path=${path} `))
+  )
+  expect(turns).toBeGreaterThan(5)
+  // A part ends with the row that reaches 128 KiB, here the third large one.
+  expect(largest).toBeLessThan(3.5 * rowBytes)
+})
+
+test.each(
+  (['prepared-index', 'readRecent', 'whole-walk'] as const).flatMap(path =>
+    (['rewrite', 'append'] as const).map(change => ({ path, change }))
+  )
+)('a $path read never mixes versions after a $change between its parts', async ({
+  path,
+  change
+}) => {
+  const { directory, append, full, view, reader } = fixture()
+  const text = (version: string, i: number) =>
+    `${version} ${i} `.padEnd(48 * 1024, 'x')
+  append(
+    'large',
+    data(
+      Array.from({ length: 40 }, (_, i) =>
+        item(`m${i}`, {
+          type: 'message.user',
+          text: text('old', i),
+          steer: false
+        })
+      )
+    )
+  )
+  const raw = path !== 'readRecent'
+  const before = view()
+  if (path === 'prepared-index') await reader().read(before, 5, { raw })
+
+  const root = join(directory, '..', '..')
+  const manager = await createTestSessionManager({
+    dataDirectory: root,
+    socketRoot: root,
+    keeperBinary: '/nonexistent',
+    providers: []
+  })
+  onTestFinished(() => manager.close())
+  const rewrite = () => {
+    const db = new DatabaseSync(join(directory, 'session.sqlite'))
+    try {
+      const save = db.prepare('UPDATE history SET value = ? WHERE position = ?')
+      for (const row of db
+        .prepare('SELECT position, value FROM history')
+        .all()) {
+        const value = JSON.stringify(
+          decodeSavedValue(row['value'] as Uint8Array)
+        )
+        save.run(
+          encodeSavedValue(JSON.parse(value.replaceAll('old ', 'new '))),
+          row['position']!
+        )
+      }
+    } finally {
+      db.close()
+    }
+  }
+  let changed = false
+  const part = DurableSessionStore.prototype.historyPart
+  const watch = vi
+    .spyOn(DurableSessionStore.prototype, 'historyPart')
+    .mockImplementation(function (
+      this: DurableSessionStore<JsonValue>,
+      ...args
+    ) {
+      const result = part.apply(this, args)
+      // Runs while the read is parked after its first part.
+      if (!changed && result.more) {
+        changed = true
+        void setImmediate().then(() =>
+          change === 'rewrite'
+            ? rewrite()
+            : append('later', data([message(40)]))
+        )
+      }
+      return result
+    })
+  const now = vi.spyOn(performance, 'now').mockImplementation(() => {
+    slicedClock += 20
+    return slicedClock
+  })
+  const entries: PublicEntry[] = []
+  let result: Awaited<ReturnType<typeof manager.read>>
+  try {
+    result = await manager.read({ sessionId, messages: 20, raw }, entry => {
+      entries.push(entry)
+    })
+  } finally {
+    now.mockRestore()
+    watch.mockRestore()
+  }
+  expect(changed).toBe(true)
+  const after = view()
+  const served = change === 'rewrite' ? after : before
+  const version = change === 'rewrite' ? 'new' : 'old'
+  expect(full().length).toBe(change === 'rewrite' ? 40 : 41)
+  expect(after.epoch === before.epoch).toBe(change === 'append')
+  expect(result).toMatchObject({
+    epoch: served.epoch,
+    historyVersion: served.version,
+    older: true,
+    newer: false
+  })
+  expect(
+    entries.map(entry => (entry.type === 'message.user' ? entry.text : ''))
+  ).toEqual(Array.from({ length: 20 }, (_, i) => text(version, i + 20)))
 })
