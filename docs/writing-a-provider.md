@@ -329,12 +329,12 @@ What each part of `agent` does:
 ```ts
 import { createSessionManager } from '@on-mission/hyperdrive'
 
-const manager = await createSessionManager({
+const hyper = await createSessionManager({
   dataDirectory: './echo-data',
   providers: [echo()]
 })
 
-const { sessionId } = await manager.startSession({
+const { sessionId } = await hyper.startSession({
   provider: 'echo',
   folder: process.cwd(),
   model: 'echo-1',
@@ -342,12 +342,12 @@ const { sessionId } = await manager.startSession({
 })
 
 const finished = Promise.withResolvers<void>()
-await manager.subscribe({ sessionId, after: null }, entry => {
+await hyper.subscribe({ sessionId, after: null }, entry => {
   if (entry.type === 'text.completed') console.log(entry.text)
   if (entry.type === 'turn.completed') finished.resolve()
 })
 await finished.promise
-await manager.close()
+await hyper.close()
 ```
 
 Run it with `node echo-provider.ts`. It prints `You said: Hello`.

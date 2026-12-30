@@ -619,7 +619,7 @@ The last row is the provider's, by its harness's rule. Cursor refuses by itself 
 
 `support.continueTurn` is `false`, or `{ afterStop, afterFailure, afterProcessLoss }`: whether the harness has a continue for a turn that ended each way. True means the path exists, not that every such turn can be continued. Codex and Cursor declare all three. Claude, Grok and Antigravity declare `false`.
 
-**Hyper never prints.** A problem no call returns, such as a usage cache that could not be written, goes to the `report` function given to `createSessionManager()`. Without one, nothing is said. `serveSessionManager(manager, { report })` does the same for a request that failed inside the serving process, whose caller gets the error as usual. A provider receives the function through `configure({ nodeBinary, report })`.
+**Hyper never prints.** A problem no call returns, such as a usage cache that could not be written, goes to the `report` function given to `createSessionManager()`. Without one, nothing is said. `serveSessionManager(hyper, { report })` does the same for a request that failed inside the serving process, whose caller gets the error as usual. A provider receives the function through `configure({ nodeBinary, report })`.
 
 ## 6. Interface decisions
 
