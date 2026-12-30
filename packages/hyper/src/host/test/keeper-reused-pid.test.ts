@@ -87,9 +87,11 @@ test.skipIf(keeperBinary === null)(
 
       // A stopped Keeper whose pid passed on before its exit was seen: to a
       // process that is no Keeper, then to the newer Keeper. Pid 1 is running
-      // and started in another second, the finest start macOS reports.
+      // and started in another second, the finest start macOS reports. Windows
+      // has no pid 1, and tells the test runner's start from the Keeper's.
+      const other = process.platform === 'win32' ? process.ppid : 1
       for (const descriptor of [
-        { ...stale, keeper: { ...stale.keeper, pid: 1 } },
+        { ...stale, keeper: { ...stale.keeper, pid: other } },
         {
           ...stale,
           socketPath: current.socketPath,

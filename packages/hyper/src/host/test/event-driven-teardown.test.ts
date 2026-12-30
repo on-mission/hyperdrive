@@ -444,6 +444,52 @@ test('a stop is refused while the rows after an exit are out of reach, and the n
   expect(texts(session)).toEqual(['first', 'late'])
 })
 
+test("a stop that begins before the ended agent's own stop is sent saves the late row, and the Keeper is stopped once", async () => {
+  const { keeper, attach, session, stopKeeper } = await fixture()
+  const { host } = await attach(port => ({
+    // Ends cleanly right after the exit row.
+    async *watch(from: number) {
+      for await (const item of port.watch(from)) {
+        yield item
+        if (item.type === 'entry' && item.entry.kind === 'exit') return
+      }
+    }
+  }))
+  const atStop: string[][] = []
+  stopKeeper.mockImplementation(async () => {
+    atStop.push(texts(session) as string[])
+  })
+  const identifying = Promise.withResolvers<void>()
+  const allow = Promise.withResolvers<void>()
+  cleanup.push(async () => allow.resolve())
+  const connect = connectKeeper.getMockImplementation()!
+  connectKeeper.mockClear()
+  connectKeeper.mockImplementationOnce(async () => {
+    const port = await connect()
+    return {
+      ...port,
+      identify: async () => {
+        identifying.resolve()
+        await allow.promise
+        return port.identify()
+      }
+    }
+  })
+  keeper.inbound(line({ type: 'event', item: 'first', text: 'first' }))
+  keeper.exit()
+  await identifying.promise
+
+  keeper.inbound(line({ type: 'event', item: 'late', text: 'late' }))
+  const abort = vi.spyOn(AbortController.prototype, 'abort')
+  const stopping = host.stopAgent({ sessionId })
+  await vi.waitFor(() => expect(abort).toHaveBeenCalled())
+  allow.resolve()
+  await expect(stopping).resolves.toEqual({ ok: true })
+  expect(connectKeeper).toHaveBeenCalledTimes(2)
+  expect(atStop).toEqual([['first', 'late']])
+  expect(texts(session)).toEqual(['first', 'late'])
+})
+
 test('a write the old connection lands just before the next stop takes over is saved', async () => {
   const { keeper, attach, session, stopKeeper } = await fixture()
   let old: { port: KeeperPort; lease: Lease } | undefined

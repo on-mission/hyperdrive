@@ -250,9 +250,10 @@ export const createKeeperProcesses = (options: {
   }
 
   /**
-   * Stops a Keeper whose agent has exited, unless `abort` says that someone
-   * else now ends it. It asks over its own connection: an abort closes the
-   * agent's, and could lose the reply to a stop that was carried out. It does
+   * Stops a Keeper whose agent has exited, unless `abort` says before the stop
+   * is sent that someone else now ends it. It asks over its own connection: an
+   * abort closes the agent's, and could lose the reply to a stop that was
+   * carried out. It does
    * not wait for the Keeper to exit, and an abort ends its wait for the reply,
    * so a pump can always finish. The next connect to the folder waits instead.
    */
@@ -271,6 +272,8 @@ export const createKeeperProcesses = (options: {
         if (released?.aborted) return
         const { maxEpochSeen, protocolVersion } = await keeper.identify()
         const lease = await keeper.acquire(maxEpochSeen + 1, protocolVersion)
+        // Whoever ends the agent since then saves its last rows first.
+        if (abort.aborted) return
         await keeper.stop(lease, 0)
         stopped.set(directory, keeper.descriptor)
       } finally {
