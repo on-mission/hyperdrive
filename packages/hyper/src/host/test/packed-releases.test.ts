@@ -2,7 +2,7 @@ import { DatabaseSync } from 'node:sqlite'
 import { expect, test } from 'vitest'
 import { entrySequence } from '../../events/sequence.js'
 import { MessageTailReleases } from '../message-tail-release.js'
-import { MessageTailStore } from '../message-tail-store.js'
+import { MessageTailStore, releaseCoverageSlot } from '../message-tail-store.js'
 import { PackedReleases } from '../packed-releases.js'
 
 test('packed directories seek past unrelated blocks and use canonical mid-row positions', () => {
@@ -74,4 +74,27 @@ test('legacy coverage becomes cold atomically when packed retirement begins', ()
   reopened.publish(publication)
   expect(reopened.through('epoch')).toBe(publication.through)
   expect(db.prepare('PRAGMA user_version').get()?.['user_version']).toBe(15)
+})
+
+test('interrupted packed schema setup resumes one object at a time', () => {
+  using db = new DatabaseSync(':memory:')
+  const store = new MessageTailStore(db, releaseCoverageSlot)
+  expect(store.initializePackedStep()).toBe('head')
+  expect(store.releases().through('epoch')).toBeUndefined()
+  expect(
+    db.prepare('SELECT count(*) AS count FROM sqlite_schema').get()?.['count']
+  ).toBe(1)
+
+  const reopened = new MessageTailStore(db, releaseCoverageSlot)
+  const steps: string[] = []
+  for (;;) {
+    const created = reopened.initializePackedStep()
+    if (created === undefined) break
+    steps.push(created)
+  }
+  expect(steps.at(-1)).toBe('release_progress')
+  expect(steps).not.toContain('head')
+  expect(reopened.releases().through('epoch')).toBeUndefined()
+  reopened.releases().publish({ epoch: 'epoch', through: 10, entries: [] })
+  expect(reopened.releases().through('epoch')).toBe(10)
 })
