@@ -872,27 +872,30 @@ export const pump = async <
           seq === store.replayFrom.seq ? store.replayFrom.byteOffset : 0
         anchorAt(entry, 0, startByte)
         catchUp?.row('bytes' in entry ? entry.bytes.length : 0)
-        const endFold = catchUp?.fold()
         try {
-          const result = fold(() =>
-            agent.fold.apply(state, entry, {
-              incarnation,
-              startByte,
-              anchorAt: offset => anchorAt(entry, startByte, offset)
-            })
-          )
-          state = result.state
-          input.onState?.(state)
-          folded = seq
-          if (
-            (saved === null || seq > saved) &&
-            entry.kind === 'bytes' &&
-            entry.dir === 'in' &&
-            entry.connection !== 'stderr#0'
-          )
-            harnessAdvanced = true
-          collect(result.out, entry)
-          endFold?.()
+          const endFold = catchUp?.fold()
+          try {
+            const result = fold(() =>
+              agent.fold.apply(state, entry, {
+                incarnation,
+                startByte,
+                anchorAt: offset => anchorAt(entry, startByte, offset)
+              })
+            )
+            state = result.state
+            input.onState?.(state)
+            folded = seq
+            if (
+              (saved === null || seq > saved) &&
+              entry.kind === 'bytes' &&
+              entry.dir === 'in' &&
+              entry.connection !== 'stderr#0'
+            )
+              harnessAdvanced = true
+            collect(result.out, entry)
+          } finally {
+            endFold?.()
+          }
         } catch (error) {
           // The fold can report a terminal problem after emitting valid
           // output from this entry. Save that output before reporting it.
@@ -1134,29 +1137,32 @@ export const pump = async <
       const settings = settingsResults.splice(0)
       const hostTools = hostToolsResults.splice(0)
       const endCommit = catchUp?.commit()
-      await effects.commit(
-        {
-          savedSeq: folded,
-          ...(settings.length === 0 ? {} : { settings }),
-          ...(hostTools.length === 0 ? {} : { hostTools }),
-          activeTurnId,
-          display: publish,
-          raw: raw.splice(0),
-          ...(starts.length === 0 ? {} : { starts: starts.splice(0) }),
-          ends: settled,
-          resume,
-          ...(resumeStatus === undefined ? {} : { resumeStatus }),
-          ...(resumeFailure === undefined ? {} : { resumeFailure }),
-          ...(promptsNotStarted.size === 0
-            ? {}
-            : { promptsNotStarted: [...promptsNotStarted] }),
-          ...(promptRejections.size === 0
-            ? {}
-            : { promptRejections: Object.fromEntries(promptRejections) })
-        },
-        harnessAdvanced
-      )
-      endCommit?.()
+      try {
+        await effects.commit(
+          {
+            savedSeq: folded,
+            ...(settings.length === 0 ? {} : { settings }),
+            ...(hostTools.length === 0 ? {} : { hostTools }),
+            activeTurnId,
+            display: publish,
+            raw: raw.splice(0),
+            ...(starts.length === 0 ? {} : { starts: starts.splice(0) }),
+            ends: settled,
+            resume,
+            ...(resumeStatus === undefined ? {} : { resumeStatus }),
+            ...(resumeFailure === undefined ? {} : { resumeFailure }),
+            ...(promptsNotStarted.size === 0
+              ? {}
+              : { promptsNotStarted: [...promptsNotStarted] }),
+            ...(promptRejections.size === 0
+              ? {}
+              : { promptRejections: Object.fromEntries(promptRejections) })
+          },
+          harnessAdvanced
+        )
+      } finally {
+        endCommit?.()
+      }
       harnessAdvanced = false
       if (store.indexedKeys) {
         shown.clear()

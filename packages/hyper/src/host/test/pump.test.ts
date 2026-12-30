@@ -32,7 +32,8 @@ const fixture = (
   epoch = 1,
   port: KeeperPort = keeper.connect(),
   agent = fakeProvider().agent,
-  ledger = new MemorySessionLedger()
+  ledger = new MemorySessionLedger(),
+  onCommit: () => void = () => {}
 ) => {
   const controller = new AbortController()
   const commits: PumpCommit<null>[] = []
@@ -58,6 +59,7 @@ const fixture = (
     },
     effects: {
       async commit(batch) {
+        onCommit()
         commits.push(batch)
       },
       openRequest,
@@ -104,6 +106,67 @@ test('a reported startup counts what a catch-up folded and stops once it is read
   )
   expect(phases.format(1).split('slowest-catch-up ')[1]).toBe(reported)
   await running.stop()
+})
+
+test.each([
+  'fold',
+  'commit'
+] as const)('a catch-up that ends in a failed %s reports how long that took', async failing => {
+  const work = (ms: number) => {
+    const from = performance.now()
+    while (performance.now() - from < ms);
+  }
+  const keeper = new FakeKeeper()
+  keeper.inbound(line({ type: 'start', turn: 'one' }))
+  keeper.inbound(line({ type: 'end', turn: 'one', settled: true }))
+  const { agent } = fakeProvider()
+  let folds = 0
+  const phases = createStartupPhases()
+  const { result, commits } = withStartupPhases(phases, () =>
+    fixture(
+      keeper,
+      store(),
+      1,
+      keeper.connect(),
+      {
+        ...agent,
+        fold: {
+          ...agent.fold,
+          apply(...input: Parameters<typeof agent.fold.apply>) {
+            if (failing === 'fold' && ++folds === 2) {
+              work(30)
+              throw new Error('fold failed')
+            }
+            return agent.fold.apply(...input)
+          }
+        }
+      },
+      undefined,
+      () => {
+        // After a failed fold this saves the row before it.
+        work(60)
+        if (failing === 'commit') throw new Error('commit failed')
+      }
+    )
+  )
+  if (failing === 'commit')
+    await expect(result).rejects.toThrow('commit failed')
+  else {
+    await expect(result).resolves.toMatchObject({
+      failed: { code: 'fold-failed' }
+    })
+    expect(commits).toHaveLength(1)
+  }
+  const [, foldMs, commitMs, longest] =
+    phases
+      .format(1)
+      .match(/ foldMs=(\S+) commitMs=(\S+) slices=\d+ longestSliceMs=(\S+)$/)
+      ?.map(Number) ?? []
+  expect(commitMs).toBeGreaterThanOrEqual(59)
+  expect(longest).toBeGreaterThanOrEqual(59)
+  if (failing === 'fold') expect(foldMs).toBeGreaterThanOrEqual(29)
+  // The save after a failed fold is not part of the fold.
+  expect(foldMs).toBeLessThan(55)
 })
 
 test('replay rebuilds relay sends but Keeper receipts decide whether they are written again', async () => {
