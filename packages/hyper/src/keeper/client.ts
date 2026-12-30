@@ -101,7 +101,7 @@ export class KeeperIdentityMismatch extends Error {
 export interface KeeperClient extends KeeperPort {
   readonly descriptor: KeeperDescriptor
   /** Close host connections. Keeper, its child, and accepted writes remain active. */
-  close(): void
+  close(reason?: unknown): void
   stop(lease: Lease, graceMs: number): Promise<void>
 }
 
@@ -114,13 +114,14 @@ const openClient = async (
   const reader = decodeKeeperFrames(control)
   const watchers = new Set<() => void>()
   let requests = Promise.resolve()
+  let closedBy: unknown
   const rpc = <K extends Reply['type']>(
     request: Request,
     expected: K
   ): Promise<Extract<Reply, { type: K }>> => {
     const result = requests.then(async () => {
       if (control.destroyed)
-        throw new Error('Keeper control connection is closed.')
+        throw closedBy ?? new Error('Keeper control connection is closed.')
       try {
         await send(control, request)
         const response = await reader.next()
@@ -135,7 +136,7 @@ const openClient = async (
         // Outside a structured refusal, the stream may have lost framing or
         // the reply. Do not let a later request consume that reply.
         if (!(error instanceof KeeperRefusal)) control.destroy()
-        throw error
+        throw closedBy ?? error
       }
     })
     requests = result.then(
@@ -234,7 +235,8 @@ const openClient = async (
     async stop(lease, graceMs) {
       await rpc({ type: 'stop', epoch: lease.epoch, graceMs }, 'ok')
     },
-    close() {
+    close(reason) {
+      closedBy ??= reason
       for (const close of watchers) close()
       control.destroy()
     }

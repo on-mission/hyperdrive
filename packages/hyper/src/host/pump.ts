@@ -289,7 +289,17 @@ export const pump = async <
   readonly handoff?: () => string | undefined
   readonly hostOwnsMessages?: boolean
   readonly canDispatchTool?: () => boolean
-  readonly flushOnAbort?: boolean
+  /** An abort saves the rows already received before the pump returns. */
+  readonly saveOnAbort?: boolean
+  /**
+   * After an abort: the connection to save the rest of Keeper's record over,
+   * when nothing will attach to this agent again. Without one, the next
+   * attachment replays the rest. The pump only folds and saves on it; it
+   * dispatches nothing. A pump whose signal is already aborted does just this.
+   */
+  readonly lastKeeper?: () => Promise<KeeperPort | null> | undefined
+  /** Everything Keeper had recorded when `lastKeeper` was sampled is saved. */
+  readonly onRecordSaved?: () => void
   readonly hasPendingHostOperations?: () => boolean
   readonly onExited?: (
     exit: Extract<RecordEntry, { kind: 'exit' }>,
@@ -297,8 +307,8 @@ export const pump = async <
     evidence: { stderr: string; stopped: boolean }
   ) => Failure | undefined | Promise<Failure | undefined>
 }): Promise<{ readonly ok: true } | PumpFailure> => {
-  const { store, keeper, agent, start, effects, signal, ledger, commands } =
-    input
+  const { store, agent, start, effects, signal, ledger, commands } = input
+  let { keeper } = input
   if ((commands === undefined) !== (ledger === undefined))
     throw new Error('Commands and ledger must be supplied together.')
   const incarnation: Incarnation = start.incarnation
@@ -331,6 +341,12 @@ export const pump = async <
   }
   let watch: AsyncIterator<WatchItem> | undefined
   let onEof: (() => Promise<void>) | undefined
+  const interruptedWrite = { delivery: 'unknown' } as const
+  /** Callers whose write lost its reply to an abort, answered at the end. */
+  const interrupted: {
+    id: string
+    resolve: (result: CommandResult) => void
+  }[] = []
   try {
     const head = await keeper.identify()
     if (store.replayFrom.seq < head.firstSeq) throw gap(head.firstSeq)
@@ -341,7 +357,7 @@ export const pump = async <
       throw gap(head.firstSeq)
     }
     watch = keeper.watch(store.replayFrom.seq)[Symbol.asyncIterator]()
-    const stream = watch
+    let stream = watch
     let pending: Promise<IteratorResult<WatchItem>> | undefined
     const next = () => {
       pending ??= stream.next()
@@ -875,17 +891,26 @@ export const pump = async <
       }
     }
 
+    /**
+     * An abort can close the watch. A row that arrives with the abort is
+     * still taken: dropping it would leave a gap in what this pump saves.
+     */
+    const closedByAbort = (item: Next): boolean =>
+      signal?.aborted === true && 'done' in item && item.done === true
+
     let catchingUp = true
     const through = async (target: Seq, abortable = true): Promise<void> => {
       await foldThrough(target)
       while (folded < target && !ended) {
         const item = await take(undefined, false, abortable)
-        if ('aborted' in item) {
+        if ('aborted' in item || (abortable && closedByAbort(item))) {
           ended = true
           return
         }
         if ('wake' in item || 'command' in item) continue
-        if (item.done && agentExit !== undefined) return
+        // Keeper can record more after the exit, such as how a write ended. A
+        // last save must reach its target, whatever the rows before it say.
+        if (item.done && agentExit !== undefined && abortable) return
         if (item.done)
           throw new PumpRefusal({
             failed: {
@@ -899,11 +924,50 @@ export const pump = async <
       }
     }
 
-    const refresh = async (abortable = true): Promise<void> => {
+    const refresh = async (): Promise<void> => {
       const current = await keeper.identify()
       monoNow = Math.max(monoNow, current.monoNowMs)
       durable = Math.max(durable, current.durableSeq ?? -1)
-      await through(durable, abortable)
+      await through(durable)
+    }
+    /**
+     * Folds what Keeper has recorded after `folded`, over the connection it
+     * is given. The fold goes on from the state it has, so this reads only
+     * the rows not folded yet. One sample: output after it belongs to the
+     * stop that follows.
+     */
+    const saveRest = async (last: KeeperPort): Promise<void> => {
+      try {
+        const fresh = last !== keeper
+        if (fresh) {
+          const { maxEpochSeen, protocolVersion } = await last.identify()
+          // Fences whatever the closed connection still had in flight.
+          lease = await last.acquire(maxEpochSeen + 1, protocolVersion)
+          keeper = last
+        }
+        const { durableSeq } = await keeper.identify()
+        durable = Math.max(durable, durableSeq ?? -1)
+        if (folded >= durable) return
+        if (fresh) {
+          void pending?.catch(() => undefined)
+          void stream.return?.().catch(() => undefined)
+          pending = undefined
+          unread.length = 0
+          readIndex = 0
+          watch = keeper.watch(folded + 1)[Symbol.asyncIterator]()
+          stream = watch
+        }
+        await through(durable, false)
+      } catch (error) {
+        if (error instanceof PumpRefusal) throw error
+        throw new PumpRefusal({
+          failed: {
+            code: 'watch-closed',
+            message: `Keeper's record could not be read to its end: ${String(error)}`
+          },
+          options: ['restart-agent']
+        })
+      }
     }
     const activeTimers = () =>
       [...timers.values()].filter(timer => !notes.has(timer.id))
@@ -1271,6 +1335,9 @@ export const pump = async <
         message: 'The message was stopped before it was sent.'
       }
     } as const
+    /** Whether a Keeper call failed only because this pump was told to stop. */
+    const closing = (error: unknown): boolean =>
+      signal?.aborted === true && error === signal.reason
     const writeCommand = async (
       entry: CommandEntry,
       retry: boolean,
@@ -1432,9 +1499,9 @@ export const pump = async <
           if (!started && stopRequested?.()) {
             // No bytes reached Keeper. Restore the retryable disposition
             // without saving this attempt's cancellation as a command refusal.
-            await ledger?.recordCommandResult(entry.id, {
-              delivery: 'not-written'
-            })
+            const result = { delivery: 'not-written' } as const
+            await ledger?.recordCommandResult(entry.id, result)
+            effects.commandUpdated?.(entry.id, result)
             return stoppedBeforeWrite
           }
           started = true
@@ -1483,6 +1550,10 @@ export const pump = async <
               message: 'Keeper refused the command write.'
             })
           }
+          // This host let go before Keeper answered. Keeper's record still
+          // says what happened, so the next host reads it from there. Only
+          // the caller waiting here is told the outcome is unknown.
+          if (closing(error)) return interruptedWrite
           reportUnknown(id)
           if (entry.command.type === 'set-host-tools')
             recoverableToolChanges.add(entry.id)
@@ -1518,6 +1589,24 @@ export const pump = async <
         ) {
           await recordResult(entry, 'unknown')
         }
+      }
+    }
+
+    /**
+     * Records what Keeper did with a write whose reply never came. One it
+     * has no record of stays open: no result can be claimed.
+     */
+    const settleInterrupted = async (): Promise<void> => {
+      for (const entry of (await ledger?.commands()) ?? []) {
+        if (
+          entry.unsubmitted !== true &&
+          entry.result === undefined &&
+          entry.writes.every((action, i) => {
+            const id = actionId(entry, i, action)
+            return 'note' in action ? notes.has(id) : deliveries.has(id)
+          })
+        )
+          await recordResult(entry, deliveryOf(entry))
       }
     }
 
@@ -1573,7 +1662,13 @@ export const pump = async <
                 resolve(result: CommandResult) {
                   // This attempt never reached Keeper. Leave the durable
                   // handover pending so queue release can dispatch it.
-                  if (result === stoppedBeforeWrite) return
+                  // An interrupted write stays pending the same way: the
+                  // next host settles it from Keeper's record.
+                  if (
+                    result === stoppedBeforeWrite ||
+                    result === interruptedWrite
+                  )
+                    return
                   input.deferredCommands?.finish(
                     deferred.id,
                     result,
@@ -1804,18 +1899,23 @@ export const pump = async <
           if (prior === null && entry.command.type === 'prompt')
             effects.userMessage?.(entry.id)
           if (ended || signal?.aborted) throw new Error('Session is closed.')
-          pendingCommand.resolve(
-            await writeCommand(
-              entry,
-              pendingCommand.stopRequested !== undefined &&
-                prior?.result?.delivery === 'not-written',
-              pendingCommand.stopRequested
-            )
+          const result = await writeCommand(
+            entry,
+            pendingCommand.stopRequested !== undefined &&
+              prior?.result?.delivery === 'not-written',
+            pendingCommand.stopRequested
           )
+          if (result === interruptedWrite)
+            interrupted.push({ id: entry.id, resolve: pendingCommand.resolve })
+          else pendingCommand.resolve(result)
         } catch (error) {
           commands.releaseAgentWait(pendingCommand)
           pendingCommand.reject(
-            error instanceof Error ? error : new Error('Command failed.')
+            closing(error)
+              ? new Error('Session is closed.')
+              : error instanceof Error
+                ? error
+                : new Error('Command failed.')
           )
           if (error instanceof PumpRefusal) throw error
         }
@@ -2042,84 +2142,98 @@ export const pump = async <
       await acknowledgeSettled()
     }
 
-    // One target sampled after taking the lease. A busy writer cannot keep moving it.
-    await through(durable)
-    catchingUp = false
-    if (!ended && !signal?.aborted) {
-      // Apply one bounded ordered tail sample before offering requests.
-      if (agentExit === undefined) await refresh()
-      await act()
-      if (!ended && agentExit === undefined && !signal?.aborted)
-        input.onReady?.(folded < 0 ? null : folded, head.child)
-    }
-    while (!ended && !signal?.aborted) {
-      // Acting can fold receipts and notes without receiving another watch wake.
-      if (agentExit === undefined && folded > actedThrough) {
+    try {
+      // One target sampled after taking the lease. A busy writer cannot keep moving it.
+      if (!signal?.aborted) await through(durable)
+      catchingUp = false
+      if (!ended && !signal?.aborted) {
+        // Apply one bounded ordered tail sample before offering requests.
+        if (agentExit === undefined) await refresh()
         await act()
-        continue
+        if (!ended && agentExit === undefined && !signal?.aborted)
+          input.onReady?.(folded < 0 ? null : folded, head.child)
       }
-      const delay =
-        agentExit !== undefined
-          ? undefined
-          : activeTimers().reduce<number | undefined>(
-              (first, timer) =>
-                first === undefined ? timer.due : Math.min(first, timer.due),
-              undefined
-            )
-      const item = await take(
-        delay === undefined ? undefined : Math.max(0, delay - monoNow),
-        agentExit === undefined
-      )
-      if ('aborted' in item) break
-      if ('wake' in item || 'command' in item) {
-        await refresh()
-        await act()
-        continue
-      }
-      if (item.done && agentExit !== undefined) {
-        await onEof()
-        const failure = await input.onExited?.(agentExit, lease, {
-          stderr: Buffer.concat(stderr).toString(),
-          stopped: stoppedTurn !== null && stoppedTurn === activeTurnId
-        })
-        commands?.close(
-          failure === undefined
-            ? new Error('The agent exited before taking the command.', {
-                cause: agentExit
-              })
-            : operationFailure(failure, { sessionId: start.sessionId })
+      while (!ended && !signal?.aborted) {
+        // Acting can fold receipts and notes without receiving another watch wake.
+        if (agentExit === undefined && folded > actedThrough) {
+          await act()
+          continue
+        }
+        const delay =
+          agentExit !== undefined
+            ? undefined
+            : activeTimers().reduce<number | undefined>(
+                (first, timer) =>
+                  first === undefined ? timer.due : Math.min(first, timer.due),
+                undefined
+              )
+        const item = await take(
+          delay === undefined ? undefined : Math.max(0, delay - monoNow),
+          agentExit === undefined
         )
-        break
+        if ('aborted' in item || closedByAbort(item)) break
+        if ('wake' in item || 'command' in item) {
+          await refresh()
+          await act()
+          continue
+        }
+        if (item.done && agentExit !== undefined) {
+          await onEof()
+          const failure = await input.onExited?.(agentExit, lease, {
+            stderr: Buffer.concat(stderr).toString(),
+            stopped: stoppedTurn !== null && stoppedTurn === activeTurnId
+          })
+          commands?.close(
+            failure === undefined
+              ? new Error('The agent exited before taking the command.', {
+                  cause: agentExit
+                })
+              : operationFailure(failure, { sessionId: start.sessionId })
+          )
+          break
+        }
+        if (item.done)
+          throw new PumpRefusal({
+            failed: {
+              code: 'watch-closed',
+              message: 'Keeper watch closed unexpectedly.'
+            },
+            options: ['restart-agent']
+          })
+        accept(item.value)
+        if (item.value.type === 'durable') {
+          await through(item.value.seq ?? -1)
+          await act()
+        }
       }
-      if (item.done)
-        throw new PumpRefusal({
-          failed: {
-            code: 'watch-closed',
-            message: 'Keeper watch closed unexpectedly.'
-          },
-          options: ['restart-agent']
-        })
-      accept(item.value)
-      if (item.value.type === 'durable') {
-        await through(item.value.seq ?? -1)
-        await act()
-      }
+    } catch (error) {
+      if (!closing(error)) throw error
     }
-    if (signal?.aborted && input.flushOnAbort) {
+    if (signal?.aborted && input.saveOnAbort) {
       ended = false
-      try {
-        if (agentExit === undefined) await refresh(false)
-      } finally {
-        // A stalled Keeper can lose its control connection on shutdown.
-        // Persist the input already folded even if the final sample fails.
-        await commit()
-        await publishDispositions()
+      await foldThrough(durable)
+      await commit()
+      await publishDispositions()
+      // A failed connection saves nothing more. Whoever opened it hears why.
+      const last = await input.lastKeeper?.()?.catch(() => null)
+      if (last != null) {
+        try {
+          await saveRest(last)
+        } finally {
+          // Keep what is folded even if Keeper fails during the drain.
+          await commit()
+          await publishDispositions()
+        }
+        await settleInterrupted()
+        input.onRecordSaved?.()
       }
     }
     return { ok: true }
   } catch (error) {
     if (error instanceof PumpRefusal) {
-      if (error.result.failed.code === 'watch-closed') await onEof?.()
+      // After an abort Keeper lives on, and its record can still be read.
+      if (error.result.failed.code === 'watch-closed' && !signal?.aborted)
+        await onEof?.()
       commands?.close(
         operationFailure(error.result.failed, {
           sessionId: start.sessionId,
@@ -2131,9 +2245,15 @@ export const pump = async <
     if (error instanceof Error) commands?.close(error)
     throw error
   } finally {
+    for (const { id, resolve } of interrupted) {
+      const saved = await ledger?.getCommand(id).catch(() => null)
+      resolve(saved?.result ?? interruptedWrite)
+    }
     commands?.close()
     try {
-      await keeper.release(lease)
+      // After an abort, whoever asked for it closes the connection, and that
+      // gives up the lease. A reply here could be one that never comes.
+      if (!signal?.aborted) await keeper.release(lease)
     } catch {
       // Cleanup failure must not replace the pump result or original error.
     } finally {

@@ -9,6 +9,7 @@ import {
   catalogueFor,
   cautiousPermission,
   count,
+  noTools,
   open,
   permissionFor,
   processes,
@@ -226,7 +227,7 @@ export const goals = async (root: string, id: string) => {
       await manager.send({
         sessionId,
         commandId: 'after',
-        prompt: 'Reply with only OK.',
+        prompt: noTools('Reply with only OK.'),
         queue: false
       })
       await until(

@@ -727,7 +727,7 @@ filtered to that list: same snapshot, order, ids, and anchors.
 
 ##### input
 
-`object` & (\{ `after?`: `string` \| [`ConversationCursor`](ConversationCursor.md) \| `null`; `before?`: `string`; `entries?`: `never`; `messages?`: `number`; `types?`: readonly [`SharedEntry`](SharedEntry.md)\[`"type"`\][]; \} \| \{ `after?`: `never`; `before?`: [`ConversationCursor`](ConversationCursor.md); `entries`: `number`; `messages?`: `never`; `types`: readonly \[[`SharedEntry`](SharedEntry.md)\[`"type"`\], `...(...)[(...)][]`\]; \})
+`object` & (\{ `after?`: `string` \| [`ConversationCursor`](ConversationCursor.md) \| `null`; `before?`: `string`; `entries?`: `never`; `messages?`: `number`; `types?`: readonly [`SharedEntry`](SharedEntry.md)\[`"type"`\][]; \} \| \{ `after`: [`ConversationCursor`](ConversationCursor.md); `before?`: `never`; `entries`: `number`; `messages?`: `never`; `types?`: readonly [`SharedEntry`](SharedEntry.md)\[`"type"`\][]; \} \| \{ `after?`: `never`; `before?`: [`ConversationCursor`](ConversationCursor.md); `entries`: `number`; `messages?`: `never`; `types`: readonly \[[`SharedEntry`](SharedEntry.md)\[`"type"`\], `...(...)[(...)][]`\]; \})
 
 ##### onEntry
 

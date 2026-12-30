@@ -1,6 +1,13 @@
 import assert from 'node:assert/strict'
 import type { SessionManager, SharedEntry } from '../index.js'
-import { open, processes, startSelection, until, word } from './fixture.js'
+import {
+  noTools,
+  open,
+  processes,
+  startSelection,
+  until,
+  word
+} from './fixture.js'
 import { providers } from './providers.js'
 
 const background: Readonly<Record<string, string>> = {
@@ -29,7 +36,7 @@ const steerTurn = async (
   const input = {
     sessionId,
     commandId: 'steer',
-    prompt: `Reply with only ${answer}.`,
+    prompt: noTools(`Reply with only ${answer}.`),
     queue: false
   }
   const outcome = await manager.send(input)

@@ -16,6 +16,7 @@ import type {
   WorkResult
 } from '../providers/contract.js'
 import { findProvider } from '../providers/contract.js'
+import { noteProgress } from './agent/ended-or-wait.js'
 import {
   createAgentRunner,
   type GoalReplies,
@@ -190,6 +191,12 @@ export const createKeeperHost = (options: KeeperHostOptions) => {
       : read(live.store)
   }
 
+  /** Has sends waiting on the agent look again, after a Stop or a hold. */
+  const recheckWaits = (sessionId: SessionId): void => {
+    const live = roster.get(sessionId)
+    if (live !== undefined) noteProgress(live)
+  }
+
   const releaseHeldQueue = (sessionId: SessionId): void => {
     if (lifecycle.phase() === 'live' && gates.release(sessionId)) {
       roster.get(sessionId)?.commands.notify()
@@ -326,7 +333,9 @@ export const createKeeperHost = (options: KeeperHostOptions) => {
     },
     holdQueue(sessionId: SessionId, reason?: 'stop'): void {
       gates.hold(sessionId, reason)
+      recheckWaits(sessionId)
     },
+    recheckWaits,
     async releaseQueue(sessionId: SessionId): Promise<void> {
       const available = await ensureAgent(sessionId, true)
       if ('refused' in available)
