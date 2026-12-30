@@ -506,6 +506,7 @@ for (const id of selected) {
     'limits',
     'usage-history',
     'commands',
+    'skill-from-text',
     'idle',
     'open-holds',
     'delete',

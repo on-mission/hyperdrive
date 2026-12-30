@@ -161,7 +161,7 @@ An offline test proves how Hyper handles recorded or made-up harness output. A s
 [^codex-diff]: Covers edits made with Codex's patch tool, not changes made by shell commands.
 [^cursor-commands]: Cursor's SDK cannot list commands or skills, and a `/name` reaches the model as plain text.
 [^agy-commands]: Antigravity announces its commands inside a session, so there is no list before a session exists.
-[^codex-commands]: Codex runs a skill from `$name` in a message. A `/name` reaches the model as plain text, and `support.commandsFromText` is `false`.
+[^codex-commands]: Codex runs a skill from `$name` anywhere in a message, verified live on 0.177.4. A `/name` reaches the model as plain text.
 [^claude-goals]: Set and clear only. Claude Code 2.1.352 reports no goal state and has no pause or token budget.
 [^cursor-goals]: Cursor's SDK has no call to set, read or clear a goal.
 [^grok-goals]: Set, clear and state. Pause, resume and token budgets exist in Grok but have not been verified, so Hyper does not offer them.
