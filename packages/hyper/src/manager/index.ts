@@ -4315,7 +4315,9 @@ export const createSessionManagerForKeeper = async (
           })
         },
         onIdle() {
-          epochGuard?.release()
+          // A position catch-up stays pinned until it closes. Only an end
+          // watch drops its stores while it waits for the next delivery.
+          if (fromEnd) epochGuard?.release()
         },
         remove() {
           removed = true
