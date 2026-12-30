@@ -136,6 +136,10 @@ export type LiveAgent = {
   recordSaved?: true
   /** It exited, and Keeper still holds rows that are not saved. */
   recordUnread?: true
+  /** The pump ended because it could no longer reach its Keeper. */
+  keeperLost?: true
+  /** The record is saved, but the Keeper could not be stopped. */
+  stopFailed?: true
   readonly tools: ReturnType<typeof createAppTools>
   readonly requests: Map<RequestId, OpenRequest>
   /** Requests the fold has opened and not closed, before the pump exposes them. */
@@ -190,7 +194,7 @@ export const createAgentRunner = ({
   socketRoot: string
   nodeBinary: string
   goalReplies: GoalReplies
-  exitRetries: Pick<ExitRetries, 'isNews' | 'start'>
+  exitRetries: Pick<ExitRetries, 'isNews' | 'keeperLost' | 'stopFailed'>
 }) => {
   const createLive = ({
     store,
@@ -343,6 +347,7 @@ export const createAgentRunner = ({
           await keeper.stop(lease, 0)
         } catch {
           // An explicit stop can close the control connection concurrently.
+          live.stopFailed = true
         }
         try {
           hooks.onExited?.(sessionId, exit)
@@ -377,7 +382,9 @@ export const createAgentRunner = ({
                 live.recordUnread = true
               else {
                 await gone(store)
-                await processes.stop(keeper).catch(() => undefined)
+                await processes.stop(keeper).catch(() => {
+                  live.stopFailed = true
+                })
                 result = null
                 delete live.recordUnread
               }
@@ -410,8 +417,17 @@ export const createAgentRunner = ({
             } catch {
               /* Observer only. */
             }
-            if (publish && live.recordUnread && !live.controller.signal.aborted)
-              exitRetries.start(sessionId, result.failure)
+          }
+          // After an abort, whoever asked for it deals with the Keeper.
+          if (publish && !live.controller.signal.aborted) {
+            if (live.stopFailed)
+              exitRetries.stopFailed(sessionId, store.directory)
+            else if (result !== null && live.keeperLost)
+              exitRetries.keeperLost(
+                sessionId,
+                result.failure,
+                live.recordUnread === true
+              )
           }
           return (
             result ??

@@ -572,7 +572,12 @@ test('the last save reads only the rows not saved yet, however long the open tur
  * Sends a prompt, then exits. Its write ends only after the watch has. While
  * `lost`, no other watch works, over this connection or a later one.
  */
-const exitBeforeOutcome = async (lost: boolean) => {
+const exitBeforeOutcome = async (
+  lost: boolean,
+  after: (keeper: FakeKeeper) => void = keeper => {
+    keeper.completeNext('written')
+  }
+) => {
   const { keeper, attach, session, stopKeeper } = await fixture()
   const saved = async () => {
     const store = DurableSessionStore.open<JsonValue>(session)
@@ -601,7 +606,7 @@ const exitBeforeOutcome = async (lost: boolean) => {
           yield item
           if (item.type === 'entry' && item.entry.kind === 'exit') exited = true
           if (exited && item.type === 'durable' && watch.count === 1) {
-            keeper.completeNext('written')
+            after(keeper)
             return
           }
         }
@@ -649,6 +654,51 @@ test('a last save that fails once is retried with no call from the consumer', as
   watch.lost = false
   await vi.waitFor(() => expect(atStop).toEqual([outcome]), { timeout: 3000 })
   expect(writes(keeper)).toHaveLength(1)
+})
+
+test.each([
+  { lost: false, watches: 2 },
+  { lost: true, watches: 4 }
+])('a stop refused after the last save is retried without reading again (retried save: $lost)', async ({
+  lost,
+  watches
+}) => {
+  const { stopKeeper, atStop, outcome, watch, onFailure } =
+    await exitBeforeOutcome(lost, keeper => {
+      stopKeeper.mockRejectedValueOnce(new Error('refused'))
+      keeper.completeNext('written')
+    })
+  if (lost) {
+    await vi.waitFor(() => expect(watch.count).toBe(3))
+    watch.lost = false
+  }
+  await vi.waitFor(() => expect(atStop).toEqual([outcome]), { timeout: 3000 })
+  expect(stopKeeper).toHaveBeenCalledTimes(2)
+  expect(watch.count).toBe(watches)
+  expect(onFailure).not.toHaveBeenCalledWith(
+    sessionId,
+    expect.objectContaining({ code: 'keeper-stop-failed' }),
+    expect.anything()
+  )
+})
+
+test('a last save the provider cannot fold is reported once and not retried', async () => {
+  const { stopKeeper, onFailure, watch } = await exitBeforeOutcome(
+    false,
+    keeper => void keeper.inbound(line({ type: 'problem' }))
+  )
+  await vi.waitFor(() =>
+    expect(onFailure).toHaveBeenCalledWith(
+      sessionId,
+      expect.objectContaining({ code: 'fake-problem' }),
+      expect.anything()
+    )
+  )
+  // The first retry would come at once.
+  await new Promise(resolve => setTimeout(resolve, 100))
+  expect(onFailure).toHaveBeenCalledOnce()
+  expect(watch.count).toBe(2)
+  expect(stopKeeper).not.toHaveBeenCalled()
 })
 
 test('a stop takes over from the retries of a last save', async () => {

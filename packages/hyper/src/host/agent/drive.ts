@@ -46,7 +46,13 @@ export const drive = async (
   const start = startInput({ provider, store, socketRoot, nodeBinary })
   if ('failure' in start) return start
   // Reattaching within one host tenure still requires a new Keeper lease.
-  const identity = await keeper.identify()
+  const onKeeperLost = () => {
+    live.keeperLost = true
+  }
+  const identity = await keeper.identify().catch(error => {
+    onKeeperLost()
+    throw error
+  })
   const recoverPromptStarts = (state: unknown) => {
     for (const { commandId, turnId } of agent.recoveredPromptStarts?.(state) ??
       []) {
@@ -83,6 +89,7 @@ export const drive = async (
     onRecordSaved: () => {
       live.recordSaved = true
     },
+    onKeeperLost,
     onRecordUnread: () => {
       live.recordUnread = true
     },

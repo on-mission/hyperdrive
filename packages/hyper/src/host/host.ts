@@ -96,6 +96,7 @@ export const createKeeperHost = (options: KeeperHostOptions) => {
   const goalReplies: GoalReplies = new Map()
   const exitRetries = createExitRetries({
     attachOne: (sessionId, signal) => attach.attachOne(sessionId, signal),
+    processes,
     lifecycle,
     onFailure: options.onFailure
   })

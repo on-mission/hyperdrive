@@ -1,26 +1,43 @@
 import type { Failure, SessionId } from '../../events/values.js'
 import type { HostHooks } from '../agent/live.js'
+import type { KeeperProcesses } from '../agent/process.js'
+import { failure as failed } from '../failed.js'
 import type { Lifecycle } from '../lifecycle.js'
 import type { AttachOne } from './attach.js'
 
 const longestWait = 60_000
 
-type Retry = { cancelled: AbortController; reported: string }
+type Work =
+  /** Rows are still unsaved: attach again, which reads them. */
+  | { kind: 'save' }
+  /** Everything is saved and only the Keeper is left to stop. */
+  | { kind: 'stop'; directory: string }
+type Retry = {
+  work: Work
+  cancelled: AbortController
+  /** The last failure the consumer was told about. */
+  reported?: string
+  /** The attempt in progress lost its Keeper, so another may work. */
+  lost: boolean
+}
 
 const describe = ({ code, message }: Failure) => JSON.stringify([code, message])
 
 /**
- * Agents that exited while Keeper still held rows no pump could read. Keeper
- * runs until they are saved, so this host attaches again until that works:
- * at once, then after waits that double up to a minute. An attachment, stop
- * or delete that a consumer asks for takes over, because it saves them too.
+ * Agents that exited while this host could not finish with their Keeper. The
+ * Keeper would run on without an agent, so the host tries again: at once,
+ * then after waits that double up to a minute. Only a lost Keeper is worth
+ * another try; any other failure would repeat. An attachment, stop or delete
+ * that a consumer asks for takes over, because it does the same work.
  */
 export const createExitRetries = ({
   attachOne,
+  processes,
   lifecycle,
   onFailure
 }: {
   attachOne: (id: SessionId, signal: AbortSignal) => Promise<AttachOne>
+  processes: Pick<KeeperProcesses, 'connect' | 'stop'>
   lifecycle: Pick<Lifecycle, 'acceptsCommands' | 'hostSignal'>
   onFailure: HostHooks['onFailure']
 }) => {
@@ -47,48 +64,114 @@ export const createExitRetries = ({
   /** Whether this failure is news. While retrying, the same one is not. */
   const isNews = (sessionId: SessionId, failure: Failure): boolean => {
     const retry = retries.get(sessionId)
-    const described = describe(failure)
     if (retry === undefined) return true
+    const described = describe(failure)
     const news = retry.reported !== described
     retry.reported = described
     return news
   }
 
-  const run = async (sessionId: SessionId, retry: Retry): Promise<void> => {
-    const { signal } = retry.cancelled
-    for (let wait = 0; ; wait = Math.min(longestWait, wait * 2 || 1000)) {
-      await pause(wait, signal)
-      if (signal.aborted) return
-      if (!lifecycle.acceptsCommands()) break
-      const result = await attachOne(
-        sessionId,
-        AbortSignal.any([signal, lifecycle.hostSignal()])
-      )
-      if (signal.aborted) return
-      if (result.state !== 'failed') break
-      if (!isNews(sessionId, result.detail.failure)) continue
+  const report: NonNullable<HostHooks['onFailure']> = (
+    id,
+    failure,
+    context
+  ) => {
+    if (!isNews(id, failure)) return
+    try {
+      onFailure?.(id, failure, context)
+    } catch {
+      // An observer cannot end the retries.
+    }
+  }
+
+  const stop = async (directory: string, signal: AbortSignal) => {
+    const keeper = await processes.connect(directory, signal)
+    if (keeper === null) return
+    const close = () => keeper.close()
+    signal.addEventListener('abort', close, { once: true })
+    try {
+      signal.throwIfAborted()
+      await processes.stop(keeper)
+    } finally {
+      signal.removeEventListener('abort', close)
+      close()
+    }
+  }
+
+  /** Whether to try again. */
+  const attempt = async (
+    sessionId: SessionId,
+    retry: Retry,
+    signal: AbortSignal
+  ): Promise<boolean> => {
+    if (retry.work.kind === 'stop') {
       try {
-        onFailure?.(sessionId, result.detail.failure, result.detail)
-      } catch {
-        // An observer cannot end the retries.
+        await stop(retry.work.directory, signal)
+        return false
+      } catch (error) {
+        if (!signal.aborted)
+          report(
+            sessionId,
+            failed('keeper-stop-failed', String(error)).failure,
+            {
+              error,
+              options: []
+            }
+          )
+        return true
       }
+    }
+    retry.lost = false
+    const result = await attachOne(sessionId, signal)
+    if (signal.aborted || result.state !== 'failed') return false
+    report(sessionId, result.detail.failure, result.detail)
+    return retry.lost || result.detail.failure.code === 'keeper-unavailable'
+  }
+
+  const run = async (sessionId: SessionId, retry: Retry): Promise<void> => {
+    const cancelled = retry.cancelled.signal
+    for (let wait = 0; ; wait = Math.min(longestWait, wait * 2 || 1000)) {
+      await pause(wait, cancelled)
+      if (cancelled.aborted) return
+      if (!lifecycle.acceptsCommands()) break
+      const signal = AbortSignal.any([cancelled, lifecycle.hostSignal()])
+      const again = await attempt(sessionId, retry, signal)
+      if (cancelled.aborted) return
+      if (!again) break
     }
     retries.delete(sessionId)
   }
 
-  const start = (sessionId: SessionId, reported: string): void => {
-    if (retries.has(sessionId)) return
-    const retry = { cancelled: new AbortController(), reported }
+  const start = (sessionId: SessionId, work: Work, reported?: string): void => {
+    cancel(sessionId)
+    const retry: Retry = {
+      work,
+      cancelled: new AbortController(),
+      lost: false,
+      ...(reported === undefined ? {} : { reported })
+    }
     retries.set(sessionId, retry)
     void run(sessionId, retry)
   }
 
   return {
     isNews,
-    /** Starts retrying, unless it already does. `failure` counts as reported. */
-    start: (sessionId: SessionId, failure: Failure) =>
-      start(sessionId, describe(failure)),
-    cancel,
+    /**
+     * A pump ended because it lost its Keeper. `unread`: the agent had
+     * exited, and rows are still unsaved. `failure` counts as reported.
+     */
+    keeperLost(sessionId: SessionId, failure: Failure, unread: boolean): void {
+      const retry = retries.get(sessionId)
+      if (retry !== undefined) retry.lost = true
+      else if (unread) start(sessionId, { kind: 'save' }, describe(failure))
+    },
+    /** The agent's record is saved, but its Keeper could not be stopped. */
+    stopFailed: (sessionId: SessionId, directory: string): void =>
+      start(sessionId, { kind: 'stop', directory }),
+    /** An attachment worked, whoever asked for it. */
+    saved(sessionId: SessionId): void {
+      if (retries.get(sessionId)?.work.kind === 'save') cancel(sessionId)
+    },
     cancelAll(): void {
       for (const sessionId of [...retries.keys()]) cancel(sessionId)
     },
@@ -99,7 +182,7 @@ export const createExitRetries = ({
         return await end()
       } catch (error) {
         if (retry !== undefined && lifecycle.acceptsCommands())
-          start(sessionId, retry.reported)
+          start(sessionId, retry.work, retry.reported)
         throw error
       }
     }

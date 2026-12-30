@@ -28,7 +28,7 @@ export const createAttach = (
   >,
   takeAway: TakeAway,
   abandonment: AbandonReplacement,
-  exitRetries: Pick<ExitRetries, 'cancel'>
+  exitRetries: Pick<ExitRetries, 'saved'>
 ) => {
   const { files, lifecycle, roster, providerFor, processes, runner, hooks } =
     context
@@ -195,8 +195,7 @@ export const createAttach = (
         })
       )
       .then(result => {
-        // Whoever asked for it, nothing is left for the retries to do.
-        if (result.state !== 'failed') exitRetries.cancel(sessionId)
+        if (result.state !== 'failed') exitRetries.saved(sessionId)
         if (!wasDeferred) return result
         if (result.state === 'failed') {
           try {
