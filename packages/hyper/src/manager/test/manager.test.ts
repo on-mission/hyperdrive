@@ -2830,32 +2830,37 @@ test
         scenario === 'missing' ||
         scenario === 'queued'
       ) {
+        await manager.close()
         const db = new DatabaseSync(
           join(base, 'data', 'sessions', session.sessionId, 'session.sqlite')
         )
-        const row = db
-          .prepare('SELECT value FROM commands WHERE key = ?')
-          .get('original')
-        if (row === undefined) throw new Error('Original receipt missing')
-        const value = decodeSavedValue(row['value'] as Uint8Array) as Record<
-          string,
-          unknown
-        >
-        const { result: _result, ...withoutResult } = value
-        const changed =
-          scenario === 'missing'
-            ? withoutResult
-            : {
-                ...value,
-                result: {
-                  delivery: scenario === 'queued' ? 'queued' : 'unknown'
+        try {
+          const row = db
+            .prepare('SELECT value FROM commands WHERE key = ?')
+            .get('original')
+          if (row === undefined) throw new Error('Original receipt missing')
+          const value = decodeSavedValue(row['value'] as Uint8Array) as Record<
+            string,
+            unknown
+          >
+          const { result: _result, ...withoutResult } = value
+          const changed =
+            scenario === 'missing'
+              ? withoutResult
+              : {
+                  ...value,
+                  result: {
+                    delivery: scenario === 'queued' ? 'queued' : 'unknown'
+                  }
                 }
-              }
-        db.prepare('UPDATE commands SET value = ? WHERE key = ?').run(
-          encodeSavedValue(changed),
-          'original'
-        )
-        db.close()
+          db.prepare('UPDATE commands SET value = ? WHERE key = ?').run(
+            encodeSavedValue(changed),
+            'original'
+          )
+        } finally {
+          db.close()
+        }
+        manager = await createPublicManager(managerOptions)
       }
       await manager.summarize({
         ...session,

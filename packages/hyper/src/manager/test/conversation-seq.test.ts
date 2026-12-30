@@ -63,7 +63,9 @@ const fixture = async (
     providers: [],
     ...(report === undefined ? {} : { report })
   })
-  onTestFinished(() => manager.close())
+  onTestFinished(async () => {
+    await manager.close()
+  })
   return { root, manager, path }
 }
 
@@ -519,6 +521,132 @@ test('typed entry windows warm without walking and page by exclusive position ov
   }
 })
 
+test('typed coverage coalesces polls and resumes without rebuilding the message tail', async () => {
+  const openHost = keeperHost.createKeeperHost
+  const starts: number[] = []
+  const host = vi
+    .spyOn(keeperHost, 'createKeeperHost')
+    .mockImplementation(options => {
+      const host = openHost(options)
+      return {
+        ...host,
+        messageTailPages(view, from, through, raw) {
+          starts.push(from)
+          return host.messageTailPages(view, from, through, raw)
+        }
+      }
+    })
+  onTestFinished(() => host.mockRestore())
+  const { manager, path } = await fixture()
+  const append = (operation: string, start: number, length: number) => {
+    const store = DurableSessionStore.open(path)
+    try {
+      store.appendHistory(
+        operation,
+        Array.from(
+          { length },
+          (_, offset) =>
+            makeEntry(
+              sessionId,
+              { type: 'notice', message: String(start + offset) },
+              `coverage-${start + offset}`,
+              1
+            ) as JsonValue
+        )
+      )
+    } finally {
+      store.close()
+    }
+  }
+  append('history', 0, 640)
+  await read(manager, { messages: 1 })
+  const snapshot = () => {
+    const store = DurableSessionStore.open(path)
+    try {
+      return store.messageTailIndex().seekMetadata(0)
+    } finally {
+      store.close()
+    }
+  }
+  await expect.poll(() => snapshot()?.cursor).toBeGreaterThan(512)
+  const ordinary = snapshot()
+  starts.length = 0
+
+  const input = { types: ['notice'] as const, entries: 1 }
+  await expect(
+    Promise.all(Array.from({ length: 12 }, () => readEntryPage(manager, input)))
+  ).resolves.toEqual(
+    Array.from({ length: 12 }, () =>
+      expect.objectContaining({ ready: false, entries: [] })
+    )
+  )
+  expect(starts).toEqual([])
+  await expect
+    .poll(() => readEntryPage(manager, input))
+    .toMatchObject({
+      ready: true,
+      entries: [{ id: 'coverage-639' }]
+    })
+  expect(starts).toEqual([0])
+  expect(snapshot()).toEqual(ordinary)
+
+  starts.length = 0
+  append('advance', 640, 1)
+  expect(await readEntryPage(manager, input)).toMatchObject({ ready: false })
+  await expect
+    .poll(() => readEntryPage(manager, input))
+    .toMatchObject({
+      ready: true,
+      entries: [{ id: 'coverage-640' }]
+    })
+  expect(starts).toEqual([ordinary?.cursor])
+  expect(snapshot()).toEqual(ordinary)
+})
+
+test('typed pages restore two large replay entries from distinct rows', async () => {
+  const { manager, path } = await fixture()
+  const store = DurableSessionStore.open(path)
+  try {
+    store.appendHistory(
+      'two-large-notices',
+      ['older-large', 'newer-large'].map(
+        id =>
+          makeEntry(
+            sessionId,
+            { type: 'notice', message: id.repeat(800) },
+            id,
+            1
+          ) as JsonValue
+      )
+    )
+  } finally {
+    store.close()
+  }
+  const full = await read(manager)
+  const expected = full.entries
+    .filter(entry => entry.type === 'notice')
+    .slice(-2)
+  expect(expected.map(entry => entry.id)).toEqual([
+    'older-large',
+    'newer-large'
+  ])
+  await expect
+    .poll(() => readEntryPage(manager, { entries: 2, types: ['notice'] }))
+    .toMatchObject({ ready: true, entries: expected })
+  const db = new DatabaseSync(join(path, 'session.sqlite'), { readOnly: true })
+  try {
+    const mode = db.prepare(
+      'SELECT mode FROM message_tail_typed_release WHERE seq = ?'
+    )
+    expect(expected.map(entry => mode.get(entry.seq!)?.['mode'])).toEqual([
+      'replay',
+      'replay'
+    ])
+  } finally {
+    db.close()
+  }
+})
+
 test('typed entries replay nearby large releases and stage payloads beyond a long hold', async () => {
   const { manager, path } = await fixture()
   const large = 'large'.repeat(1600)
@@ -574,7 +702,7 @@ test('typed entries replay nearby large releases and stage payloads beyond a lon
   })
   try {
     const mode = check.prepare(
-      'SELECT mode FROM message_tail_release WHERE seq = ?'
+      'SELECT mode FROM message_tail_typed_release WHERE seq = ?'
     )
     expect(expected.map(entry => mode.get(entry.seq!)?.['mode'])).toEqual([
       'replay',
@@ -1141,9 +1269,10 @@ test('getSession returns before reading history with an invalid reader cache', a
 
 test('getSession retains the last turn sequence when the read snapshot falls behind an append', async () => {
   const { manager, path } = await fixture()
-  const store = DurableSessionStore.open(path)
+  let store: DurableSessionStore<JsonValue> | undefined =
+    DurableSessionStore.open(path)
   try {
-    store.appendHistory('turn', [
+    store!.appendHistory('turn', [
       makeEntry(
         sessionId,
         { type: 'turn.started', turnId: 'turn', startedBy: { kind: 'vendor' } },
@@ -1163,7 +1292,7 @@ test('getSession retains the last turn sequence when the read snapshot falls beh
       anchor = entry.id
       if (entry.type !== 'turn.completed') return
       last = entry
-      store.appendHistory('late', [
+      store!.appendHistory('late', [
         makeEntry(
           sessionId,
           { type: 'notice', message: 'after the read snapshot' },
@@ -1179,6 +1308,8 @@ test('getSession retains the last turn sequence when the read snapshot falls beh
     expect(session.lastEntryId).toBe(anchor)
 
     // Changes to saved history invalidate even a matching completion ID.
+    store!.close()
+    store = undefined
     const db = new DatabaseSync(join(path, 'session.sqlite'))
     try {
       db.exec('UPDATE history SET value = value WHERE position = 1')
@@ -1189,7 +1320,7 @@ test('getSession retains the last turn sequence when the read snapshot falls beh
       (await manager.getSession({ sessionId })).lastTurn?.seq
     ).toBeUndefined()
   } finally {
-    store.close()
+    store?.close()
   }
 })
 
@@ -1463,7 +1594,10 @@ test.each([
   )
   const { epoch } = history.snapshot(sessionId)
   const seen: PublicEntry[] = []
-  const range = vi.spyOn(DurableSessionStore.prototype, 'historyRange')
+  const range = vi.spyOn(
+    DurableSessionStore.prototype,
+    position ? 'historyPart' : 'historyRange'
+  )
   try {
     await expect(
       manager.read(
@@ -1740,7 +1874,7 @@ test('a capped position read stops at its first page and cannot publish a partia
   const state = await manager.getSession({ sessionId })
   const epoch = 'epoch' in state ? state.epoch : undefined
   if (epoch === undefined) throw Error('No epoch')
-  const readRows = vi.spyOn(DurableSessionStore.prototype, 'historyRange')
+  const readRows = vi.spyOn(DurableSessionStore.prototype, 'historyPart')
   try {
     const delivered: PublicEntry[] = []
     const page = await manager.read(
@@ -1782,7 +1916,7 @@ test('only the first cold entry page walks the prefix', async () => {
   const state = await manager.getSession({ sessionId })
   const epoch = 'epoch' in state ? state.epoch : undefined
   if (epoch === undefined) throw Error('No epoch')
-  const readRows = vi.spyOn(DurableSessionStore.prototype, 'historyRange')
+  const readRows = vi.spyOn(DurableSessionStore.prototype, 'historyPart')
   try {
     let through = rowEndSequence(pageRows * 2) ?? 0
     const delivered: PublicEntry[] = []
@@ -1854,7 +1988,7 @@ test('a large released approval hold is not retained between capped pages', asyn
   const session = await manager.getSession({ sessionId })
   const epoch = 'epoch' in session ? session.epoch : undefined
   if (epoch === undefined) throw Error('No epoch')
-  const ranges = vi.spyOn(DurableSessionStore.prototype, 'historyRange')
+  const ranges = vi.spyOn(DurableSessionStore.prototype, 'historyPart')
   try {
     const delivered: string[] = []
     const nextPage = (seq: number) =>
@@ -1978,7 +2112,7 @@ test('a compatible published checkpoint replaces a cold pagination fold', async 
       }
     })
     .toBe(true)
-  const ranges = vi.spyOn(DurableSessionStore.prototype, 'historyRange')
+  const ranges = vi.spyOn(DurableSessionStore.prototype, 'historyPart')
   try {
     const delivered: string[] = []
     await manager.read(

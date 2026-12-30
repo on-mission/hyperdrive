@@ -81,7 +81,11 @@ import {
   appendDeletedBindings,
   sweepDeletedSessions
 } from '../host/deleted-sessions.js'
-import { pageRows } from '../host/files/session-history.js'
+import {
+  HistoryRewritten,
+  pageRows,
+  wholePages
+} from '../host/files/session-history.js'
 import type { SavedSnapshotTiming } from '../host/files/session-snapshot.js'
 import type { KeeperHostOptions } from '../host/host.js'
 import { createKeeperHost } from '../host/host.js'
@@ -494,14 +498,6 @@ export const createSessionManagerForKeeper = async (
         }
       },
       begin,
-      checkpoint<T>(work: () => T): T {
-        const end = begin('checkpoint')
-        try {
-          return work()
-        } finally {
-          end()
-        }
-      },
       finish(path: 'prepared-index' | 'readRecent' | 'whole-walk') {
         const wallMs = performance.now() - started.clock
         if (wallMs < 500) return
@@ -625,8 +621,9 @@ export const createSessionManagerForKeeper = async (
       { sessionId }
     )
   const unreadable = (sessionId: string, cause: unknown) =>
-    cause instanceof HyperFailure &&
-    (cause.kind === 'session-not-found' || cause.kind === 'cancelled')
+    cause instanceof HistoryRewritten ||
+    (cause instanceof HyperFailure &&
+      (cause.kind === 'session-not-found' || cause.kind === 'cancelled'))
       ? cause
       : new HyperFailure('other', 'The session log could not be read.', {
           sessionId,
@@ -701,6 +698,161 @@ export const createSessionManagerForKeeper = async (
       pages.return(undefined)
     }
     return last
+  }
+  /**
+   * Walks a message page's whole history for a session without a usable
+   * index, handing the event loop back between rows. `consume` ends the walk
+   * by returning false. Pages stay whole for the projection, whose approval
+   * order depends on where a page ends.
+   */
+  const walkWhole = async (
+    view: ReturnType<KeeperHost['historySnapshot']>,
+    types: readonly Entry['type'][] | undefined,
+    raw: HistoryRaw,
+    consume: (entry: Entry) => boolean
+  ): Promise<void> => {
+    const { sessionId } = view
+    const project = createSharedProjection(
+      sessionId,
+      nameModel,
+      reportRejectedEvent
+    )
+    const slice = timeSlice(view.beginYield)
+    try {
+      const pages =
+        (types === undefined
+          ? undefined
+          : await host.historyPagesTyped(
+              view,
+              walkTypes(types),
+              raw,
+              true,
+              true
+            )) ?? host.historyPages(view, { raw, parts: true })
+      for await (const entries of wholePages(pages, slice)) {
+        const history = {
+          entries,
+          historyRevision: view.historyRevision,
+          definition: view.definition,
+          resume: view.resume
+        }
+        for (const entry of project.iterate(history, true))
+          if (entry === undefined) await slice()
+          else if (!consume(entry)) return
+        await slice()
+      }
+    } catch (cause) {
+      throw unreadable(sessionId, cause)
+    }
+  }
+  /**
+   * One message page or window. A rewrite of saved rows during the read
+   * starts it again from a fresh snapshot, before anything is delivered.
+   */
+  const readMessagePage = async (
+    input: Parameters<SessionManager['read']>[0],
+    indexed: Omit<Parameters<SessionManager['read']>[0], 'after' | 'before'> & {
+      after?: string | null
+      before?: string
+    },
+    count: number,
+    first: ReturnType<KeeperHost['historySnapshot']>,
+    pageStarted: { wall: number; clock: number } | undefined,
+    onEntry: (entry: SharedEntry) => void | Promise<void>
+  ) => {
+    const id = first.sessionId
+    for (let view = first; ; view = host.historySnapshot(id)) {
+      const measured =
+        pageStarted === undefined
+          ? undefined
+          : measureMessagePage(view, pageStarted)
+      const pageView = measured?.view ?? view
+      let path: 'prepared-index' | 'readRecent' | 'whole-walk' =
+        'prepared-index'
+      let part:
+        | (NonNullable<ReturnType<typeof recentPart<SharedEntry>>> & {
+            through?: number
+          })
+        | null
+        | undefined
+      try {
+        try {
+          part = await messageTail.readPrepared(
+            pageView,
+            count,
+            indexed,
+            measured?.begin
+          )
+        } catch (error) {
+          if (!(error instanceof UnreadableMessageTail)) throw error
+          part = null
+        }
+        if (part === null || (part !== undefined && part.through === undefined))
+          messageTail.firstUse(id)
+        if (part === null) {
+          const endReplay = measured?.begin('windowReplay')
+          try {
+            // A short session folds quickly while the tail index catches up.
+            path = 'readRecent'
+            part =
+              indexed.raw || indexed.types !== undefined
+                ? undefined
+                : await readRecent(
+                    host,
+                    pageView,
+                    count,
+                    indexed,
+                    nameModel,
+                    reportRejectedEvent
+                  )
+            if (part === undefined) {
+              path = 'whole-walk'
+              part = await readRecentWindow<Entry>(
+                count,
+                indexed,
+                async consume => {
+                  await walkWhole(
+                    pageView,
+                    indexed.types,
+                    indexed.raw === true ? true : 'slots',
+                    entry => !deliversEntry(entry, input) || consume(entry)
+                  )
+                  return true
+                }
+              )
+            }
+          } finally {
+            endReplay?.()
+          }
+        }
+        if (host.historyEpoch(id) !== view.epoch) throw new HistoryRewritten(id)
+      } catch (error) {
+        if (!(error instanceof HistoryRewritten)) throw error
+        await timeSlice(pageView.beginYield)()
+        continue
+      }
+      if (part === undefined)
+        throw new HyperFailure(
+          'invalid-request',
+          'That message id is not in this session.',
+          { sessionId: input.sessionId }
+        )
+      const endDelivery = measured?.begin('delivery')
+      const slice = timeSlice(pageView.beginYield)
+      for (const entry of part.entries) {
+        await onEntry(entry)
+        await slice()
+      }
+      endDelivery?.()
+      measured?.finish(path)
+      return {
+        older: part.older,
+        newer: part.newer,
+        historyVersion: view.version,
+        epoch: view.epoch,
+        ...(part.through === undefined ? {} : { through: part.through })
+      }
+    }
   }
   /** Hands on only the entries after `after`; `found` turns true once it has passed. */
   const afterAnchor = (
@@ -3754,7 +3906,7 @@ export const createSessionManagerForKeeper = async (
               { sessionId: id }
             )
           if (part === undefined) {
-            messageTail.requestReleases(id)
+            messageTail.requestReleases(view)
             return { ...result, ready: false }
           }
           for (const entry of part.entries) {
@@ -3830,112 +3982,15 @@ export const createSessionManagerForKeeper = async (
         if (indexed.messages === undefined && view.historyRevision > pageRows)
           messageTail.firstUse(id)
         const historyVersion = view.version
-        if (indexed.messages !== undefined) {
-          const count = indexed.messages
-          const measured =
-            pageStarted === undefined
-              ? undefined
-              : measureMessagePage(view, pageStarted)
-          const pageView = measured?.view ?? view
-          let path: 'prepared-index' | 'readRecent' | 'whole-walk' =
-            'prepared-index'
-          let part:
-            | (NonNullable<ReturnType<typeof recentPart<SharedEntry>>> & {
-                through?: number
-              })
-            | null
-            | undefined
-          try {
-            part = await messageTail.readPrepared(
-              pageView,
-              count,
-              indexed,
-              measured?.begin
-            )
-          } catch (error) {
-            if (!(error instanceof UnreadableMessageTail)) throw error
-            part = null
-          }
-          if (
-            part === null ||
-            (part !== undefined && part.through === undefined)
+        if (indexed.messages !== undefined)
+          return readMessagePage(
+            input,
+            indexed,
+            indexed.messages,
+            view,
+            pageStarted,
+            onEntry
           )
-            messageTail.firstUse(id)
-          if (part === null) {
-            const endReplay = measured?.begin('windowReplay')
-            try {
-              // Keep using the untyped recent cache while the tail index catches up.
-              path = 'readRecent'
-              part =
-                indexed.raw || indexed.types !== undefined
-                  ? undefined
-                  : await readRecent(
-                      host,
-                      pageView,
-                      count,
-                      indexed,
-                      nameModel,
-                      reportRejectedEvent,
-                      report,
-                      undefined,
-                      undefined,
-                      false,
-                      measured?.checkpoint
-                    )
-              if (part === undefined) {
-                path = 'whole-walk'
-                part = await readRecentWindow<Entry>(
-                  count,
-                  indexed,
-                  async consume => {
-                    await projectPages(
-                      id,
-                      pageView,
-                      createSharedProjection(
-                        id,
-                        nameModel,
-                        reportRejectedEvent
-                      ),
-                      undefined,
-                      page => {
-                        for (const entry of page)
-                          if (deliversEntry(entry, input) && !consume(entry))
-                            return false
-                        return undefined
-                      },
-                      undefined,
-                      indexed.types,
-                      undefined,
-                      false,
-                      undefined,
-                      indexed.raw === true ? true : 'slots'
-                    )
-                    return true
-                  }
-                )
-              }
-            } finally {
-              endReplay?.()
-            }
-          }
-          if (part === undefined)
-            throw new HyperFailure(
-              'invalid-request',
-              'That message id is not in this session.',
-              { sessionId: input.sessionId }
-            )
-          const endDelivery = measured?.begin('delivery')
-          for (const entry of part.entries) await onEntry(entry)
-          endDelivery?.()
-          measured?.finish(path)
-          return {
-            older: part.older,
-            newer: part.newer,
-            historyVersion,
-            epoch: view.epoch,
-            ...(part.through === undefined ? {} : { through: part.through })
-          }
-        }
         const after = typeof input.after === 'string' ? input.after : null
         const { found } = await replay(
           input.sessionId,
@@ -4048,8 +4103,10 @@ export const createSessionManagerForKeeper = async (
       let lastDelivered: number | undefined
       const fromRow =
         continuation === undefined ? (saved?.row ?? 0) : continuation.row
+      const fullRead = cursor === undefined && window === undefined
       const pages = host.historyPages(pageView, {
         raw: raw ? true : 'slots',
+        parts: !fullRead,
         ...(fromRow === 0
           ? {}
           : { after: { entry: fromRow, eventIndex: null } })
@@ -4058,7 +4115,6 @@ export const createSessionManagerForKeeper = async (
       let afterRowsWalked = 0
       const slice = timeSlice(pageView.beginYield)
       const guard = host.guardHistoryEpoch(id, epoch)
-      const fullRead = cursor === undefined && window === undefined
       const checkEpoch = () => {
         if (!guard.check())
           throw new HyperFailure(
@@ -4077,12 +4133,13 @@ export const createSessionManagerForKeeper = async (
           if (page?.done) break
           if (measureAfter && pageStarted !== undefined && page !== undefined)
             afterRowsWalked += page.value.length
-          // A capped read retains only one release row across calls. Other
-          // reads project a whole materialized page at a time as before.
+          // A page or catch-up read may pause after any row, and a capped one
+          // retains only one release row across calls. A full read projects a
+          // whole materialized page at a time.
           const groups =
             page === undefined
               ? [[]]
-              : entryBound === undefined
+              : fullRead
                 ? [page.value]
                 : page.value.map(row => [row])
           for (const entries of groups) {
@@ -4171,6 +4228,7 @@ export const createSessionManagerForKeeper = async (
                 }
               }
             }
+            if (!fullRead) await slice()
           }
           await slice()
         }
@@ -4207,6 +4265,7 @@ export const createSessionManagerForKeeper = async (
           for (const entry of part.entries) {
             checkEpoch()
             await onEntry(entry)
+            await slice()
           }
           endDelivery?.()
           measured?.finish(

@@ -118,6 +118,11 @@ const agent = String.raw`
   });
   process.on('SIGUSR2', end);
   if (startup === 'gated-id') {
+    if (existsSync('fork-has-helper')) {
+      const { spawn } = process.getBuiltinModule('node:child_process');
+      spawn(process.execPath, ['-e', "process.on('SIGTERM',()=>{});require('fs').writeFileSync('helper-ready','');setInterval(()=>{},1000)"], { stdio: 'ignore' });
+      while (!existsSync('helper-ready')) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5);
+    }
     writeFileSync('fresh-agent-awaiting-id', '');
     const report = () => {
       if (!existsSync('release-vendor-id')) return;
@@ -938,6 +943,9 @@ contractTest('cancelling a started candidate fork removes its agent', () =>
   fixture(
     async ({ manager, turn, root }) => {
       await turn('first')
+      // A helper that outlives the agent: the Keeper is still carrying out its
+      // stop when the agent's exit is seen.
+      await writeFile(join(root, 'fork-has-helper'), '')
       const controller = new AbortController()
       const pending = manager.summarizeRange({
         ...parent,

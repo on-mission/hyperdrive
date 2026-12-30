@@ -63,7 +63,16 @@ export const createDelete = ({
             'The session is replacing its agent.'
           ).failure
         }
-      await takeAway(directory, input.sessionId, 'active', diagnostic)
+      // A temporary session given up while its fork was awaited still has its
+      // agent as a candidate. Its pump must let go before the Keeper stops.
+      await takeAway(
+        directory,
+        input.sessionId,
+        roster.get(input.sessionId, 'candidate') === undefined
+          ? 'active'
+          : 'candidate',
+        diagnostic
+      )
       const removed = diagnostic('folder-remove')
       try {
         await files.removeSessionFiles(input.sessionId)

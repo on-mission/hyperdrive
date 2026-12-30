@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { randomBytes } from 'node:crypto'
 import { existsSync, readFileSync } from 'node:fs'
-import { mkdir, writeFile } from 'node:fs/promises'
+import { mkdir, rm, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import { crc32, deflateSync } from 'node:zlib'
 import { type CommandList, commandListSchema } from '../events/commands.js'
@@ -14,6 +14,7 @@ import {
 import { Catalogue } from '../providers/catalogue.js'
 import {
   assertHistory,
+  count,
   hostServerOf,
   lowestSelection,
   noTools,
@@ -273,6 +274,33 @@ const modelRefusal = async (
   assert.equal(turn.failure?.kind, 'model-unavailable', diagnostic)
   assert.equal(turn.failure.provider, provider, diagnostic)
   assert.ok(turn.failure.raw !== undefined, diagnostic)
+}
+
+/** Lets each harness read a new project's own skills. */
+const readProjectSkills = () => {
+  // Grok leaves project skills out of an untrusted folder, and a case's is
+  // new. A standard Claude session reads no settings; these read the project's.
+  process.env['GROK_FOLDER_TRUST'] = '0'
+  process.env['HYPER_STANDARD_CLAUDE_SOURCES'] = 'project'
+}
+
+/** Writes a project skill that replies with only `reply`. */
+const writeProjectSkill = async (root: string, id: string, reply: string) => {
+  // Each harness's own project folder.
+  const home: Readonly<Record<string, string>> = {
+    claude: '.claude',
+    codex: '.codex',
+    'grok-cli': '.grok',
+    antigravity: '.agents'
+  }
+  const name = `standard-${word().slice(0, 8)}`
+  const directory = join(root, home[id] ?? '.agents', 'skills', name)
+  await mkdir(directory, { recursive: true })
+  await writeFile(
+    join(directory, 'SKILL.md'),
+    `---\nname: ${name}\ndescription: A skill for the standard suite.\n---\n\nReply with only ${reply}.\n`
+  )
+  return { name, directory }
 }
 
 export const cases: Record<string, Case> = {
@@ -544,28 +572,14 @@ export const cases: Record<string, Case> = {
   async commands({ root, id }) {
     const entry = providers[id]
     assert.ok(entry)
-    // Each harness's own project folder. Grok leaves project skills out of an
-    // untrusted folder, and this one is new. A standard Claude session reads
-    // no settings; this one reads the project's, where its skills are.
-    const home: Readonly<Record<string, string>> = {
-      claude: '.claude',
-      codex: '.codex',
-      'grok-cli': '.grok',
-      antigravity: '.agents'
-    }
-    process.env['GROK_FOLDER_TRUST'] = '0'
-    process.env['HYPER_STANDARD_CLAUDE_SOURCES'] = 'project'
+    readProjectSkills()
     const support = entry.create(root).support.commands
     const part = (name: string, outcome: string, reason?: string) =>
       process.send?.({ type: 'part', name, outcome, reason })
+    const written: string[] = []
     const write = async () => {
-      const name = `standard-${word().slice(0, 8)}`
-      const skill = join(root, home[id] ?? '.agents', 'skills', name)
-      await mkdir(skill, { recursive: true })
-      await writeFile(
-        join(skill, 'SKILL.md'),
-        `---\nname: ${name}\ndescription: A skill for the standard suite.\n---\n\nReply with only MAPLE.\n`
-      )
+      const { name, directory } = await writeProjectSkill(root, id, 'MAPLE')
+      written.push(directory)
       return name
     }
     const refusal = async (
@@ -593,76 +607,134 @@ export const cases: Record<string, Case> = {
       return list.commands.length
     }
     const first = await write()
-    const manager = await open(root, [id], '')
     try {
-      const withoutSession = manager.listCommands({
-        provider: id,
-        folder: root
-      })
-      if (support === false) {
-        await refusal(withoutSession, 'commands')
-        process.send?.({
-          type: 'outcome',
-          outcome: 'not-supported',
-          reason: 'provider declares no commands'
+      const manager = await open(root, [id], '')
+      try {
+        const withoutSession = manager.listCommands({
+          provider: id,
+          folder: root
         })
-        return
-      }
-      if (support.withoutSession) {
-        const total = listed(await withoutSession, first)
-        assert.deepEqual(await manager.listSessions(), [])
+        if (support === false) {
+          await refusal(withoutSession, 'commands')
+          process.send?.({
+            type: 'outcome',
+            outcome: 'not-supported',
+            reason: 'provider declares no commands'
+          })
+          return
+        }
+        if (support.withoutSession) {
+          const total = listed(await withoutSession, first)
+          assert.deepEqual(await manager.listSessions(), [])
+          process.send?.({
+            type: 'observed',
+            name: 'commands',
+            value: `${total} without a session`
+          })
+          part('without-session', 'pass')
+        } else {
+          await refusal(withoutSession, 'commands.withoutSession')
+          part(
+            'without-session',
+            'not-supported',
+            'provider declares no commands without a session'
+          )
+        }
+        // The turn only has to reply, so it runs at the lowest level.
+        const { sessionId } = await manager.startSession({
+          provider: id,
+          folder: root,
+          ...(await lowestSelection(manager, id)),
+          commandId: 'hello',
+          prompt: noTools('Reply with only MAPLE.')
+        })
+        await processes(manager, sessionId)
+        await turns(manager, sessionId, 1)
+        const total = listed(await manager.listCommands({ sessionId }), first)
         process.send?.({
           type: 'observed',
-          name: 'commands',
-          value: `${total} without a session`
+          name: 'session commands',
+          value: String(total)
         })
-        part('without-session', 'pass')
-      } else {
-        await refusal(withoutSession, 'commands.withoutSession')
-        part(
-          'without-session',
-          'not-supported',
-          'provider declares no commands without a session'
-        )
-      }
-      // The turn only has to reply, so it runs at the lowest level.
-      const { sessionId } = await manager.startSession({
-        provider: id,
-        folder: root,
-        ...(await lowestSelection(manager, id)),
-        commandId: 'hello',
-        prompt: noTools('Reply with only MAPLE.')
-      })
-      await processes(manager, sessionId)
-      await turns(manager, sessionId, 1)
-      const total = listed(await manager.listCommands({ sessionId }), first)
-      process.send?.({
-        type: 'observed',
-        name: 'session commands',
-        value: String(total)
-      })
-      // A skill written while the session's agent runs is in its next list.
-      if (entry.noCommandChanges) {
-        part('late-skill', 'not-supported', 'harness announces no change')
-        return
-      }
-      const late = await write()
-      const startedAt = Date.now()
-      for (;;) {
-        const list = await manager.listCommands({ sessionId })
-        if (find(list, late) !== undefined) {
-          listed(list, late)
-          break
+        // A skill written while the session's agent runs is in its next list.
+        if (entry.noCommandChanges) {
+          part('late-skill', 'not-supported', 'harness announces no change')
+          return
         }
-        assert.ok(
-          Date.now() - startedAt < 60_000,
-          `The skill ${late} written after the session started is not listed`
-        )
-        await new Promise(resolve => setTimeout(resolve, 1_000))
+        const late = await write()
+        const startedAt = Date.now()
+        for (;;) {
+          const list = await manager.listCommands({ sessionId })
+          if (find(list, late) !== undefined) {
+            listed(list, late)
+            break
+          }
+          assert.ok(
+            Date.now() - startedAt < 60_000,
+            `The skill ${late} written after the session started is not listed`
+          )
+          await new Promise(resolve => setTimeout(resolve, 1_000))
+        }
+        part('late-skill', 'pass')
+      } finally {
+        await manager.close()
       }
-      part('late-skill', 'pass')
     } finally {
-      await manager.close()
+      // A not-supported outcome keeps the case's folder, so the skills go here.
+      for (const directory of written)
+        await rm(directory, { recursive: true, force: true })
+    }
+  },
+
+  // A6: a skill the harness runs from `$name` in a message's text runs from
+  // the middle of a sentence. The marker is only in the skill's own file, and
+  // the turn uses no tool, so the harness itself gave the skill to the model.
+  async 'skill-from-text'({ root, id }) {
+    const entry = providers[id]
+    assert.ok(entry)
+    readProjectSkills()
+    const notSupported = (reason: string): void => {
+      process.send?.({ type: 'outcome', outcome: 'not-supported', reason })
+    }
+    const provider = entry.create(root)
+    const commands = provider.support.commands
+    await provider.close?.()
+    if (commands === false) return notSupported('provider declares no commands')
+    if (!commands.withoutSession)
+      return notSupported('provider declares no commands without a session')
+    const marker = `SKILL${word().slice(0, 10).toUpperCase()}`
+    const written = await writeProjectSkill(root, id, marker)
+    try {
+      const manager = await open(root, [id], '')
+      try {
+        const list = await manager.listCommands({
+          provider: id,
+          folder: root
+        })
+        const skill = list.commands.find(
+          command => command.name === written.name
+        )
+        assert.ok(skill, `The project skill ${written.name} is not listed`)
+        if (!skill.invoke?.startsWith('$'))
+          return notSupported('the harness runs no skill from $name')
+        const { sessionId } = await manager.startSession({
+          provider: id,
+          folder: root,
+          ...(await lowestSelection(manager, id)),
+          commandId: 'skill',
+          prompt: noTools(`For this reply, use ${skill.invoke} please.`)
+        })
+        await processes(manager, sessionId)
+        const entries = await turns(manager, sessionId, 1)
+        const diagnostic = JSON.stringify(entries, null, 2)
+        assert.ok(replies(entries).includes(marker), diagnostic)
+        assert.equal(count(entries, 'tool.started'), 0, diagnostic)
+      } finally {
+        await manager.close()
+      }
+    } finally {
+      // A not-supported outcome keeps the case's folder, so the skill goes here.
+      await rm(written.directory, { recursive: true, force: true })
     }
   },
 

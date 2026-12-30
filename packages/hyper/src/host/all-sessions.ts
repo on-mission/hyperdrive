@@ -25,6 +25,10 @@ export type AttachResult = {
   scratches: readonly { sessionId: SessionId; operationId: string }[]
   lockHeldBy?: { pid: number | null }
 }
+/** Puts nested errors in the message: a printed AggregateError can omit them. */
+const messagesOf = (errors: readonly unknown[]): string =>
+  errors.map(String).join('; ')
+
 /** Attach, stop and release the agents across all sessions. */
 export const createAllSessions = ({
   sessionsRoot,
@@ -86,7 +90,7 @@ export const createAllSessions = ({
               if (errors.length > 0)
                 throw new AggregateError(
                   errors,
-                  `Could not stop session ${sessionId}.`
+                  `Could not stop session ${sessionId}: ${messagesOf(errors)}`
                 )
 
               let saved: ReturnType<SessionFiles['openActive']> | undefined
@@ -109,7 +113,10 @@ export const createAllSessions = ({
           result.status === 'rejected' ? [result.reason] : []
         )
         if (errors.length > 0)
-          throw new AggregateError(errors, 'Could not stop every Keeper.')
+          throw new AggregateError(
+            errors,
+            `Could not stop every Keeper. ${messagesOf(errors)}`
+          )
       }
     )
   }

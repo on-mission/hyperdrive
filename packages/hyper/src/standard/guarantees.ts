@@ -24,8 +24,13 @@ export const guarantees: readonly {
   { id: 'A5', text: 'usage history', cases: ['usage-history'] },
   {
     id: 'A6',
-    text: 'commands and skills listed',
-    cases: ['commands', 'commands:without-session', 'commands:late-skill']
+    text: 'commands and skills listed, and run from text',
+    cases: [
+      'commands',
+      'commands:without-session',
+      'commands:late-skill',
+      'skill-from-text'
+    ]
   },
   { id: 'B1', text: 'startSession answers', cases: ['reply'] },
   { id: 'B2', text: 'inputs reach the harness as given', cases: ['inputs'] },

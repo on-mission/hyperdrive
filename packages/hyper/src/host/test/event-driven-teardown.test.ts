@@ -22,9 +22,11 @@ import { createKeeperHost } from '../host.js'
 import { DurableSessionStore } from '../session-store.js'
 
 const connectKeeper = vi.hoisted(() => vi.fn())
+const openClient = vi.hoisted(() => vi.fn())
 vi.mock('../../keeper/client.js', async importOriginal => ({
   ...(await importOriginal<typeof import('../../keeper/client.js')>()),
   connectKeeper,
+  openClient,
   spawnKeeper: vi.fn()
 }))
 
@@ -53,6 +55,8 @@ const fixture = async () => {
     { connection: stdio, bytes: Buffer.from('input') }
   ]
   const stopKeeper = vi.fn(async () => {})
+  // No process has this pid, so a stopped Keeper counts as gone.
+  const running = { pid: 2_147_483_647 }
   /** `change` applies to the connection that attaches, not to later ones. */
   const attach = async (
     change: (port: KeeperPort) => object = () => ({}),
@@ -65,14 +69,7 @@ const fixture = async () => {
       const port = keeper.connect()
       return {
         ...port,
-        // No process has this pid, so a stopped Keeper counts as gone.
-        identify: async () => {
-          const identity = await port.identify()
-          return {
-            ...identity,
-            keeper: { ...identity.keeper, pid: 2_147_483_647 }
-          }
-        },
+        descriptor: { keeper: running },
         stop: stopKeeper,
         ...(attaching
           ? {
@@ -96,7 +93,7 @@ const fixture = async () => {
     attaching = false
     return { host, closed: closed.promise }
   }
-  return { keeper, attach, session, stopKeeper }
+  return { keeper, attach, session, stopKeeper, directory, running }
 }
 const writes = (keeper: FakeKeeper) =>
   keeper.record.filter(entry => entry.kind === 'bytes' && entry.dir === 'out')
@@ -140,7 +137,7 @@ test('a write whose reply release interrupts is settled by the next host and nev
 })
 
 test('release keeps the folder and its history readers until a commit in progress is saved', async () => {
-  const { keeper, attach } = await fixture()
+  const { keeper, attach, directory } = await fixture()
   const { host } = await attach()
   const committing = Promise.withResolvers<void>()
   const allow = Promise.withResolvers<void>()
@@ -162,9 +159,7 @@ test('release keeps the folder and its history readers until a commit in progres
   await new Promise<void>(resolve => setImmediate(resolve))
   expect(() => reader.assertOpen()).not.toThrow()
   const waiting = createKeeperHost({
-    directory: host
-      .messageTailSourcePath(sessionId, incarnation)
-      .split('/sessions/')[0]!,
+    directory,
     socketRoot: 'unused',
     keeperBinary: 'unused',
     nodeBinary: process.execPath,
@@ -454,6 +449,54 @@ test('a stop is refused while the rows after an exit are out of reach, and the n
   expect(texts(session)).toEqual(['first', 'late'])
 })
 
+test("a stop that begins before the ended agent's own stop is sent saves the late row, and the Keeper is stopped once", async () => {
+  const { keeper, attach, session, stopKeeper } = await fixture()
+  const { host } = await attach(port => ({
+    // Ends cleanly once the exit row is durable, as Keeper does.
+    async *watch(from: number) {
+      let exited = false
+      for await (const item of port.watch(from)) {
+        yield item
+        if (exited && item.type === 'durable') return
+        exited ||= item.type === 'entry' && item.entry.kind === 'exit'
+      }
+    }
+  }))
+  const atStop: string[][] = []
+  stopKeeper.mockImplementation(async () => {
+    atStop.push(texts(session) as string[])
+  })
+  const identifying = Promise.withResolvers<void>()
+  const allow = Promise.withResolvers<void>()
+  cleanup.push(async () => allow.resolve())
+  const connect = connectKeeper.getMockImplementation()!
+  connectKeeper.mockClear()
+  connectKeeper.mockImplementationOnce(async () => {
+    const port = await connect()
+    return {
+      ...port,
+      identify: async () => {
+        identifying.resolve()
+        await allow.promise
+        return port.identify()
+      }
+    }
+  })
+  keeper.inbound(line({ type: 'event', item: 'first', text: 'first' }))
+  keeper.exit()
+  await identifying.promise
+
+  keeper.inbound(line({ type: 'event', item: 'late', text: 'late' }))
+  const abort = vi.spyOn(AbortController.prototype, 'abort')
+  const stopping = host.stopAgent({ sessionId })
+  await vi.waitFor(() => expect(abort).toHaveBeenCalled())
+  allow.resolve()
+  await expect(stopping).resolves.toEqual({ ok: true })
+  expect(connectKeeper).toHaveBeenCalledTimes(2)
+  expect(atStop).toEqual([['first', 'late']])
+  expect(texts(session)).toEqual(['first', 'late'])
+})
+
 test('a write the old connection lands just before the next stop takes over is saved', async () => {
   const { keeper, attach, session, stopKeeper } = await fixture()
   let old: { port: KeeperPort; lease: Lease } | undefined
@@ -576,13 +619,14 @@ const exitBeforeOutcome = async (
   lost: boolean,
   after: (
     keeper: FakeKeeper,
-    stopKeeper: Mock<() => Promise<void>>
+    stopKeeper: Mock<() => Promise<void>>,
+    running: { pid: number }
   ) => void = keeper => {
     keeper.completeNext('written')
   },
   release: Partial<Pick<KeeperPort, 'release'>> = {}
 ) => {
-  const { keeper, attach, session, stopKeeper } = await fixture()
+  const { keeper, attach, session, stopKeeper, running } = await fixture()
   const saved = async () => {
     const store = DurableSessionStore.open<JsonValue>(session)
     try {
@@ -611,7 +655,7 @@ const exitBeforeOutcome = async (
           yield item
           if (item.type === 'entry' && item.entry.kind === 'exit') exited = true
           if (exited && item.type === 'durable' && watch.count === 1) {
-            after(keeper, stopKeeper)
+            after(keeper, stopKeeper, running)
             return
           }
         }
@@ -644,7 +688,17 @@ const exitBeforeOutcome = async (
   })
   const outcome = { seq: keeper.exit() + 1, delivery: 'written' }
   await vi.waitFor(() => expect(watch.count).toBeGreaterThan(1))
-  return { host, keeper, stopKeeper, atStop, outcome, onFailure, watch, saved }
+  return {
+    host,
+    keeper,
+    stopKeeper,
+    atStop,
+    outcome,
+    onFailure,
+    watch,
+    saved,
+    running
+  }
 }
 
 test('how a write ended is saved when Keeper records it after the exit', async () => {
@@ -723,6 +777,48 @@ test.each([
   // The next call ends the Keeper, with the row that failed saved too.
   await expect(host.stopAgent({ sessionId })).resolves.toEqual({ ok: true })
   expect(atStop.map(({ seq }) => seq)).toEqual([outcome.seq])
+})
+
+/** A retried Stop was acknowledged, and its Keeper has not exited yet. */
+const exitingAfterRetry = async () => {
+  openClient.mockReset()
+  openClient.mockImplementation(async () => ({ close() {} }))
+  const exit = await exitBeforeOutcome(false, (keeper, stopKeeper, running) => {
+    running.pid = process.pid
+    stopKeeper.mockRejectedValueOnce(new Error('refused'))
+    keeper.completeNext('written')
+  })
+  const gone = () => {
+    exit.running.pid = 2_147_483_647
+  }
+  cleanup.push(async () => gone())
+  await vi.waitFor(() => expect(exit.atStop).toEqual([exit.outcome]))
+  await vi.waitFor(() => expect(openClient).toHaveBeenCalled())
+  return { ...exit, gone }
+}
+
+test('release ends the wait for a Keeper to exit after a retried stop', async () => {
+  const { host } = await exitingAfterRetry()
+  await host.release()
+  const polls = openClient.mock.calls.length
+  await new Promise(resolve => setTimeout(resolve, 100))
+  expect(openClient.mock.calls.length).toBeLessThanOrEqual(polls + 1)
+})
+
+test('a stop that takes over from a retried one waits for the Keeper to exit', async () => {
+  const { host, stopKeeper, onFailure, gone } = await exitingAfterRetry()
+  const ended = vi.fn()
+  const stop = host.stopAgent({ sessionId })
+  void stop.then(ended, ended)
+  await new Promise(resolve => setTimeout(resolve, 100))
+  expect(ended).not.toHaveBeenCalled()
+  gone()
+  await expect(stop).resolves.toEqual({ ok: true })
+  const polls = openClient.mock.calls.length
+  await new Promise(resolve => setTimeout(resolve, 100))
+  expect(openClient).toHaveBeenCalledTimes(polls)
+  expect(stopKeeper).toHaveBeenCalledTimes(2)
+  expect(onFailure).not.toHaveBeenCalled()
 })
 
 test('a stop takes over from the retries of a last save', async () => {

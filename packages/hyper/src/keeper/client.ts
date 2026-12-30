@@ -105,7 +105,8 @@ export interface KeeperClient extends KeeperPort {
   stop(lease: Lease, graceMs: number): Promise<void>
 }
 
-const openClient = async (
+/** Connects to the Keeper this descriptor names, and to no other. */
+export const openClient = async (
   descriptor: KeeperDescriptor,
   signal?: AbortSignal
 ): Promise<KeeperClient> => {

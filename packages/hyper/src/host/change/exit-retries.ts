@@ -91,7 +91,8 @@ export const createExitRetries = ({
     signal.addEventListener('abort', close, { once: true })
     try {
       signal.throwIfAborted()
-      await processes.stop(keeper)
+      // The signal ends the wait for the exit too.
+      await processes.stop(keeper, undefined, undefined, signal, signal)
     } finally {
       signal.removeEventListener('abort', close)
       close()

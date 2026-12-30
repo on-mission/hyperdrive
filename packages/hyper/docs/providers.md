@@ -77,7 +77,7 @@ Where `planLimits()` returns null, a consumer can still show the tokens used: `r
 
 | Provider | MCP servers | Host tools | Tool pages (MCP Apps) |
 | --- | --- | --- | --- |
-| Claude Code | Supported | Supported | Supported |
+| Claude Code | Supported[^claude-mcp] | Supported | Supported |
 | Codex | Supported | Supported | Supported |
 | Cursor | Supported | Supported | Not supported[^cursor-pages] |
 | Grok CLI | Supported | Supported[^grok-tools] | Partial[^grok-pages] |
@@ -161,7 +161,7 @@ An offline test proves how Hyper handles recorded or made-up harness output. A s
 [^codex-diff]: Covers edits made with Codex's patch tool, not changes made by shell commands.
 [^cursor-commands]: Cursor's SDK cannot list commands or skills, and a `/name` reaches the model as plain text.
 [^agy-commands]: Antigravity announces its commands inside a session, so there is no list before a session exists.
-[^codex-commands]: Codex runs a skill from `$name` in a message. A `/name` reaches the model as plain text, and `support.commandsFromText` is `false`.
+[^codex-commands]: Codex runs a skill from `$name` anywhere in a message, verified live on 0.177.4. A `/name` reaches the model as plain text.
 [^claude-goals]: Set and clear only. Claude Code 2.1.352 reports no goal state and has no pause or token budget.
 [^cursor-goals]: Cursor's SDK has no call to set, read or clear a goal.
 [^grok-goals]: Set, clear and state. Pause, resume and token budgets exist in Grok but have not been verified, so Hyper does not offer them.
@@ -189,6 +189,7 @@ An offline test proves how Hyper handles recorded or made-up harness output. A s
 [^derived]: Hyper reads the time from the harness's message, which gives a clock time (Codex) or a duration (Antigravity).
 [^cursor-reset]: Cursor's message gives a date without a time. `planLimits()` has the end of the billing cycle.
 [^grok-reset]: Grok's error gives no time. `planLimits()` has the end of the billing period.
+[^claude-mcp]: At each process start, Claude's system init reports every MCP server. Hyper passes that array on unchanged as one notice with no kind: `message` and `vendorKind` are `system/init`, and `mcpServers` is the full list, including an item whose `name` or `status` is missing or null. An empty list is a report with no servers. The newest notice replaces the earlier list. A server that failed or needs a sign-in is still also an error.
 [^agy-mcp]: On Gemini Enterprise, MCP servers (and so Hyper's host tools) work only where the organization's allow-list permits them; otherwise agy starts the session without them and gives no error.
 [^grok-tools]: Grok 1.0.116 runs host tools without asking, unless the person has a rule for them.
 [^agy-tools]: `permission: 'allow'` takes effect only at Full access (1.6.4).

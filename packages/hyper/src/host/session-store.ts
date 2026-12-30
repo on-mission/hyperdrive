@@ -25,11 +25,9 @@ import {
   affectsSessionState,
   eventId,
   type HistoryState,
-  initialHistoryState,
-  projectionVersion
+  initialHistoryState
 } from '../events/projection.js'
 import { type ReaderCache, validReaderCache } from '../events/reader-cache.js'
-import type { RecentSection } from '../events/recent.js'
 import {
   type Goal,
   type HeldWork,
@@ -141,6 +139,8 @@ export type ConversationExpectation = {
   incarnation: Incarnation
   /** Journal position at planning. Later bookkeeping rows can follow it. */
   historyRevision: number
+  /** The history epoch planned from. Checked at admission and never saved. */
+  epoch?: string | undefined
 }
 export type ConversationTarget = Pick<
   SessionDefinition,
@@ -585,6 +585,12 @@ const deferredViewFact = (
     : command.type === 'reply' || command.type === 'answer'
       ? command.request
       : undefined
+
+/** Rows up to a byte bound. `more` tells that it stopped before the last one. */
+type HistoryPart<Body extends JsonValue> = {
+  entries: HistoryEntry<Body>[]
+  more: boolean
+}
 
 export class DurableSessionStore<Body extends JsonValue> {
   private currentDefinition: SessionDefinition
@@ -2005,88 +2011,6 @@ export class DurableSessionStore<Body extends JsonValue> {
     } catch {
       return
     }
-  }
-
-  recentSection(
-    number: number,
-    side: 'before' | 'after'
-  ): RecentSection | undefined {
-    try {
-      const operator = side === 'before' ? '<' : '>='
-      const order = side === 'before' ? 'DESC' : 'ASC'
-      const row = this.db
-        .prepare(`SELECT number, position, state FROM recent_messages
-        WHERE version = ? AND kind = 1 AND number ${operator} ? ORDER BY number ${order} LIMIT 1`)
-        .get(projectionVersion, number)
-      return row === undefined
-        ? undefined
-        : {
-            count: Number(row['number']),
-            position: Number(row['position']),
-            checkpoint: deserialize(row['state'] as Uint8Array),
-            ids: []
-          }
-    } catch {
-      return undefined
-    }
-  }
-
-  recentNumber(id: string): number | undefined {
-    try {
-      const row = this.db
-        .prepare(
-          'SELECT number FROM recent_messages WHERE version = ? AND kind = 0 AND id = ? ORDER BY number DESC LIMIT 1'
-        )
-        .get(projectionVersion, id)
-      return row === undefined ? undefined : Number(row['number'])
-    } catch {
-      return undefined
-    }
-  }
-
-  saveRecent(sections: readonly RecentSection[], reset: boolean): void {
-    const state = this.state()
-    if (
-      sections.length === 0 ||
-      (state.forkBase !== undefined && state.resume === undefined)
-    )
-      return
-    this.transaction(() => {
-      this.db.exec(
-        'CREATE TABLE IF NOT EXISTS recent_messages (version INTEGER NOT NULL, kind INTEGER NOT NULL, number INTEGER NOT NULL, id TEXT, position INTEGER, state BLOB, PRIMARY KEY(version, kind, number)); CREATE INDEX IF NOT EXISTS recent_message_id ON recent_messages(version, kind, id, number)'
-      )
-      if (reset)
-        this.db
-          .prepare('DELETE FROM recent_messages WHERE version = ?')
-          .run(projectionVersion)
-      const save = this.db.prepare(
-        'INSERT OR REPLACE INTO recent_messages VALUES (?, ?, ?, ?, ?, ?)'
-      )
-      for (const section of sections) {
-        for (const [index, id] of section.ids.entries())
-          save.run(
-            projectionVersion,
-            0,
-            section.count - section.ids.length + index + 1,
-            id,
-            null,
-            null
-          )
-        save.run(
-          projectionVersion,
-          1,
-          section.count,
-          null,
-          section.position,
-          serialize(section.checkpoint)
-        )
-      }
-    })
-  }
-
-  recentAllowed(): boolean {
-    const state = this.state()
-    return state.forkBase === undefined || state.resume !== undefined
   }
 
   messageTailIndex(): MessageTailStore {
@@ -3583,6 +3507,66 @@ export class DurableSessionStore<Body extends JsonValue> {
     return page
   }
 
+  /** As historyRange, but stops after the row that reaches `maxBytes`. */
+  historyPart(
+    after: number,
+    through: number,
+    raw: HistoryRaw,
+    maxBytes: number,
+    bindings?: ReturnType<DurableSessionStore<Body>['savedBindings']>
+  ): HistoryPart<Body> {
+    return this.takeRows(
+      this.historyRows(
+        raw,
+        'WHERE position > ? AND position <= ? ORDER BY position'
+      ).iterate(after, through),
+      through,
+      raw,
+      maxBytes,
+      bindings
+    )
+  }
+
+  /** As historyAt, but stops after the row that reaches `maxBytes`. */
+  historyPartAt(
+    positions: readonly number[],
+    raw: HistoryRaw,
+    maxBytes: number,
+    bindings?: ReturnType<DurableSessionStore<Body>['savedBindings']>
+  ): HistoryPart<Body> {
+    const marks = positions.map(() => '?').join(', ')
+    return this.takeRows(
+      this.historyRows(
+        raw,
+        `WHERE position IN (${marks}) ORDER BY position`
+      ).iterate(...positions),
+      positions.at(-1),
+      raw,
+      maxBytes,
+      bindings
+    )
+  }
+
+  /** The statement behind `rows` is closed by the time this returns. */
+  private takeRows(
+    rows: Iterable<Record<string, unknown>>,
+    last: number | undefined,
+    raw: HistoryRaw,
+    maxBytes: number,
+    bindings?: ReturnType<DurableSessionStore<Body>['savedBindings']>
+  ): HistoryPart<Body> {
+    const entries: HistoryEntry<Body>[] = []
+    let bytes = 0
+    for (const entry of this.iterateHistory(rows, bindings, raw, length => {
+      bytes += length
+    })) {
+      entries.push(entry)
+      if (bytes >= maxBytes && entry.cursor.entry !== last)
+        return { entries, more: true }
+    }
+    return { entries, more: false }
+  }
+
   /**
    * The fork seed rows whose resume may still be rewritten in place, with the
    * resume saved now, by position. That happens only before a fork's first
@@ -3590,9 +3574,10 @@ export class DurableSessionStore<Body extends JsonValue> {
    */
   seedResumes(): Map<number, ResumeHandle | undefined> {
     const resumes = new Map<number, ResumeHandle | undefined>()
-    const state = this.state()
-    if (state.forkBase === undefined || state.resume !== undefined)
-      return resumes
+    // Every page read asks this of every store. The resume has its own column;
+    // the rest of the state can be large, so decode it only when it matters.
+    if (this.snapshotState().resume !== undefined) return resumes
+    if (this.state().forkBase === undefined) return resumes
     for (const row of this.db
       .prepare(
         "SELECT position, value FROM history WHERE source = 'seed' AND binding = ?"

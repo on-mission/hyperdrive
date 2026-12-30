@@ -2,7 +2,6 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
-import { pathToFileURL } from 'node:url'
 import { expect, test } from 'vitest'
 import {
   createSharedProjection,
@@ -87,37 +86,16 @@ test.each([
         older: true,
         newer: end < full.length
       }
-      for (let repeat = 0; repeat < 2; repeat++)
-        expect(
-          await readRecent(
-            host,
-            host.historySnapshot(sessionId),
-            size,
-            { after: 'm1' },
-            undefined,
-            undefined,
-            message => {
-              throw Error(message)
-            },
-            2
-          )
-        ).toEqual(expected)
-    }
-    if (tail) {
-      const section = host.withRecent(sessionId, current =>
-        current.recentSection(Number.MAX_SAFE_INTEGER, 'before')
-      )
-      const tailRow = host
-        .readHistory({ sessionId, raw: false })
-        .entries.find(
-          row =>
-            row.type === 'change' &&
-            (row.change as { id?: string }).id === 'tail'
-        )
-      expect(section).toBeDefined()
       expect(
-        (section?.position ?? 0) >= (tailRow?.cursor.entry ?? Infinity)
-      ).toBe(inside)
+        await readRecent(
+          host,
+          host.historySnapshot(sessionId),
+          size,
+          { after: 'm1' },
+          undefined,
+          undefined
+        )
+      ).toEqual(expected)
     }
   } finally {
     rmSync(root, { recursive: true, force: true })
@@ -198,59 +176,6 @@ test('the last message keeps the synthetic completion from an earlier compaction
   }
 })
 
-test('a fresh fork does not read or save sections before its seed is final', async () => {
-  const root = mkdtempSync(join(tmpdir(), 'hyper-recent-fork-'))
-  const directory = join(root, 'sessions', sessionId)
-  const store = DurableSessionStore.create(
-    directory,
-    fixtureDefinition(sessionId, incarnation, {}, { hash: '', tools: [] })
-  )
-  try {
-    store.setInitialFork({ vendorSessionId: 'parent' }, { kind: 'latest' })
-    store.appendHistory(
-      'fixture',
-      Array.from({ length: 4 }, (_, i) =>
-        makeEntry(
-          sessionId,
-          { type: 'message.user', text: `m${i}`, steer: false },
-          `m${i}`,
-          i
-        )
-      ) as JsonValue[]
-    )
-  } finally {
-    store.close()
-  }
-  const host = createKeeperHost({
-    directory: root,
-    socketRoot: root,
-    keeperBinary: '/nonexistent',
-    nodeBinary: process.execPath,
-    providers: []
-  })
-  try {
-    expect(
-      await readRecent(
-        host,
-        host.historySnapshot(sessionId),
-        1,
-        {},
-        undefined,
-        undefined,
-        () => {},
-        2
-      )
-    ).toBeUndefined()
-    expect(
-      host.withRecent(sessionId, current =>
-        current.recentSection(Number.MAX_SAFE_INTEGER, 'before')
-      )
-    ).toBeUndefined()
-  } finally {
-    rmSync(root, { recursive: true, force: true })
-  }
-})
-
 test('damage in a row read for a part falls back to the full feed', async () => {
   const root = mkdtempSync(join(tmpdir(), 'hyper-recent-damaged-'))
   const directory = join(root, 'sessions', sessionId)
@@ -300,9 +225,7 @@ test('damage in a row read for a part falls back to the full feed', async () => 
         1,
         {},
         undefined,
-        undefined,
-        () => {},
-        2
+        undefined
       )
     ).toBeDefined()
     const db = new DatabaseSync(join(directory, 'session.sqlite'))
@@ -323,9 +246,7 @@ test('damage in a row read for a part falls back to the full feed', async () => 
       1,
       {},
       undefined,
-      undefined,
-      () => {},
-      2
+      undefined
     )
     expect(cached).toBeUndefined()
     expect(
@@ -333,175 +254,6 @@ test('damage in a row read for a part falls back to the full feed', async () => 
         entry => entry.type === 'raw' && entry.issue !== undefined
       )
     ).toBe(true)
-  } finally {
-    rmSync(root, { recursive: true, force: true })
-  }
-})
-
-test.skipIf(process.env['HYPER_OLD_HYPER_DIST'] === undefined)(
-  'old and new store readers alternate without losing sections or new messages',
-  async () => {
-    const root = mkdtempSync(join(tmpdir(), 'hyper-recent-old-'))
-    const directory = join(root, 'sessions', sessionId)
-    const old = (await import(
-      pathToFileURL(
-        join(process.env['HYPER_OLD_HYPER_DIST']!, 'host/session-store.js')
-      ).href
-    )) as typeof import('../../host/session-store.js')
-    const store = DurableSessionStore.create(
-      directory,
-      fixtureDefinition(sessionId, incarnation, {}, { hash: '', tools: [] })
-    )
-    const messages = (start: number, end: number) =>
-      Array.from({ length: end - start }, (_, i) =>
-        makeEntry(
-          sessionId,
-          { type: 'message.user', text: `m${i + start}`, steer: false },
-          `m${i + start}`,
-          i + start
-        )
-      ) as JsonValue[]
-    try {
-      store.appendHistory('initial', messages(0, 4))
-    } finally {
-      store.close()
-    }
-    const host = createKeeperHost({
-      directory: root,
-      socketRoot: root,
-      keeperBinary: '/nonexistent',
-      nodeBinary: process.execPath,
-      providers: []
-    })
-    try {
-      expect(
-        (
-          await readRecent(
-            host,
-            host.historySnapshot(sessionId),
-            2,
-            {},
-            undefined,
-            undefined,
-            () => {},
-            2
-          )
-        )?.entries.map(entry => entry.id)
-      ).toEqual(['m2', 'm3'])
-      const prior = old.DurableSessionStore.open(directory)
-      try {
-        expect(prior.history(false)).toHaveLength(4)
-        prior.appendHistory('old-append', messages(4, 6))
-      } finally {
-        prior.close()
-      }
-      expect(
-        (
-          await readRecent(
-            host,
-            host.historySnapshot(sessionId),
-            2,
-            {},
-            undefined,
-            undefined,
-            () => {},
-            2
-          )
-        )?.entries.map(entry => entry.id)
-      ).toEqual(['m4', 'm5'])
-      const again = old.DurableSessionStore.open(directory)
-      try {
-        expect(again.history(false)).toHaveLength(6)
-      } finally {
-        again.close()
-      }
-    } finally {
-      rmSync(root, { recursive: true, force: true })
-    }
-  }
-)
-
-test('a session with few messages and long turns gets a section every few rows, and pages read the same', async () => {
-  const root = mkdtempSync(join(tmpdir(), 'hyper-recent-rows-'))
-  const directory = join(root, 'sessions', sessionId)
-  const store = DurableSessionStore.create(
-    directory,
-    fixtureDefinition(sessionId, incarnation, {}, { hash: '', tools: [] })
-  )
-  // Eight messages, each followed by twelve rows without one.
-  const entries = Array.from({ length: 8 }, (_, m) => [
-    makeEntry(
-      sessionId,
-      { type: 'message.user', text: `m${m}`, steer: false },
-      `m${m}`,
-      1
-    ),
-    ...Array.from({ length: 12 }, (_, n) =>
-      makeEntry(sessionId, { type: 'notice', message: 'x' }, `n${m}-${n}`, 1)
-    )
-  ]).flat()
-  try {
-    store.appendHistory(
-      'fixture',
-      JSON.parse(JSON.stringify(entries)) as JsonValue[]
-    )
-  } finally {
-    store.close()
-  }
-  const host = createKeeperHost({
-    directory: root,
-    socketRoot: root,
-    keeperBinary: '/nonexistent',
-    nodeBinary: process.execPath,
-    providers: []
-  })
-  const sections = () =>
-    host.withRecent(sessionId, current => {
-      const found: number[] = []
-      for (
-        let section = current.recentSection(Number.MAX_SAFE_INTEGER, 'before');
-        section !== undefined;
-        section = current.recentSection(section.count, 'before')
-      )
-        found.unshift(section.count)
-      return found
-    })
-  const read = (direction: { before?: string }, sectionRows: number) =>
-    readRecent(
-      host,
-      host.historySnapshot(sessionId),
-      2,
-      direction,
-      undefined,
-      undefined,
-      message => {
-        throw Error(message)
-      },
-      4,
-      sectionRows
-    )
-  try {
-    const full = sharedEntries(
-      sessionId,
-      host.readHistory({ sessionId, raw: false }),
-      false
-    )
-    const pages = async () => {
-      for (const before of [undefined, 'm7', 'm5', 'm3', 'm1'])
-        expect(
-          await read(before === undefined ? {} : { before }, 16),
-          `before ${before}`
-        ).toEqual(recentPart(full, 2, before === undefined ? {} : { before }))
-    }
-    // An older reader cut a section every four messages only.
-    expect(await read({}, Number.MAX_SAFE_INTEGER)).toEqual(
-      recentPart(full, 2, {})
-    )
-    expect(sections()).toEqual([4, 8])
-    // Reading older pages adds the sections that span lacked.
-    await pages()
-    expect(sections()).toEqual([2, 3, 4, 5, 6, 7, 8])
-    await pages()
   } finally {
     rmSync(root, { recursive: true, force: true })
   }

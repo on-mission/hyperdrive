@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto'
 import {
   createHistoryProjection,
-  projectHistory,
+  projectHistoryRows,
   savedApprovalFact
 } from '../conversation/history.js'
 import type { createKeeperHost } from '../host/host.js'
@@ -417,7 +417,13 @@ export const createSharedProjection = (
     observe?: (entries: readonly LogEntry[]) => void,
     observeUsage?: (id: string, provider: string) => void
   ): Generator<SharedEntry | undefined> {
-    const projected = projectHistory(sessionId, history, projection, report)
+    // `undefined` between rows shows nothing: a reader may pause there.
+    const projected = yield* projectHistoryRows(
+      sessionId,
+      history,
+      projection,
+      report
+    )
     observe?.(projected.entries)
     for (const row of history.entries) {
       if (row.type !== 'change') continue
@@ -469,6 +475,7 @@ export const createSharedProjection = (
     if (raw) {
       for (const row of history.entries) {
         if (row.type !== 'batch' || row.batch.raw.length === 0) continue
+        if (history.entries.length > 1) yield undefined
         // The first display position at or after a frame is the first prefix
         // whose maximum reaches it. Prefixes also preserve out-of-order keys.
         const positions = new Map<

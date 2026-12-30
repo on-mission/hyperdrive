@@ -1438,6 +1438,18 @@ const errorEntrySchema = z.object({
 // absent when not given.
 // An older reader refuses a `kind` it does not know but ignores a new field,
 // so new facts go in optional fields.
+// One server as the harness reported it. `name` and `status` are the fields
+// Hyper knows, and either may be absent or any JSON value, including null.
+// Every other field stays. A non-object is not a server.
+const mcpServerStatusSchema = z
+  .object({
+    name: jsonValueSchema.optional(),
+    status: jsonValueSchema.optional()
+  })
+  .catchall(jsonValueSchema)
+
+export type McpServerStatus = z.infer<typeof mcpServerStatusSchema>
+
 const noticeSchema = z.object({
   ...envelope,
   type: z.literal('notice'),
@@ -1446,6 +1458,7 @@ const noticeSchema = z.object({
     .optional(),
   vendorKind: z.string().exactOptional(),
   errors: z.array(z.string()).exactOptional(),
+  mcpServers: z.array(mcpServerStatusSchema).exactOptional(),
   message: z.string().min(1)
 })
 

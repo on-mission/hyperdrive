@@ -18,6 +18,7 @@ const fs = require('node:fs')
 const os = require('node:os')
 const path = require('node:path')
 const { spawn } = require('node:child_process')
+const { randomUUID } = require('node:crypto')
 
 // A session's remembered words are kept on disk, as agy keeps a conversation,
 // so a session resumed in a new process still knows them.
@@ -41,6 +42,29 @@ if (process.argv.includes('--version')) {
   process.stdout.write('agy 1.5.29\n')
   process.exit(0)
 }
+// A status or catalogue probe deletes the session/new it just opened.
+if (process.argv[2] === 'conversations' && process.argv[3] === 'clean') {
+  const id = process.argv.at(-1)
+  if (process.argv.includes('--help')) {
+    process.stdout.write('Usage: conversations clean [id...]\n')
+    process.exit(0)
+  }
+  if (process.argv.includes('--dry-run')) {
+    process.stdout.write(
+      [
+        'Matched 1 conversation(s) to delete (416.0 KB on disk):',
+        '  ID                                    SIZE      MODIFIED    ROLE  TITLE',
+        `  ${id}  416.0 KB  2026-12-29  main  (untitled)`,
+        '',
+        'Dry run only; no changes made.',
+        ''
+      ].join('\n')
+    )
+    process.exit(0)
+  }
+  if (process.argv.includes('--yes')) process.exit(0)
+  process.exit(1)
+}
 // The session/new result a real agy gives, minus the account and session ids.
 const realSessionNew = JSON.parse(
   fs.readFileSync(path.join(__dirname, 'fixtures', 'session-new.json'), 'utf8')
@@ -57,7 +81,6 @@ const emit = frame => {
   log(`out ${JSON.stringify(frame).slice(0, 300)}`)
   process.stdout.write(`${JSON.stringify(frame)}\n`)
 }
-let sessionCount = 0
 /** Sessions by id: stored words, appended prompt, MCP servers and the open turn. */
 const sessions = new Map()
 /** Permission requests we sent, waiting for the answer: resolves to allow or reject. */
@@ -521,8 +544,7 @@ input.on('line', line => {
       })
       return
     case 'session/new': {
-      sessionCount += 1
-      const id = `stand-in-${process.pid}-${Date.now().toString(36)}-${sessionCount}`
+      const id = randomUUID()
       const session = newSession(id, [], request.params.cwd)
       session.append = appendFrom(request.params)
       session.servers = serversFrom(request.params?.mcpServers)
@@ -543,9 +565,8 @@ input.on('line', line => {
       return
     }
     case 'session/fork': {
-      sessionCount += 1
       const source = sessionNamed(request.params.sessionId)
-      const id = `stand-in-${process.pid}-${Date.now().toString(36)}-${sessionCount}`
+      const id = randomUUID()
       const session = newSession(id, source.words, source.cwd)
       saveWords(session)
       session.append = appendFrom(request.params)

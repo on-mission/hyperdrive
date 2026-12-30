@@ -322,6 +322,14 @@ export const createAgentRunner = ({
     live.controller.signal.addEventListener('abort', abortKeeper, {
       once: true
     })
+    const stopEnded = async () => {
+      const asked = await processes.stopEnded(
+        store.directory,
+        live.controller.signal,
+        lifecycle.attachSignal()
+      )
+      if (!asked) live.stopFailed = true
+    }
     live.result = drive(provider, {
       socketRoot,
       nodeBinary,
@@ -335,7 +343,7 @@ export const createAgentRunner = ({
         if (publish) hooks.onLive?.(sessionId, foldedDurableSeq)
         ready.resolve('ready')
       },
-      async onExited(exit, lease, evidence) {
+      async onExited(exit, _lease, evidence) {
         if (!evidence.stopped) {
           const { code: status, signal } = exit
           const { stderr } = evidence
@@ -356,12 +364,7 @@ export const createAgentRunner = ({
         // later host can finish this cleanup if we die before the stop.
         if (live.visible) await gone(store, exitFailure)
         else store.markExited()
-        try {
-          await keeper.stop(lease, 0)
-        } catch {
-          // An explicit stop can close the control connection concurrently.
-          live.stopFailed = true
-        }
+        await stopEnded()
         try {
           hooks.onExited?.(sessionId, exit)
         } catch {
@@ -395,9 +398,7 @@ export const createAgentRunner = ({
                 live.recordUnread = true
               else {
                 await gone(store)
-                await processes.stop(keeper).catch(() => {
-                  live.stopFailed = true
-                })
+                await stopEnded()
                 result = null
                 delete live.recordUnread
               }

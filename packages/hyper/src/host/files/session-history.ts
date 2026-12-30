@@ -38,6 +38,46 @@ const eventsIn = (entry: HistoryEntry<JsonValue>): number =>
     ? entry.batch.display.length + entry.batch.raw.length
     : 1
 
+/** Saved bytes a part of a page reads before it is handed on; fixed. */
+const partBytes = 128 * 1024
+
+/**
+ * One page of rows. `partial` marks a page handed on before its usual end
+ * because of its bytes: the rest of the page follows.
+ */
+export type HistoryPage = HistoryEntry<JsonValue>[] & { partial?: true }
+
+const partialPage = (rows: HistoryEntry<JsonValue>[]): HistoryPage =>
+  Object.assign(rows, { partial: true as const })
+
+/**
+ * Puts `parts` pages together again, running `pause` between the parts. For
+ * readers whose result depends on where a page ends.
+ */
+export async function* wholePages(
+  pages: Iterable<HistoryPage>,
+  pause: () => Promise<void>
+): AsyncGenerator<HistoryEntry<JsonValue>[]> {
+  let held: HistoryEntry<JsonValue>[] = []
+  for (const page of pages) {
+    if (held.length === 0) held = page
+    else for (const row of page) held.push(row)
+    if (page.partial === true) {
+      await pause()
+      continue
+    }
+    yield held
+    held = []
+  }
+}
+
+/** Saved rows changed in place after the read's snapshot was taken. */
+export class HistoryRewritten extends HyperFailure {
+  constructor(sessionId: string) {
+    super('other', 'The conversation changed during the read.', { sessionId })
+  }
+}
+
 type HistorySegment = {
   /** Undefined for the root store. */
   incarnation: Incarnation | undefined
@@ -45,6 +85,8 @@ type HistorySegment = {
   base: number
   /** This store's last position when the snapshot was taken. */
   last: number
+  /** The store's most recent rewrite when the snapshot was taken. */
+  rewrite: string | null
   /** The replacement row that opens this store, at entry `base`. */
   change?: HistoryEntry<JsonValue>
   /** The store's bindings as the snapshot found them, so later pages decode with the same ones. */
@@ -283,6 +325,7 @@ export const createSessionHistory = (
             incarnation: plan?.result.to,
             base: start,
             last,
+            rewrite: segment.historyGeneration().rewrite,
             bindings: segment.savedBindings(),
             seeds: segment.seedResumes(),
             ...(plan === undefined
@@ -315,7 +358,7 @@ export const createSessionHistory = (
         historyRevision: revision,
         through,
         definition: store.definition,
-        resume: store.state().resume,
+        resume: store.snapshotState().resume,
         tail,
         counters,
         epoch,
@@ -517,17 +560,44 @@ export const createSessionHistory = (
     }
   }
 
+  const assertUnchanged = (
+    sessionId: SessionId,
+    segment: HistorySegment,
+    store: DurableSessionStore<JsonValue>
+  ): void => {
+    if (store.historyGeneration().rewrite !== segment.rewrite)
+      throw new HistoryRewritten(sessionId)
+  }
+
+  const assertExists = (sessionId: SessionId): void => {
+    if (!existsSync(join(files.root(sessionId), 'session.sqlite')))
+      throw new HyperFailure(
+        'session-not-found',
+        'No session exists with that id.',
+        { sessionId }
+      )
+  }
+
   /**
    * The snapshot's rows in log order, a page at a time. Reuse one store
    * connection per segment. Each page is materialized before yielding, so
-   * no SQLite statement or transaction stays active between pages.
+   * no SQLite statement or transaction stays active between pages. With
+   * `parts`, a page of many bytes arrives in several parts, and a store
+   * rewritten since the snapshot throws HistoryRewritten: rows of two
+   * versions never meet in one read.
    */
   function* historyPages(
     view: HistorySnapshot,
-    options: { raw?: HistoryRaw; after?: HistoryCursor } = {}
-  ): Generator<HistoryEntry<JsonValue>[]> {
-    const { after } = options
+    options: {
+      raw?: HistoryRaw
+      after?: HistoryCursor
+      rowsPerPage?: number
+      parts?: boolean
+    } = {}
+  ): Generator<HistoryPage> {
+    const { after, parts = false } = options
     const raw = options.raw ?? true
+    const rowsPerPage = options.rowsPerPage ?? pageRows
     const limit = view.through ?? Infinity
     const trim = (
       entry: HistoryEntry<JsonValue>
@@ -568,12 +638,7 @@ export const createSessionHistory = (
       try {
         for (let from = start; from < end; ) {
           // A deleted session ends the read before another page is opened.
-          if (!existsSync(join(files.root(view.sessionId), 'session.sqlite')))
-            throw new HyperFailure(
-              'session-not-found',
-              'No session exists with that id.',
-              { sessionId: view.sessionId }
-            )
+          assertExists(view.sessionId)
           if (store === undefined) {
             const opened = files.open(view.sessionId, segment.incarnation)
             store = opened
@@ -583,18 +648,39 @@ export const createSessionHistory = (
           }
           // One page: chunks of rows until the page holds enough events.
           let rows = 0
-          while (from < end && rows < pageRows && events < pageEvents) {
-            const to = Math.min(from + chunkRows, end)
-            const chunk = store.historyRange(from, to, raw, segment.bindings)
-            if (chunk.length === 0 && to < end) {
+          // The chunk being read ends at `to`, in one part or several.
+          let to = from
+          let split = false
+          while (
+            from < to ||
+            (from < end && rows < rowsPerPage && events < pageEvents)
+          ) {
+            if (from >= to) {
+              to = Math.min(from + Math.min(chunkRows, rowsPerPage - rows), end)
+              split = false
+            }
+            const part = parts
+              ? store.historyPart(from, to, raw, partBytes, segment.bindings)
+              : {
+                  entries: store.historyRange(from, to, raw, segment.bindings),
+                  more: false
+                }
+            // Checked after the rows, so what was read is the snapshot's.
+            if (parts) assertUnchanged(view.sessionId, segment, store)
+            const chunk = part.entries
+            if (chunk.length === 0 && !split && to < end) {
               const next = store.nextHistoryPosition(to, end)
               from = next === undefined ? end : next - 1
+              to = from
               continue
             }
             const last = chunk.at(-1)
             const decodedLegacy =
               raw === 'prepare-slots' && last?.missingRawSlots === true
-            const next = decodedLegacy ? last.cursor.entry : to
+            const next =
+              last !== undefined && (decodedLegacy || part.more)
+                ? last.cursor.entry
+                : to
             for (const row of chunk) {
               // A freshly decoded row: its cursor becomes the entry number.
               const entry = row as HistoryEntry<JsonValue>
@@ -616,6 +702,13 @@ export const createSessionHistory = (
             rows += next - from
             from = next
             if (decodedLegacy) break
+            if (part.more) {
+              split = true
+              yield partialPage(pending)
+              reader?.assertOpen()
+              assertExists(view.sessionId)
+              pending = []
+            }
           }
           yield pending
           reader?.assertOpen()
@@ -630,9 +723,9 @@ export const createSessionHistory = (
   }
 
   function* measuredPages(
-    source: Generator<HistoryEntry<JsonValue>[]>,
+    source: Generator<HistoryPage>,
     measure: NonNullable<HistorySnapshot['measurePage']>
-  ): Generator<HistoryEntry<JsonValue>[]> {
+  ): Generator<HistoryPage> {
     try {
       for (;;) {
         const page = measure(() => source.next())
@@ -688,8 +781,9 @@ export const createSessionHistory = (
     view: HistorySnapshot,
     types: readonly string[],
     raw: HistoryRaw = true,
-    readOnly = false
-  ): Promise<Generator<HistoryEntry<JsonValue>[]> | undefined> => {
+    readOnly = false,
+    parts = false
+  ): Promise<Generator<HistoryPage> | undefined> => {
     if (types.includes('raw')) return undefined
     const limit = view.through ?? Infinity
     const endOf = (segment: HistorySegment): number =>
@@ -724,7 +818,7 @@ export const createSessionHistory = (
         return undefined
       }
     }
-    const source = walkTyped(view, types, endOf, raw)
+    const source = walkTyped(view, types, endOf, raw, parts)
     return view.measurePage === undefined
       ? source
       : measuredPages(source, view.measurePage)
@@ -734,11 +828,12 @@ export const createSessionHistory = (
     view: HistorySnapshot,
     types: readonly string[],
     endOf: (segment: HistorySegment) => number,
-    raw: HistoryRaw
-  ): Generator<HistoryEntry<JsonValue>[]> {
+    raw: HistoryRaw,
+    parts: boolean
+  ): Generator<HistoryPage> {
     const limit = view.through ?? Infinity
     let pending: HistoryEntry<JsonValue>[] = []
-    const yieldPending = function* (): Generator<HistoryEntry<JsonValue>[]> {
+    const yieldPending = function* (): Generator<HistoryPage> {
       if (pending.length === 0) return
       yield pending
       pending = []
@@ -755,25 +850,42 @@ export const createSessionHistory = (
         yield* yieldPending()
         continue
       }
-      for (let position = 0; position < end; ) {
-        if (!existsSync(join(files.root(view.sessionId), 'session.sqlite')))
-          throw new HyperFailure(
-            'session-not-found',
-            'No session exists with that id.',
-            { sessionId: view.sessionId }
-          )
+      // The rows of a page that its earlier parts left unread.
+      let rest: number[] = []
+      let split = false
+      for (let position = 0; position < end || rest.length > 0; ) {
+        assertExists(view.sessionId)
         const store = files.open(view.sessionId, segment.incarnation)
         try {
-          const positions = store.historyTypePositions(
-            types,
-            position,
-            end,
-            pageRows
-          )
-          const last = positions.at(-1)
-          if (last === undefined) break
-          position = positions.length < pageRows ? end : last
-          for (const row of store.historyAt(positions, raw, segment.bindings)) {
+          let positions = rest
+          if (positions.length === 0) {
+            positions = store.historyTypePositions(
+              types,
+              position,
+              end,
+              pageRows
+            )
+            const last = positions.at(-1)
+            if (last === undefined) break
+            position = positions.length < pageRows ? end : last
+          }
+          split = rest.length > 0
+          rest = []
+          let rows: readonly HistoryEntry<JsonValue>[]
+          if (parts) {
+            const part = store.historyPartAt(
+              positions,
+              raw,
+              partBytes,
+              segment.bindings
+            )
+            assertUnchanged(view.sessionId, segment, store)
+            rows = part.entries
+            const read = rows.at(-1)?.cursor.entry
+            if (part.more && read !== undefined)
+              rest = positions.filter(at => at > read)
+          } else rows = store.historyAt(positions, raw, segment.bindings)
+          for (const row of rows) {
             const entry = row as HistoryEntry<JsonValue>
             if (segment.seeds.has(row.cursor.entry))
               entry.resume = segment.seeds.get(row.cursor.entry)
@@ -786,7 +898,13 @@ export const createSessionHistory = (
         } finally {
           store.close()
         }
-        yield* yieldPending()
+        if (rest.length > 0) {
+          yield partialPage(pending)
+          pending = []
+        } else if (split) {
+          yield pending
+          pending = []
+        } else yield* yieldPending()
       }
       yield* yieldPending()
     }

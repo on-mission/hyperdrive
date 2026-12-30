@@ -1,12 +1,4 @@
-import type { SharedProjectionCheckpoint } from './projection.js'
 import type { PublicEntry, SharedEntry } from './schema.js'
-
-export type RecentSection = {
-  count: number
-  position: number
-  checkpoint: SharedProjectionCheckpoint
-  ids: readonly string[]
-}
 
 export const isMessage = (entry: Pick<SharedEntry, 'type'>): boolean =>
   entry.type === 'message.user' || entry.type === 'text.completed'
