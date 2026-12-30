@@ -1043,7 +1043,25 @@ test('step 6 drops a turn index built before it, so a ranged read sees the compl
       providers: []
     })
   const sessionId = 'fixture-session'
-  const ourTurn = async () => {
+  const indexRows = () => {
+    const read = new DatabaseSync(join(root, 'session.sqlite'), {
+      readOnly: true
+    })
+    try {
+      if (
+        !read
+          .prepare("SELECT 1 FROM sqlite_master WHERE name = 'turn_index_v1'")
+          .get()
+      )
+        return 0
+      return Number(
+        read.prepare('SELECT count(*) AS n FROM turn_index_v1').get()?.['n']
+      )
+    } finally {
+      read.close()
+    }
+  }
+  const ourTurn = async (waitForIndex = false) => {
     const opened = await manager()
     try {
       const { turns } = await opened.readConversation({ sessionId })
@@ -1056,6 +1074,10 @@ test('step 6 drops a turn index built before it, so a ranged read sees the compl
         toTurn: id
       }))
         parts.push(part)
+      if (waitForIndex)
+        await vi.waitFor(() => expect(indexRows()).toBeGreaterThan(0), {
+          timeout: 5000
+        })
       return parts.flatMap(part => (part.kind === 'turn' ? part.tools : []))
     } finally {
       await opened.close()
@@ -1079,22 +1101,11 @@ test('step 6 drops a turn index built before it, so a ranged read sees the compl
   } finally {
     db.close()
   }
-  // The index this read builds shows the call as the old fold left it.
-  expect(await ourTurn()).toEqual([
+  // The ranged read requests background index publication. Wait for it
+  // before rewinding the fixture so step 6 has an old index to invalidate.
+  expect(await ourTurn(true)).toEqual([
     expect.objectContaining({ name: 'update_steps', status: 'running' })
   ])
-  const indexRows = () => {
-    const read = new DatabaseSync(join(root, 'session.sqlite'), {
-      readOnly: true
-    })
-    try {
-      return Number(
-        read.prepare('SELECT count(*) AS n FROM turn_index_v1').get()?.['n']
-      )
-    } finally {
-      read.close()
-    }
-  }
   expect(indexRows()).toBeGreaterThan(0)
   for (const store of [file, join(root, 'session.sqlite')]) {
     const rewind = new DatabaseSync(store)
