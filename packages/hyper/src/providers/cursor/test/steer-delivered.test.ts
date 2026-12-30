@@ -25,7 +25,7 @@ const applyInbound = (
   frame: unknown,
   seq: number
 ) => {
-  const bundle = cursor()
+  const bundle = cursor({ clientName: 'Hyper' })
   const keeper = new FakeKeeper()
   keeper.inbound(`${JSON.stringify(frame)}\n`)
   const entry = keeper.record.at(-1)
@@ -44,7 +44,7 @@ const applyInbound = (
 }
 
 test('accepted steer-result emits steer-delivered and records one user message', () => {
-  const state = cursor().agent.fold.initial(start).state
+  const state = cursor({ clientName: 'Hyper' }).agent.fold.initial(start).state
   state.turn = 'turn-1'
   state.steers['steer-1'] = true
   const result = applyInbound(
@@ -68,7 +68,7 @@ test('accepted steer-result emits steer-delivered and records one user message',
   const directory = mkdtempSync(join(tmpdir(), 'hyper-cursor-steer-'))
   const store = DurableSessionStore.create<null>(directory, {
     sessionId: start.sessionId,
-    providerId: cursor().id,
+    providerId: cursor({ clientName: 'Hyper' }).id,
     bodyVersion: 1,
     settings: {},
     incarnation,
@@ -100,7 +100,9 @@ test('replay from a fresh fold emits steer-delivered exactly once again', () => 
     outcome: 'accepted'
   }
   const once = () => {
-    const state = cursor().agent.fold.initial(start).state
+    const state = cursor({ clientName: 'Hyper' }).agent.fold.initial(
+      start
+    ).state
     state.turn = 'turn-1'
     state.steers['steer-1'] = true
     return applyInbound(state, frame, 1).out.filter(
@@ -112,7 +114,7 @@ test('replay from a fresh fold emits steer-delivered exactly once again', () => 
 })
 
 test('a worker error leaves delivery unknown with the original error', () => {
-  const state = cursor().agent.fold.initial(start).state
+  const state = cursor({ clientName: 'Hyper' }).agent.fold.initial(start).state
   state.turn = 'turn-1'
   state.steers['steer-1'] = true
   const error = { message: 'fixture error', code: 'FIXTURE' }

@@ -84,7 +84,6 @@ test.skipIf(binary === null)(
                     displayName: 'Fixture',
                     family: null,
                     version: null,
-                    recommended: true,
                     contextWindow: null,
                     options: []
                   }
@@ -100,7 +99,7 @@ test.skipIf(binary === null)(
         provider: 'codex',
         model: 'fixture',
         folder: root,
-        text: ''
+        prompt: ''
       })
       const input = { sessionId: 'session', commandId: 'goal', objective: 'x' }
       await expect(manager.setGoal(input)).rejects.toBeInstanceOf(HyperFailure)

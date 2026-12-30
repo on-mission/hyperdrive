@@ -115,7 +115,7 @@ lines.on('line', line => {
         provider: 'grok-cli',
         folder,
         model: 'grok-4.7',
-        text: 'Ask the helper'
+        prompt: 'Ask the helper'
       })
       const read = async () => {
         const entries: SharedEntry[] = []

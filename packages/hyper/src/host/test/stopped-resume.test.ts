@@ -1,7 +1,7 @@
 import { mkdtemp, readFile, rm } from 'node:fs/promises'
 import { join } from 'node:path'
 import { expect, inject, test, vi } from 'vitest'
-import type { SharedEntry } from '../../events/schema.js'
+import type { PublicEntry } from '../../events/schema.js'
 import { createSessionManager, cursor } from '../../index.js'
 import { stdioChannel } from '../../test/fake-keeper.js'
 import { testAgentEnvironment, testTempRoot } from '../../test/temp-root.js'
@@ -33,8 +33,11 @@ test.skipIf(keeperBinary === null).each([false, true])(
       join(testTempRoot(), 'hyper-stopped-resume-')
     )
     const report = vi.fn()
-    const original = cursor()
-    original.configure?.({ nodeBinary: process.execPath })
+    const original = cursor({ clientName: 'Hyper' })
+    original.configure?.({
+      nodeBinary: process.execPath,
+      report: () => undefined
+    })
     const open = (later: boolean) =>
       createSessionManager({
         dataDirectory: directory,
@@ -56,7 +59,6 @@ test.skipIf(keeperBinary === null).each([false, true])(
                     family: null,
                     version: null,
                     displayName: 'Fixture',
-                    recommended: false,
                     contextWindow: null,
                     options: []
                   }
@@ -107,7 +109,7 @@ test.skipIf(keeperBinary === null).each([false, true])(
         model: 'fixture',
         folder: directory,
         appendSystemPrompt: 'KEEP',
-        text: 'first',
+        prompt: 'first',
         commandId: 'first'
       })
       await vi.waitFor(async () => expect(await ends()).toEqual(['completed']))
@@ -116,13 +118,13 @@ test.skipIf(keeperBinary === null).each([false, true])(
       const sent = manager.send({
         queue: false,
         ...session,
-        text: 'second',
+        prompt: 'second',
         commandId: 'second'
       })
       if (missing) {
         await expect(sent).resolves.toBe('queued')
         await vi.waitFor(async () => {
-          const entries: SharedEntry[] = []
+          const entries: PublicEntry[] = []
           await manager.read(session, entry => {
             entries.push(entry)
           })
@@ -147,7 +149,7 @@ test.skipIf(keeperBinary === null).each([false, true])(
           manager.send({
             queue: false,
             ...session,
-            text: 'third',
+            prompt: 'third',
             commandId: 'third'
           })
         ).resolves.toBe('queued')

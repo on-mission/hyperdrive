@@ -21,7 +21,7 @@ const { createSessionManagerForKeeper } = await import(
 )
 const { claude } = await import('../index.js')
 const [root, binary, role] = process.argv.slice(2) as [string, string, string]
-const provider = claude()
+const provider = claude({ clientName: 'Hyper' })
 provider.agent.launchSpec = () => ({
   command: process.execPath,
   args: [join(root, 'agent.cjs')],
@@ -45,7 +45,7 @@ try {
       model: 'claude-haiku-5-5',
       folder: root,
       commandId: 'first',
-      text: 'first'
+      prompt: 'first'
     })
     for (
       let i = 0;
@@ -57,7 +57,7 @@ try {
       .send({
         ...session,
         commandId: 'follow',
-        text: 'follow',
+        prompt: 'follow',
         queue: false
       })
       .catch(() => undefined)

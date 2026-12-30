@@ -3,7 +3,7 @@ import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { expect, inject, test, vi } from 'vitest'
 import { z } from 'zod'
-import type { SharedEntry } from '../../../events/schema.js'
+import type { PublicEntry } from '../../../events/schema.js'
 import { createSessionManager } from '../../../manager/public.js'
 import { testAgentEnvironment, testTempRoot } from '../../../test/temp-root.js'
 import { claude } from '../index.js'
@@ -29,7 +29,7 @@ const setupProvider = (
   root: string,
   pending: boolean | 'recover' | 'ordered'
 ) => {
-  const p = factory()
+  const p = factory({ clientName: 'Hyper' })
   return {
     ...p,
     models: {
@@ -107,11 +107,11 @@ test
         model: 'fake-model',
         folder: root,
         hostTools: ['old'],
-        text: 'hi',
+        prompt: 'hi',
         commandId: 'first'
       })
       await vi.waitFor(async () => {
-        const entries: SharedEntry[] = []
+        const entries: PublicEntry[] = []
         await current?.read(session, e => {
           entries.push(e)
         })
@@ -139,7 +139,7 @@ test
         scenario === 'completed' ? 'new' : 'old'
       ])
       if (scenario === 'pending') {
-        await old!.send({ ...session, text: 'call-new', commandId: 'second' })
+        await old!.send({ ...session, prompt: 'call-new', commandId: 'second' })
         await vi.waitFor(async () =>
           expect(
             await readFile(join(root, 'callback-result'), 'utf8')
@@ -147,9 +147,9 @@ test
         )
         expect(calls).toEqual([])
       } else {
-        await old!.send({ ...session, text: 'hello', commandId: 'second' })
+        await old!.send({ ...session, prompt: 'hello', commandId: 'second' })
         await vi.waitFor(async () => {
-          const entries: SharedEntry[] = []
+          const entries: PublicEntry[] = []
           await old!.read(session, entry => {
             entries.push(entry)
           })
@@ -199,11 +199,11 @@ test.skipIf(keeperBinary === null)(
         model: 'fake-model',
         folder: root,
         hostTools: ['old'],
-        text: 'hi',
+        prompt: 'hi',
         commandId: 'first'
       })
       await vi.waitFor(async () => {
-        const entries: SharedEntry[] = []
+        const entries: PublicEntry[] = []
         await manager?.read(session, e => {
           entries.push(e)
         })

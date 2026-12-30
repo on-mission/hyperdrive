@@ -14,7 +14,7 @@ import {
 } from '../../events/projection.js'
 import { readerCacheVersion } from '../../events/reader-cache.js'
 import { recentPart } from '../../events/recent.js'
-import type { SharedEntry } from '../../events/schema.js'
+import type { PublicEntry, SharedEntry } from '../../events/schema.js'
 import { entrySequence, rowEndSequence } from '../../events/sequence.js'
 import { createSequencedProjection } from '../../events/sequenced-projection.js'
 import { deliversEntry } from '../../events/typed-read.js'
@@ -53,7 +53,7 @@ const message = (i: number) =>
 
 const expectWindow = (
   actual: Awaited<ReturnType<ReturnType<typeof createMessageTail>['read']>>,
-  expected: ReturnType<typeof recentPart>
+  expected: ReturnType<typeof recentPart<SharedEntry>>
 ): void => {
   if (expected === undefined) {
     expect(actual).toBeUndefined()
@@ -583,7 +583,7 @@ test('entry-ID reads use the stable tail checkpoint when the reader cache is col
 
   for (const offset of [1, 2, 11]) {
     from.length = 0
-    const entries: SharedEntry[] = []
+    const entries: PublicEntry[] = []
     await manager.read(
       { sessionId, after: expected.at(-offset)!.id, raw: true },
       entry => {
@@ -596,7 +596,7 @@ test('entry-ID reads use the stable tail checkpoint when the reader cache is col
   }
 
   from.length = 0
-  const typed: SharedEntry[] = []
+  const typed: PublicEntry[] = []
   await manager.read(
     { sessionId, after: expected.at(-11)!.id, types: ['notice'] },
     async entry => {
@@ -1986,7 +1986,7 @@ test('a first idle message read serves the recent result before preparation', as
     })
   try {
     expect(indexed()).toBeUndefined()
-    const entries: SharedEntry[] = []
+    const entries: PublicEntry[] = []
     const { older, newer } = await manager.read(
       { sessionId, messages: 5 },
       async entry => {
@@ -2047,7 +2047,7 @@ test.each([
   })
   try {
     appendAfterSnapshot = true
-    const entries: SharedEntry[] = []
+    const entries: PublicEntry[] = []
     const { historyVersion, older, newer } = await manager.read(
       { sessionId, messages: 1, ...filter },
       entry => {
@@ -2197,7 +2197,7 @@ test('a legacy tail stays readable while a sequenced index is staged and retired
   })
   onTestFinished(() => manager.close())
   const read = async () => {
-    const entries: SharedEntry[] = []
+    const entries: PublicEntry[] = []
     const result = await manager.read(
       { sessionId, messages: 5, raw: true },
       entry => {
@@ -2329,7 +2329,7 @@ test('an out-of-row checkpoint cannot skip the remainder of a canonical row', as
     providers: []
   })
   onTestFinished(() => manager.close())
-  const canonical: SharedEntry[] = []
+  const canonical: PublicEntry[] = []
   await manager.read({ sessionId }, entry => {
     canonical.push(entry)
   })
@@ -2358,7 +2358,7 @@ test('an out-of-row checkpoint cannot skip the remainder of a canonical row', as
     db.close()
   }
   const window = async () => {
-    const entries: SharedEntry[] = []
+    const entries: PublicEntry[] = []
     const result = await manager.read(
       { sessionId, after: first.id, messages: 1 },
       entry => {
@@ -2371,7 +2371,7 @@ test('an out-of-row checkpoint cannot skip the remainder of a canonical row', as
   expect(cold.epoch).toBe(snapshot.epoch)
   expect(cold.through).toBeUndefined()
   expect(cold.entries.map(entry => entry.id)).toEqual([middle.id])
-  const resumed: SharedEntry[] = []
+  const resumed: PublicEntry[] = []
   await manager.read(
     { sessionId, after: { epoch: snapshot.epoch, seq: middle.seq } },
     entry => {
@@ -2411,7 +2411,7 @@ test.each([
   })
   const input = { sessionId, messages: 80 }
   const read = async () => {
-    const entries: SharedEntry[] = []
+    const entries: PublicEntry[] = []
     const result = await manager.read(input, entry => {
       entries.push(entry)
     })
@@ -2508,7 +2508,7 @@ test('a message window preserves approvals, raw diagnostics, compaction and tool
       },
       { types: ['text.completed', 'raw'] as const },
       { types: ['notice'] as const },
-      { types: [] as readonly SharedEntry['type'][] }
+      { types: [] as readonly PublicEntry['type'][] }
     ]
     for (const filter of filters) {
       const delivered = entries.filter(entry => deliversEntry(entry, filter))
@@ -2747,7 +2747,7 @@ test('an unprepared display window preserves corruption diagnostics and their by
     providers: []
   })
   try {
-    const entries: SharedEntry[] = []
+    const entries: PublicEntry[] = []
     const selection = {
       types: ['message.user', 'text.completed', 'raw', 'notice']
     } as const
@@ -2935,7 +2935,7 @@ test.each([
       providers: []
     })
     try {
-      const actual: SharedEntry[] = []
+      const actual: PublicEntry[] = []
       await manager.read({ sessionId, messages: 2 }, entry => {
         actual.push(entry)
       })

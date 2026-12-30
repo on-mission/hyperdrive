@@ -26,15 +26,18 @@ import { planKinds } from './plan-id.js'
 import { TurnId } from './turn-id.js'
 
 /** The role a message has for the model. Absent in a record means 'user'. */
-export const messageKindSchema = z.enum(['user', 'system', 'assistant'])
+export const messageRoleSchema = z.enum(['user', 'system', 'assistant'])
 /**
  * The role a message has for the model.
  *
  * @useDeclaredType
  */
-export type MessageKind = z.infer<typeof messageKindSchema>
-/** The roles a record writes: 'user' is the absence of a kind. */
-const writtenKindSchema = z.enum(['system', 'assistant'])
+export type MessageRole = z.infer<typeof messageRoleSchema>
+/**
+ * The roles a record writes, under its key `kind`: 'user' is its absence. The
+ * public API calls the same field `role` (see `public-entry.ts`).
+ */
+const writtenRoleSchema = z.enum(['system', 'assistant'])
 
 export const turnOutcomeSchema = z.enum([
   'completed',
@@ -169,9 +172,6 @@ const toolKindSchema = z.enum([
 ])
 
 export type ToolKind = z.infer<typeof toolKindSchema>
-
-/** Maximum length for callers that bound a tool subject. */
-export const toolSubjectMaxLength = 300
 
 const graphemes = new Intl.Segmenter(undefined, { granularity: 'grapheme' })
 
@@ -411,11 +411,15 @@ const compactedUserMessageSchema = z.object({
   truncated: z.boolean()
 })
 
+/** Which side of the chosen turn a summary covers; `below` takes that turn too. */
+export const summarySideSchema = z.enum(['above', 'below'])
+
 const sessionCompactedSchema = z.object({
   ...envelope,
   type: z.literal('session.compacted'),
   summaryUsage: z.lazy(() => summaryUsageSchema).optional(),
   compactionId: identifierSchema,
+  // The public API says `above` and `below` (see `public-entry.ts`).
   direction: z.enum(['up', 'down']),
   pivotTurn: TurnId.schema,
   collapsedTurns: z.object({
@@ -848,7 +852,7 @@ const messageUserSchema = z.object({
   /** The message was sent, but its arrival has not been confirmed. */
   unconfirmed: z.literal(true).exactOptional(),
   metadata: jsonObjectSchema.exactOptional(),
-  kind: writtenKindSchema.exactOptional(),
+  kind: writtenRoleSchema.exactOptional(),
   messageId: identifierSchema.exactOptional(),
   images: z.array(imageRefSchema).exactOptional(),
   sentBy: messageSentBySchema.exactOptional()
@@ -862,7 +866,7 @@ const messageQueuedSchema = z.object({
   text: z.string(),
   images: z.array(imageInputSchema).exactOptional(),
   metadata: jsonObjectSchema.exactOptional(),
-  kind: writtenKindSchema.exactOptional()
+  kind: writtenRoleSchema.exactOptional()
 })
 
 const messageResolvedSchema = z.discriminatedUnion('outcome', [
@@ -931,7 +935,6 @@ const toolStartedFields = {
   toolCallId: z.string().min(1),
   name: z.string().min(1),
   input: z.string(),
-  /** Subjects with control or format characters, or over 300 characters, are omitted at the session write boundary. */
   subject: z.string().min(1).exactOptional()
 }
 // A tool the app itself gave the models. `name` is the app's own name for
@@ -982,7 +985,6 @@ const toolCompletedFields = {
   type: z.literal('tool.completed'),
   toolCallId: z.string().min(1),
   output: z.string(),
-  /** Subjects with control or format characters, or over 300 characters, are omitted at the session write boundary. */
   subject: z.string().min(1).exactOptional(),
   ...toolBodySchema.shape
 }
@@ -1206,16 +1208,6 @@ const approvalSubjectSchema = z.discriminatedUnion('kind', [
  */
 export type ApprovalSubject = z.infer<typeof approvalSubjectSchema>
 
-/** Text shown as an approval target must have no control or format characters. */
-export const hasUnreadableApprovalText = (value: string): boolean =>
-  /[\p{Cc}\p{Cf}\u2028\u2029]/u.test(value)
-
-/** Commands may contain line breaks (`\n`) and tabs, but no other controls, formats, or line or paragraph separators. */
-export const hasUnreadableApprovalCommand = (value: string): boolean =>
-  /[^\P{Cc}\n\t]|[\p{Cf}\u2028\u2029]/u.test(value)
-
-export const approvalCancelChoiceId = 'cancel'
-
 const approvalChoiceBase = {
   id: nonEmptyText,
   origin: z.enum(['request', 'protocol', 'hyper']),
@@ -1271,119 +1263,6 @@ type NoNote<Choice> = Choice extends { effect: 'decline' }
 export type ApprovalChoice = NoNote<z.infer<typeof approvalChoiceShape>>
 
 const approvalChoiceSchema: z.ZodType<ApprovalChoice> = approvalChoiceShape
-
-const unreadableSubject = (subject: ApprovalSubject): boolean => {
-  switch (subject.kind) {
-    case 'command': {
-      const fields = {
-        command: subject.command,
-        cwd: subject.cwd
-      } satisfies Record<
-        Exclude<keyof typeof subject, 'kind'>,
-        string | undefined
-      >
-      return (
-        hasUnreadableApprovalCommand(fields.command) ||
-        (fields.cwd !== undefined && hasUnreadableApprovalText(fields.cwd))
-      )
-    }
-    case 'file-change':
-    case 'file-read': {
-      const fields = { paths: subject.paths } satisfies Record<
-        Exclude<keyof typeof subject, 'kind'>,
-        readonly string[]
-      >
-      return fields.paths.some(hasUnreadableApprovalText)
-    }
-    case 'network': {
-      const fields = {
-        host: subject.host,
-        url: subject.url,
-        command: subject.command
-      } satisfies Record<
-        Exclude<keyof typeof subject, 'kind'>,
-        string | undefined
-      >
-      return (
-        hasUnreadableApprovalText(fields.host) ||
-        (fields.url !== undefined && hasUnreadableApprovalText(fields.url)) ||
-        (fields.command !== undefined &&
-          hasUnreadableApprovalCommand(fields.command))
-      )
-    }
-    case 'access': {
-      const fields = {
-        description: subject.description,
-        paths: subject.paths
-      } satisfies Record<
-        Exclude<keyof typeof subject, 'kind'>,
-        string | readonly string[] | undefined
-      >
-      return (
-        hasUnreadableApprovalText(fields.description) ||
-        (fields.paths?.some(hasUnreadableApprovalText) ?? false)
-      )
-    }
-    case 'mcp-tool': {
-      const fields = {
-        tool: subject.tool,
-        server: subject.server
-      } satisfies Record<
-        Exclude<keyof typeof subject, 'kind'>,
-        string | undefined
-      >
-      return (
-        hasUnreadableApprovalText(fields.tool) ||
-        (fields.server !== undefined &&
-          hasUnreadableApprovalText(fields.server))
-      )
-    }
-    case 'folder-trust': {
-      const fields = {
-        folder: subject.folder,
-        gates: subject.gates
-      } satisfies Record<
-        Exclude<keyof typeof subject, 'kind'>,
-        string | readonly string[]
-      >
-      return (
-        hasUnreadableApprovalText(fields.folder) ||
-        fields.gates.some(hasUnreadableApprovalText)
-      )
-    }
-    case 'other': {
-      const fields = { title: subject.title } satisfies Record<
-        Exclude<keyof typeof subject, 'kind'>,
-        string
-      >
-      return hasUnreadableApprovalText(fields.title)
-    }
-    default:
-      return unreachable(subject)
-  }
-}
-
-/**
- * Whether any text an approval request shows as its target or its choices
- * holds a character that can't be shown reliably: every subject field, then
- * each choice's `id`, `remembers`, and unavailable reason. Such a request is
- * never shown. The request `reason` is not part of it: an unreadable reason
- * is dropped instead.
- */
-export const unreadableApprovalRequest = (
-  request: {
-    readonly [K in 'subject' | 'choices']: Readonly<ApprovalRequested[K]>
-  }
-): boolean =>
-  unreadableSubject(request.subject) ||
-  request.choices.some(
-    choice =>
-      hasUnreadableApprovalText(choice.id) ||
-      (choice.scope !== 'once' &&
-        hasUnreadableApprovalCommand(choice.remembers)) ||
-      (choice.unavailable !== undefined &&
-        hasUnreadableApprovalText(choice.unavailable.reason))
-  )
 
 export const approvalRequestedSchema = z
   .object({
@@ -1803,7 +1682,7 @@ export const usageEventSchema = z.object({
   byModel: z.array(usageByModelEntrySchema).min(1).optional()
 })
 
-const summaryUsageSchema = z.object({
+export const summaryUsageSchema = z.object({
   provider: identifierSchema,
   records: z
     .array(
@@ -1836,8 +1715,8 @@ export type SummaryUsage = z.infer<typeof summaryUsageSchema>
  * Claude reports `utilization` on a 0–1 scale, and that value is
  * multiplied by 100 before it is stored. The number may exceed 100.
  * Readers do not cap it. It is null when the vendor did not send one.
- * `resetsAt` is epoch milliseconds. `windowUsedPercent` returns the last
- * reported percent, including after the reset time; null remains unknown.
+ * `resetsAt` is epoch milliseconds. After it passes, `usedPercent` is still
+ * the last reported percent.
  *
  * `fetchedAt` is when that window's numbers were read, epoch
  * milliseconds. It is not the event's `at`, which is when Hyper wrote
@@ -2057,7 +1936,6 @@ export const approvalAnswerSchema = z.object({
 export const summarizeResultSchema = sessionCompactedSchema
   .pick({
     compactionId: true,
-    direction: true,
     pivotTurn: true,
     collapsedTurns: true,
     collapsedTurnIds: true,
@@ -2069,7 +1947,7 @@ export const summarizeResultSchema = sessionCompactedSchema
     transcriptPath: true,
     nativePrefix: true
   })
-  .extend({ bindingId: identifierSchema })
+  .extend({ direction: summarySideSchema, bindingId: identifierSchema })
 
 /**
  * What `summarize()` returns.
@@ -2180,10 +2058,8 @@ export const commandTargetSchema = z.union([
   z.object({ messageId: z.string().min(1) })
 ])
 
-const commandPromptSchema = z.object({
-  system: z.string().optional(),
-  template: z.string().optional()
-})
+// The digest of a repeated command is taken over this shape.
+const commandPromptSchema = z.object({ template: z.string() })
 
 const commandSummarizerSchema = z.union([
   z.object({ hook: z.literal(true) }),
@@ -2212,6 +2088,10 @@ const commandRequestSchemas = {
     summary: z.string().optional(),
     instructions: z.string().optional(),
     includeUserMessages: z.boolean().optional(),
+    /**
+     * Save the summarized turns as a JSONL file and name its path in the
+     * handoff the model reads.
+     */
     writeTranscriptFile: z.boolean().optional(),
     prompt: commandPromptSchema.optional(),
     summarizer: commandSummarizerSchema.optional()
@@ -2329,7 +2209,7 @@ const commandEntrySchema = z.discriminatedUnion('state', [
       text: z.string(),
       images: z.array(imageInputSchema).exactOptional(),
       metadata: jsonObjectSchema.exactOptional(),
-      kind: writtenKindSchema.exactOptional(),
+      kind: writtenRoleSchema.exactOptional(),
       /** The queued path was taken. */
       queue: z.boolean().exactOptional()
     }),
@@ -2661,6 +2541,36 @@ export const writeEventSchema = z.discriminatedUnion('type', [
   workEndedSchema
 ])
 
+const publicMessageUserSchema = messageUserSchema
+  .omit({ kind: true })
+  .extend({ role: writtenRoleSchema.exactOptional() })
+const publicMessageQueuedSchema = messageQueuedSchema
+  .omit({ kind: true })
+  .extend({ role: writtenRoleSchema.exactOptional() })
+const publicCompactedSchema = sessionCompactedSchema.extend({
+  direction: summarySideSchema
+})
+const publicSchemaFor = (schema: (typeof entrySchemas)[number]) =>
+  schema === messageUserSchema
+    ? publicMessageUserSchema
+    : schema === messageQueuedSchema
+      ? publicMessageQueuedSchema
+      : schema === sessionCompactedSchema
+        ? publicCompactedSchema
+        : schema
+const [firstEntrySchema, ...remainingEntrySchemas] = entrySchemas
+
+/** An entry as `read()` and `subscribe()` give it, and the endpoint sends it. */
+export const publicEntrySchema = z
+  .discriminatedUnion('type', [
+    publicSchemaFor(firstEntrySchema),
+    ...remainingEntrySchemas.map(publicSchemaFor),
+    rawEntrySchema
+  ])
+  .and(
+    z.object({ seq: z.number().int().nonnegative().exactOptional() })
+  ) as unknown as z.ZodType<PublicEntry>
+
 export const sharedEntrySchema = z
   .discriminatedUnion('type', [...entrySchemas, rawEntrySchema])
   .and(z.object({ seq: z.number().int().nonnegative().exactOptional() }))
@@ -2693,13 +2603,17 @@ export const isEvent = (entry: LogEntry) =>
   entry.type !== 'message.released' &&
   entry.type !== 'raw'
 export type RawEntry = z.infer<typeof rawEntrySchema>
-/**
- * One entry of a session, as `read()` and `subscribe()` deliver it. `type`
- * says which.
- *
- * @useDeclaredType
- */
+/** An entry inside Hyper, under the keys the store writes. */
 export type SharedEntry = z.infer<typeof sharedEntrySchema>
+type AsPublic<Entry> = Entry extends {
+  type: 'message.user' | 'message.queued'
+}
+  ? Omit<Entry, 'kind'> & { role?: Exclude<MessageRole, 'user'> }
+  : Entry extends { type: 'session.compacted' }
+    ? Omit<Entry, 'direction'> & { direction: 'above' | 'below' }
+    : Entry
+/** An entry as consumers get it: some stored keys have other public names. */
+export type PublicEntry = AsPublic<SharedEntry>
 export type LogEntry = z.infer<typeof logEntrySchema>
 
 /** `Omit` applied to each member of a union, so the arms stay apart. */

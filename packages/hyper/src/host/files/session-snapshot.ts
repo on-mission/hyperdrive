@@ -299,7 +299,8 @@ export const savedListSnapshot = (files: SessionFiles, id: SessionId) => {
     undefined,
     store => ({
       definition: store.definition,
-      deferred: store.deferredViewFacts()
+      deferred: store.deferredViewFacts(),
+      scratch: store.scratchOwnership() !== undefined
     })
   )
   if (listBase === undefined) throw new Error('Missing list snapshot metadata.')

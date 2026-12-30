@@ -64,7 +64,6 @@ test.skipIf(keeperBinary === null)(
                 family: null,
                 version: null,
                 displayName: 'Fixture',
-                recommended: true,
                 contextWindow: null,
                 options: []
               }
@@ -115,7 +114,7 @@ test.skipIf(keeperBinary === null)(
         model: 'fixture',
         folder: root,
         hostTools: ['ping'],
-        text: 'first',
+        prompt: 'first',
         commandId: 'first'
       })
       await vi.waitFor(
@@ -129,7 +128,7 @@ test.skipIf(keeperBinary === null)(
         manager.send({
           ...session,
           commandId: 'follow',
-          text: 'queued message',
+          prompt: 'queued message',
           queue: true
         })
       ).resolves.toBe('queued')
@@ -138,7 +137,7 @@ test.skipIf(keeperBinary === null)(
           queue: false,
           ...session,
           commandId: 'answer',
-          text: 'Yes'
+          prompt: 'Yes'
         })
       ).resolves.toBe('answered')
       await writeFile(join(root, 'start-turn'), '')
@@ -149,7 +148,7 @@ test.skipIf(keeperBinary === null)(
         await manager.send({
           ...session,
           commandId: 'waiting',
-          text: 'waiting agent',
+          prompt: 'waiting agent',
           queue: true
         })
         await new Promise(resolve => setTimeout(resolve, 300))

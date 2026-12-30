@@ -2,6 +2,7 @@ import { existsSync } from 'node:fs'
 import { readdir, stat } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
+import { tryit } from 'radash'
 import { compact } from '../conversation/compact.js'
 import { Handoff } from '../conversation/handoff.js'
 import {
@@ -12,6 +13,7 @@ import {
   stopOpenTool,
   withSessionSelection
 } from '../conversation/history.js'
+import { cleanupScratch } from '../conversation/scratch.js'
 import { assertIdentifier, createId, identifierSchema } from '../events/id.js'
 import { jsonValueSchema } from '../events/json.js'
 import type { NamedModel } from '../events/model-name.js'
@@ -29,6 +31,7 @@ import {
   rawSlot,
   subscribeEntries
 } from '../events/projection.js'
+import { publicEntry } from '../events/public-entry.js'
 import { readerCacheVersion } from '../events/reader-cache.js'
 import {
   readRecentWindow,
@@ -39,9 +42,11 @@ import type {
   GoalAction,
   GoalResult,
   LogEntry,
-  MessageKind
+  MessageRole,
+  SharedEntry
 } from '../events/schema.js'
 import { logEntrySchema } from '../events/schema.js'
+import { type StoredSend, storedSendOf } from '../events/send-input.js'
 import {
   type ConversationCursor,
   conversationCursorSchema,
@@ -105,7 +110,7 @@ import {
 import type { ProviderSupport } from '../providers/index.js'
 import { conversationMethods } from './conversation.js'
 import { checkHarnessOptions } from './harness-options.js'
-import { requireMessageKind } from './message-kind.js'
+import { requireMessageRole } from './message-role.js'
 import { createMessageTail, maxEntrySeekRows } from './message-tail.js'
 import { createProviderServices } from './provider-services.js'
 import type { Diagnostic } from './public.js'
@@ -190,7 +195,13 @@ export const createSessionManagerForKeeper = async (
   options: KeeperInterfaceOptions
 ): Promise<SessionManager> => {
   const nodeBinary = resolve(options.nodeBinary)
-  for (const provider of options.providers) provider.configure?.({ nodeBinary })
+  for (const provider of options.providers)
+    provider.configure?.({
+      nodeBinary,
+      report: diagnostic => {
+        tryit(() => options.report?.(diagnostic))()
+      }
+    })
   const dataDirectory = resolve(options.dataDirectory)
   const hasSession = (id: SessionId) =>
     existsSync(join(dataDirectory, 'sessions', id, 'session.sqlite'))
@@ -2438,7 +2449,7 @@ export const createSessionManagerForKeeper = async (
   const requireImages = (
     provider: string,
     sessionId: string,
-    kind: MessageKind
+    role: MessageRole
   ) => {
     const images = services.metadata(provider)?.support.images
     if (images === undefined)
@@ -2448,16 +2459,16 @@ export const createSessionManagerForKeeper = async (
         `${provider} does not support images.`,
         sessionId
       )
-    if (images.kinds !== undefined && !images.kinds.includes(kind))
+    if (images.roles !== undefined && !images.roles.includes(role))
       throw unsupportedByProvider(
         provider,
         'images',
-        `${provider} does not take images with a ${kind} message.`,
+        `${provider} does not take images with a ${role} message.`,
         sessionId
       )
   }
   const send = async (
-    input: Parameters<SessionManager['send']>[0],
+    input: StoredSend,
     generation?: number,
     waitForRecovery = false
   ) => {
@@ -2468,9 +2479,9 @@ export const createSessionManagerForKeeper = async (
       requireImages(providerId, input.sessionId, input.kind ?? 'user')
     const provider = findProvider(options.providers, providerId)
     if (provider !== undefined)
-      requireMessageKind({
+      requireMessageRole({
         provider,
-        kind: input.kind ?? 'user',
+        role: input.kind ?? 'user',
         sessionId: input.sessionId
       })
     return slowWork(
@@ -2482,8 +2493,9 @@ export const createSessionManagerForKeeper = async (
       input.commandId
     )
   }
+  const scratches = new Set(opened.scratches.map(item => item.sessionId))
   for (const sessionId of await ids()) {
-    if (unmigrated(sessionId) !== undefined) {
+    if (unmigrated(sessionId) !== undefined || scratches.has(sessionId)) {
       atOpen.discard(sessionId)
       continue
     }
@@ -2516,6 +2528,12 @@ export const createSessionManagerForKeeper = async (
     }
   }
   openedSummaries.clear()
+  // Nothing waits for these: they are not listed, and one that can't be
+  // deleted now is tried again at the next open.
+  for (const { sessionId, operationId } of opened.scratches)
+    void host.cleanupWork(() =>
+      cleanupScratch(host, sessionId, operationId, options.report)
+    )
   const conversation = conversationMethods({
     host,
     reportRejectedEvent,
@@ -2541,6 +2559,8 @@ export const createSessionManagerForKeeper = async (
       resolveModelName(model, services.metadata(provider)?.parseModelId),
     canDeliverHandoff: provider =>
       services.metadata(provider)?.support?.handoff.deliver ?? true,
+    canFork: provider =>
+      services.metadata(provider)?.support.fork.latest ?? false,
     canDisableMemory: provider =>
       services
         .metadata(provider)
@@ -2693,8 +2713,15 @@ export const createSessionManagerForKeeper = async (
     )
   }
 
+  type ReadEntries = (
+    input: Parameters<SessionManager['read']>[0],
+    onEntry: (
+      entry: import('../events/schema.js').SharedEntry
+    ) => void | Promise<void>
+  ) => ReturnType<SessionManager['read']>
+
   const trackRead =
-    (read: SessionManager['read']): SessionManager['read'] =>
+    (read: ReadEntries): SessionManager['read'] =>
     async (input, onEntry) => {
       admitRead()
       const reader = host.trackHistoryRead(input.sessionId)
@@ -2711,7 +2738,7 @@ export const createSessionManagerForKeeper = async (
       try {
         const result = await read(input, entry => {
           checkDelivery()
-          return onEntry(entry)
+          return onEntry(publicEntry(entry))
         })
         checkDelivery()
         return result
@@ -2744,11 +2771,11 @@ export const createSessionManagerForKeeper = async (
           sessionId: id
         })
       if (input.images?.length)
-        requireImages(input.provider, id, input.kind ?? 'user')
+        requireImages(input.provider, id, input.role ?? 'user')
       if (selectedProvider !== undefined)
-        requireMessageKind({
+        requireMessageRole({
           provider: selectedProvider,
-          kind: input.kind ?? 'user',
+          role: input.role ?? 'user',
           sessionId: id
         })
       if (input.folder.length === 0 || input.model.length === 0)
@@ -2860,7 +2887,7 @@ export const createSessionManagerForKeeper = async (
             return id
           }
           if (
-            input.text.length === 0 &&
+            input.prompt.length === 0 &&
             !input.images?.length &&
             host.sessionSnapshot({ sessionId: id }).agentGone
           ) {
@@ -2939,11 +2966,11 @@ export const createSessionManagerForKeeper = async (
         signal.throwIfAborted()
         if (changeTools && input.hostTools !== undefined)
           await manager.setHostTools({ sessionId, hostTools: input.hostTools })
-        if (input.text.length > 0 || input.images?.length)
+        if (input.prompt.length > 0 || input.images?.length)
           await send(
             {
               sessionId,
-              text: input.text,
+              text: input.prompt,
               queue: false,
               ...(input.images === undefined ? {} : { images: input.images }),
               ...(input.commandId === undefined
@@ -2952,7 +2979,7 @@ export const createSessionManagerForKeeper = async (
               ...(input.metadata === undefined
                 ? {}
                 : { metadata: input.metadata }),
-              ...(input.kind === undefined ? {} : { kind: input.kind })
+              ...(input.role === undefined ? {} : { kind: input.role })
             },
             generation,
             true
@@ -2960,7 +2987,7 @@ export const createSessionManagerForKeeper = async (
         return { sessionId }
       })
     },
-    send,
+    send: input => send(storedSendOf(input)),
     releaseQueue: input => host.duringWork(() => routing.releaseQueue(input)),
     async continueTurn(input) {
       // A continue is never saved for the next host: it is refused while
@@ -3045,7 +3072,7 @@ export const createSessionManagerForKeeper = async (
       admitRead()
       if (input.sessionId === undefined)
         return services.listFolderCommands({
-          providerId: input.providerId,
+          providerId: input.provider,
           folder: input.folder,
           ...(input.signal === undefined ? {} : { signal: input.signal })
         })
@@ -3348,7 +3375,7 @@ export const createSessionManagerForKeeper = async (
               throw new HyperFailure(
                 'invalid-request',
                 'These settings require an agent restart. Try again when the session is idle.',
-                { sessionId }
+                { sessionId, refusal: 'restart-required' }
               )
             const replaced = await host.replaceConversation({
               sessionId: id,
@@ -3813,7 +3840,7 @@ export const createSessionManagerForKeeper = async (
           let path: 'prepared-index' | 'readRecent' | 'whole-walk' =
             'prepared-index'
           let part:
-            | (NonNullable<ReturnType<typeof recentPart>> & {
+            | (NonNullable<ReturnType<typeof recentPart<SharedEntry>>> & {
                 through?: number
               })
             | null
@@ -4290,7 +4317,9 @@ export const createSessionManagerForKeeper = async (
         after,
         async listener(entry) {
           if (cursor === undefined)
-            return listener(raw ? restoreRawSlot(id, entry) : entry)
+            return listener(
+              publicEntry(raw ? restoreRawSlot(id, entry) : entry)
+            )
           if (!epochGuard?.check()) {
             subscription?.drop?.('epoch-changed')
             return
@@ -4299,7 +4328,7 @@ export const createSessionManagerForKeeper = async (
             subscription?.drop?.('sequence-capacity')
             return
           }
-          await listener(raw ? restoreRawSlot(id, entry) : entry)
+          await listener(publicEntry(raw ? restoreRawSlot(id, entry) : entry))
           lastCursor = { epoch: cursor.epoch, seq: entry.seq }
         },
         initial: [],
@@ -4563,7 +4592,8 @@ export const createSessionManagerForKeeper = async (
     },
     async answerApproval(input) {
       if (phase !== 'open') throw releasedFolder()
-      assertIdentifier(input.commandId, 'The command id is not valid.')
+      const commandId = input.commandId ?? createId()
+      assertIdentifier(commandId, 'The command id is not valid.')
       const sessionId = asId(input.sessionId)
       const response = input.response !== undefined
       if (response === (input.choiceId !== undefined))
@@ -4585,18 +4615,18 @@ export const createSessionManagerForKeeper = async (
       const id = input.approvalId as RequestId
       // A subscriber can see an approval before the pump has opened it.
       await host.requestExposed(sessionId, id)
-      const entries = commandLog(sessionId, input.commandId)
+      const entries = commandLog(sessionId, commandId)
       const approvalEntries = indexedEntries(
         sessionId,
         host.approvalEvents(sessionId, input.approvalId)
       )
-      checkCommandKind(entries, input.commandId, 'approve', sessionId)
+      checkCommandKind(entries, commandId, 'approve', sessionId)
       const intent = entries.find(
         entry =>
           entry.type === 'command' &&
           entry.command === 'approve' &&
           entry.state === 'intent' &&
-          entry.commandId === input.commandId
+          entry.commandId === commandId
       )
       if (
         intent?.type === 'command' &&
@@ -4622,7 +4652,7 @@ export const createSessionManagerForKeeper = async (
           entry.type === 'command' &&
           entry.command === 'approve' &&
           entry.state === 'settled' &&
-          entry.commandId === input.commandId
+          entry.commandId === commandId
       )
       if (
         cached?.type === 'command' &&
@@ -4637,7 +4667,7 @@ export const createSessionManagerForKeeper = async (
       if (approvals.has(id)) throw closedApproval(sessionId)
       if (prior?.type === 'approval.resolved') {
         if (intent !== undefined) {
-          const receipt = await host.answerReceipt(sessionId, input.commandId)
+          const receipt = await host.answerReceipt(sessionId, commandId)
           if (
             receipt?.disposition === 'rejected' &&
             receipt.refused !== undefined
@@ -4681,7 +4711,7 @@ export const createSessionManagerForKeeper = async (
           { sessionId }
         )
       const attempt: ApprovalAttempt = {
-        commandId: input.commandId,
+        commandId,
         sessionId,
         ...(choice === undefined ? {} : { choice }),
         ...(input.note === undefined ? {} : { note: input.note }),
@@ -4700,7 +4730,7 @@ export const createSessionManagerForKeeper = async (
                 type: 'command',
                 command: 'approve',
                 state: 'intent',
-                commandId: input.commandId,
+                commandId,
                 approvalId: id,
                 ...(input.response === undefined
                   ? {
@@ -4709,12 +4739,12 @@ export const createSessionManagerForKeeper = async (
                     }
                   : { response: input.response })
               },
-              eventId(`approval/intent/${sessionId}/${input.commandId}`)
+              eventId(`approval/intent/${sessionId}/${commandId}`)
             )
           )
         const sent = await host.send({
           sessionId,
-          id: input.commandId,
+          id: commandId,
           command: {
             type: 'answer',
             request: id,
@@ -4758,7 +4788,7 @@ export const createSessionManagerForKeeper = async (
               type: 'command',
               command: 'approve',
               state: 'settled',
-              commandId: input.commandId,
+              commandId,
               result: {
                 ...result,
                 result:
@@ -4769,7 +4799,7 @@ export const createSessionManagerForKeeper = async (
                     : result.outcome
               }
             },
-            eventId(`approval/result/${sessionId}/${input.commandId}`)
+            eventId(`approval/result/${sessionId}/${commandId}`)
           )
         )
         return result
@@ -4783,14 +4813,14 @@ export const createSessionManagerForKeeper = async (
                 type: 'command',
                 command: 'approve',
                 state: 'settled',
-                commandId: input.commandId,
+                commandId,
                 outcome: 'failed',
                 failure: {
                   ...failureFields(attempt.failure),
                   cause: savedFailureCause(attempt.failure.cause)
                 }
               },
-              eventId(`approval/result/${sessionId}/${input.commandId}`)
+              eventId(`approval/result/${sessionId}/${commandId}`)
             )
           )
         throw error
@@ -4801,7 +4831,7 @@ export const createSessionManagerForKeeper = async (
 
     async stop(input) {
       if (phase === 'detached' || phase === 'closed') throw releasedFolder()
-      const { sessionId, commandId } = input
+      const { sessionId, commandId = createId() } = input
       assertIdentifier(commandId, 'The command id is not valid.')
       const entries = commandLog(sessionId, commandId)
       checkCommandKind(entries, commandId, 'stop', sessionId)

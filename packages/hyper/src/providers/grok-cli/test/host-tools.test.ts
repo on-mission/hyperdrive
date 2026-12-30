@@ -178,7 +178,7 @@ lines.on('line', line => {
         folder,
         model: 'grok-4.7',
         hostTools: ['alpha'],
-        text: 'Hello'
+        prompt: 'Hello'
       })
       const read = async () => {
         const entries: SharedEntry[] = []

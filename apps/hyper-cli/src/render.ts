@@ -1,11 +1,4 @@
-import {
-  applyProjection,
-  emptyProjection,
-  type Projection,
-  type SharedEntry,
-  type StoredPlan,
-  windowUsedPercent
-} from '@on-mission/hyperdrive'
+import type { SharedEntry } from '@on-mission/hyperdrive'
 
 export type Pen = {
   hanging: boolean
@@ -27,14 +20,12 @@ export type Pen = {
   usageHeld: Map<string, string>
   usageShown: Map<string, string>
   closedTurns: Set<string>
-  projection: Projection
+  // Each role's current plan, by the plan's id.
+  plans: Map<string, string>
   labels: Map<string, NonNullable<TextEntry['label']>>
 }
 
-// The projection is one session's, seeded from its record.
-export const createPen = (
-  session: Parameters<typeof emptyProjection>[0]
-): Pen => ({
+export const createPen = (): Pen => ({
   hanging: false,
   writer: null,
   // Node's color depth honours NO_COLOR, NODE_DISABLE_COLORS, FORCE_COLOR
@@ -48,7 +39,7 @@ export const createPen = (
   usageHeld: new Map(),
   usageShown: new Map(),
   closedTurns: new Set(),
-  projection: emptyProjection(session),
+  plans: new Map(),
   labels: new Map()
 })
 
@@ -353,7 +344,7 @@ const shownPercent = (used: number): string => {
 }
 
 const windowSegment = (window: LimitWindow, now: number): string => {
-  const used = windowUsedPercent(window, now)
+  const used = window.usedPercent
   const name = cleanLine(window.name)
   const head = used === null ? name : `${name} ${shownPercent(used)}% used`
   const status =
@@ -532,15 +523,9 @@ const noteLabel = (pen: Pen, entry: TextEntry): void => {
   writeText(pen, `${entry.label}\n`, null)
 }
 
-const writePlan = (
-  pen: Pen,
-  entry: PlanEntry,
-  flipped: readonly StoredPlan[]
-): void => {
+const writePlan = (pen: Pen, entry: PlanEntry, replaces: boolean): void => {
   breakLine(pen)
-  if (flipped.length > 0) {
-    writeText(pen, flipped.map(() => 'Plan superseded\n').join(''), null)
-  }
+  if (replaces) writeText(pen, 'Plan superseded\n', null)
   if (entry.state === 'cleared') {
     writeText(pen, 'Plan superseded\n', null)
     return
@@ -566,17 +551,22 @@ const writePlan = (
   }
 }
 
-const supersededBy = (pen: Pen, entry: SharedEntry): readonly StoredPlan[] => {
-  if (entry.type === 'raw') return []
-  const before = pen.projection
-  pen.projection = applyProjection(before, entry)
-  if (entry.type !== 'plan' || entry.state !== 'snapshot') return []
-  return [...pen.projection.plans.entries()]
-    .filter(([key, plan]) => {
-      if (plan.planId === entry.planId || !plan.superseded) return false
-      return before.plans.get(key)?.superseded !== true
-    })
-    .map(([, plan]) => plan)
+/**
+ * Whether this plan takes the place of another current one: each helper, and
+ * the main agent, has one plan of each role at a time.
+ */
+const replacesPlan = (pen: Pen, entry: PlanEntry): boolean => {
+  const slot =
+    entry.role === undefined
+      ? entry.planId
+      : `${entry.role} ${entry.helperId ?? ''}`
+  const current = pen.plans.get(slot)
+  if (entry.state === 'cleared') {
+    if (current === entry.planId) pen.plans.delete(slot)
+    return false
+  }
+  pen.plans.set(slot, entry.planId)
+  return current !== undefined && current !== entry.planId
 }
 
 const writeTurnCompleted = (
@@ -712,7 +702,6 @@ export const renderHuman = (
   entry: SharedEntry,
   providerName: string
 ): void => {
-  const flipped = supersededBy(pen, entry)
   switch (entry.type) {
     case 'session.started':
     case 'session.forked':
@@ -721,7 +710,7 @@ export const renderHuman = (
     case 'turn.confirmed':
       return
     case 'plan':
-      writePlan(pen, entry, flipped)
+      writePlan(pen, entry, replacesPlan(pen, entry))
       return
     case 'turn.completed':
       writeTurnCompleted(pen, entry, providerName)

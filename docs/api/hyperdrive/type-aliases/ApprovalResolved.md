@@ -6,17 +6,11 @@
 
 # Type Alias: ApprovalResolved
 
-> **ApprovalResolved** = \{ `approvalId`: `string`; `at`: `number`; `by`: `"stop"` \| `"choice"` \| `"turn-end"`; `choiceId?`: `string`; `formatVersion`: `1`; `helperId?`: `string`; `id`: `string`; `itemId?`: `string`; `outcome`: `"cancelled"`; `sessionId`: `string`; `turnId?`: `string`; `type`: `"approval.resolved"`; \} \| \{ `approvalId`: `string`; `at`: `number`; `choiceId?`: `string`; `formatVersion`: `1`; `helperId?`: `string`; `id`: `string`; `itemId?`: `string`; `outcome`: `"unknown"`; `responseGiven?`: `true`; `sessionId`: `string`; `turnId?`: `string`; `type`: `"approval.resolved"`; \} \| \{ `approvalId`: `string`; `at`: `number`; `choiceId`: `string`; `formatVersion`: `1`; `helperId?`: `string`; `id`: `string`; `itemId?`: `string`; `outcome`: `"approved"`; `sessionId`: `string`; `turnId?`: `string`; `type`: `"approval.resolved"`; \} \| \{ `approvalId`: `string`; `at`: `number`; `choiceId`: `string`; `formatVersion`: `1`; `helperId?`: `string`; `id`: `string`; `itemId?`: `string`; `note?`: `string`; `outcome`: `"declined"`; `sessionId`: `string`; `turnId?`: `string`; `type`: `"approval.resolved"`; \} \| \{ `approvalId`: `string`; `at`: `number`; `formatVersion`: `1`; `helperId?`: `string`; `id`: `string`; `itemId?`: `string`; `outcome`: `"responded"`; `sessionId`: `string`; `turnId?`: `string`; `type`: `"approval.resolved"`; \} \| \{ `approvalId`: `string`; `at`: `number`; `formatVersion`: `1`; `helperId?`: `string`; `id`: `string`; `itemId?`: `string`; `outcome`: `"disconnected"`; `sessionId`: `string`; `turnId?`: `string`; `type`: `"approval.resolved"`; \} \| \{ `approvalId`: `string`; `at`: `number`; `formatVersion`: `1`; `helperId?`: `string`; `id`: `string`; `itemId?`: `string`; `outcome`: `"withdrawn"`; `sessionId`: `string`; `turnId?`: `string`; `type`: `"approval.resolved"`; \}
+> **ApprovalResolved** = \{ `approvalId`: `string`; `at`: `number`; `choiceId?`: `string`; `formatVersion`: `1`; `helperId?`: `string`; `id`: `string`; `itemId?`: `string`; `outcome`: `"unknown"`; `responseGiven?`: `true`; `sessionId`: `string`; `turnId?`: `string`; `type`: `"approval.resolved"`; \} \| \{ `approvalId`: `string`; `at`: `number`; `choiceId`: `string`; `formatVersion`: `1`; `helperId?`: `string`; `id`: `string`; `itemId?`: `string`; `outcome`: `"approved"`; `sessionId`: `string`; `turnId?`: `string`; `type`: `"approval.resolved"`; \} \| \{ `approvalId`: `string`; `at`: `number`; `choiceId`: `string`; `formatVersion`: `1`; `helperId?`: `string`; `id`: `string`; `itemId?`: `string`; `note?`: `string`; `outcome`: `"declined"`; `sessionId`: `string`; `turnId?`: `string`; `type`: `"approval.resolved"`; \} \| \{ `approvalId`: `string`; `at`: `number`; `formatVersion`: `1`; `helperId?`: `string`; `id`: `string`; `itemId?`: `string`; `outcome`: `"responded"`; `sessionId`: `string`; `turnId?`: `string`; `type`: `"approval.resolved"`; \} \| \{ `approvalId`: `string`; `at`: `number`; `by`: `"stop"` \| `"choice"` \| `"turn-end"`; `choiceId?`: `string`; `formatVersion`: `1`; `helperId?`: `string`; `id`: `string`; `itemId?`: `string`; `outcome`: `"cancelled"`; `sessionId`: `string`; `turnId?`: `string`; `type`: `"approval.resolved"`; \} \| \{ `approvalId`: `string`; `at`: `number`; `formatVersion`: `1`; `helperId?`: `string`; `id`: `string`; `itemId?`: `string`; `outcome`: `"disconnected"`; `sessionId`: `string`; `turnId?`: `string`; `type`: `"approval.resolved"`; \} \| \{ `approvalId`: `string`; `at`: `number`; `formatVersion`: `1`; `helperId?`: `string`; `id`: `string`; `itemId?`: `string`; `outcome`: `"withdrawn"`; `sessionId`: `string`; `turnId?`: `string`; `type`: `"approval.resolved"`; \}
 
 An approval closed, and how.
 
 ## Union Members
-
-### Type Literal
-
-\{ `approvalId`: `string`; `at`: `number`; `by`: `"stop"` \| `"choice"` \| `"turn-end"`; `choiceId?`: `string`; `formatVersion`: `1`; `helperId?`: `string`; `id`: `string`; `itemId?`: `string`; `outcome`: `"cancelled"`; `sessionId`: `string`; `turnId?`: `string`; `type`: `"approval.resolved"`; \}
-
-***
 
 ### Type Literal
 
@@ -89,6 +83,12 @@ The note sent to the model with the decline, as given.
 ### Type Literal
 
 \{ `approvalId`: `string`; `at`: `number`; `formatVersion`: `1`; `helperId?`: `string`; `id`: `string`; `itemId?`: `string`; `outcome`: `"responded"`; `sessionId`: `string`; `turnId?`: `string`; `type`: `"approval.resolved"`; \}
+
+***
+
+### Type Literal
+
+\{ `approvalId`: `string`; `at`: `number`; `by`: `"stop"` \| `"choice"` \| `"turn-end"`; `choiceId?`: `string`; `formatVersion`: `1`; `helperId?`: `string`; `id`: `string`; `itemId?`: `string`; `outcome`: `"cancelled"`; `sessionId`: `string`; `turnId?`: `string`; `type`: `"approval.resolved"`; \}
 
 ***
 

@@ -14,14 +14,7 @@ const listedModelSchema = z
 /** A model id the catalogue lists: printable ASCII without spaces. */
 const catalogueModelIdSchema = z.string().regex(/^[\x21-\x7e]+$/)
 
-/**
- * Vendor text the user reads, free of C0, DEL and C1 control
- * characters (Unicode category Cc is exactly those).
- */
-const displayTextSchema = z
-  .string()
-  .min(1)
-  .refine(text => !/\p{Cc}/u.test(text))
+const displayTextSchema = z.string().min(1)
 
 // A bad id reads as absent, which skips the row. A bad name or description
 // reads as absent too, and the row stays.

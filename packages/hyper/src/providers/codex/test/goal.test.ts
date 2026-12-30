@@ -1,7 +1,7 @@
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { expect, inject, test, vi } from 'vitest'
-import type { SharedEntry } from '../../../events/schema.js'
+import type { PublicEntry } from '../../../events/schema.js'
 import { createSessionManagerForKeeper } from '../../../manager/index.js'
 import {
   testAgentEnvironment,
@@ -53,7 +53,6 @@ const fs=require('node:fs');const rl=require('node:readline').createInterface({i
                 family: null,
                 version: null,
                 displayName: 'Fixture',
-                recommended: true,
                 contextWindow: null,
                 options: []
               }
@@ -70,7 +69,7 @@ const fs=require('node:fs');const rl=require('node:readline').createInterface({i
     })
     const session = { sessionId: 'goal' }
     const read = async (raw = false) => {
-      const rows: SharedEntry[] = []
+      const rows: PublicEntry[] = []
       await manager.read({ ...session, raw }, row => {
         rows.push(row)
       })
@@ -82,7 +81,7 @@ const fs=require('node:fs');const rl=require('node:readline').createInterface({i
         provider: 'codex',
         model: 'fixture',
         folder: root,
-        text: ''
+        prompt: ''
       })
       await writeFile(join(root, 'start-goal'), '')
       await vi.waitFor(async () =>

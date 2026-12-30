@@ -127,7 +127,7 @@ test.skipIf(process.env['HYPER_CURSOR_LIVE'] !== '1' || keeperBinary === null)(
           folder,
           model,
           settings: { permission: 'full' },
-          text: ''
+          prompt: ''
         })
         const unsubscribe = await manager.subscribe(
           { sessionId, after: null, raw: true },
@@ -156,7 +156,7 @@ test.skipIf(process.env['HYPER_CURSOR_LIVE'] !== '1' || keeperBinary === null)(
             await log(`steer send after ${deltas} text.delta event(s)`)
             steerResult = await manager.send({
               sessionId,
-              text: attempt.steerText,
+              prompt: attempt.steerText,
               commandId: `${attempt.name}-steer`,
               queue: false
             })
@@ -165,7 +165,7 @@ test.skipIf(process.env['HYPER_CURSOR_LIVE'] !== '1' || keeperBinary === null)(
           void manager
             .send({
               sessionId,
-              text: attempt.prompt,
+              prompt: attempt.prompt,
               commandId: `${attempt.name}-prompt`,
               queue: false
             })

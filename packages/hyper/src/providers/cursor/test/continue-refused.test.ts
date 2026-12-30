@@ -79,7 +79,7 @@ const pending = (
   /** A turn already open when the frame arrives. */
   openTurn: string | null = null
 ) => {
-  const bundle = cursor()
+  const bundle = cursor({ clientName: 'Hyper' })
   const { state } = bundle.agent.fold.initial({
     nodeBinary: process.execPath,
     mode: 'new',

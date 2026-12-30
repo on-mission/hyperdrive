@@ -1,19 +1,16 @@
 import { expect, test, vi } from 'vitest'
+import { antigravity, claude, codex, cursor } from '../../index.js'
 import {
-  antigravity,
-  claude,
-  codex,
-  cursor,
   type DeclaredToolSet,
   type DecoderState,
   decodeJsonLines,
   type FoldContext,
   type JsonValue,
-  type AnyProvider as Provider,
+  type Provider,
   type RecordEntry,
   type SessionId,
   sourceKey
-} from '../../index.js'
+} from '../../provider.js'
 import { incarnation, stdio } from '../../test/fake-keeper.js'
 
 const tools: DeclaredToolSet = { tools: [], hash: 'empty' }
@@ -125,8 +122,8 @@ test.each([
   ['Cursor', cursor],
   ['Antigravity', antigravity]
 ] as const)('%s reports a native decode failure and keeps a separate session usable', (_name, provider) => {
-  const first = fold(provider())
-  const second = fold(provider())
+  const first = fold(provider({ clientName: 'Hyper' }))
+  const second = fold(provider({ clientName: 'Hyper' }))
   const bytes = Buffer.from('{}\n')
   const runtime = new RangeError(
     'Cannot create a string longer than the runtime permits'
@@ -347,7 +344,7 @@ test.each([
   'connection-closed',
   'connection-broken'
 ] as const)('%s flushes one unterminated inbound line at its original anchor', kind => {
-  const apply = fold(codex())
+  const apply = fold(codex({ clientName: 'Hyper' }))
   const context: FoldContext = {
     incarnation,
     startByte: 0,

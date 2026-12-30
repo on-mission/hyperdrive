@@ -4,6 +4,7 @@ import {
   ask,
   forkSession,
   handoff,
+  openSideQuestion,
   planSwitch,
   readConversation,
   restoreTo,
@@ -11,7 +12,7 @@ import {
   summarizeRange,
   switchSession
 } from '../conversation/index.js'
-import { failedSummary } from '../conversation/summarize.js'
+import { failedSummary, summarizeRequestOf } from '../conversation/summarize.js'
 import { readTurns } from '../conversation/turns.js'
 import { type HarnessOptions, harnessOptionsSchema } from '../events/json.js'
 import type { NamedModel } from '../events/model-name.js'
@@ -61,6 +62,7 @@ export const conversationMethods = (options: {
   ): void
   nameModel(provider: string, model: string): NamedModel
   canDeliverHandoff(provider: string): boolean
+  canFork(provider: string): boolean
   canDisableMemory(provider: string): boolean
   validate(sessionId: string): void
   historyReadActivity?(sessionId: string): () => void
@@ -182,7 +184,11 @@ export const conversationMethods = (options: {
               combined.removeEventListener('abort', abort)
               combined.throwIfAborted()
               try {
-                await host.prepareHistory(sessionId as SessionId)
+                // It goes on for the next call when this one is cancelled.
+                await host.duringWork(
+                  () => host.prepareHistory(sessionId as SessionId),
+                  combined
+                )
                 return await host.cleanupWork(() => action(combined), combined)
               } finally {
                 options.changed(sessionId)
@@ -212,10 +218,39 @@ export const conversationMethods = (options: {
       })
   }
   return {
-    ask: input => mutating(input.sessionId, () => ask(host, input)),
+    ask: ({ sessionId, prompt, signal: caller }) =>
+      host.duringWork(async working => {
+        const signal =
+          caller === undefined ? working : AbortSignal.any([working, caller])
+        try {
+          // Only opening holds the session's lock: a message sent to it does
+          // not wait for the answer.
+          return await ask(
+            mutating(
+              sessionId,
+              () =>
+                openSideQuestion(host, sessionId as SessionId, {
+                  ...options,
+                  signal
+                }),
+              signal
+            ),
+            prompt,
+            signal
+          )
+        } catch (error) {
+          if (caller?.aborted)
+            throw new HyperFailure('cancelled', 'The command was cancelled.', {
+              sessionId,
+              cause: error
+            })
+          throw error
+        }
+      }),
     forkSession: input =>
       mutating(input.sessionId, async () => {
-        await ensureAgent(input.sessionId)
+        if (!(await host.forksAsItIs(input.sessionId as SessionId)))
+          await ensureAgent(input.sessionId)
         const child = await forkSession(host, input)
         options.changed(child.sessionId)
         return child
@@ -326,7 +361,7 @@ export const conversationMethods = (options: {
     },
     summarize: input =>
       mutating(input.sessionId, signal =>
-        summarize(host, input, summaryOptions(signal))
+        summarize(host, summarizeRequestOf(input), summaryOptions(signal))
       ),
     summarizeRange: input =>
       mutating(
@@ -371,11 +406,12 @@ export const conversationMethods = (options: {
           override?.model ??
           (provider === source.providerId
             ? currentModel
-            : (catalogue?.defaultModelId ?? catalogue?.models[0]?.id))
+            : catalogue?.defaultModelId)
         if (model === undefined)
           throw new HyperFailure(
             'invalid-request',
-            'The summarizer has no model.'
+            `${provider} names no default model. Name the summarizer's model.`,
+            { provider }
           )
         const selection = useStoredSelection
           ? Selection.storedSelection({

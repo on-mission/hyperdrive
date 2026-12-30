@@ -77,7 +77,7 @@ const toolEvents = (
   initial: Parameters<ReturnType<typeof cursor>['agent']['fold']['initial']>[0],
   sent: readonly ['in' | 'out', unknown][] = frames
 ): string[] => {
-  const { fold } = cursor().agent
+  const { fold } = cursor({ clientName: 'Hyper' }).agent
   let { state } = fold.initial(initial)
   const types: string[] = []
   for (const [index, [dir, frame]] of sent.entries()) {

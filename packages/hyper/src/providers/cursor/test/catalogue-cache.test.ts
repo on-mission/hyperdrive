@@ -71,7 +71,10 @@ const nextProvider = async () => {
   await mkdir(directory, { recursive: true })
   await writeSdkStandIn(directory, 'normal')
   const provider = cursor({ clientName: 'test', dataDirectory: root })
-  provider.configure?.({ nodeBinary: process.execPath })
+  provider.configure?.({
+    nodeBinary: process.execPath,
+    report: () => undefined
+  })
   return provider
 }
 

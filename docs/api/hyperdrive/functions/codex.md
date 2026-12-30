@@ -6,15 +6,15 @@
 
 # Function: codex()
 
-> **codex**(`options?`): [`BuiltInProvider`](../../referenced-types/type-aliases/BuiltInProvider.md)\<`State`, `Body`\>
+> **codex**(`options`): [`BuiltInProvider`](../../referenced-types/type-aliases/BuiltInProvider.md)\<`State`, `Body`\>
 
 Configure the Codex harness and its optional setup and account services.
 
 ## Parameters
 
-### options?
+### options
 
-[`ProviderOptions`](../type-aliases/ProviderOptions.md) = `...`
+[`ProviderOptions`](../type-aliases/ProviderOptions.md)
 
 ## Returns
 
