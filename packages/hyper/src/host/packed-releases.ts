@@ -8,7 +8,7 @@ import {
 
 const blockEntries = 96
 const modes = ['replay', 'raw', 'payload'] as const
-type Posting = Omit<TailRelease, 'value'>
+type Posting = Omit<TailRelease, 'value' | 'stagedPayload'>
 
 function pack(entries: readonly Posting[]): Uint8Array {
   const bytes: number[] = []
@@ -138,6 +138,8 @@ export class PackedReleases extends MessageTailReleases {
   override write(entries: readonly TailRelease[]): void {
     const groups = new Map<string, Posting[]>()
     for (const entry of entries) {
+      if (entry.stagedPayload !== undefined)
+        this.stagePayload(entry.seq, 0, entry.stagedPayload)
       const group = groups.get(entry.type)
       if (group === undefined) groups.set(entry.type, [entry])
       else group.push(entry)

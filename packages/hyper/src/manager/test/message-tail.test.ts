@@ -101,8 +101,10 @@ const fixture = () => {
       store.close()
     }
   }
-  const reader = (assertOpen = () => {}) =>
-    createMessageTail(host, undefined, undefined, assertOpen, () => {})
+  const reader = (
+    assertOpen = () => {},
+    report: (message: string) => void = () => {}
+  ) => createMessageTail(host, undefined, undefined, assertOpen, report)
   const state = () =>
     host.withRecent(sessionId, store => store.messageTailIndex().head())
   const view = () => host.historySnapshot(sessionId)
@@ -3521,22 +3523,20 @@ test('a packed page delivers the newest match in a huge release before shortenin
   const entries = [...host.historyPages(snapshot)]
     .flatMap(rows => [...canonical.iterate({ ...snapshot, entries: rows })])
     .filter(entry => entry.type === 'notice')
-  const tail = reader()
+  const published = Promise.withResolvers<void>()
+  const tail = reader(undefined, message => {
+    if (message.includes('state=complete')) published.resolve()
+    if (message.startsWith('Could not')) published.reject(new Error(message))
+  })
   try {
     tail.requestReleases(snapshot)
-    const last = await vi.waitFor(
-      async () => {
-        const result = await tail.readEntries(
-          snapshot,
-          1,
-          ['notice'],
-          undefined,
-          false
-        )
-        expect(result).toBeDefined()
-        return result!
-      },
-      { timeout: 10_000 }
+    await published.promise
+    const last = await tail.readEntries(
+      snapshot,
+      1,
+      ['notice'],
+      undefined,
+      false
     )
     expect(last).toEqual({
       entries: entries.slice(-1),
@@ -3547,7 +3547,7 @@ test('a packed page delivers the newest match in a huge release before shortenin
       snapshot,
       1,
       ['notice'],
-      last.entries[0]!.seq,
+      last!.entries[0]!.seq,
       false
     )
     expect(previous).toEqual({

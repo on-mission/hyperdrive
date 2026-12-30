@@ -18,6 +18,7 @@ export type TailRelease = {
   source?: number
   offset?: number
   size?: number
+  stagedPayload?: Uint8Array
 }
 
 export type ReleasePublication = {

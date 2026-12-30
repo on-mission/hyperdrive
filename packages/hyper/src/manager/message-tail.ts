@@ -83,6 +83,8 @@ const freshnessRows = 2 * checkpointRows
 export const maxEntrySeekRows = 2 * checkpointRows + pageRows
 const entryChunk = 128
 const packedWriteEntries = 64
+const packedWriteBytes = 64 * 1024
+let packedBuilderRunning = false
 const rawReleaseBytes = 256 * 1024
 const packedRangeBytes = 512 * 1024
 const packedRangeEntries = 1024
@@ -659,6 +661,7 @@ export const createMessageTail = (
         slice = timing?.start()
       }
       const releases: TailRelease[] = []
+      let releaseBytes = 0
       const publication = (cursor: number): ReleasePublication | undefined => {
         if (!indexReleases) return undefined
         const through = rowEndSequence(cursor)
@@ -804,6 +807,7 @@ export const createMessageTail = (
         if (staged.length > 0 || releases.length > 0)
           write(store => store.stage(staged, releases))
         releases.length = 0
+        releaseBytes = 0
       }
       slice?.phase('restoreProjection')
       let replayBytes = fitsProjectionBytes(head.checkpoint, 128 * 1024)
@@ -947,23 +951,28 @@ export const createMessageTail = (
                 )
               }
               await pause()
-              for (
-                let offset = 0;
-                offset < bytes.byteLength;
-                offset += releasePayloadChunk
-              ) {
-                const stage = timing?.start()
-                write(store =>
-                  store
-                    .releases()
-                    .stagePayload(
-                      release.seq,
-                      offset,
-                      bytes.subarray(offset, offset + releasePayloadChunk)
-                    )
-                )
-                stage?.end('stageRelease')
-                await yieldPage()
+              if (bytes.byteLength <= 16 * 1024) {
+                release.stagedPayload = bytes
+                releaseBytes += bytes.byteLength
+              } else {
+                for (
+                  let offset = 0;
+                  offset < bytes.byteLength;
+                  offset += releasePayloadChunk
+                ) {
+                  const stage = timing?.start()
+                  write(store =>
+                    store
+                      .releases()
+                      .stagePayload(
+                        release.seq,
+                        offset,
+                        bytes.subarray(offset, offset + releasePayloadChunk)
+                      )
+                  )
+                  stage?.end('stageRelease')
+                  await yieldPage()
+                }
               }
               release.mode = 'payload'
               release.size = bytes.byteLength
@@ -972,7 +981,11 @@ export const createMessageTail = (
             releases.push(release)
           }
           providers?.delete(entry.id)
-          if (++work === entryChunk || releases.length >= packedWriteEntries) {
+          if (
+            ++work === entryChunk ||
+            releases.length >= packedWriteEntries ||
+            releaseBytes >= packedWriteBytes
+          ) {
             slice?.phase('fold')
             if (
               messages.length >= stageLimit ||
@@ -1064,6 +1077,7 @@ export const createMessageTail = (
           head = saved
           messages.length = 0
           releases.length = 0
+          releaseBytes = 0
           if (saved.savedCheckpoint === cursor) {
             replayBytes = bytes.byteLength
             replayWork = 0
@@ -1211,12 +1225,14 @@ export const createMessageTail = (
     if (wanted?.state === 'queued' && wanted.epoch === view.epoch) {
       if (!jobs.isQuiet(id)) return 'idle'
       if (jobs.hasUrgentWork()) return 'again'
+      if (packedBuilderRunning) throw retryHistoryJob
       if (wanted.version !== view.version) {
         wanted.version = view.version
         wanted.revision = view.historyRevision
         wanted.failures = 0
       }
       wanted.state = 'running'
+      packedBuilderRunning = true
       const started = performance.now()
       try {
         const through = rowEndSequence(wanted.revision)
@@ -1245,6 +1261,7 @@ export const createMessageTail = (
         if (!closed)
           report(`Could not update typed entry coverage: ${String(error)}`, id)
       } finally {
+        packedBuilderRunning = false
         if (!closed)
           report(
             `typed-release-coverage build ms=${(performance.now() - started).toFixed(1)} queued=${[...releaseRequests.values()].filter(request => request.state === 'queued').length} state=${wanted.state}`,
