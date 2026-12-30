@@ -833,8 +833,7 @@ test.each([
   true,
   false
 ])('indexed restore matches the whole plan with native fork %s', async native => {
-  const count =
-    process.env['HYPER_RESTORE_MEASURE'] === '1' && native ? 7200 : 80
+  const count = 80
   const log = turns(Array.from({ length: count }, (_, i) => `message ${i}`))
   const pivot = count - 2
   const late = entry('late', {
@@ -893,13 +892,11 @@ test.each([
     if (warm)
       await extendTurnIndex(host, sessionId, {
         name: (_provider, model) => unreadModelName(model),
-        ...(count < 100 ? { every: 32 } : {})
+        every: 32
       })
     rows = 0
     const queued = vi.fn()
-    const start = performance.now()
     const result = await restoreTo(host, request, { requestTurnIndex: queued })
-    const elapsed = performance.now() - start
     if (warm) expect(queued).not.toHaveBeenCalled()
     else expect(queued).toHaveBeenCalledOnce()
     const operation = fake.saved.get(
@@ -912,8 +909,6 @@ test.each([
       mode: operation.input.mode,
       rows
     })
-    if (count > 100)
-      console.log(JSON.stringify({ native, warm, rows, elapsed }))
   }
   const { rows: coldRows, ...cold } = runs[0]!
   const { rows: warmRows, ...warm } = runs[1]!
@@ -1010,3 +1005,151 @@ test('a repeated message key selects its first visible turn', async () => {
   expect(result.pivotTurn).toBe(TurnId.nth(2))
   expect(result.restoredMessageText).toBe('message 1')
 })
+
+const compareRestore = async ({
+  log,
+  pivot,
+  spacing
+}: {
+  log: readonly LogEntry[]
+  pivot: number
+  spacing?: number
+}) => {
+  const request = { ...input, at: { turnId: TurnId.nth(pivot) } }
+  const runs = []
+  for (const warm of [false, true]) {
+    const fake = fakeHost(
+      true,
+      log.map(event => [event])
+    )
+    const host = fake.open()
+    if (warm)
+      await extendTurnIndex(host, sessionId, {
+        name: (_provider, model) => unreadModelName(model),
+        ...(spacing === undefined ? {} : { every: spacing })
+      })
+    let rows = 0
+    let scans = 0
+    const pages = host.historyPages
+    host.historyPages = function* (...args) {
+      scans++
+      for (const page of pages(...args)) {
+        rows += page.length
+        yield page
+      }
+    }
+    const start = performance.now()
+    const { restorationId, bindingId, ...cut } = await restoreTo(host, request)
+    const elapsed = performance.now() - start
+    const saved =
+      fake.saved.get(input.commandId) ??
+      fake.saved.get(`prefix/${input.commandId}`)
+    const handoff = saved?.input.firstPrompt?.text
+    runs.push({ cut, handoff, mode: saved?.input.mode, rows, elapsed, scans })
+  }
+  const {
+    rows: beforeRows,
+    elapsed: beforeMs,
+    scans: beforeScans,
+    ...cold
+  } = runs[0]!
+  const {
+    rows: afterRows,
+    elapsed: afterMs,
+    scans: afterScans,
+    ...warm
+  } = runs[1]!
+  expect(warm).toEqual(cold)
+  return {
+    cut: warm.cut,
+    beforeRows,
+    beforeMs,
+    beforeScans,
+    afterRows,
+    afterMs,
+    afterScans
+  }
+}
+
+test('a repeated turn-start ID across a checkpoint keeps the whole resolver’s first visible occurrence', async () => {
+  const log = turns(Array.from({ length: 40 }, (_, i) => `message ${i}`))
+  const laterStart = 37 * 4 + 1
+  log[laterStart] = { ...log[laterStart]!, id: log[1]!.id }
+  const { cut } = await compareRestore({ log, pivot: 38, spacing: 16 })
+  expect(cut.pivotTurn).toBe(TurnId.nth(38))
+  expect(cut.keptTurnIds).toEqual([])
+})
+
+test('late retained items and earlier requests do not reopen the retained prefix or refold the suffix', async () => {
+  const samples = []
+  for (const padding of [0, 512]) {
+    const log = turns(Array.from({ length: 80 }, (_, i) => `message ${i}`))
+    log.splice(
+      2,
+      0,
+      entry('early-approval', {
+        type: 'approval.requested',
+        turnId: 'vendor-1',
+        approvalId: 'early',
+        subject: { kind: 'other', title: 'An early request' },
+        choices: []
+      }),
+      ...Array.from({ length: padding }, (_, i) =>
+        entry(`retained-${i}`, {
+          type: 'text.completed',
+          turnId: 'vendor-1',
+          text: 'retained payload'
+        })
+      )
+    )
+    log.splice(
+      -1,
+      0,
+      entry('late-retained-answer', {
+        type: 'text.completed',
+        turnId: 'vendor-1',
+        text: 'late answer'
+      }),
+      entry('late-decision', {
+        type: 'approval.resolved',
+        turnId: 'vendor-80',
+        approvalId: 'early',
+        outcome: 'approved',
+        choiceId: 'yes'
+      })
+    )
+    const sample = await compareRestore({ log, pivot: 78, spacing: 32 })
+    expect(sample.cut.nativePrefix).toBe(true)
+    expect(sample.afterScans).toBe(1)
+    expect(sample.afterRows).toBeLessThan(64)
+    samples.push(sample.afterRows)
+  }
+  expect(samples[1]).toBe(samples[0])
+})
+
+test.skipIf(process.env['HYPER_RESTORE_MEASURE'] !== '1')(
+  'measure shallow, middle, and deep native restores on the same generated history',
+  async () => {
+    const count = 21_000
+    const log = turns(Array.from({ length: count }, (_, i) => `message ${i}`))
+    for (const [depth, pivot] of [
+      ['shallow', count - 2],
+      ['middle', 13_000],
+      ['deep', 6_500]
+    ] as const) {
+      const { cut, ...timing } = await compareRestore({ log, pivot })
+      expect(cut.nativePrefix).toBe(true)
+      expect(timing.afterScans).toBe(1)
+      expect(timing.afterRows).toBeLessThan(timing.beforeRows)
+      console.log(
+        JSON.stringify({
+          depth,
+          pivot,
+          discardedTurns: cut.discardedTurnIds.length,
+          discardedEventIds: cut.discardedEventIds.length,
+          ...timing
+        })
+      )
+    }
+  }
+)

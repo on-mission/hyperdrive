@@ -88,6 +88,7 @@ type Segment = { incarnation: string | null; base: number; last: number }
  */
 export type TurnSpan = {
   id: TurnId
+  startId?: string
   first: number
   last: number
   /** Not completed when last read: a read of it reaches the log's end. */
@@ -276,7 +277,8 @@ type RestoreTurnIndexHead = TurnIndexHead &
 const restoreIndexReady = (head: TurnIndexHead): head is RestoreTurnIndexHead =>
   Array.isArray(head.restoreItems) &&
   Array.isArray(head.restoreAmbiguousMessages) &&
-  head.cuts.every(cut => cut.explicit)
+  head.cuts.every(cut => cut.explicit) &&
+  head.turns.every(turn => typeof turn.startId === 'string')
 
 /** Read an exact published head without extending or rebuilding it. */
 export const currentTurnIndex = (host: Host, { view }: SnapshotRead) =>
@@ -477,7 +479,7 @@ const feed = async (
   /** Where each entry fed in this pass lies, and which ended a turn. */
   const fed = new Map<string, number>()
   const completed = new Set<string>()
-  const startedAt: [TurnId, number][] = []
+  const startedAt: [TurnId, number, string][] = []
   const cutEntries = new Map<
     number,
     { eventIds: readonly string[]; turnIds: readonly TurnId[] }
@@ -566,7 +568,7 @@ const feed = async (
             turnCount++
             starts.set(entry.id, { id: TurnId.nth(turnCount) })
             const id = TurnId.nth(turnCount)
-            startedAt.push([id, position])
+            startedAt.push([id, position, entry.id])
             restoreItems?.push({ id: entry.id, kind: 'turn', turnIds: [id] })
           }
           facts.push(entry, position)
@@ -610,7 +612,10 @@ const feed = async (
     }
   }
   const built = settled.finish()
-  for (const [turnId, at] of startedAt) span(turnId, at)
+  for (const [turnId, at, startId] of startedAt) {
+    span(turnId, at)
+    spans.get(turnId)!.startId = startId
+  }
   // Every entry the index attributes to a turn, as resolve() names it: for
   // the turns begun in this pass and the one carried in, still open.
   const at = (entryId: string) =>
@@ -970,38 +975,45 @@ export const readTurnWindow = async (
         ? builder.finish()
         : await finishWorkInSlices(builder.finishInSteps(), budget)
     if (options.restore) check()
-    // A turn's decision shows its request: one outside the part needs the
-    // whole read.
-    // Requests a later cut replaced still count, as the whole read finds them.
-    const ids = new Set<string>()
-    const collect = (
-      items: readonly { item: { id: string }; replaced?: readonly unknown[] }[]
-    ): void => {
-      for (const { item, replaced } of items) {
-        ids.add(item.id)
-        if (replaced !== undefined) collect(replaced as typeof items)
+    // Restore compares event IDs. The carried request reference is enough
+    // for the cut, and a fresh handoff reads its retained range from row zero.
+    if (!options.restore && from > 0) {
+      // A turn's decision shows its request: one outside the part needs the
+      // whole read.
+      // Requests a later cut replaced still count, as the whole read finds them.
+      const ids = new Set<string>()
+      const collect = (
+        items: readonly {
+          item: { id: string }
+          replaced?: readonly unknown[]
+        }[]
+      ): void => {
+        for (const { item, replaced } of items) {
+          ids.add(item.id)
+          if (replaced !== undefined) collect(replaced as typeof items)
+        }
       }
+      collect(built.items)
+      const low = Math.min(fromN, toN)
+      const high = Math.max(fromN, toN)
+      // A compaction keeps the decision it replaced. original:true shows that
+      // decision, so a request missing under it is the same gap as one on top.
+      const requestMissing = (
+        items: readonly IndexedConversationItem[]
+      ): boolean =>
+        items.some(
+          ({ item, turn, replaced }) =>
+            (item.kind === 'decision' &&
+              item.of !== null &&
+              !ids.has(item.of) &&
+              turn !== null &&
+              numberOf(turn.id) >= low &&
+              numberOf(turn.id) <= high) ||
+            (replaced !== undefined && requestMissing(replaced))
+        )
+      // From the log's start the part sees every request the whole read does.
+      if (requestMissing(built.items)) return 'missing-request'
     }
-    collect(built.items)
-    const low = Math.min(fromN, toN)
-    const high = Math.max(fromN, toN)
-    // A compaction keeps the decision it replaced. original:true shows that
-    // decision, so a request missing under it is the same gap as one on top.
-    const requestMissing = (
-      items: readonly IndexedConversationItem[]
-    ): boolean =>
-      items.some(
-        ({ item, turn, replaced }) =>
-          (item.kind === 'decision' &&
-            item.of !== null &&
-            !ids.has(item.of) &&
-            turn !== null &&
-            numberOf(turn.id) >= low &&
-            numberOf(turn.id) <= high) ||
-          (replaced !== undefined && requestMissing(replaced))
-      )
-    // From the log's start the part sees every request the whole read does.
-    if (from > 0 && requestMissing(built.items)) return 'missing-request'
     return {
       entries,
       offset: row?.position ?? 0,
@@ -1020,9 +1032,9 @@ export const readTurnWindow = async (
       ...(head.settings === undefined ? {} : { settings: head.settings })
     }
   }
-  // Rewind for a decision's missing request or a restore dependency
-  // that reaches the requested interval. A retained turn intersecting
-  // only the checkpoint prelude is already carried by the builder.
+  // Restore already includes the starts of the discarded turns in its
+  // bounds. A late item on an earlier retained turn uses carried ownership.
+  // Only a cut in the checkpoint prelude can require an earlier checkpoint.
   for (let from = start; ; ) {
     const checkpoint = head.checkpoints
       .filter(candidate => candidate.position <= from)
@@ -1030,10 +1042,9 @@ export const readTurnWindow = async (
     const offset = checkpoint?.position ?? 0
     if (
       !options.restore ||
-      (!head.turns.some(span => span.first < offset && span.last >= start) &&
-        !head.cuts.some(
-          cut => cut.at >= offset && cut.at <= end && cut.smallest < offset
-        ))
+      !head.cuts.some(
+        cut => cut.at >= offset && cut.at <= end && cut.smallest < offset
+      )
     ) {
       const read = await readFrom(from)
       if (read !== 'missing-request') return read

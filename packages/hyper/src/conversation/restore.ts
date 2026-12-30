@@ -269,6 +269,16 @@ const indexedRestore = async (
 ) => {
   const head = currentTurnIndex(host, at)
   if (head === undefined) return undefined
+  // The full visibility fold resolves repeated starts to the last turn with
+  // that entry ID. A suffix cannot establish the earlier occurrence's pivot
+  // position, so use the full resolver for such histories.
+  const starts = new Set<string | undefined>()
+  for (const turn of head.turns) {
+    if (starts.has(turn.startId)) return undefined
+    starts.add(turn.startId)
+    const pause = budget()
+    if (pause !== undefined) await pause
+  }
   if (
     'messageId' in input.at &&
     head.restoreAmbiguousMessages.includes(input.at.messageId)
