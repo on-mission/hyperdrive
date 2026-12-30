@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import { mkdirSync, statSync } from 'node:fs'
 import { join } from 'node:path'
 import {
@@ -301,6 +302,14 @@ type LocalHistory<Body extends JsonValue> =
     >
 
 type HistorySource = 'keeper' | 'local' | 'seed'
+
+// Fingerprint collisions can only trigger an exact whole-log restore.
+const restoreKey = (id: string): number =>
+  Number.parseInt(
+    /^event-([a-f0-9]{13})/u.exec(id)?.[1] ??
+      createHash('sha256').update(id).digest('hex').slice(0, 13),
+    16
+  )
 
 type LookupKind =
   | 'approval'
@@ -2188,6 +2197,86 @@ export class DurableSessionStore<Body extends JsonValue> {
       this.db.exec('ROLLBACK')
       throw error
     }
+  }
+
+  /** A bounded batch of earliest saved row positions for the restore index. */
+  stageRestoreIds(
+    epoch: string,
+    ids: ReadonlyMap<string, number>,
+    progress: unknown
+  ): void {
+    if (this.db.isTransaction)
+      throw new Error('The restore index cannot join a history transaction.')
+    this.db.exec(`CREATE TABLE IF NOT EXISTS turn_restore_ids (
+      key INTEGER PRIMARY KEY, epoch INTEGER NOT NULL, position INTEGER NOT NULL
+    )`)
+    this.db.exec(`CREATE TABLE IF NOT EXISTS turn_restore_row_progress (
+      id INTEGER PRIMARY KEY CHECK (id = 0), value BLOB NOT NULL
+    )`)
+    const write = this.db.prepare(`
+      INSERT INTO turn_restore_ids VALUES (?, ?, ?)
+      ON CONFLICT(key) DO UPDATE SET position =
+        CASE WHEN epoch = excluded.epoch THEN min(position, excluded.position)
+        ELSE excluded.position END, epoch = excluded.epoch
+    `)
+    const generation = restoreKey(`restore-id-rows/${epoch}`)
+    const checkpoint = serialize(progress)
+    this.db.exec('BEGIN IMMEDIATE')
+    try {
+      for (const [id, position] of ids)
+        write.run(restoreKey(id), generation, position)
+      this.db
+        .prepare(
+          'INSERT OR REPLACE INTO turn_restore_row_progress VALUES (0, ?)'
+        )
+        .run(checkpoint)
+      this.db.exec('COMMIT')
+    } catch (error) {
+      this.db.exec('ROLLBACK')
+      throw error
+    }
+  }
+
+  restoreIdsProgress(): unknown {
+    try {
+      for (const name of ['turn_restore_ids', 'turn_restore_row_progress'])
+        if (
+          !this.db
+            .prepare(
+              "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?"
+            )
+            .get(name)
+        )
+          return undefined
+      const row = this.db
+        .prepare('SELECT value FROM turn_restore_row_progress WHERE id = 0')
+        .get()
+      return row?.['value'] == null
+        ? undefined
+        : deserialize(row['value'] as Uint8Array)
+    } catch {
+      return undefined
+    }
+  }
+
+  hasRestorePrefixIds(
+    epoch: string,
+    through: number,
+    ids: readonly string[]
+  ): boolean {
+    // A missing or damaged table throws to the exact restore fallback.
+    const query = this.db.prepare(`
+      SELECT 1 FROM turn_restore_ids
+      WHERE key IN (${ids.map(() => '?').join(',')}) AND epoch = ? AND position <= ?
+      LIMIT 1
+    `)
+    return (
+      query.get(
+        ...ids.map(restoreKey),
+        restoreKey(`restore-id-rows/${epoch}`),
+        through
+      ) !== undefined
+    )
   }
 
   saveReaderCache(

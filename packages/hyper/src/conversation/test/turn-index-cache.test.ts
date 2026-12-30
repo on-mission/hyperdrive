@@ -151,14 +151,18 @@ test.each(
     const {
       turns: grownTurns,
       cuts: grownCuts,
+      restoreAmbiguousMessages: grownAmbiguous,
       ...grownRest
     } = grown.table.get(0) as TurnIndexHead
     const {
       turns: freshTurns,
       cuts: freshCuts,
+      restoreAmbiguousMessages: freshAmbiguous,
       ...freshRest
     } = fresh.table.get(0) as TurnIndexHead
     expect(grownRest).toEqual(freshRest)
+    for (const key of freshAmbiguous ?? [])
+      expect(grownAmbiguous).toContain(key)
     // Spans and cuts are bounds: as wide as fresh ones, or wider.
     expect(grownTurns.map(turn => turn.id)).toEqual(
       freshTurns.map(turn => turn.id)

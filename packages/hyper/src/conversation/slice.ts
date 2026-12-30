@@ -222,15 +222,16 @@ const includedTurnEvent = (entry: LogEntry): boolean =>
 export function* turnEventIds(
   turn: IndexedTurn,
   log: readonly LogEntry[],
-  positions: ReadonlyMap<string, number>
+  positions: ReadonlyMap<string, number>,
+  offset = 0
 ): Generator<string | undefined> {
   if (turn.batchMessages !== undefined) yield* turn.batchMessages
   else if (turn.you !== null) yield turn.you
-  const start = positions.get(turn.started) ?? 0
+  const start = (positions.get(turn.started) ?? offset) - offset
   const end =
     turn.completed === null
       ? log.length - 1
-      : (positions.get(turn.completed) ?? start)
+      : (positions.get(turn.completed) ?? start + offset) - offset
   for (let index = start; index <= end && index < log.length; index++) {
     const entry = log[index]!
     yield includedTurnEvent(entry) ? entry.id : undefined

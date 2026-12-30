@@ -190,9 +190,12 @@ test.each(
 })
 
 test.each([
-  'saveTurnIndex',
-  'readTurnIndexRow'
-] as const)('when the turn index fails (%s), the read is the whole read and the failure is reported', async failing => {
+  { failing: 'saveTurnIndex', reports: 0 },
+  { failing: 'readTurnIndexRow', reports: 2 }
+] as const)('a foreground range stays exact when $failing fails, with $reports diagnostics', async ({
+  failing,
+  reports
+}) => {
   const log = generated(4, 400)
   const { host } = fakeHost(log)
   const ids = visibleIds(await wholeRead(host, {}))
@@ -234,7 +237,7 @@ test.each([
       name
     )
   )
-  expect(diagnostics).toHaveLength(2)
+  expect(diagnostics).toHaveLength(reports)
   for (const diagnostic of diagnostics) {
     expect(diagnostic.sessionId).toBe(sessionId)
     expect(diagnostic.message).toContain('SQLITE_BUSY: database is locked')
@@ -574,6 +577,7 @@ test('after a relaunch, summarizing above an old message still forks', async () 
   }))
   const table = new Map<number, unknown>()
   let indexed = 0
+  let indexRequests = 0
   let forks = 0
   const resume = { vendorSessionId: 'vendor' }
   const snapshot = () => ({
@@ -615,6 +619,9 @@ test('after a relaunch, summarizing above an old message still forks', async () 
     },
     readTurnIndexRow: (_id: string, row: number) =>
       structuredClone(table.get(row)),
+    requestTurnIndex: () => {
+      indexRequests++
+    },
     saveTurnIndex: (
       _id: string,
       written: readonly { id: number; value: unknown }[],
@@ -657,7 +664,8 @@ test('after a relaunch, summarizing above an old message still forks', async () 
     },
     { sessionDirectory: () => '', scratchTarget: async source => source }
   )
-  expect(indexed).toBeGreaterThan(0)
+  expect(indexed).toBe(0)
+  expect(indexRequests).toBeGreaterThan(0)
   expect(forks).toBe(1)
   expect(result).toMatchObject({ text: null, reason: 'fork started' })
 })
@@ -693,6 +701,7 @@ test('a windowed summary keeps the saved model and settings', async () => {
   }))
   const table = new Map<number, unknown>()
   let indexed = 0
+  let indexRequests = 0
   let settings: Record<string, unknown> | undefined
   const snapshot = () => ({
     sessionId,
@@ -733,6 +742,9 @@ test('a windowed summary keeps the saved model and settings', async () => {
     },
     readTurnIndexRow: (_id: string, row: number) =>
       structuredClone(table.get(row)),
+    requestTurnIndex: () => {
+      indexRequests++
+    },
     saveTurnIndex: (
       _id: string,
       written: readonly { id: number; value: unknown }[],
@@ -769,7 +781,8 @@ test('a windowed summary keeps the saved model and settings', async () => {
       }
     }
   )
-  expect(indexed).toBeGreaterThan(0)
+  expect(indexed).toBe(0)
+  expect(indexRequests).toBeGreaterThan(0)
   expect(result).toMatchObject({ text: null, reason: 'fresh marker' })
   expect(settings).toMatchObject({
     model: 'chosen-model',
@@ -1046,6 +1059,7 @@ test('a forkable window folds a rebound in its tail without reading the log agai
   const table = new Map<number, unknown>()
   let reads = 0
   let indexed = 0
+  let indexRequests = 0
   let forks = 0
   let pagedAfter = 0
   const snapshot = () => ({
@@ -1092,6 +1106,9 @@ test('a forkable window folds a rebound in its tail without reading the log agai
     },
     readTurnIndexRow: (_id: string, row: number) =>
       structuredClone(table.get(row)),
+    requestTurnIndex: () => {
+      indexRequests++
+    },
     saveTurnIndex: (
       _id: string,
       written: readonly { id: number; value: unknown }[],
@@ -1128,7 +1145,8 @@ test('a forkable window folds a rebound in its tail without reading the log agai
     },
     { sessionDirectory: () => '', scratchTarget: async source => source }
   )
-  expect(indexed).toBeGreaterThan(0)
+  expect(indexed).toBe(0)
+  expect(indexRequests).toBeGreaterThan(0)
   expect(forks).toBe(0)
   expect(reads).toBe(0)
   expect(pagedAfter).toBe(0)
