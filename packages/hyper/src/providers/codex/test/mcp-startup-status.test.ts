@@ -10,7 +10,7 @@ import type { Body } from '../state.js'
 const method = 'mcpServer/startupStatus/updated'
 // Codex 0.177.4, with two local stdio servers and a missing executable.
 const frames = readFileSync(
-  new URL('./fixtures/mcp-startup-0.177.4.jsonl', import.meta.url),
+  new URL('./captured-mcp-startup.fixture', import.meta.url),
   'utf8'
 )
   .trimEnd()

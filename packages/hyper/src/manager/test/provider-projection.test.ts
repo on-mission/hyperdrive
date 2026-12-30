@@ -529,8 +529,8 @@ const expected: Record<string, readonly SharedEntry['type'][]> = {
     'reasoning.completed',
     'turn.completed'
   ],
-  // Two startup notices in a single read. This excerpt has no turn.
-  '06-natural-coalesced-read.jsonl': ['raw'],
+  // A thread notification and an MCP startup update in a single read.
+  '06-natural-coalesced-read.jsonl': ['raw', 'notice'],
   'helper-0.177.4.json': ['turn.started', ...tool, 'text.delta'],
   'background-helper.json': [
     'helper.started',
@@ -666,7 +666,7 @@ test.each(
     expect.arrayContaining([...required])
   )
   if (fixture.name === '06-natural-coalesced-read.jsonl')
-    expect(events.map(event => event.type)).toEqual(['raw', 'raw'])
+    expect(events.map(event => event.type)).toEqual(['raw', 'raw', 'notice'])
   if (required.includes('compaction.started')) {
     const attempts = events.filter(
       entry =>
