@@ -11,7 +11,7 @@ import {
   type TailRelease,
   UnreadableMessageTail
 } from './message-tail-release.js'
-import { PackedReleases } from './packed-releases.js'
+import { PackedReleases, packedReleaseSchema } from './packed-releases.js'
 import { messageTailSchema } from './store-migrations/12-message-tail.js'
 
 export type TailRawSlot = {
@@ -185,9 +185,20 @@ export class MessageTailStore {
     })
   }
 
-  hasPackedSchema(): boolean {
-    // The progress table is the last object created by the schema worker.
-    return this.exists(prefix(releaseCoverageSlot) + 'release_progress')
+  /** Publish the private schema atomically. Coverage is still absent. */
+  initializePackedSchema(beforeWrite: () => void) {
+    // The release progress table is the final object in the format.
+    if (this.exists(prefix(this.slot) + 'release_progress')) return
+    beforeWrite()
+    let sqlMs = 0
+    let sqlFinished = 0
+    this.transaction(() => {
+      const started = performance.now()
+      this.db.exec(this.sql(`${messageTailSchema}\n${packedReleaseSchema}`))
+      sqlFinished = performance.now()
+      sqlMs = sqlFinished - started
+    })
+    return { sqlMs, commitMs: performance.now() - sqlFinished }
   }
 
   head(): MessageTailHead | undefined {

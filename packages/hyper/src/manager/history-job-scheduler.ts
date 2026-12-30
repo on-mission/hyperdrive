@@ -5,7 +5,9 @@ const idlePublishMs = 250
 const retryStartMs = 50
 const retryMaxMs = 2000
 const parked = Symbol('foreground history work')
-export const isParkedHistoryJob = (error: unknown) => error === parked
+const parkedForAdmission = Symbol('foreground store admission')
+export const isParkedHistoryJob = (error: unknown) =>
+  error === parked || error === parkedForAdmission
 export const retryHistoryJob = Symbol('history job awaiting repair')
 
 /**
@@ -28,11 +30,13 @@ export const createHistoryJobScheduler = ({
   let closed = false
   let scheduled = false
   let running = false
+  let admissions = 0
   const pending = new Map<SessionId, Promise<void>>()
   const busy = new Map<string, number>()
   const idle = new Map<string, ReturnType<typeof Promise.withResolvers<void>>>()
   const dirty = new Set<SessionId>()
   const priority = new Set<SessionId>()
+  const awaitingAdmission = new Set<SessionId>()
   const quietAt = new Map<SessionId, number>()
   const quietTimers = new Map<SessionId, ReturnType<typeof setTimeout>>()
   const retryTimers = new Map<SessionId, ReturnType<typeof setTimeout>>()
@@ -92,8 +96,12 @@ export const createHistoryJobScheduler = ({
     return result
   }
 
+  const allIdle = () => busy.size === 0 && admissions === 0
   const available = (id: SessionId) =>
-    !busy.has(id) && !pending.has(id) && !retryTimers.has(id)
+    !busy.has(id) &&
+    !pending.has(id) &&
+    !retryTimers.has(id) &&
+    (!awaitingAdmission.has(id) || allIdle())
   const preferred = (id: SessionId) => available(id) && prefer?.(id) === true
 
   function schedule(): void {
@@ -109,6 +117,7 @@ export const createHistoryJobScheduler = ({
       if (id === undefined) return
       running = true
       dirty.delete(id)
+      awaitingAdmission.delete(id)
       const urgent = priority.delete(id)
       void serial(id, async () => {
         const next = await run(id, urgent)
@@ -128,8 +137,10 @@ export const createHistoryJobScheduler = ({
       })
         .catch(error => {
           if (closed) return
-          if (error === parked) dirty.add(id)
-          else if (error === retryHistoryJob) {
+          if (isParkedHistoryJob(error)) {
+            if (error === parkedForAdmission) awaitingAdmission.add(id)
+            dirty.add(id)
+          } else if (error === retryHistoryJob) {
             const delay = retryDelay.get(id) ?? retryStartMs
             retryDelay.set(id, Math.min(delay * 2, retryMaxMs))
             const timer = setTimeout(() => {
@@ -156,6 +167,17 @@ export const createHistoryJobScheduler = ({
   return {
     request,
     foreground,
+    foregroundAdmission() {
+      admissions++
+      return () => {
+        admissions--
+        if (allIdle()) schedule()
+      }
+    },
+    checkAdmission() {
+      assertOpen()
+      if (!allIdle()) throw parkedForAdmission
+    },
     serial,
     waitUntilIdle,
     check(id: SessionId) {
@@ -179,12 +201,14 @@ export const createHistoryJobScheduler = ({
         timers.delete(id)
       }
       priority.delete(id)
+      awaitingAdmission.delete(id)
       dirty.delete(id)
     },
     async close() {
       closed = true
       dirty.clear()
       priority.clear()
+      awaitingAdmission.clear()
       for (const timers of [quietTimers, retryTimers]) {
         for (const timer of timers.values()) clearTimeout(timer)
         timers.clear()

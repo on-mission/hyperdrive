@@ -32,7 +32,6 @@ import {
   releaseCoverageSlot,
   UnreadableMessageTail
 } from '../../host/message-tail-store.js'
-import * as packedSchema from '../../host/packed-release-schema.js'
 import { decodeSavedValue, encodeSavedValue } from '../../host/saved-value.js'
 import { DurableSessionStore } from '../../host/session-store.js'
 import {
@@ -3716,50 +3715,103 @@ test.each([
   }
 })
 
-test('a pending packed schema write leaves the host responsive and typed polls avoid SQLite', async () => {
-  const { append, host, reader, view } = fixture()
+test('first packed writes yield to queued reads, sends and commits between stores', async () => {
+  const { append, files, host, reader, view } = fixture()
+  const second = 'second-schema-session' as SessionId
+  DurableSessionStore.create<JsonValue>(
+    files.root(second),
+    fixtureDefinition(second, incarnation, {}, { hash: '', tools: [] })
+  ).close()
   append(
-    'schema-job',
-    data([item('schema-job', { type: 'notice', message: 'from the log' })])
+    'first',
+    data([item('schema-first', { type: 'notice', message: 'first' })])
   )
-  const snapshot = view()
-  const entered = Promise.withResolvers<void>()
-  const finish = Promise.withResolvers<void>()
-  const published = Promise.withResolvers<void>()
-  const initialize = packedSchema.initializePackedReleaseSchema
-  const worker = vi
-    .spyOn(packedSchema, 'initializePackedReleaseSchema')
-    .mockImplementation(async file => {
-      entered.resolve()
-      await finish.promise
-      await initialize(file)
+  append(
+    'second',
+    data([
+      makeEntry(
+        second,
+        { type: 'notice', message: 'second' },
+        'schema-second',
+        1
+      )
+    ]),
+    files.root(second)
+  )
+
+  const tail = reader()
+  const first = view()
+  const other = host.historySnapshot(second)
+  const admitted = Promise.withResolvers<void>()
+  const releaseRead = Promise.withResolvers<void>()
+  const releaseSend = Promise.withResolvers<void>()
+  const releaseCommit = Promise.withResolvers<void>()
+  const secondWrite = Promise.withResolvers<void>()
+  const order: string[] = []
+  const initialize = MessageTailStore.prototype.initializePackedSchema
+  const schema = vi
+    .spyOn(MessageTailStore.prototype, 'initializePackedSchema')
+    .mockImplementation(function (this: MessageTailStore, beforeWrite) {
+      const result = initialize.call(this, beforeWrite)
+      if (result === undefined) return result
+      if (order.length === 0) {
+        order.push('first schema commit')
+        void setImmediate().then(() => {
+          const endRead = tail.foreground(sessionId)
+          const endSend = tail.foregroundSend()
+          const endCommit = tail.foreground(sessionId)
+          admitted.resolve()
+          void releaseRead.promise.then(() => {
+            order.push('read')
+            endRead()
+          })
+          void releaseSend.promise.then(() => {
+            order.push('send')
+            endSend()
+          })
+          void releaseCommit.promise.then(() => {
+            append(
+              'durable',
+              data([item('durable', { type: 'notice', message: 'saved' })])
+            )
+            order.push('commit')
+            endCommit()
+          })
+        })
+      } else {
+        order.push('second schema commit')
+        secondWrite.resolve()
+      }
+      return result
     })
-  const tail = reader(undefined, message => {
-    if (message.includes('state=complete')) published.resolve()
-    if (message.startsWith('Could not')) published.reject(new Error(message))
-  })
-  const opens = vi.spyOn(host, 'withRecentReader')
+
   try {
-    tail.requestReleases(snapshot)
-    await entered.promise
-    const pending = tail.schemaWork(sessionId)
-    expect(pending).toBeDefined()
-    await setImmediate()
+    tail.requestReleases(first)
+    tail.requestReleases(other)
     expect(
-      await tail.readEntries(snapshot, 1, ['notice'], undefined, false)
+      await tail.readEntries(other, 1, ['notice'], undefined, false)
     ).toBeUndefined()
-    expect(opens).not.toHaveBeenCalled()
-    finish.resolve()
-    await pending
-    expect(tail.schemaWork(sessionId)).toBeUndefined()
-    await published.promise
-    expect(
-      await tail.readEntries(snapshot, 1, ['notice'], undefined, false)
-    ).toMatchObject({ entries: [{ id: 'schema-job' }] })
+    expect(order).toEqual([])
+    await admitted.promise
+    releaseRead.resolve()
+    releaseCommit.resolve()
+    await setImmediate()
+    await setImmediate()
+    expect(order).toEqual(['first schema commit', 'read', 'commit'])
+    releaseSend.resolve()
+    await secondWrite.promise
+    expect(order).toEqual([
+      'first schema commit',
+      'read',
+      'commit',
+      'send',
+      'second schema commit'
+    ])
   } finally {
-    finish.resolve()
+    releaseRead.resolve()
+    releaseSend.resolve()
+    releaseCommit.resolve()
     await tail.close()
-    opens.mockRestore()
-    worker.mockRestore()
+    schema.mockRestore()
   }
 })

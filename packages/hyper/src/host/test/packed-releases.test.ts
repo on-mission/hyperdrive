@@ -1,12 +1,8 @@
-import { mkdtempSync, rmSync } from 'node:fs'
-import { tmpdir } from 'node:os'
-import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
-import { expect, onTestFinished, test } from 'vitest'
+import { expect, test } from 'vitest'
 import { entrySequence } from '../../events/sequence.js'
 import { MessageTailReleases } from '../message-tail-release.js'
 import { MessageTailStore, releaseCoverageSlot } from '../message-tail-store.js'
-import { initializePackedReleaseSchema } from '../packed-release-schema.js'
 import { PackedReleases } from '../packed-releases.js'
 
 test('packed directories seek past unrelated blocks and use canonical mid-row positions', () => {
@@ -80,49 +76,26 @@ test('legacy coverage becomes cold atomically when packed retirement begins', ()
   expect(db.prepare('PRAGMA user_version').get()?.['user_version']).toBe(15)
 })
 
-test('the schema worker finishes an older partial setup without publishing coverage', async () => {
-  const root = mkdtempSync(join(tmpdir(), 'hyper-packed-schema-'))
-  onTestFinished(() => rmSync(root, { recursive: true, force: true }))
-  const file = join(root, 'session.sqlite')
-  {
-    using db = new DatabaseSync(file)
-    db.exec(`
-      PRAGMA user_version = 15;
-      CREATE TABLE message_tail_packed_v1_head (id INTEGER PRIMARY KEY, value BLOB NOT NULL);
-    `)
-    expect(
-      new MessageTailStore(db, releaseCoverageSlot).hasPackedSchema()
-    ).toBe(false)
-  }
-  await initializePackedReleaseSchema(file)
+test('packed schema setup finishes a partial layout without publishing coverage', () => {
+  using db = new DatabaseSync(':memory:')
+  db.exec(`
+    PRAGMA user_version = 15;
+    CREATE TABLE message_tail_packed_v1_head (
+      id INTEGER PRIMARY KEY, value BLOB NOT NULL
+    );
+  `)
+  const store = new MessageTailStore(db, releaseCoverageSlot)
+  expect(store.releases().through('epoch')).toBeUndefined()
+  expect(store.initializePackedSchema(() => {})).toBeDefined()
 
-  using db = new DatabaseSync(file)
   const reopened = new MessageTailStore(db, releaseCoverageSlot)
-  expect(reopened.hasPackedSchema()).toBe(true)
+  expect(
+    reopened.initializePackedSchema(() => {
+      throw new Error('The new schema should not be written again.')
+    })
+  ).toBeUndefined()
   expect(reopened.releases().through('epoch')).toBeUndefined()
   reopened.releases().publish({ epoch: 'epoch', through: 10, entries: [] })
   expect(reopened.releases().through('epoch')).toBe(10)
   expect(db.prepare('PRAGMA user_version').get()?.['user_version']).toBe(15)
-})
-
-test('the detached schema worker gives an existing SQLite writer priority', async () => {
-  const root = mkdtempSync(join(tmpdir(), 'hyper-packed-schema-'))
-  onTestFinished(() => rmSync(root, { recursive: true, force: true }))
-  const file = join(root, 'session.sqlite')
-  using db = new DatabaseSync(file)
-  db.exec('BEGIN IMMEDIATE')
-  try {
-    await expect(initializePackedReleaseSchema(file)).rejects.toThrow(
-      /database is locked/
-    )
-    expect(
-      new MessageTailStore(db, releaseCoverageSlot).hasPackedSchema()
-    ).toBe(false)
-  } finally {
-    db.exec('ROLLBACK')
-  }
-  await initializePackedReleaseSchema(file)
-  expect(new MessageTailStore(db, releaseCoverageSlot).hasPackedSchema()).toBe(
-    true
-  )
 })
