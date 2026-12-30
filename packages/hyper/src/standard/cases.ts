@@ -576,7 +576,12 @@ export const cases: Record<string, Case> = {
     const support = entry.create(root).support.commands
     const part = (name: string, outcome: string, reason?: string) =>
       process.send?.({ type: 'part', name, outcome, reason })
-    const write = async () => (await writeProjectSkill(root, id, 'MAPLE')).name
+    const written: string[] = []
+    const write = async () => {
+      const { name, directory } = await writeProjectSkill(root, id, 'MAPLE')
+      written.push(directory)
+      return name
+    }
     const refusal = async (
       call: Promise<unknown>,
       capability: string
@@ -602,76 +607,82 @@ export const cases: Record<string, Case> = {
       return list.commands.length
     }
     const first = await write()
-    const manager = await open(root, [id], '')
     try {
-      const withoutSession = manager.listCommands({
-        provider: id,
-        folder: root
-      })
-      if (support === false) {
-        await refusal(withoutSession, 'commands')
-        process.send?.({
-          type: 'outcome',
-          outcome: 'not-supported',
-          reason: 'provider declares no commands'
+      const manager = await open(root, [id], '')
+      try {
+        const withoutSession = manager.listCommands({
+          provider: id,
+          folder: root
         })
-        return
-      }
-      if (support.withoutSession) {
-        const total = listed(await withoutSession, first)
-        assert.deepEqual(await manager.listSessions(), [])
+        if (support === false) {
+          await refusal(withoutSession, 'commands')
+          process.send?.({
+            type: 'outcome',
+            outcome: 'not-supported',
+            reason: 'provider declares no commands'
+          })
+          return
+        }
+        if (support.withoutSession) {
+          const total = listed(await withoutSession, first)
+          assert.deepEqual(await manager.listSessions(), [])
+          process.send?.({
+            type: 'observed',
+            name: 'commands',
+            value: `${total} without a session`
+          })
+          part('without-session', 'pass')
+        } else {
+          await refusal(withoutSession, 'commands.withoutSession')
+          part(
+            'without-session',
+            'not-supported',
+            'provider declares no commands without a session'
+          )
+        }
+        // The turn only has to reply, so it runs at the lowest level.
+        const { sessionId } = await manager.startSession({
+          provider: id,
+          folder: root,
+          ...(await lowestSelection(manager, id)),
+          commandId: 'hello',
+          prompt: noTools('Reply with only MAPLE.')
+        })
+        await processes(manager, sessionId)
+        await turns(manager, sessionId, 1)
+        const total = listed(await manager.listCommands({ sessionId }), first)
         process.send?.({
           type: 'observed',
-          name: 'commands',
-          value: `${total} without a session`
+          name: 'session commands',
+          value: String(total)
         })
-        part('without-session', 'pass')
-      } else {
-        await refusal(withoutSession, 'commands.withoutSession')
-        part(
-          'without-session',
-          'not-supported',
-          'provider declares no commands without a session'
-        )
-      }
-      // The turn only has to reply, so it runs at the lowest level.
-      const { sessionId } = await manager.startSession({
-        provider: id,
-        folder: root,
-        ...(await lowestSelection(manager, id)),
-        commandId: 'hello',
-        prompt: noTools('Reply with only MAPLE.')
-      })
-      await processes(manager, sessionId)
-      await turns(manager, sessionId, 1)
-      const total = listed(await manager.listCommands({ sessionId }), first)
-      process.send?.({
-        type: 'observed',
-        name: 'session commands',
-        value: String(total)
-      })
-      // A skill written while the session's agent runs is in its next list.
-      if (entry.noCommandChanges) {
-        part('late-skill', 'not-supported', 'harness announces no change')
-        return
-      }
-      const late = await write()
-      const startedAt = Date.now()
-      for (;;) {
-        const list = await manager.listCommands({ sessionId })
-        if (find(list, late) !== undefined) {
-          listed(list, late)
-          break
+        // A skill written while the session's agent runs is in its next list.
+        if (entry.noCommandChanges) {
+          part('late-skill', 'not-supported', 'harness announces no change')
+          return
         }
-        assert.ok(
-          Date.now() - startedAt < 60_000,
-          `The skill ${late} written after the session started is not listed`
-        )
-        await new Promise(resolve => setTimeout(resolve, 1_000))
+        const late = await write()
+        const startedAt = Date.now()
+        for (;;) {
+          const list = await manager.listCommands({ sessionId })
+          if (find(list, late) !== undefined) {
+            listed(list, late)
+            break
+          }
+          assert.ok(
+            Date.now() - startedAt < 60_000,
+            `The skill ${late} written after the session started is not listed`
+          )
+          await new Promise(resolve => setTimeout(resolve, 1_000))
+        }
+        part('late-skill', 'pass')
+      } finally {
+        await manager.close()
       }
-      part('late-skill', 'pass')
     } finally {
-      await manager.close()
+      // A not-supported outcome keeps the case's folder, so the skills go here.
+      for (const directory of written)
+        await rm(directory, { recursive: true, force: true })
     }
   },
 
