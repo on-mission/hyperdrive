@@ -1507,7 +1507,7 @@ export const createFold = (
         typeof p['name'] === 'string' &&
         typeof p['status'] === 'string'
       ) {
-        const server = p as McpServerStatus
+        const server = p as McpServerStatus & { name: string }
         state.mcpServers.set(mcpServerKey(server), server)
         out.push({
           type: 'event',

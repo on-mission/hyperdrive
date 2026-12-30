@@ -1,4 +1,4 @@
-import { readdir, realpath, stat } from 'node:fs/promises'
+import { lstat, readdir, realpath, stat } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { basename, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
@@ -141,6 +141,14 @@ const isFsError = (cause: unknown): cause is { code: string } =>
   typeof cause.code === 'string'
 
 const isEnoent = (cause: unknown) => isFsError(cause) && cause.code === 'ENOENT'
+
+/** A scratch read that must not be treated as a finished look at that file. */
+class ScratchObservation extends Error {
+  constructor(message: string) {
+    super(message)
+    this.name = 'ScratchObservation'
+  }
+}
 
 /**
  * `statWal` is false when the directory listing showed no wal beside this
@@ -557,7 +565,23 @@ export const readAntigravityHistory = async (input: {
     // that vanished, not a root that was never there.
     let listedRoot = false
     const files: { path: string }[] = []
-    let level = [root]
+    // A probe names one conversation. Its file is `<root>/<id>.db` (the
+    // root is already the conversations directory when that folder exists).
+    // Listing every filename here reads the whole history on every probe.
+    if (input.scratchId !== undefined) {
+      const path = join(root, `${input.scratchId}.db`)
+      try {
+        const info = await lstat(path)
+        if (info.isSymbolicLink() || !info.isFile()) report.unreadableFiles += 1
+        else {
+          files.push({ path })
+          report.found = true
+        }
+      } catch (cause) {
+        if (!isEnoent(cause)) report.unreadableFiles += 1
+      }
+    }
+    let level = input.scratchId === undefined ? [root] : []
     while (level.length > 0) {
       stopIfCancelled()
       const listed = await parallel(listConcurrency, level, async directory => {
@@ -682,6 +706,10 @@ export const readAntigravityHistory = async (input: {
     if (fullyRead) completedRoots.push(root)
   }
   stopIfCancelled()
+  if (input.scratchId !== undefined && discovered.length > 1)
+    throw new ScratchObservation(
+      'Antigravity found more than one file for the scratch conversation. Its conversation was kept.'
+    )
   discovered.sort(
     (a, b) => b.mtimeMs - a.mtimeMs || a.path.localeCompare(b.path)
   )
@@ -721,10 +749,18 @@ export const readAntigravityHistory = async (input: {
       // read, never a conversation without usage.
       if (data === null && input.scratchId !== undefined)
         throw new Error('The scratch database has no usage tables')
-      if (
-        !data?.incomplete &&
-        (await fingerprint(item.canonical, true)).key === current.key
-      )
+      const after = await fingerprint(item.canonical, true)
+      const stable = !data?.incomplete && after.key === current.key
+      // A scratch delete may run only on a read that still describes this
+      // file. A writer during the read used to return that partial view
+      // and only skip the cache, which an empty view treats as no usage.
+      if (input.scratchId !== undefined && !stable)
+        throw new ScratchObservation(
+          after.key === current.key
+            ? 'The Antigravity scratch usage history is incomplete. Its conversation was kept.'
+            : 'The Antigravity scratch usage history changed while it was read. Its conversation was kept.'
+        )
+      if (stable)
         input.cache?.set(
           item.canonical,
           current.key,
@@ -732,8 +768,9 @@ export const readAntigravityHistory = async (input: {
         )
       else input.cache?.delete(item.canonical)
       if (data) include(data)
-    } catch {
+    } catch (cause) {
       stopIfCancelled()
+      if (cause instanceof ScratchObservation) throw cause
       if (readingDatabase) report.failedFiles += 1
       else report.unreadableFiles += 1
       input.cache?.delete(item.canonical)

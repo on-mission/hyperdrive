@@ -395,6 +395,57 @@ describe('Antigravity history metadata reader', () => {
     })
   })
 
+  test('a scratch read stats its own file and does not list the tree', async () => {
+    await mkdir(join(root, 'more'), { recursive: true })
+    const nested = openDb('decoy', join(root, 'more'))
+    addGeneration(
+      nested,
+      0,
+      generation({
+        usage: usage({ uncached: 10, output: 4, id11: 'nested' }),
+        model: 'gemini-4-hydrogen',
+        modelId: 1,
+        seconds: 1_780_000_000
+      })
+    )
+    nested.close()
+    const name = '11111111-1111-4111-8111-111111111111'
+    const db = openDb(name)
+    db.close()
+    fsTrace.readdir.length = 0
+    const result = await readAntigravityHistory({
+      home: folder,
+      scratchId: name,
+      signal: new AbortController().signal
+    })
+    expect(result.records).toEqual([])
+    expect(result.sources[0]).toMatchObject({ files: 1, failedFiles: 0 })
+    expect(fsTrace.readdir).toEqual([])
+  })
+
+  test('a scratch file that changes during the read is not an empty result', async () => {
+    await mkdir(root)
+    const name = '11111111-1111-4111-8111-111111111111'
+    const db = openDb(name)
+    db.close()
+    const canonical = realpathSync(join(root, `${name}.db`))
+    fsTrace.afterStat = async (path, nth) => {
+      if (path === canonical && nth === 2) {
+        const later = new Date(Date.now() + 60_000)
+        await utimes(canonical, later, later)
+      }
+    }
+    await expect(
+      readAntigravityHistory({
+        home: folder,
+        scratchId: name,
+        signal: new AbortController().signal
+      })
+    ).rejects.toThrow(
+      'The Antigravity scratch usage history changed while it was read. Its conversation was kept.'
+    )
+  })
+
   test('counts a scratch database without usage tables as failed', async () => {
     await mkdir(root)
     const db = new DatabaseSync(join(root, 'scratch-a.db'))
