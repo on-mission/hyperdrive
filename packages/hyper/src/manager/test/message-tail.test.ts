@@ -1521,7 +1521,7 @@ test('root idle sweep parks and deletes legacy orphans in small yielded batches'
 })
 
 test('a 256-entry typed page slices release fetches and large payload restores', async () => {
-  const { append, reader, view, host } = fixture()
+  const { append, directory, reader, view } = fixture()
   append('row', data([message(0)]))
   const tail = reader()
   const snapshot = view()
@@ -1530,50 +1530,67 @@ test('a 256-entry typed page slices release fetches and large payload restores',
     ...item(`notice-${i}`, { type: 'notice', message: text }),
     seq: entrySequence(1, i)!
   }))
-  host.withRecent(sessionId, root => {
-    const store = root.messageTailIndex().at(releaseCoverageSlot)
-    store.releases().ensure()
-    const releases = store.releases()
-    for (const entry of expected) {
-      const bytes = serialize(entry)
-      for (let offset = 0; offset < bytes.length; offset += releasePayloadChunk)
-        releases.stagePayload(
-          entry.seq,
-          offset,
-          bytes.subarray(offset, offset + releasePayloadChunk)
+  const db = new DatabaseSync(join(directory, 'session.sqlite'))
+  try {
+    const releases = new MessageTailReleases(db, 'message_tail_typed_')
+    releases.ensure()
+    db.exec('BEGIN')
+    try {
+      const entries = expected.map(entry => {
+        const bytes = serialize(entry)
+        for (
+          let offset = 0;
+          offset < bytes.length;
+          offset += releasePayloadChunk
         )
+          releases.stagePayload(
+            entry.seq,
+            offset,
+            bytes.subarray(offset, offset + releasePayloadChunk)
+          )
+        return {
+          seq: entry.seq,
+          type: 'notice' as const,
+          visible: true,
+          mode: 'payload' as const,
+          value: serialize(bytes.byteLength),
+          provider: null
+        }
+      })
+      releases.publish({
+        epoch: snapshot.epoch,
+        through: rowEndSequence(snapshot.historyRevision)!,
+        entries
+      })
+      db.exec('COMMIT')
+    } catch (error) {
+      db.exec('ROLLBACK')
+      throw error
     }
-    releases.publish({
-      epoch: snapshot.epoch,
-      through: rowEndSequence(snapshot.historyRevision)!,
-      entries: expected.map(entry => ({
-        seq: entry.seq,
-        type: 'notice',
-        visible: true,
-        mode: 'payload',
-        value: serialize(serialize(entry).byteLength),
-        provider: null
-      }))
-    })
-  })
-  // Count simulated synchronous work between real turns. This exercises the
-  // time budget without making the assertion sensitive to machine load.
-  let now = performance.now()
-  let work = 0
-  let max = 0
+  } finally {
+    db.close()
+  }
+
+  // Give each fetch a small CPU cost so the real time slice has to yield
+  // repeatedly. CPU time excludes the host being scheduled off the thread.
+  let longest = 0
   let ticks = 0
   let running = true
+  let from = process.threadCpuUsage()
+  const measureTurn = () => {
+    const elapsed = process.threadCpuUsage(from)
+    longest = Math.max(longest, (elapsed.user + elapsed.system) / 1000)
+    from = process.threadCpuUsage()
+  }
   const charge = () => {
-    now += 8
-    work += 8
-    max = Math.max(max, work)
+    const until = performance.now() + 0.5
+    while (performance.now() < until) {}
   }
   const tick = () => {
+    measureTurn()
     ticks++
-    work = 0
     if (running) void setImmediate().then(tick)
   }
-  const clock = vi.spyOn(performance, 'now').mockImplementation(() => now)
   const value = MessageTailReleases.prototype.value
   const payload = MessageTailReleases.prototype.payload
   const reads = vi
@@ -1598,14 +1615,20 @@ test('a 256-entry typed page slices release fetches and large payload restores',
     })
   void setImmediate().then(tick)
   try {
-    expect(
-      await tail.readEntries(snapshot, 256, ['notice'], undefined, false)
-    ).toEqual({ entries: expected, older: false, newer: false })
-    expect(ticks).toBeGreaterThan(100)
-    expect(max).toBeLessThanOrEqual(35)
+    const result = await tail.readEntries(
+      snapshot,
+      256,
+      ['notice'],
+      undefined,
+      false
+    )
+    measureTurn()
+    running = false
+    expect(result).toEqual({ entries: expected, older: false, newer: false })
+    expect(ticks).toBeGreaterThan(10)
+    expect(longest).toBeLessThanOrEqual(35)
   } finally {
     running = false
-    clock.mockRestore()
     reads.mockRestore()
     chunks.mockRestore()
     await tail.close()
