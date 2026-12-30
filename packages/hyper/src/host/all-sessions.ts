@@ -11,6 +11,7 @@ import type { Gates } from './gates.js'
 import type { Lifecycle } from './lifecycle.js'
 import type { Roster } from './roster.js'
 import type { RestartPlan } from './session-store.js'
+import { timeStartupAsync } from './startup-phases.js'
 import {
   migrateStores,
   type StoreMigrationProgress,
@@ -143,7 +144,11 @@ export const createAllSessions = ({
         if (sessionId !== undefined && !unmigrated.has(sessionId as SessionId))
           unmigrated.set(sessionId as SessionId, error)
       }
-      const entries = await readdir(sessionsRoot, { withFileTypes: true })
+      const entries = await timeStartupAsync(
+        'store-enumeration',
+        undefined,
+        () => readdir(sessionsRoot, { withFileTypes: true })
+      )
       const outcomes = await Promise.all(
         entries
           .filter(entry => entry.isDirectory())
@@ -159,7 +164,9 @@ export const createAllSessions = ({
                 }
               }
             try {
-              await stat(join(sessionsRoot, entry.name, 'session.sqlite'))
+              await timeStartupAsync('store-enumeration', sessionId, () =>
+                stat(join(sessionsRoot, entry.name, 'session.sqlite'))
+              )
             } catch (error) {
               return {
                 sessionId,

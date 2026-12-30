@@ -97,6 +97,11 @@ import {
 import { UnreadableMessageTail } from '../host/message-tail-store.js'
 import type { SendResult } from '../host/send/types.js'
 import type { HistoryRaw } from '../host/session-store.js'
+import {
+  createStartupPhases,
+  timeStartupAsync,
+  withStartupPhases
+} from '../host/startup-phases.js'
 import type { StoreMigrationProgress } from '../host/store-migrations/stores.js'
 import { storeOpenFailure } from '../host/store-migrations/stores.js'
 import { type StoreSlice, storeWork } from '../host/store-work.js'
@@ -143,6 +148,11 @@ export type KeeperInterfaceOptions = {
   hostTools?: AnyHostTools
   nameModel?: (provider: string, model: string) => NamedModel
   report?: (diagnostic: Diagnostic) => void
+  /**
+   * Startup phase timings. Only the consumer's `report`, so this never
+   * falls through to stderr.
+   */
+  startupReport?: (diagnostic: Diagnostic) => void
   holdShell?: () => { firstRead(): Promise<void>; release(): void }
   /** Progress while older session stores are brought up to date at open. */
   onStoreMigration?: (progress: StoreMigrationProgress) => void
@@ -198,6 +208,23 @@ const reject = (failure: Failure, sessionId: string): never => {
 export const createSessionManagerForKeeper = async (
   options: KeeperInterfaceOptions
 ): Promise<SessionManager> => {
+  const startupWall = performance.now()
+  const startupPhases =
+    options.startupReport === undefined ? undefined : createStartupPhases()
+  let startupReported = false
+  const reportStartup = (): void => {
+    if (startupReported || startupPhases === undefined) return
+    startupReported = true
+    try {
+      options.startupReport?.({
+        message: startupPhases.format(performance.now() - startupWall)
+      })
+    } catch {
+      // A report observer cannot change startup.
+    }
+  }
+  const inStartup = <T>(run: () => Promise<T>): Promise<T> =>
+    startupPhases === undefined ? run() : withStartupPhases(startupPhases, run)
   const nodeBinary = resolve(options.nodeBinary)
   for (const provider of options.providers)
     provider.configure?.({
@@ -2139,7 +2166,9 @@ export const createSessionManagerForKeeper = async (
 
   const ids = async (): Promise<SessionId[]> => {
     const directory = join(dataDirectory, 'sessions')
-    const entries = await readdir(directory, { withFileTypes: true })
+    const entries = await timeStartupAsync('store-enumeration', undefined, () =>
+      readdir(directory, { withFileTypes: true })
+    )
     const diagnosticSession = (name: string) =>
       identifierSchema.safeParse(name).success ? { sessionId: name } : {}
     const sessions = await Promise.all(
@@ -2151,16 +2180,21 @@ export const createSessionManagerForKeeper = async (
         .map(async entry => {
           if (unmigrated(entry.name as SessionId) !== undefined)
             return asId(entry.name)
-          const file = await stat(
-            join(directory, entry.name, 'session.sqlite')
-          ).catch(error => {
-            if (options.report !== undefined && !isErrno(error, 'ENOENT'))
-              report(
-                `${entry.name}: The session file could not be read. ${String(error)}`,
-                { ...diagnosticSession(entry.name), error }
+          const file = await timeStartupAsync(
+            'store-enumeration',
+            entry.name,
+            () =>
+              stat(join(directory, entry.name, 'session.sqlite')).catch(
+                error => {
+                  if (options.report !== undefined && !isErrno(error, 'ENOENT'))
+                    report(
+                      `${entry.name}: The session file could not be read. ${String(error)}`,
+                      { ...diagnosticSession(entry.name), error }
+                    )
+                  return null
+                }
               )
-            return null
-          })
+          )
           if (options.report !== undefined && file !== null && !file.isFile())
             report(
               `${entry.name}: The session store is not a file.`,
@@ -2542,47 +2576,61 @@ export const createSessionManagerForKeeper = async (
     },
     ...(options.report === undefined ? {} : { report: options.report })
   })
-  const opened = await host.attach({
-    lockTimeoutMs: options.lockTimeoutMs ?? 5_000,
-    ...(options.onStoreMigration === undefined
-      ? {}
-      : { onStoreMigration: options.onStoreMigration })
-  })
-  if (opened.lockHeldBy !== undefined) {
-    releaseShell()
-    await services.close({ providers: false })
-    throw new HyperFailure(
-      'already-running',
-      'A session manager is already running for this data folder.'
-    )
-  }
-  await sweepDeletedSessions(dataDirectory, (name, error) => {
-    try {
-      options.report?.({
-        message: `Could not remove deleted session folder ${name}: ${error.message}`,
-        error
-      })
-    } catch {
-      // A report observer cannot prevent opening the folder.
-    }
-  })
-  for (const id of opened.attached) {
-    known.add(id)
-    await recoverApprovals(id)
-    publishLater(id)
-  }
-  for (const detail of opened.failed)
-    recordFailure(detail.sessionId, detail.failure, detail)
-
-  host.startSessionList()
   let listSeedFailure: { error: unknown } | undefined
-  try {
-    host.seedSessionList(await ids())
-  } catch (error) {
-    // Match an enumeration failure without preventing the manager from
-    // opening other entry points.
-    listSeedFailure = { error }
-  }
+  let startupAttachFinished = false
+  const opened = await (async () => {
+    try {
+      const result = await inStartup(() =>
+        host.attach({
+          lockTimeoutMs: options.lockTimeoutMs ?? 5_000,
+          ...(options.onStoreMigration === undefined
+            ? {}
+            : { onStoreMigration: options.onStoreMigration })
+        })
+      )
+      if (result.lockHeldBy !== undefined) {
+        releaseShell()
+        await services.close({ providers: false })
+        throw new HyperFailure(
+          'already-running',
+          'A session manager is already running for this data folder.'
+        )
+      }
+      await sweepDeletedSessions(dataDirectory, (name, error) => {
+        try {
+          options.report?.({
+            message: `Could not remove deleted session folder ${name}: ${error.message}`,
+            error
+          })
+        } catch {
+          // A report observer cannot prevent opening the folder.
+        }
+      })
+      await inStartup(async () => {
+        for (const id of result.attached) {
+          known.add(id)
+          await recoverApprovals(id)
+          publishLater(id)
+        }
+        for (const detail of result.failed)
+          recordFailure(detail.sessionId, detail.failure, detail)
+        host.startSessionList()
+        try {
+          host.seedSessionList(await ids())
+        } catch (error) {
+          // Match an enumeration failure without preventing the manager from
+          // opening other entry points.
+          listSeedFailure = { error }
+        }
+      })
+      startupAttachFinished = true
+      return result
+    } finally {
+      // A thrown attach still reports. The success path reports once the
+      // manager is about to be returned, after the opening session pass.
+      if (!startupAttachFinished) reportStartup()
+    }
+  })()
   let retryListSeed: Promise<void> | undefined
   const scheduleListSeed = () => {
     if (retryListSeed !== undefined) return
@@ -2647,38 +2695,49 @@ export const createSessionManagerForKeeper = async (
     )
   }
   const scratches = new Set(opened.scratches.map(item => item.sessionId))
-  for (const sessionId of await ids()) {
-    if (unmigrated(sessionId) !== undefined || scratches.has(sessionId)) {
-      atOpen.discard(sessionId)
-      continue
-    }
-    try {
-      const saved = openedSummaries.get(sessionId)
-      let summary: HistorySummary
-      try {
-        summary = saved ?? host.sessionSnapshot({ sessionId }).summary
-      } catch (error) {
-        const detail = storeOpenFailure(error)
-        failed.set(sessionId, {
-          failure: detail.failure,
-          options: detail.options
-        })
-        atOpen.discard(sessionId)
-        options.report?.({ message: detail.failure.message, sessionId, error })
-        continue
+  try {
+    await inStartup(async () => {
+      for (const sessionId of await ids()) {
+        if (unmigrated(sessionId) !== undefined || scratches.has(sessionId)) {
+          atOpen.discard(sessionId)
+          continue
+        }
+        try {
+          const saved = openedSummaries.get(sessionId)
+          let summary: HistorySummary
+          try {
+            summary = saved ?? host.sessionSnapshot({ sessionId }).summary
+          } catch (error) {
+            const detail = storeOpenFailure(error)
+            failed.set(sessionId, {
+              failure: detail.failure,
+              options: detail.options
+            })
+            atOpen.discard(sessionId)
+            options.report?.({
+              message: detail.failure.message,
+              sessionId,
+              error
+            })
+            continue
+          }
+          routing.restoreObserved(sessionId, summary.observedQueue)
+          await routing.reopen(sessionId)
+          atOpen.remember(sessionId, summary.leftAtOpen)
+          // A stopped session can be replaced without its own agent going live.
+          known.add(sessionId)
+          routing.wake(sessionId)
+        } catch (error) {
+          if (!(error instanceof HyperFailure) || !unreadableHistory.has(error))
+            throw error
+          atOpen.discard(sessionId)
+          options.report?.({ message: error.message })
+        }
       }
-      routing.restoreObserved(sessionId, summary.observedQueue)
-      await routing.reopen(sessionId)
-      atOpen.remember(sessionId, summary.leftAtOpen)
-      // A stopped session can be replaced without its own agent going live.
-      known.add(sessionId)
-      routing.wake(sessionId)
-    } catch (error) {
-      if (!(error instanceof HyperFailure) || !unreadableHistory.has(error))
-        throw error
-      atOpen.discard(sessionId)
-      options.report?.({ message: error.message })
-    }
+    })
+  } catch (error) {
+    reportStartup()
+    throw error
   }
   openedSummaries.clear()
   // Nothing waits for these: they are not listed, and one that can't be
@@ -5163,5 +5222,6 @@ export const createSessionManagerForKeeper = async (
       }
     }
   }
+  reportStartup()
   return manager
 }

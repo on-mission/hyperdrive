@@ -1,6 +1,7 @@
 import type { JsonValue, SessionId } from '../../events/values.js'
 import { type Failed, failure } from '../failed.js'
 import { DurableSessionStore, type RestartPlan } from '../session-store.js'
+import { timeStartup, timeStartupAsync } from '../startup-phases.js'
 import { storeOpenFailure } from '../store-migrations/stores.js'
 import { slowWork } from '../store-work.js'
 import type { AbandonReplacement } from './abandon-replacement.js'
@@ -61,11 +62,13 @@ export const createAttach = (
           ),
           provider: definition.providerId
         }
-      const keeper = await slowWork(
-        hooks.report,
-        'connect',
+      const keeper = await timeStartupAsync(
+        'keeper-reattach',
         definition.sessionId,
-        () => processes.connect(directory, signal)
+        () =>
+          slowWork(hooks.report, 'connect', definition.sessionId, () =>
+            processes.connect(directory, signal)
+          )
       )
       if (keeper === null) {
         await agentGone(store)
@@ -154,16 +157,23 @@ export const createAttach = (
           active === directory
             ? root
             : DurableSessionStore.open<JsonValue>(active, openOptions)
-        if (store.pendingHistoryRepairs().includes('grok-finished-tools')) {
+        if (
+          timeStartup('deferred-repair', sessionId, () =>
+            store.pendingHistoryRepairs()
+          ).includes('grok-finished-tools')
+        ) {
           // The Keeper can keep running. Restore its saved tool memory on
           // first use, after the repair has made the history and state agree.
           deferred.add(sessionId)
           store.close()
           return { state: 'skipped' }
         }
-        state = store.state()
-        store.historySummary()
-        store.restoreApprovalFacts()
+        state = timeStartup('index-metadata', sessionId, () => {
+          const next = store.state()
+          store.historySummary()
+          store.restoreApprovalFacts()
+          return next
+        })
       } catch (error) {
         store?.close()
         return { state: 'failed', detail: storeOpenFailure(error) }

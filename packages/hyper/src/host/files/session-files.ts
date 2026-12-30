@@ -10,6 +10,7 @@ import {
   type HistorySummary,
   type ReplacementPlan
 } from '../session-store.js'
+import { timeStartup } from '../startup-phases.js'
 import type { HistoryRepair } from '../store-migrations/deferred-repair.js'
 
 type Store = DurableSessionStore<JsonValue>
@@ -312,9 +313,11 @@ export const createSessionFiles = (options: {
     for (const directory of directories) {
       const id = relative(options.sessionsRoot, directory).split(sep)[0]
       if (id === undefined) continue
-      const stores = startupRepairs.get(id) ?? []
-      stores.push(directory)
-      startupRepairs.set(id, stores)
+      timeStartup('deferred-repair', id, () => {
+        const stores = startupRepairs?.get(id) ?? []
+        stores.push(directory)
+        startupRepairs?.set(id, stores)
+      })
     }
   }
   const prepareHistory = (

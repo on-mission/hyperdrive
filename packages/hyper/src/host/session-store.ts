@@ -97,6 +97,7 @@ import {
   rawHistoryWriteBudget
 } from './raw-history-codec.js'
 import { decodeSavedValue, encodeSavedValue } from './saved-value.js'
+import { startupSessionDirectoryId, timeStartup } from './startup-phases.js'
 import { repairCodexToolPages } from './store-migrations/9-codex-tool-page.js'
 import { repairGrokFinishedTools } from './store-migrations/11-grok-finished-tools.js'
 import { messageTailSchema } from './store-migrations/12-message-tail.js'
@@ -779,17 +780,20 @@ export class DurableSessionStore<Body extends JsonValue> {
     options: { migrate?: boolean; measure?: boolean } = {}
   ): DurableSessionStore<Body> {
     const file = join(directory, 'session.sqlite')
+    const sessionId = startupSessionDirectoryId(directory)
     const measured = options.measure === true
     const started = measured ? performance.now() : 0
     const info = statSync(file)
-    const db = openStoreFile(file, measured)
+    const db = timeStartup('store-open', sessionId, () =>
+      openStoreFile(file, measured)
+    )
     if (db instanceof SessionDatabase) {
       db.device = info.dev
       db.inode = info.ino
     }
     try {
-      const found = Number(
-        db.prepare('PRAGMA user_version').get()?.['user_version']
+      const found = timeStartup('store-open', sessionId, () =>
+        Number(db.prepare('PRAGMA user_version').get()?.['user_version'])
       )
       if (!Number.isSafeInteger(found) || found > sessionStoreVersion)
         throw new HyperFailure(
@@ -821,22 +825,25 @@ export class DurableSessionStore<Body extends JsonValue> {
             'hyper-unavailable',
             `This session store (version ${found}) has not been brought up to version ${sessionStoreVersion} yet.`
           )
-        return migrateStore(
-          db,
-          found,
-          sessionStoreVersion,
-          () => {
-            const store = open()
-            store.state()
-            store.historySummary()
-            store.promotion()
-            store.replacements()
-            return store
-          },
-          storeSession(directory)
+        const session = storeSession(directory)
+        return timeStartup('store-open', sessionId, () =>
+          migrateStore(
+            db,
+            found,
+            sessionStoreVersion,
+            () => {
+              const store = open()
+              store.state()
+              store.historySummary()
+              store.promotion()
+              store.replacements()
+              return store
+            },
+            session
+          )
         )
       }
-      return open()
+      return timeStartup('store-open', sessionId, () => open())
     } catch (error) {
       db.close()
       throw error

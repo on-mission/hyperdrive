@@ -48,6 +48,7 @@ import type {
 } from './ledger.js'
 import { hasImages, prepareImages } from './prepare-images.js'
 import { providerCommandOf } from './provider-command.js'
+import { recordStartup, timeStartupAsync } from './startup-phases.js'
 
 type Display<Body extends JsonValue> = Extract<
   FoldOutput<Body>,
@@ -312,7 +313,11 @@ export const pump = async <
   if ((commands === undefined) !== (ledger === undefined))
     throw new Error('Commands and ledger must be supplied together.')
   const incarnation: Incarnation = start.incarnation
-  const before = await keeper.identify()
+  const before = await timeStartupAsync(
+    'keeper-reattach',
+    start.sessionId,
+    () => keeper.identify()
+  )
   if (
     before.protocolVersion !== PROTOCOL_VERSION ||
     before.incarnation !== incarnation
@@ -327,7 +332,9 @@ export const pump = async <
   }
   let lease: Awaited<ReturnType<KeeperPort['acquire']>>
   try {
-    lease = await keeper.acquire(input.epoch, before.protocolVersion)
+    lease = await timeStartupAsync('keeper-reattach', start.sessionId, () =>
+      keeper.acquire(input.epoch, before.protocolVersion)
+    )
   } catch (error) {
     if (error instanceof KeeperRefusal)
       return {
@@ -347,8 +354,22 @@ export const pump = async <
     id: string
     resolve: (result: CommandResult) => void
   }[] = []
+  let catchUpStarted: number | undefined
+  const recordCatchUp = (): void => {
+    if (catchUpStarted === undefined) return
+    recordStartup(
+      'keeper-catch-up',
+      start.sessionId,
+      performance.now() - catchUpStarted
+    )
+    catchUpStarted = undefined
+  }
   try {
-    const head = await keeper.identify()
+    const head = await timeStartupAsync(
+      'keeper-reattach',
+      start.sessionId,
+      () => keeper.identify()
+    )
     if (store.replayFrom.seq < head.firstSeq) throw gap(head.firstSeq)
     if (
       store.savedSeq !== null &&
@@ -356,6 +377,7 @@ export const pump = async <
     ) {
       throw gap(head.firstSeq)
     }
+    catchUpStarted = performance.now()
     watch = keeper.watch(store.replayFrom.seq)[Symbol.asyncIterator]()
     let stream = watch
     let pending: Promise<IteratorResult<WatchItem>> | undefined
@@ -2153,6 +2175,7 @@ export const pump = async <
         if (!ended && agentExit === undefined && !signal?.aborted)
           input.onReady?.(folded < 0 ? null : folded, head.child)
       }
+      recordCatchUp()
       while (!ended && !signal?.aborted) {
         // Acting can fold receipts and notes without receiving another watch wake.
         if (agentExit === undefined && folded > actedThrough) {
@@ -2207,6 +2230,7 @@ export const pump = async <
         }
       }
     } catch (error) {
+      recordCatchUp()
       if (!closing(error)) throw error
     }
     if (signal?.aborted && input.saveOnAbort) {
@@ -2230,6 +2254,7 @@ export const pump = async <
     }
     return { ok: true }
   } catch (error) {
+    recordCatchUp()
     if (error instanceof PumpRefusal) {
       // After an abort Keeper lives on, and its record can still be read.
       if (error.result.failed.code === 'watch-closed' && !signal?.aborted)
