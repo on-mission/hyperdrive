@@ -457,7 +457,7 @@ export const createKeeperHost = (options: KeeperHostOptions) => {
     async hasRestorePrefixIds(
       sessionId: SessionId,
       epoch: string,
-      before: number,
+      through: number,
       ids: readonly string[],
       step: () => Promise<void>
     ): Promise<boolean> {
@@ -469,7 +469,7 @@ export const createKeeperHost = (options: KeeperHostOptions) => {
           if (
             root.hasRestorePrefixIds(
               epoch,
-              before,
+              through,
               ids.slice(start, start + 256)
             )
           )

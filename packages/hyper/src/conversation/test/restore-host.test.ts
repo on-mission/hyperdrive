@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto'
 import { mkdtemp, readFile, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { serialize } from 'node:v8'
 import { expect, test, vi } from 'vitest'
 import { unreadModelName } from '../../events/model-name.js'
 import type { LogEntry } from '../../events/schema.js'
@@ -160,7 +161,7 @@ const fakeHost = (
     hasRestorePrefixIds: async (_id, epoch, before, ids) =>
       ids.some(key => {
         const indexed = restoreIds.get(key)
-        return indexed?.epoch === epoch && indexed.position < before
+        return indexed?.epoch === epoch && indexed.position <= before
       }),
     readHistory: () => ({
       entries: [...history],
@@ -1246,7 +1247,7 @@ test('a foreground range read after 10000 appends does not write either turn ind
     every: 32,
     name
   })
-  expect(head.restoreIdPositions).toBe(true)
+  expect(head.restoreIdPositions).toBe('history-rows')
   fake.appendHistory({
     entries: Array.from({ length: 10_000 }, (_, i) =>
       entry(`appended-${i}`, { type: 'notice', message: 'appended' })
@@ -1297,8 +1298,7 @@ test('a parked cold restore build resumes from its durably staged batch', async 
     ).rejects.toBe(parked)
     expect(savedCursor).toBe(512)
     expect(store.restoreIdsProgress()).toMatchObject({
-      cursor: savedCursor,
-      position: savedCursor
+      cursor: savedCursor
     })
     store.close()
     store = DurableSessionStore.open<JsonValue>(directory)
@@ -1307,11 +1307,68 @@ test('a parked cold restore build resumes from its durably staged batch', async 
     expect(pages.mock.calls.map(([, range]) => range?.after?.entry)).toEqual([
       512
     ])
-    expect(resumed.restoreIdPositions).toBe(true)
+    expect(resumed.restoreIdPositions).toBe('history-rows')
     expect(resumed.position).toBe(log.length)
     expect(store.restoreIdsProgress()).toMatchObject({ cursor: log.length })
   } finally {
     store.close()
     await rm(directory, { recursive: true })
   }
+})
+
+test('restore staging checkpoints stay small through open tool output and completed compactions', async () => {
+  const log = [
+    ...turns(['one']),
+    entry('open-tool', {
+      type: 'tool.started',
+      turnId: 'vendor-1',
+      toolCallId: 'open',
+      kind: 'command',
+      name: 'command',
+      input: 'read fixture'
+    }),
+    entry('large-output', {
+      type: 'tool.output',
+      turnId: 'vendor-1',
+      toolCallId: 'open',
+      text: 'x'.repeat(512 * 1024)
+    }),
+    ...Array.from({ length: 1500 }, (_, index) => {
+      const attemptId = `attempt-${index}`
+      return [
+        entry(`compaction-start-${index}`, {
+          type: 'compaction.started',
+          turnId: null,
+          attemptId
+        }),
+        entry(`compaction-finish-${index}`, {
+          type: 'compaction.finished',
+          turnId: null,
+          attemptId,
+          outcome: 'completed',
+          message: null
+        })
+      ]
+    }).flat()
+  ]
+  const host = fakeHost(
+    true,
+    log.map(event => [event])
+  ).open()
+  const sizes: number[] = []
+  const stage = host.stageRestoreIds
+  host.stageRestoreIds = (id, epoch, ids, progress) => {
+    sizes.push(serialize(progress).byteLength)
+    stage(id, epoch, ids, progress)
+  }
+  const head = await extendTurnIndex(host, sessionId, {
+    repairRestoreIndex: true,
+    name: (_provider, model) => unreadModelName(model)
+  })
+  expect(head.restoreIdPositions).toBe('history-rows')
+  expect(sizes.length).toBeGreaterThan(5)
+  expect(Math.max(...sizes)).toBeLessThan(256)
+  expect(host.readRestoreIdsProgress(sessionId)).toMatchObject({
+    cursor: log.length
+  })
 })

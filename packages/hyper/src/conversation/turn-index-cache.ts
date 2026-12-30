@@ -7,11 +7,13 @@ import type { createKeeperHost } from '../host/host.js'
 import { timeSlice } from '../host/time-slice.js'
 import {
   createHistoryProjection,
+  eventId,
   foldSnapshotSettings,
   projectHistory,
   readOneEpoch,
   type SnapshotRead
 } from './history.js'
+import { itemSources } from './items.js'
 import {
   type IndexedConversationItem,
   TurnIndex,
@@ -180,7 +182,7 @@ export type TurnIndexHead = {
   restoreItems?: RestoreVisibleItem[]
   /** Message keys that appeared more than once and need the whole resolver. */
   restoreAmbiguousMessages?: string[]
-  restoreIdPositions?: true
+  restoreIdPositions?: 'history-rows'
   checkpoints: { row: number; position: number; cursor: number | null }[]
   /**
    * User messages bound to a turn, by entry id and by messageId. A key the
@@ -313,7 +315,7 @@ const hasRestoreMetadata = (head: TurnIndexHead) =>
   head.turns.every(turn => typeof turn.startId === 'string')
 
 const restoreIndexReady = (head: TurnIndexHead): head is RestoreTurnIndexHead =>
-  head.restoreIdPositions === true && hasRestoreMetadata(head)
+  head.restoreIdPositions === 'history-rows' && hasRestoreMetadata(head)
 
 /** Read an exact published head without extending or rebuilding it. */
 export const currentTurnIndex = (host: Host, { view }: SnapshotRead) =>
@@ -362,7 +364,8 @@ export const extendTurnIndex = async (
   // background scan leaves its prepared turn head available for the retry.
   const rebuild =
     options.rebuild &&
-    (options.repairRestoreIndex !== true || stored?.restoreIdPositions === true)
+    (options.repairRestoreIndex !== true ||
+      stored?.restoreIdPositions === 'history-rows')
   const usable =
     stored !== undefined &&
     !rebuild &&
@@ -373,7 +376,8 @@ export const extendTurnIndex = async (
       ? stored
       : undefined
   const withRestoreIds = (head: TurnIndexHead) =>
-    options.repairRestoreIndex === true && head.restoreIdPositions !== true
+    options.repairRestoreIndex === true &&
+    head.restoreIdPositions !== 'history-rows'
       ? prepareRestoreIds(host, at, head, options, rebuild === true)
       : head
   if (usable !== undefined && same(usable.segments, current))
@@ -808,15 +812,15 @@ const feed = async (
 type RestoreIdProgress = {
   logic: typeof TURN_INDEX_LOGIC
   epoch: string
-  segments: Segment[]
   cursor: number | null
-  position: number
-  projection: ReturnType<typeof createHistoryProjection>
 }
 
-/** Build the ID proof separately from the published turn head. The proof
- * needs only projected IDs, so its durable cursor carries no turn bodies
- * or accumulated index metadata. Each batch and cursor commit together. */
+const restoreItemTypes = new Set<unknown>(Object.values(itemSources).flat())
+
+/** A conservative index of IDs that can produce visible conversation items.
+ * Both local and batch items get their ID directly from the saved row.
+ * Synthetic raw entries, notices, handoffs and compaction finishes are not
+ * conversation items, so their projection state is irrelevant to this proof. */
 const prepareRestoreIds = async (
   host: Host,
   { view, check }: SnapshotRead,
@@ -833,20 +837,13 @@ const prepareRestoreIds = async (
     isObject(saved) &&
     saved['logic'] === TURN_INDEX_LOGIC &&
     saved['epoch'] === view.epoch &&
-    Array.isArray(saved['segments']) &&
-    prefixOf(saved['segments'] as Segment[], head.segments) &&
-    typeof saved['position'] === 'number' &&
-    saved['position'] <= head.position &&
     (saved['cursor'] === null ||
       (typeof saved['cursor'] === 'number' &&
         head.cursor !== null &&
-        saved['cursor'] <= head.cursor)) &&
-    isObject(saved['projection'])
+        saved['cursor'] <= head.cursor))
       ? (saved as RestoreIdProgress)
       : undefined
   let cursor = progress?.cursor ?? null
-  let position = progress?.position ?? 0
-  const projection = progress?.projection ?? createHistoryProjection()
   const slice = timeSlice()
   const fence = () => {
     options.signal?.throwIfAborted()
@@ -858,31 +855,40 @@ const prepareRestoreIds = async (
     stageRestoreIds(id, view.epoch, ids, {
       logic: TURN_INDEX_LOGIC,
       epoch: view.epoch,
-      segments: head.segments,
-      cursor,
-      position,
-      projection
+      cursor
     } satisfies RestoreIdProgress)
   }
-  // Clear an obsolete proof before starting a repair of an existing index.
-  // Once seeded, a park can simply use the last committed batch.
+  // Seed a cursor for this epoch, then resume after each committed raw row.
   if (progress === undefined) commitBatch(new Map())
   const ids = new Map<string, number>()
+  const add = (id: string, row: number) => {
+    if (!ids.has(id)) ids.set(id, row)
+  }
+  const addChange = (event: unknown, row: number) => {
+    if (
+      isObject(event) &&
+      restoreItemTypes.has(event['type']) &&
+      typeof event['id'] === 'string'
+    )
+      add(event['id'], row)
+  }
   let stagedThrough = cursor
   for (const page of host.historyPages(view, {
     raw: false,
     ...(cursor === null ? {} : { after: { entry: cursor, eventIndex: null } })
   })) {
     fence()
-    for (const entry of projectHistory(
-      id,
-      { ...view, entries: page },
-      projection
-    ).entries) {
-      if (!ids.has(entry.id)) ids.set(entry.id, position)
-      position++
+    for (const row of page) {
+      cursor = row.cursor.entry
+      if (row.type === 'batch') {
+        for (const display of row.batch.display)
+          if (restoreItemTypes.has(display.event.type))
+            add(eventId(row.incarnation, display.key), cursor)
+      } else {
+        addChange(row.change, cursor)
+        if (isObject(row.change)) addChange(row.change['event'], cursor)
+      }
     }
-    cursor = page.at(-1)?.cursor.entry ?? cursor
     if (ids.size >= 512 || (cursor ?? 0) - (stagedThrough ?? 0) >= 512) {
       commitBatch(ids)
       ids.clear()
@@ -891,10 +897,14 @@ const prepareRestoreIds = async (
     await slice()
   }
   if (cursor !== stagedThrough) commitBatch(ids)
-  if (position !== head.position || cursor !== head.cursor) return head
+  if (cursor !== head.cursor) return head
   fence()
-  const published = { ...head, restoreIdPositions: true as const }
-  host.saveTurnIndex(id, [{ id: 0, position, value: published }], false)
+  const published = { ...head, restoreIdPositions: 'history-rows' as const }
+  host.saveTurnIndex(
+    id,
+    [{ id: 0, position: head.position, value: published }],
+    false
+  )
   return published
 }
 
@@ -902,6 +912,7 @@ const prepareRestoreIds = async (
 export type TurnReadWindow = {
   entries: LogEntry[]
   offset: number
+  checkpointCursor: number | null
   index: ReturnType<ReturnType<typeof TurnIndex.builder>['finish']>
   facts: TurnFactsCheckpoint | undefined
   initialBindingId: string | null
@@ -1159,6 +1170,7 @@ export const readTurnWindow = async (
     return {
       entries,
       offset: row?.position ?? 0,
+      checkpointCursor: row?.cursor ?? null,
       index: built,
       facts: row?.facts,
       initialBindingId,

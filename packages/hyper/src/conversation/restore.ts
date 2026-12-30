@@ -413,14 +413,18 @@ const indexedRestore = async (
   // producing a visible item. Re-run the exact cut if it may also be shown
   // in the retained prefix, which the window did not read.
   if (checkPrefix !== undefined && checkPrefix.length > 0) {
-    if (host.hasRestorePrefixIds === undefined) return undefined
+    if (
+      host.hasRestorePrefixIds === undefined ||
+      window.checkpointCursor === null
+    )
+      return undefined
     const slice = timeSlice()
     try {
       if (
         await host.hasRestorePrefixIds(
           at.view.sessionId,
           at.view.epoch,
-          window.offset,
+          window.checkpointCursor,
           checkPrefix,
           async () => {
             await slice()
