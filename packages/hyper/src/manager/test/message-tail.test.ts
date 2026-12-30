@@ -31,6 +31,7 @@ import {
   releaseCoverageSlot,
   UnreadableMessageTail
 } from '../../host/message-tail-store.js'
+import * as tailSave from '../../host/message-tail-save.js'
 import { decodeSavedValue, encodeSavedValue } from '../../host/saved-value.js'
 import { DurableSessionStore } from '../../host/session-store.js'
 import {
@@ -3508,7 +3509,7 @@ test('a packed page delivers the newest match in a huge release before shortenin
         event: {
           type: 'notice',
           at: 2,
-          message: i === 1029 ? 'last'.repeat(36_000) : String(i)
+          message: i === 1029 ? 'last'.repeat(300_000) : String(i)
         }
       }))
     })
@@ -3531,6 +3532,25 @@ test('a packed page delivers the newest match in a huge release before shortenin
   try {
     tail.requestReleases(snapshot)
     await published.promise
+    const create = tailSave.createMessageTailSaver
+    let decodes = 0
+    let responsive = false
+    const probe = vi
+      .spyOn(tailSave, 'createMessageTailSaver')
+      .mockImplementation(() => {
+        const saver = create()
+        return {
+          ...saver,
+          async decode<T>(bytes: Uint8Array, pause: () => Promise<void>) {
+            decodes++
+            void setImmediate().then(() => {
+              responsive = true
+            })
+            return saver.decode<T>(bytes, pause)
+          }
+        }
+      })
+    onTestFinished(() => probe.mockRestore())
     const last = await tail.readEntries(
       snapshot,
       1,
@@ -3543,6 +3563,8 @@ test('a packed page delivers the newest match in a huge release before shortenin
       older: true,
       newer: false
     })
+    expect(decodes).toBe(1)
+    expect(responsive).toBe(true)
     const previous = await tail.readEntries(
       snapshot,
       1,
@@ -3615,6 +3637,78 @@ test('a small raw release recovers its canonical envelope without reading its ov
       ).toEqual({ entries: [], older: false, newer: false })
     } finally {
       source.mockRestore()
+    }
+  } finally {
+    await tail.close()
+  }
+})
+
+test.each([
+  false,
+  true
+])('packed continuation preserves an unknown checkpoint budget after append (restart: %s)', async restart => {
+  const { append, host, reader, view } = fixture()
+  append(
+    'large-prefix',
+    data(
+      Array.from({ length: 200 }, (_, i) =>
+        item(`large-prefix-${i}`, {
+          type: 'message.user',
+          text: 'x'.repeat(3000),
+          steer: false
+        })
+      )
+    )
+  )
+  const initial = view()
+  let tail = reader()
+  const ready = async (
+    snapshot: ReturnType<typeof view>,
+    type: 'message.user' | 'notice'
+  ) => {
+    tail.requestReleases(snapshot)
+    return vi.waitFor(async () => {
+      const result = await tail.readEntries(
+        snapshot,
+        1,
+        [type],
+        undefined,
+        false
+      )
+      expect(result).toBeDefined()
+      return result!
+    })
+  }
+  try {
+    await ready(initial, 'message.user')
+    expect(
+      host.withRecent(sessionId, store =>
+        store.messageTailIndex().at(releaseCoverageSlot).head()
+      )
+    ).toMatchObject({ cursor: 192, savedCheckpoint: 0 })
+    if (restart) {
+      await tail.close()
+      tail = reader()
+    }
+    append(
+      'notice',
+      data([item('small-latest', { type: 'notice', message: 'ready' })])
+    )
+    const updated = view()
+    await ready(updated, 'notice')
+    const history = vi.spyOn(host, 'messageTailPages')
+    try {
+      const page = await tail.readEntries(
+        updated,
+        1,
+        ['notice'],
+        undefined,
+        false
+      )
+      expect(page?.entries).toMatchObject([{ id: 'small-latest' }])
+      expect(history).not.toHaveBeenCalled()
+    } finally {
+      history.mockRestore()
     }
   } finally {
     await tail.close()

@@ -824,9 +824,14 @@ export const createMessageTail = (
         releaseBytes = 0
       }
       slice?.phase('restoreProjection')
-      let replayBytes = fitsProjectionBytes(head.checkpoint, 128 * 1024)
-        ? 128 * 1024
-        : Infinity
+      // A resumable head can be ahead of the checkpoint used by readers.
+      // Until a new checkpoint is saved, we have no budget proof for the
+      // interval already folded before this run.
+      let replayBytes =
+        head.cursor === head.savedCheckpoint &&
+        fitsProjectionBytes(head.checkpoint, 128 * 1024)
+          ? 128 * 1024
+          : Infinity
       let replayWork = 0
       const sourcePages = indexReleases
         ? host.messageTailPages(
@@ -896,6 +901,7 @@ export const createMessageTail = (
             const message = addEntry(tail, entry)
             if (message !== undefined) messages.push(message)
           }
+          if (indexReleases) replayWork++
           if (indexReleases && entry.seq !== undefined && entry.seq > covered) {
             const release: TailRelease = {
               seq: entry.seq,
@@ -907,7 +913,6 @@ export const createMessageTail = (
             }
             const slotRef = isRawSlot(entry) ? entry[rawSlot] : undefined
             const releaseRow = Math.floor(entry.seq / sequenceStride)
-            replayWork++
             if (
               slotRef !== undefined &&
               (slotRef.bytes ?? Infinity) <= rawReleaseBytes
@@ -1732,14 +1737,14 @@ export const createMessageTail = (
                 assertOpen,
                 pause
               )
-              // Give a multi-chunk value a fresh turn for its final decode.
               if (bytes !== undefined) {
-                if (bytes.byteLength > releasePayloadChunk) {
-                  await setImmediate()
-                  steps = 0
-                  assertOpen()
-                } else await pause()
-                entry = decodeRelease<SharedEntry>(bytes)
+                if (bytes.byteLength > 16 * 1024) {
+                  decoder ??= createMessageTailSaver()
+                  entry = await decoder.decode<SharedEntry>(bytes, pause)
+                } else {
+                  await pause()
+                  entry = decodeRelease<SharedEntry>(bytes)
+                }
               }
             }
             if (
