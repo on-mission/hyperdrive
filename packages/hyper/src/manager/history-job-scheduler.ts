@@ -17,10 +17,12 @@ export const retryHistoryJob = Symbol('history job awaiting repair')
 export const createHistoryJobScheduler = ({
   assertOpen: assertProducerOpen,
   run,
+  prefer,
   report
 }: {
   assertOpen(): void
   run(id: SessionId, priority: boolean): Promise<'idle' | 'again' | void>
+  prefer?(id: SessionId): boolean
   report(error: unknown, id: SessionId): void
 }) => {
   let closed = false
@@ -90,15 +92,20 @@ export const createHistoryJobScheduler = ({
     return result
   }
 
+  const available = (id: SessionId) =>
+    !busy.has(id) && !pending.has(id) && !retryTimers.has(id)
+  const preferred = (id: SessionId) => available(id) && prefer?.(id) === true
+
   function schedule(): void {
     if (closed || scheduled || running || dirty.size === 0) return
     scheduled = true
     void setImmediate().then(() => {
       scheduled = false
       if (closed) return
-      const available = (id: SessionId) =>
-        !busy.has(id) && !pending.has(id) && !retryTimers.has(id)
-      const id = [...priority, ...dirty].find(available)
+      const id =
+        [...priority].find(available) ??
+        [...dirty].find(preferred) ??
+        [...dirty].find(available)
       if (id === undefined) return
       running = true
       dirty.delete(id)
@@ -156,15 +163,13 @@ export const createHistoryJobScheduler = ({
       if (busy.has(id)) throw parked
     },
     hasUrgentWork: () =>
-      [...priority].some(
-        id => !busy.has(id) && !pending.has(id) && !retryTimers.has(id)
-      ),
+      [...priority].some(available) || [...dirty].some(preferred),
     isRunning: (id: SessionId) => pending.has(id),
     isQuiet: (id: SessionId) => Date.now() >= (quietAt.get(id) ?? 0),
     committed(id: SessionId) {
       if (closed) return
       quietAt.set(id, Date.now() + idlePublishMs)
-      request(id, true)
+      request(id)
     },
     forget(id: SessionId) {
       quietAt.delete(id)

@@ -325,6 +325,7 @@ export const createMessageTail = (
   const jobs = createHistoryJobScheduler({
     assertOpen,
     run: prepareSession,
+    prefer: id => tailRequested.has(id),
     report: (error, id) =>
       report(`Could not update message tail: ${String(error)}`, id)
   })
