@@ -976,3 +976,26 @@ test('restore uses the whole cut and queues a rebuild if a published checkpoint 
     restoredMessageText: 'message 38'
   })
 })
+
+test('a repeated message key selects its first visible turn', async () => {
+  const log = turns(Array.from({ length: 40 }, (_, i) => `message ${i}`))
+  const repeated = log[37 * 4]
+  if (repeated?.type !== 'message.user')
+    throw new Error('Missing fixture message.')
+  log[37 * 4] = { ...repeated, messageId: 'message-2' }
+  const fake = fakeHost(
+    true,
+    log.map(event => [event])
+  )
+  const host = fake.open()
+  await extendTurnIndex(host, sessionId, {
+    every: 16,
+    name: (_provider, model) => unreadModelName(model)
+  })
+  const result = await restoreTo(host, {
+    ...input,
+    at: { messageId: 'message-2' }
+  })
+  expect(result.pivotTurn).toBe(TurnId.nth(2))
+  expect(result.restoredMessageText).toBe('message 1')
+})
