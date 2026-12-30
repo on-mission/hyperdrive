@@ -1529,9 +1529,13 @@ test('a 256-entry typed page slices release fetches and large payload restores',
   append('row', data([message(0)]))
   const tail = reader()
   const snapshot = view()
-  const text = 'x'.repeat(releasePayloadChunk + 1)
+  const text = 'x'.repeat(24 * 1024)
+  const multiChunk = 'x'.repeat(releasePayloadChunk + 1)
   const expected = Array.from({ length: 256 }, (_, i) => ({
-    ...item(`notice-${i}`, { type: 'notice', message: text }),
+    ...item(`notice-${i}`, {
+      type: 'notice',
+      message: i % 16 === 0 ? multiChunk : text
+    }),
     seq: entrySequence(1, i)!
   }))
   const db = new DatabaseSync(join(directory, 'session.sqlite'))
@@ -1617,6 +1621,7 @@ test('a 256-entry typed page slices release fetches and large payload restores',
         await pause?.()
       })
     })
+  from = process.threadCpuUsage()
   void setImmediate().then(tick)
   try {
     const result = await tail.readEntries(

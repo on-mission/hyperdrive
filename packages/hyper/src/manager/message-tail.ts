@@ -1329,7 +1329,7 @@ export const createMessageTail = (
       const pause = async () => {
         // A small operation budget also caps repeated SQLite fetches and
         // payload copies that individually finish inside the time budget.
-        if (++steps === 8) {
+        if (++steps === 4) {
           steps = 0
           await setImmediate()
         } else await slice()
@@ -1479,10 +1479,15 @@ export const createMessageTail = (
               assertOpen,
               pause
             )
-            // A single entry is indivisible. Give it a fresh slice after
-            // materializing the chunks and before the final decode.
-            await pause()
-            if (bytes !== undefined) entry = decodeRelease<SharedEntry>(bytes)
+            // Give a multi-chunk value a fresh turn for its final decode.
+            if (bytes !== undefined) {
+              if (bytes.byteLength > releasePayloadChunk) {
+                await setImmediate()
+                steps = 0
+                assertOpen()
+              } else await pause()
+              entry = decodeRelease<SharedEntry>(bytes)
+            }
           }
           if (
             entry?.type === 'usage' &&
