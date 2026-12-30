@@ -1094,7 +1094,8 @@ export const createMessageTail = (
         if (error === retryHistoryJob) retryOrdinary = true
         else {
           if (tailRequested.get(id) === tail) tailRequested.delete(id)
-          report(`Could not update message tail: ${String(error)}`, id)
+          if (!closed)
+            report(`Could not update message tail: ${String(error)}`, id)
         }
       }
     }
@@ -1324,8 +1325,14 @@ export const createMessageTail = (
 
       const bound = before ?? through + 1
       const slice = timeSlice()
+      let steps = 0
       const pause = async () => {
-        await slice()
+        // A small operation budget also caps repeated SQLite fetches and
+        // payload copies that individually finish inside the time budget.
+        if (++steps === 8) {
+          steps = 0
+          await setImmediate()
+        } else await slice()
         assertOpen()
       }
       const batch = 16
