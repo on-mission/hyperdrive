@@ -86,10 +86,13 @@ export const createSessionFiles = (options: {
   const assertAvailable = (id: string) => {
     if (removing.has(id)) throw cancelled(id, 'deleted')
   }
+  const openOptions =
+    options.report === undefined ? undefined : { measure: true }
   const open = (id: string, value?: Incarnation): Store => {
     assertAvailable(id)
     return DurableSessionStore.open<JsonValue>(
-      value === undefined ? root(id) : incarnation(id, value)
+      value === undefined ? root(id) : incarnation(id, value),
+      openOptions
     )
   }
   const pinHistoryReader = (id: string, close?: () => void) => {
@@ -435,9 +438,11 @@ export const createSessionFiles = (options: {
   }
   const withEach = <T>(
     id: SessionId,
-    read: (store: Store) => readonly T[]
+    read: (store: Store) => readonly T[],
+    countStores?: (count: number) => void
   ): T[] => {
     const index = open(id)
+    let opened = 1
     try {
       const matches = [...read(index)]
       const promotion = index.promotion()
@@ -451,6 +456,7 @@ export const createSessionFiles = (options: {
           continue
         const store = open(id, plan.result.to)
         try {
+          opened++
           matches.push(...read(store))
         } finally {
           store.close()
@@ -466,6 +472,7 @@ export const createSessionFiles = (options: {
       )
     } finally {
       index.close()
+      countStores?.(opened)
     }
   }
   return {

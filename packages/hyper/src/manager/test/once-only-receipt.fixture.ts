@@ -17,15 +17,17 @@ registerHooks({
     const loaded = nextLoad(url, context)
     if (role !== 'a' || !url.endsWith('/manager/routing.ts')) return loaded
     const source = String(loaded.source)
+    // Match the settled-send write across indentation and timing changes.
     const marker =
-      "      record(\n        sessionId,\n        {\n          type: 'command',\n          command: 'send',\n          state: 'settled',\n          commandId: id,\n          result"
-    if (!source.includes(marker)) throw new Error('Receipt gate not found')
+      /record\(\s*sessionId,\s*\{\s*type: 'command',\s*command: 'send',\s*state: 'settled',\s*commandId: id,\s*result\s*\}/u
+    if (!marker.test(source)) throw new Error('Receipt gate not found')
     return {
       ...loaded,
       source: source.replace(
         marker,
-        "      if (id === 'original') { process.send?.({type: 'before-result'}); process.kill(process.pid, 'SIGSTOP') }\n" +
-          marker
+        matched =>
+          "if (id === 'original') { process.send?.({type: 'before-result'}); process.kill(process.pid, 'SIGSTOP') }\n" +
+          matched
       )
     }
   }

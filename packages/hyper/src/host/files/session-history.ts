@@ -935,14 +935,42 @@ export const createSessionHistory = (
     sessionId: SessionId
     operationId: string
     entries: readonly JsonValue[]
-  }) =>
-    files.withActive(input.sessionId, (store, index) => {
-      const promotion = index.promotion()
-      store.appendHistory(input.operationId, input.entries)
-      return {
-        historyRevision: (promotion?.historyBase ?? 0) + store.historyRevision()
+  }) => {
+    const started = report === undefined ? 0 : performance.now()
+    let opened = false
+    try {
+      return files.withActive(input.sessionId, (store, index) => {
+        opened = true
+        const promotion = index.promotion()
+        store.appendHistory(input.operationId, input.entries, report)
+        return {
+          historyRevision:
+            (promotion?.historyBase ?? 0) + store.historyRevision()
+        }
+      })
+    } catch (error) {
+      if (!opened && report !== undefined) {
+        const elapsed = performance.now() - started
+        if (elapsed >= 500) {
+          const code =
+            error instanceof Error &&
+            'errcode' in error &&
+            typeof error.errcode === 'number'
+              ? ` sqliteExtendedCode=${error.errcode}`
+              : ''
+          try {
+            report({
+              sessionId: input.sessionId,
+              message: `Slow store work appendHistory session=${input.sessionId} incarnation=unknown connectionId=unknown journalMode=unknown openMs=${elapsed.toFixed(1)}${code}`
+            })
+          } catch {
+            // Diagnostic observers cannot change the result of store work.
+          }
+        }
       }
-    })
+      throw error
+    }
+  }
   const confirmedMessage = (
     sessionId: SessionId,
     incarnation: Incarnation,
