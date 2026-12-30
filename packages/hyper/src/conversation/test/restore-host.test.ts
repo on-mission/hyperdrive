@@ -832,7 +832,8 @@ test.each([
   true,
   false
 ])('indexed restore matches the whole plan with native fork %s', async native => {
-  const count = process.env.HYPER_RESTORE_MEASURE === '1' && native ? 7200 : 80
+  const count =
+    process.env['HYPER_RESTORE_MEASURE'] === '1' && native ? 7200 : 80
   const log = turns(Array.from({ length: count }, (_, i) => `message ${i}`))
   const pivot = count - 2
   const late = entry('late', {
