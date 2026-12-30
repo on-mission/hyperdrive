@@ -26,12 +26,12 @@ import {
   MessageTailReleases,
   releasePayloadChunk
 } from '../../host/message-tail-release.js'
+import * as tailSave from '../../host/message-tail-save.js'
 import {
   MessageTailStore,
   releaseCoverageSlot,
   UnreadableMessageTail
 } from '../../host/message-tail-store.js'
-import * as tailSave from '../../host/message-tail-save.js'
 import * as packedSchema from '../../host/packed-release-schema.js'
 import { decodeSavedValue, encodeSavedValue } from '../../host/saved-value.js'
 import { DurableSessionStore } from '../../host/session-store.js'
