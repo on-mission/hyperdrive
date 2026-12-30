@@ -106,7 +106,10 @@ const turnEndedBeforeWrite = (result: CommandResult): boolean =>
  * An act-now send while it runs. `ended` is set when it returns: `cancelled`
  * only when it was stopped before its message was written.
  */
-export type InFlightSend = { ended: 'cancelled' | 'other' | undefined }
+export type InFlightSend = {
+  ended: 'cancelled' | 'other' | undefined
+  snapshotMs?: number
+}
 
 class PromptTurnRunning extends Error {
   readonly turnId: string | null
@@ -500,7 +503,8 @@ export const createRouting = (options: {
     id: string,
     generation: number,
     retry: boolean,
-    settledPrompt = false
+    settledPrompt = false,
+    timing?: InFlightSend
   ): Promise<SendRoute> => {
     const sessionId = input.sessionId as SessionId
     const body = outgoingTextOf(input)
@@ -625,10 +629,14 @@ export const createRouting = (options: {
           { sessionId }
         )
     }
-    const turnId =
-      options.question(sessionId) === undefined
-        ? options.host.sessionSnapshot({ sessionId }).activeTurnId
-        : null
+    let turnId: string | null = null
+    if (options.question(sessionId) === undefined) {
+      const started = timing === undefined ? 0 : performance.now()
+      turnId = options.host.sessionSnapshot({ sessionId }).activeTurnId
+      if (timing !== undefined)
+        timing.snapshotMs =
+          (timing.snapshotMs ?? 0) + performance.now() - started
+    }
     if (turnId !== null) {
       if (input.images?.length && !options.imageSteer(sessionId))
         throw new PromptTurnRunning(turnId)
@@ -701,7 +709,11 @@ export const createRouting = (options: {
     }
     const waitForStart =
       queue(sessionId).queued.length > 0 ? { idleOnly: true as const } : {}
+    const snapshotStarted = timing === undefined ? 0 : performance.now()
     const beforePrompt = options.host.sessionSnapshot({ sessionId })
+    if (timing !== undefined)
+      timing.snapshotMs =
+        (timing.snapshotMs ?? 0) + performance.now() - snapshotStarted
     const prompt = await options.host.send({
       sessionId,
       id,
@@ -714,8 +726,13 @@ export const createRouting = (options: {
       prompt.refused?.code === 'turn-running'
     ) {
       checkSendGeneration(sessionId, generation)
+      const started = timing === undefined ? 0 : performance.now()
+      const current = options.host.sessionSnapshot({ sessionId })
+      if (timing !== undefined)
+        timing.snapshotMs =
+          (timing.snapshotMs ?? 0) + performance.now() - started
       throw new PromptTurnRunning(
-        options.host.sessionSnapshot({ sessionId }).activeTurnId,
+        current.activeTurnId,
         beforePrompt.savedSeq ?? null
       )
     }
@@ -1380,7 +1397,8 @@ export const createRouting = (options: {
         generation,
         waitForRecovery,
         startedAt,
-        snapshotMs
+        snapshotMs,
+        startedAt === undefined ? undefined : started
       )
       started.ended = 'other'
       return route
@@ -1401,7 +1419,8 @@ export const createRouting = (options: {
     generation: number,
     waitForRecovery: boolean,
     startedAt: number | undefined,
-    snapshotMs: number
+    snapshotMs: number,
+    timing?: InFlightSend
   ): Promise<SendRoute> => {
     if (options.phase() === 'detached' || options.phase() === 'closed')
       throw new HyperFailure(
@@ -1531,7 +1550,14 @@ export const createRouting = (options: {
             if (!measured) return routeActNow(input, id, generation, true, true)
             phaseStart = performance.now()
             try {
-              return await routeActNow(input, id, generation, true, true)
+              return await routeActNow(
+                input,
+                id,
+                generation,
+                true,
+                true,
+                timing
+              )
             } finally {
               deliveryMs += performance.now() - phaseStart
             }
@@ -1629,7 +1655,9 @@ export const createRouting = (options: {
                 input,
                 id,
                 generation,
-                previous !== undefined
+                previous !== undefined,
+                false,
+                timing
               )
             } finally {
               if (measured) deliveryMs += performance.now() - phaseStart
@@ -1750,17 +1778,15 @@ export const createRouting = (options: {
         const elapsed = performance.now() - startedAt
         if (elapsed >= 500) {
           const now = Date.now()
+          const deliverySnapshotMs = timing?.snapshotMs ?? 0
+          const measuredSnapshotMs =
+            snapshotMs + recoverySnapshotMs + deliverySnapshotMs
           const syncMs =
-            snapshotMs +
-            recoverySnapshotMs +
-            commandLogMs +
-            intentMs +
-            queueMs +
-            settledMs
+            measuredSnapshotMs + commandLogMs + intentMs + queueMs + settledMs
           try {
             options.report({
               sessionId,
-              message: `Slow store work routing-admission session=${sessionId} commandId=${id} startedAt=${new Date(now - elapsed).toISOString()} endedAt=${new Date(now).toISOString()} elapsedMs=${elapsed.toFixed(1)} sessionSnapshotMs=${(snapshotMs + recoverySnapshotMs).toFixed(1)} commandLogMs=${commandLogMs.toFixed(1)} commandStoresOpened=${storesOpened} intentAppendPublishMs=${intentMs.toFixed(1)} queueAppendPublishMs=${queueMs.toFixed(1)} settledAppendPublishMs=${settledMs.toFixed(1)} observedSyncMs=${syncMs.toFixed(1)} deliveryElapsedMs=${deliveryMs.toFixed(1)} otherElapsedMs=${Math.max(0, elapsed - syncMs - deliveryMs).toFixed(1)}`
+              message: `Slow store work routing-admission session=${sessionId} commandId=${id} startedAt=${new Date(now - elapsed).toISOString()} endedAt=${new Date(now).toISOString()} elapsedMs=${elapsed.toFixed(1)} sessionSnapshotMs=${measuredSnapshotMs.toFixed(1)} commandLogMs=${commandLogMs.toFixed(1)} commandStoresOpened=${storesOpened} intentAppendPublishMs=${intentMs.toFixed(1)} queueAppendPublishMs=${queueMs.toFixed(1)} settledAppendPublishMs=${settledMs.toFixed(1)} observedSyncMs=${syncMs.toFixed(1)} deliveryElapsedMs=${deliveryMs.toFixed(1)} deliverySnapshotMs=${deliverySnapshotMs.toFixed(1)} otherElapsedMs=${Math.max(0, elapsed - syncMs - deliveryMs + deliverySnapshotMs).toFixed(1)}`
             })
           } catch {
             // Diagnostic observers cannot change a send's result.

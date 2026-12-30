@@ -3174,10 +3174,11 @@ export class DurableSessionStore<Body extends JsonValue> {
           performance.now() - start + this.db.openMs + this.db.pragmaMs
         if (syncMs >= 500) {
           const { sessionId, incarnation } = this.definition
+          const endedAt = Date.now()
           try {
             report({
               sessionId,
-              message: `Slow store work appendHistory session=${sessionId} incarnation=${incarnation} syncMs=${syncMs.toFixed(1)} ${this.writeDiagnostics()}`
+              message: `Slow store work appendHistory session=${sessionId} incarnation=${incarnation} startedAt=${new Date(endedAt - syncMs).toISOString()} endedAt=${new Date(endedAt).toISOString()} syncMs=${syncMs.toFixed(1)} ${this.writeDiagnostics()}`
             })
           } catch {
             // Diagnostic observers cannot change a store operation's result.
