@@ -883,12 +883,14 @@ export const readTurnWindow = async (
     const checkpoint = head.checkpoints
       .filter(candidate => candidate.position <= from)
       .at(-1)
+    const readCheckpoint = (key: number) =>
+      asCheckpoint(host.readTurnIndexRow(id, key))
     const row =
       checkpoint === undefined
         ? undefined
-        : cachedRow(() =>
-            asCheckpoint(host.readTurnIndexRow(id, checkpoint.row))
-          )
+        : options.restore
+          ? cachedRow(() => readCheckpoint(checkpoint.row))
+          : readCheckpoint(checkpoint.row)
     check()
     if (
       checkpoint !== undefined &&
@@ -955,7 +957,7 @@ export const readTurnWindow = async (
           entries.push(entry)
           position++
         }
-        check()
+        if (options.restore) check()
         if (position > end) break
         await slice()
       }
@@ -967,7 +969,7 @@ export const readTurnWindow = async (
       budget === undefined
         ? builder.finish()
         : await finishWorkInSlices(builder.finishInSteps(), budget)
-    check()
+    if (options.restore) check()
     // A turn's decision shows its request: one outside the part needs the
     // whole read.
     // Requests a later cut replaced still count, as the whole read finds them.
