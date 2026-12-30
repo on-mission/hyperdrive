@@ -300,7 +300,7 @@ test('a configure failure does not leave startup recording on', async () => {
     configure() {
       throw new Error('configure failed')
     }
-  } as Provider
+  } as unknown as Provider
   const reports: Diagnostic[] = []
   await expect(
     createSessionManager({
