@@ -21,6 +21,36 @@ import { connectKeeper, spawnKeeper } from '../client.js'
 
 const keeperBinary = inject('hyperKeeperBinary')
 
+test('rejects an oversized launch header without exposing environment values', async () => {
+  const secret = 'environment-value-must-not-appear'
+  let error: unknown
+  try {
+    await spawnKeeper({
+      keeperBinary: '/keeper-must-not-start',
+      incarnation,
+      sessionDirectory: '/session',
+      socketRoot: '/socket',
+      diagnosticLog: '/diagnostic.log',
+      recordCapBytes: null,
+      launch: {
+        command: 'agent',
+        args: [],
+        cwd: '/',
+        env: { LARGE: secret + 'x'.repeat(129 * 1024) },
+        channels: [{ type: 'stdio', id: stdioChannel }]
+      }
+    })
+  } catch (caught) {
+    error = caught
+  }
+  expect(error).toBeInstanceOf(Error)
+  if (!(error instanceof Error)) throw new Error('Expected an error.')
+  expect(error.message).toMatch(
+    /^The launch header is \d+ bytes \(environment \d+ bytes, arguments 2 bytes\); this build of Keeper accepts up to 65,536 bytes\.$/
+  )
+  expect(error.message).not.toContain(secret)
+})
+
 const echo = `
   const input = require('node:readline').createInterface({ input: process.stdin });
   input.on('line', line => {
