@@ -426,11 +426,13 @@ export const createSessionFiles = (options: {
   }
   const withEach = <T>(
     id: SessionId,
-    read: (store: Store) => readonly T[]
-  ): T[] => {
+    read: (store: Store) => readonly T[],
+    countStores = false
+  ): T[] & { storesOpened?: number } => {
     const index = open(id)
     try {
-      const matches = [...read(index)]
+      const matches: T[] & { storesOpened?: number } = [...read(index)]
+      if (countStores) matches.storesOpened = 1
       const promotion = index.promotion()
       if (promotion === undefined) return matches
       for (const plan of index.replacements()) {
@@ -442,6 +444,7 @@ export const createSessionFiles = (options: {
           continue
         const store = open(id, plan.result.to)
         try {
+          if (matches.storesOpened !== undefined) matches.storesOpened++
           matches.push(...read(store))
         } finally {
           store.close()

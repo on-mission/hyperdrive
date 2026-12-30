@@ -95,7 +95,7 @@ import type { SendResult } from '../host/send/types.js'
 import type { HistoryRaw } from '../host/session-store.js'
 import type { StoreMigrationProgress } from '../host/store-migrations/stores.js'
 import { storeOpenFailure } from '../host/store-migrations/stores.js'
-import { type StoreSlice, slowWork, storeWork } from '../host/store-work.js'
+import { type StoreSlice, storeWork } from '../host/store-work.js'
 import { timeSlice } from '../host/time-slice.js'
 import type { RequestId } from '../keeper/record.js'
 import { dataFolder } from '../platform/data-folder.js'
@@ -420,10 +420,21 @@ export const createSessionManagerForKeeper = async (
         raw: value
       })
     })
-  const commandLog = (sessionId: string, commandId: string): LogEntry[] => {
+  const commandLog = (
+    sessionId: string,
+    commandId: string,
+    countStores = false
+  ) => {
     const id = asId(sessionId)
     if (!hasSession(id)) history(sessionId)
-    return indexedEntries(id, host.commandEvents(id, commandId))
+    const saved = host.commandEvents(id, commandId, countStores)
+    const entries: LogEntry[] & { storesOpened?: number } = indexedEntries(
+      id,
+      saved
+    )
+    if (saved.storesOpened !== undefined)
+      entries.storesOpened = saved.storesOpened
+    return entries
   }
   const nameModel = (provider: string, model: string): NamedModel =>
     options.nameModel?.(provider, model) ??
@@ -2472,9 +2483,11 @@ export const createSessionManagerForKeeper = async (
     generation?: number,
     waitForRecovery = false
   ) => {
+    const started = options.report === undefined ? undefined : performance.now()
     const providerId = host.sessionSnapshot({
       sessionId: asId(input.sessionId)
     }).definition.providerId
+    const snapshotMs = started === undefined ? 0 : performance.now() - started
     if (input.images?.length)
       requireImages(providerId, input.sessionId, input.kind ?? 'user')
     const provider = findProvider(options.providers, providerId)
@@ -2484,13 +2497,8 @@ export const createSessionManagerForKeeper = async (
         role: input.kind ?? 'user',
         sessionId: input.sessionId
       })
-    return slowWork(
-      options.report,
-      'routing-admission',
-      input.sessionId,
-      () =>
-        host.duringWork(() => routing.send(input, generation, waitForRecovery)),
-      input.commandId
+    return host.duringWork(() =>
+      routing.send(input, generation, waitForRecovery, started, snapshotMs)
     )
   }
   const scratches = new Set(opened.scratches.map(item => item.sessionId))

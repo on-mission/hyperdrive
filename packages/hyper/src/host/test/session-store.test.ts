@@ -14,7 +14,7 @@ import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { serialize } from 'node:v8'
 import { Worker } from 'node:worker_threads'
-import { expect, test } from 'vitest'
+import { expect, test, vi } from 'vitest'
 import type { SessionId } from '../../events/values.js'
 import { HyperFailure } from '../../failure.js'
 import type { Incarnation, RequestId, SourceKey } from '../../keeper/record.js'
@@ -29,6 +29,69 @@ import {
 } from '../session-store.js'
 
 const testSession = 'session' as SessionId
+
+test('slow appends report store spans and extended SQLite errors without saved payloads', () => {
+  const directory = mkdtempSync(join(testTempRoot(), 'hyper-write-spans-'))
+  const store = DurableSessionStore.create(directory, {
+    sessionId: testSession,
+    providerId: 'fake',
+    bodyVersion: 1,
+    settings: {},
+    incarnation,
+    declaredTools: { tools: [], hash: 'empty' }
+  })
+  const report = vi.fn()
+  const clock = vi.spyOn(performance, 'now')
+  try {
+    clock.mockReturnValue(10)
+    store.appendHistory(
+      'fast',
+      [{ id: 'fast', text: 'private fixture contents' }],
+      report
+    )
+    expect(report).not.toHaveBeenCalled()
+    let now = 0
+    clock.mockImplementation(() => {
+      now += 100
+      return now
+    })
+    store.appendHistory(
+      'slow',
+      [{ id: 'slow', text: 'private fixture contents' }],
+      report
+    )
+    expect(report).toHaveBeenCalledExactlyOnceWith({
+      sessionId: testSession,
+      message: expect.stringMatching(
+        /connectionId=\d+ .*journalMode=persist openMs=.+ beginSqlMs=100\.0 rawInsertMs=0\.0 mainInsertMs=100\.0 lookupInsertMs=100\.0 commitSqlMs=100\.0$/u
+      )
+    })
+    const db = new DatabaseSync(join(directory, 'session.sqlite'))
+    try {
+      db.exec(
+        "CREATE TRIGGER fail_history BEFORE INSERT ON history BEGIN SELECT raise(ABORT, 'private error'); END"
+      )
+    } finally {
+      db.close()
+    }
+    expect(() =>
+      store.appendHistory(
+        'failed',
+        [{ id: 'failed', text: 'private fixture contents' }],
+        report
+      )
+    ).toThrow()
+    expect(report.mock.lastCall?.[0].message).toMatch(
+      /sqliteExtendedCode=1811/u
+    )
+    for (const [message] of report.mock.calls)
+      expect(message.message).not.toContain('private')
+  } finally {
+    clock.mockRestore()
+    store.close()
+    rmSync(directory, { recursive: true, force: true })
+  }
+})
 
 test('stores keep their rollback journal between commits', () => {
   const directory = mkdtempSync(join(testTempRoot(), 'hyper-journal-'))

@@ -134,7 +134,7 @@ export const drive = async (
           )
         } finally {
           finishActivity?.()
-          timing?.finish()
+          timing?.finish(undefined, undefined, store)
         }
         if (pending != null && store.state().pendingHandoff === null)
           onHandoffDelivered(pending)
