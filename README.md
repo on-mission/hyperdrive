@@ -25,20 +25,20 @@ You also need:
 ```ts
 import { codex, createSessionManager } from '@on-mission/hyperdrive'
 
-const manager = await createSessionManager({
+const hyper = await createSessionManager({
   dataDirectory: './hyper-data',
   providers: [codex({ clientName: 'my-app' })]
 })
-const { status } = await manager.status({ provider: 'codex' })
+const { status } = await hyper.status({ provider: 'codex' })
 if (status === 'not-installed' || status === 'not-signed-in') {
-  await manager.close()
+  await hyper.close()
   throw new Error(`Codex is ${status}.`)
 }
 
-const { models, defaultModelId } = await manager.listCatalogue({
+const { models, defaultModelId } = await hyper.listCatalogue({
   provider: 'codex'
 })
-const { sessionId } = await manager.startSession({
+const { sessionId } = await hyper.startSession({
   provider: 'codex',
   folder: process.cwd(),
   model: defaultModelId ?? models[0]!.id,
@@ -46,13 +46,13 @@ const { sessionId } = await manager.startSession({
 })
 
 const finished = Promise.withResolvers<void>()
-await manager.subscribe({ sessionId, after: null }, entry => {
+await hyper.subscribe({ sessionId, after: null }, entry => {
   if (entry.type === 'text.delta') process.stdout.write(entry.text)
   if (entry.type === 'text.completed') console.log()
   if (entry.type === 'turn.completed') finished.resolve()
 })
 await finished.promise
-await manager.close()
+await hyper.close()
 ```
 
 Save it as `quickstart.mts` and run `node quickstart.mts`. The package is ESM only: to use a `.ts` or `.js` file instead, set `"type": "module"` in your `package.json`, which `npm init -y` doesn't do.
@@ -131,38 +131,38 @@ const all = await createSessionManager({
 
 ```ts
 // Is it installed, signed in and new enough? Asked fresh each time.
-await manager.status({ provider: 'codex' })
+await hyper.status({ provider: 'codex' })
 // → { status: 'ready', email, plan, … } or { status: 'not-installed' }, …
 
 // How it can be installed and signed in to on this machine. Changes nothing.
-await manager.setup({ provider: 'codex' })
+await hyper.setup({ provider: 'codex' })
 // → { offer, signIn, … }
 
 // Run the vendor's installer. For Claude and Cursor, also fetch the SDK.
-await manager.install({ provider: 'codex' })
+await hyper.install({ provider: 'codex' })
 // → { outcome: 'started', run }, 'not-needed' or 'not-offered'
 
 // Stop an install that is running.
-await manager.cancelInstall({ provider: 'codex', runId })
+await hyper.cancelInstall({ provider: 'codex', runId })
 
 // Is there a newer version of the vendor's tool?
-await manager.checkForUpdate({ provider: 'codex' })
+await hyper.checkForUpdate({ provider: 'codex' })
 // → { current, latest, available }, or null when the provider can't say
 
 // Start the vendor's sign-in and get what the person must open.
-await manager.startSignIn({ provider: 'codex' })
+await hyper.startSignIn({ provider: 'codex' })
 // → { url, code?, finished }
 
 // Hand over a code the vendor asks for after the link was opened.
-await manager.submitSignIn({ provider: 'claude', inputs: { code } })
+await hyper.submitSignIn({ provider: 'claude', inputs: { code } })
 
 // The models this account can use, and each model's settings.
-await manager.listCatalogue({ provider: 'codex', refresh: true })
+await hyper.listCatalogue({ provider: 'codex', refresh: true })
 // → { models, defaultModelId?, … }
 
 // The agent's own slash commands and skills, for a session or for a folder.
-await manager.listCommands({ sessionId })
-await manager.listCommands({ provider: 'codex', folder: process.cwd() })
+await hyper.listCommands({ sessionId })
+await hyper.listCommands({ provider: 'codex', folder: process.cwd() })
 // → { commands, raw }
 ```
 
@@ -172,7 +172,7 @@ You can also [write your own provider](docs/writing-a-provider.md). Any object t
 
 ```ts
 // Start a conversation with its first message.
-await manager.startSession({
+await hyper.startSession({
   provider: 'codex',
   folder: process.cwd(),
   model,
@@ -184,38 +184,38 @@ await manager.startSession({
 // → { sessionId }
 
 // Send a message. It starts a turn, or waits for the running one to end.
-await manager.send({ sessionId, prompt: 'Now update the changelog.' })
+await hyper.send({ sessionId, prompt: 'Now update the changelog.' })
 // → 'queued'
 
 // Act now: steer the running turn, answer the open question, or start a turn.
-await manager.send({ sessionId, prompt: 'Skip the docs folder.', queue: false })
+await hyper.send({ sessionId, prompt: 'Skip the docs folder.', queue: false })
 // → 'steered', 'answered', 'handed-over' or 'started'
 
 // Interrupt the running turn. The session stays usable.
-await manager.stop({ sessionId, commandId })
+await hyper.stop({ sessionId, commandId })
 // → 'stopped' or 'idle'
 
 // Let waiting messages go again after a stop or a reopen.
-await manager.releaseQueue({ sessionId, commandId })
+await hyper.releaseQueue({ sessionId, commandId })
 // → 'released' or 'idle'
 
 // Ask the agent to carry on a turn that was cut off, with no new message.
-await manager.continueTurn({ sessionId })
+await hyper.continueTurn({ sessionId })
 // → 'handed-over' or 'started'
 
 // Change the model or its settings, such as effort or permission level.
-await manager.changeSelection({ sessionId, model, settings: { effort: 'high' } })
+await hyper.changeSelection({ sessionId, model, settings: { effort: 'high' } })
 // → { model, settings }
 
 // One session's current state.
-await manager.getSession({ sessionId })
+await hyper.getSession({ sessionId })
 // → { state: 'idle' | 'working' | 'waiting' | 'failed', openApprovalIds, … }
 
 // Every saved session.
-await manager.listSessions()
+await hyper.listSessions()
 
 // Stop a session's agent, and delete the session with its saved history.
-await manager.deleteSession({ sessionId })
+await hyper.deleteSession({ sessionId })
 ```
 
 `commandId` is an id you pick, for example with `crypto.randomUUID()`. Repeating a call with the same one never does the work twice. Most calls accept it.
@@ -225,34 +225,34 @@ await manager.deleteSession({ sessionId })
 ```ts
 // Replay the log from a point, then keep following it live.
 // `after` is an entry id, null for the start, or 'end' for new entries only.
-const unsubscribe = await manager.subscribe(
+const unsubscribe = await hyper.subscribe(
   { sessionId, after: null },
   entry => console.log(entry.type)
 )
 unsubscribe()
 
 // Follow only some types, or add the agent's own messages exactly as sent.
-await manager.subscribe(
+await hyper.subscribe(
   { sessionId, after: 'end', types: ['text.delta', 'turn.completed'] },
   entry => console.log(entry.type)
 )
-await manager.subscribe({ sessionId, after: 'end', raw: true }, entry => {
+await hyper.subscribe({ sessionId, after: 'end', raw: true }, entry => {
   if (entry.type === 'raw') console.log(entry.frame)
 })
 
 // Read the last 20 messages with the entries around them, then page back.
-await manager.read({ sessionId, messages: 20 }, entry => console.log(entry.type))
-await manager.read(
+await hyper.read({ sessionId, messages: 20 }, entry => console.log(entry.type))
+await hyper.read(
   { sessionId, messages: 20, before: messageId },
   entry => console.log(entry.type)
 )
 // → { older, newer }
 
 // The conversation as turns, one at a time: what was asked, the final answer.
-for await (const part of manager.readTurns({ sessionId })) console.log(part.kind)
+for await (const part of hyper.readTurns({ sessionId })) console.log(part.kind)
 
 // The whole conversation in memory: messages, answers and tool calls.
-await manager.readConversation({ sessionId })
+await hyper.readConversation({ sessionId })
 // → { items, turns }
 ```
 
@@ -262,11 +262,11 @@ Requests arrive as `approval.requested` and `question` entries, with the agent's
 
 ```ts
 // Answer an approval with one of the choices the agent offered.
-await manager.answerApproval({ sessionId, approvalId, choiceId, commandId })
+await hyper.answerApproval({ sessionId, approvalId, choiceId, commandId })
 // → { outcome }
 
 // Answer everything the agent asked, in one go, by question id.
-await manager.answerQuestion({
+await hyper.answerQuestion({
   sessionId,
   questionId,
   answers: { [question.id]: { options: ['Yes'] } }
@@ -274,7 +274,7 @@ await manager.answerQuestion({
 // → { outcome: 'answered', … }
 
 // Say that no answer is coming.
-await manager.declineQuestion({ sessionId, questionId })
+await hyper.declineQuestion({ sessionId, questionId })
 // → { outcome: 'declined', … }
 ```
 
@@ -284,28 +284,28 @@ await manager.declineQuestion({ sessionId, questionId })
 
 ```ts
 // Copy a conversation into a new session, up to a turn or as it stands now.
-await manager.forkSession({ sessionId, throughTurn: turnId })
+await hyper.forkSession({ sessionId, throughTurn: turnId })
 // → { sessionId, ephemeral }
 
 // Go back to a message. Its turn, and all after it, leave the conversation.
-await manager.restoreTo({ sessionId, at: { messageId } })
+await hyper.restoreTo({ sessionId, at: { messageId } })
 // → { restoredMessageText, … }
 
 // Replace the turns before a message with a summary, and carry on.
 // `below` instead of `above` replaces that message's turn and those after it.
-await manager.summarize({ sessionId, above: { messageId } })
+await hyper.summarize({ sessionId, above: { messageId } })
 // → { summary, … }
 
 // Only write a summary. The conversation doesn't change.
-await manager.summarizeRange({ sessionId, below: { messageId }, words: 200 })
+await hyper.summarizeRange({ sessionId, below: { messageId }, words: 200 })
 // → { text }
 
 // Ask the agent to shrink its own context, its own way.
-await manager.compact({ sessionId })
+await hyper.compact({ sessionId })
 // → { outcome, … }
 
 // Ask a side question. It sees the conversation, and doesn't become part of it.
-await manager.ask({ sessionId, prompt: 'Which files did you change?' })
+await hyper.ask({ sessionId, prompt: 'Which files did you change?' })
 // → { text, usage? }
 ```
 
@@ -315,15 +315,15 @@ Moving to another provider takes the text that tells the new agent what happened
 import { formatHandoff } from '@on-mission/hyperdrive'
 
 // What a move would carry over. Changes nothing.
-await manager.planSwitch({ sessionId, provider: 'claude' })
+await hyper.planSwitch({ sessionId, provider: 'claude' })
 // → { mode, fromTurn, toTurn, … }
 
 // Write that text, with every turn whole. Changes nothing.
-const handoff = await manager.handoff({ sessionId, provider: 'claude' })
+const handoff = await hyper.handoff({ sessionId, provider: 'claude' })
 // → { text, throughEventId, … }
 
 // Move the conversation, with that text or your own.
-await manager.switchSession({
+await hyper.switchSession({
   sessionId,
   provider: 'claude',
   model: claudeModel,
@@ -334,7 +334,7 @@ await manager.switchSession({
 
 // Or build the text yourself, from the turns you pick and your own limits.
 const parts = []
-for await (const part of manager.readTurns({ sessionId })) parts.push(part)
+for await (const part of hyper.readTurns({ sessionId })) parts.push(part)
 formatHandoff(parts, { limits: { messageChars: 10_000, lastTurns: 200 } })
 // → { text, included, leftOut }
 ```
@@ -343,7 +343,7 @@ formatHandoff(parts, { limits: { messageChars: 10_000, lastTurns: 200 } })
 
 ```ts
 // Let go of the folder, and leave the agents running in the background.
-await manager.detach()
+await hyper.detach()
 
 // Take them back: open the same folder, in this program or a new one.
 const reopened = await createSessionManager({
@@ -379,15 +379,15 @@ import {
 } from '@on-mission/hyperdrive'
 
 // Let other processes on this machine use the same manager.
-const served = await serveSessionManager(manager)
+const served = await serveSessionManager(hyper)
 // → { port, endpointFile, close }
 
 // In the other process: a manager without `close` and `detach`.
-await connectSessionManager({ dataDirectory: manager.dataDirectory })
+await connectSessionManager({ dataDirectory: hyper.dataDirectory })
 
 // Before you update Hyper: what the running agents use, what a release can take
 // over, and which saved sessions it will upgrade when it opens the folder.
-await manager.versionsInUse()
+await hyper.versionsInUse()
 takeoverCompatibility()
 storesToMigrate('./hyper-data')
 ```
@@ -396,11 +396,11 @@ storesToMigrate('./hyper-data')
 
 ```ts
 // How much of the plan is used, asked now.
-await manager.planLimits({ provider: 'codex' })
+await hyper.planLimits({ provider: 'codex' })
 // → { plan, windows, credits, raw }, or null when there are none to report
 
 // Everything the person used, from the agents' own files, in Hyper or not.
-await manager.usageHistory({ timeZone: 'UTC' })
+await hyper.usageHistory({ timeZone: 'UTC' })
 // → { rows, hourly, sources, … }
 ```
 
@@ -412,7 +412,7 @@ await manager.usageHistory({ timeZone: 'UTC' })
 import { describeFailure, HyperFailure } from '@on-mission/hyperdrive'
 
 try {
-  await manager.send({ sessionId, prompt: 'Continue.' })
+  await hyper.send({ sessionId, prompt: 'Continue.' })
 } catch (error) {
   // Every failed call throws one kind of error.
   if (error instanceof HyperFailure) {
@@ -457,11 +457,11 @@ await withTools.setHostTools({ sessionId, hostTools: ['search'] })
 // → { changed, applies: 'now' | 'next-message' }
 
 // Read a page that an MCP tool wants to show the person.
-await manager.readResource({ sessionId, server, uri })
+await hyper.readResource({ sessionId, server, uri })
 // → { contents, raw }
 
 // Let that page call a tool. The model doesn't see it.
-await manager.callTool({ sessionId, server, tool: 'refresh', arguments: {} })
+await hyper.callTool({ sessionId, server, tool: 'refresh', arguments: {} })
 // → { content, raw }
 ```
 
@@ -471,14 +471,14 @@ The agent keeps working until it judges the goal met.
 
 ```ts
 // Give it a goal, with a token budget where the agent takes one.
-await manager.setGoal({ sessionId, objective: 'All tests pass.' })
+await hyper.setGoal({ sessionId, objective: 'All tests pass.' })
 
 // Keep the goal, but stop pursuing it. Then pursue it again.
-await manager.pauseGoal({ sessionId })
-await manager.resumeGoal({ sessionId })
+await hyper.pauseGoal({ sessionId })
+await hyper.resumeGoal({ sessionId })
 
 // Drop it.
-await manager.clearGoal({ sessionId })
+await hyper.clearGoal({ sessionId })
 ```
 
 ### Background work
@@ -487,21 +487,21 @@ Tasks, schedules and queued messages that the agent itself is holding.
 
 ```ts
 // What it is holding.
-await manager.listWork({ sessionId })
+await hyper.listWork({ sessionId })
 // → { work }
 
 // One task's output.
-await manager.readWorkOutput({ sessionId, workId })
+await hyper.readWorkOutput({ sessionId, workId })
 // → { output, … }
 
 // Cancel one item, or everything.
-await manager.cancelWork({ sessionId, workId })
-await manager.cancelAllWork({ sessionId })
+await hyper.cancelWork({ sessionId, workId })
+await hyper.cancelAllWork({ sessionId })
 
 // The agent's own queued messages: reorder, rewrite, or start one now.
-await manager.reorderWork({ sessionId, workIds: [otherWorkId, workId] })
-await manager.editWork({ sessionId, workId, text: 'Run the linter first.' })
-await manager.startWork({ sessionId, workId })
+await hyper.reorderWork({ sessionId, workIds: [otherWorkId, workId] })
+await hyper.editWork({ sessionId, workId, text: 'Run the linter first.' })
+await hyper.startWork({ sessionId, workId })
 ```
 
 ## Learn more
