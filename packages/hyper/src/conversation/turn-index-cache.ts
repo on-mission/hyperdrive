@@ -1020,8 +1020,9 @@ export const readTurnWindow = async (
       ...(head.settings === undefined ? {} : { settings: head.settings })
     }
   }
-  // A decision in range whose request lies earlier: start a checkpoint
-  // earlier, as far back as the log's start.
+  // Rewind for a decision's missing request or a restore dependency
+  // that reaches the requested interval. A retained turn intersecting
+  // only the checkpoint prelude is already carried by the builder.
   for (let from = start; ; ) {
     const checkpoint = head.checkpoints
       .filter(candidate => candidate.position <= from)
@@ -1029,7 +1030,7 @@ export const readTurnWindow = async (
     const offset = checkpoint?.position ?? 0
     if (
       !options.restore ||
-      (!head.turns.some(span => span.first < offset && span.last >= offset) &&
+      (!head.turns.some(span => span.first < offset && span.last >= start) &&
         !head.cuts.some(
           cut => cut.at >= offset && cut.at <= end && cut.smallest < offset
         ))
