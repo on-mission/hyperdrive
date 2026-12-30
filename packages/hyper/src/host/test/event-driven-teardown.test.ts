@@ -663,6 +663,7 @@ const exitBeforeOutcome = async (
     }),
     onFailure
   )
+  const close = vi.fn()
   const connect = connectKeeper.getMockImplementation()!
   connectKeeper.mockImplementation(async () => {
     // A stopped Keeper has removed its socket.
@@ -672,6 +673,7 @@ const exitBeforeOutcome = async (
     return {
       ...port,
       ...release,
+      close,
       watch: (from: number) => {
         watch.count += 1
         if (watch.lost) throw new Error('it was lost')
@@ -697,7 +699,8 @@ const exitBeforeOutcome = async (
     onFailure,
     watch,
     saved,
-    running
+    running,
+    close
   }
 }
 
@@ -796,6 +799,57 @@ const exitingAfterRetry = async () => {
   await vi.waitFor(() => expect(openClient).toHaveBeenCalled())
   return { ...exit, gone }
 }
+
+/** The Keeper accepted a retried Stop, and has not replied yet. */
+const retryAwaitingReply = async () => {
+  openClient.mockReset()
+  openClient.mockImplementation(async () => ({ close() {} }))
+  const reply = Promise.withResolvers<void>()
+  cleanup.push(async () => reply.resolve())
+  const exit = await exitBeforeOutcome(false, (keeper, stopKeeper, running) => {
+    running.pid = process.pid
+    const accept = stopKeeper.getMockImplementation()!
+    stopKeeper.mockRejectedValueOnce(new Error('refused'))
+    stopKeeper.mockImplementationOnce(async () => {
+      await accept()
+      await reply.promise
+    })
+    keeper.completeNext('written')
+  })
+  await vi.waitFor(() => expect(exit.atStop).toEqual([exit.outcome]))
+  return { ...exit, reply }
+}
+
+test.each([
+  'stopAgent',
+  'deleteSession'
+] as const)('%s joins a retried stop the Keeper has not replied to, then waits for its exit', async call => {
+  const { host, stopKeeper, onFailure, reply, running, close } =
+    await retryAwaitingReply()
+  const connects = connectKeeper.mock.calls.length
+  const closes = close.mock.calls.length
+  const ended = vi.fn()
+  const taking: Promise<unknown> = host[call]({ sessionId })
+  void taking.then(ended, ended)
+  const pause = () => new Promise(resolve => setTimeout(resolve, 100))
+  await pause()
+  expect(connectKeeper).toHaveBeenCalledTimes(connects)
+  expect(close).toHaveBeenCalledTimes(closes)
+  reply.resolve()
+  await pause()
+  expect(ended).not.toHaveBeenCalled()
+  running.pid = 2_147_483_647
+  await expect(taking).resolves.toMatchObject({ ok: true })
+  expect(stopKeeper).toHaveBeenCalledTimes(2)
+  expect(onFailure).not.toHaveBeenCalled()
+})
+
+test('release closes the connection of a retried stop the Keeper has not replied to', async () => {
+  const { host, close } = await retryAwaitingReply()
+  const closes = close.mock.calls.length
+  await host.release()
+  expect(close).toHaveBeenCalledTimes(closes + 1)
+})
 
 test('release ends the wait for a Keeper to exit after a retried stop', async () => {
   const { host } = await exitingAfterRetry()

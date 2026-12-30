@@ -323,12 +323,12 @@ export const createAgentRunner = ({
       once: true
     })
     const stopEnded = async () => {
-      const asked = await processes.stopEnded(
+      const failed = await processes.stopEnded(
         store.directory,
         live.controller.signal,
         lifecycle.attachSignal()
       )
-      if (!asked) live.stopFailed = true
+      if (failed !== null) live.stopFailed = true
     }
     live.result = drive(provider, {
       socketRoot,

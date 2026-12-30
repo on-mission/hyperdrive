@@ -19,21 +19,20 @@ const fixture = (attach: () => AttachOne, lost = true) => {
     return result
   })
   const onFailure = vi.fn()
-  const keeper = { close: vi.fn() }
-  const connect = vi.fn(async (): Promise<typeof keeper | null> => keeper)
-  const stop = vi.fn(async () => {})
+  const stopEnded = vi.fn(async (): Promise<{ error: unknown } | null> => null)
   const retries = createExitRetries({
     attachOne,
     onFailure,
-    processes: { connect, stop } as never,
+    processes: { stopEnded, exited: async () => {} },
     lifecycle: {
       acceptsCommands: () => true,
+      attachSignal: () => undefined,
       hostSignal: () => new AbortController().signal
     }
   })
   const start = () =>
     retries.keeperLost(sessionId, failure('watch-closed', 'lost').failure, true)
-  return { attachOne, onFailure, retries, start, keeper, connect, stop }
+  return { attachOne, onFailure, retries, start, stopEnded }
 }
 
 test('retries at once, then backs off to a minute, and reports only a new failure', async () => {
@@ -101,24 +100,18 @@ test('does not repeat a failure that did not lose the Keeper', async () => {
 })
 
 test('retries only the stop until the Keeper is gone', async () => {
-  const { attachOne, onFailure, retries, connect, stop, keeper } = fixture(() =>
+  const { attachOne, onFailure, retries, stopEnded } = fixture(() =>
     failed('lost')
   )
-  stop.mockRejectedValueOnce(new Error('refused'))
-  stop.mockRejectedValueOnce(new Error('refused'))
+  stopEnded.mockResolvedValueOnce({ error: new Error('refused') })
+  stopEnded.mockResolvedValueOnce({ error: new Error('refused') })
   retries.stopFailed(sessionId, 'directory')
   // The attachment that saved the record reports only after it.
   retries.saved(sessionId)
   await vi.advanceTimersByTimeAsync(3000)
-  expect(stop).toHaveBeenCalledTimes(3)
-  expect(keeper.close).toHaveBeenCalledTimes(3)
+  expect(stopEnded).toHaveBeenCalledTimes(3)
   expect(onFailure).toHaveBeenCalledOnce()
   await vi.advanceTimersByTimeAsync(300_000)
-  expect(connect).toHaveBeenCalledTimes(3)
-  connect.mockResolvedValue(null)
-  retries.stopFailed(sessionId, 'directory')
-  await vi.advanceTimersByTimeAsync(300_000)
-  expect(connect).toHaveBeenCalledTimes(4)
-  expect(stop).toHaveBeenCalledTimes(3)
+  expect(stopEnded).toHaveBeenCalledTimes(3)
   expect(attachOne).not.toHaveBeenCalled()
 })

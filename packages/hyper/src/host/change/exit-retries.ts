@@ -37,8 +37,8 @@ export const createExitRetries = ({
   onFailure
 }: {
   attachOne: (id: SessionId, signal: AbortSignal) => Promise<AttachOne>
-  processes: Pick<KeeperProcesses, 'connect' | 'stop'>
-  lifecycle: Pick<Lifecycle, 'acceptsCommands' | 'hostSignal'>
+  processes: Pick<KeeperProcesses, 'exited' | 'stopEnded'>
+  lifecycle: Pick<Lifecycle, 'acceptsCommands' | 'attachSignal' | 'hostSignal'>
   onFailure: HostHooks['onFailure']
 }) => {
   const retries = new Map<SessionId, Retry>()
@@ -84,19 +84,20 @@ export const createExitRetries = ({
     }
   }
 
+  /**
+   * Once the stop is sent, only a release takes its connection away: whoever
+   * takes over waits for its reply, then for the Keeper to exit. A second stop
+   * could lose its own reply to the first.
+   */
   const stop = async (directory: string, signal: AbortSignal) => {
-    const keeper = await processes.connect(directory, signal)
-    if (keeper === null) return
-    const close = () => keeper.close()
-    signal.addEventListener('abort', close, { once: true })
-    try {
-      signal.throwIfAborted()
-      // The signal ends the wait for the exit too.
-      await processes.stop(keeper, undefined, undefined, signal, signal)
-    } finally {
-      signal.removeEventListener('abort', close)
-      close()
-    }
+    await processes.exited(directory, signal)
+    const failure = await processes.stopEnded(
+      directory,
+      signal,
+      lifecycle.attachSignal()
+    )
+    if (failure !== null) throw failure.error
+    await processes.exited(directory, signal)
   }
 
   /** Whether to try again. */

@@ -40,7 +40,6 @@ export const createKeeperProcesses = (options: {
   const ending = new Map<string, Promise<void>>()
   // Keepers that acknowledged a stop and may still be exiting, by folder.
   const stopped = new Map<string, KeeperDescriptor>()
-  const folders = new WeakMap<KeeperClient, string>()
 
   // Whether a failed connection shows the Keeper gone from its address:
   // nothing is there, or another Keeper answered.
@@ -71,6 +70,17 @@ export const createKeeperProcesses = (options: {
       return error instanceof Error && 'code' in error && error.code === 'ESRCH'
     }
   }
+
+  /** Null when the folder's Keeper is gone. */
+  const reach = (
+    directory: string,
+    signal?: AbortSignal
+  ): Promise<KeeperClient | null> =>
+    connectKeeper(directory, signal).catch(async error => {
+      signal?.throwIfAborted()
+      if (await keeperGone(directory, error)) return null
+      throw error
+    })
 
   const releasedEarly = () =>
     new HyperFailure(
@@ -128,15 +138,7 @@ export const createKeeperProcesses = (options: {
     signal?: AbortSignal
   ): Promise<KeeperClient | null> => {
     await exited(directory, signal)
-    try {
-      const keeper = await connectKeeper(directory, signal)
-      if (keeper !== null) folders.set(keeper, directory)
-      return keeper
-    } catch (error) {
-      signal?.throwIfAborted()
-      if (await keeperGone(directory, error)) return null
-      throw error
-    }
+    return reach(directory, signal)
   }
 
   // Refusals that say the agent can take no more writes.
@@ -227,8 +229,7 @@ export const createKeeperProcesses = (options: {
 
   /**
    * Stops a Keeper and waits until it has exited. `signal` ends the wait for
-   * the agent's running work, `released` the wait for the exit. After that the
-   * next connect to the folder waits instead.
+   * the agent's running work, `released` the wait for the exit.
    */
   const stop = async (
     keeper: KeeperClient,
@@ -245,14 +246,9 @@ export const createKeeperProcesses = (options: {
       sent?.('error', error)
       throw error
     }
-    const { descriptor } = keeper
-    const directory = folders.get(keeper)
-    if (directory !== undefined) stopped.set(directory, descriptor)
     const left = diagnostic?.('keeper-exit')
     try {
-      await exit(descriptor, released)
-      if (directory !== undefined && stopped.get(directory) === descriptor)
-        stopped.delete(directory)
+      await exit(keeper.descriptor, released)
       left?.()
     } catch (error) {
       left?.('error', error)
@@ -266,17 +262,18 @@ export const createKeeperProcesses = (options: {
    * abort closes the agent's, and could lose the reply to a stop that was
    * carried out. It does not wait for the Keeper to exit, and an abort ends its
    * wait for the reply, so a pump can always finish. The next connect to the
-   * folder waits instead. False when the stop failed before any abort.
+   * folder waits instead. Gives the error of a stop that failed before any
+   * abort.
    */
   const stopEnded = async (
     directory: string,
     abort: AbortSignal,
     released: AbortSignal | undefined
-  ): Promise<boolean> => {
-    if (abort.aborted) return true
-    let failed = false
+  ): Promise<{ error: unknown } | null> => {
+    if (abort.aborted) return null
+    let failed: { error: unknown } | null = null
     const work = (async () => {
-      const keeper = await connectKeeper(directory, released)
+      const keeper = await reach(directory, released)
       if (keeper === null) return
       const close = () => keeper.close()
       released?.addEventListener('abort', close, { once: true })
@@ -295,15 +292,15 @@ export const createKeeperProcesses = (options: {
     })()
     // One that fails leaves its Keeper to the next connect.
     const over = work
-      .catch(() => {
-        failed = true
+      .catch(error => {
+        failed = { error }
       })
       .finally(() => {
         if (ending.get(directory) === over) ending.delete(directory)
       })
     ending.set(directory, over)
     await settledBefore(over, abort)
-    return !failed
+    return failed
   }
 
   const launch = async (input: {
