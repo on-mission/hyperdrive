@@ -14,6 +14,7 @@ import {
   withSessionSelection
 } from '../conversation/history.js'
 import { cleanupScratch } from '../conversation/scratch.js'
+import { extendTurnIndex } from '../conversation/turn-index-cache.js'
 import { assertIdentifier, createId, identifierSchema } from '../events/id.js'
 import { jsonValueSchema } from '../events/json.js'
 import type { NamedModel } from '../events/model-name.js'
@@ -2166,6 +2167,14 @@ const openSessionManager = async (
       const pending = positionContinuations.get(id)
       if (pending?.epoch === epoch && canResume(pending.through))
         positionContinuations.delete(id)
+    },
+    async (id, rebuild, checkBackground) => {
+      await extendTurnIndex(host, id, {
+        name: nameModel,
+        rebuild,
+        checkBackground,
+        repairRestoreIndex: true
+      })
     }
   )
   const savedSettings = (sessionId: string, value: unknown) => {
@@ -2762,6 +2771,7 @@ const openSessionManager = async (
   const conversation = conversationMethods({
     host,
     reportRejectedEvent,
+    requestTurnIndex: messageTail.requestTurnIndex,
     historyReadActivity(sessionId) {
       const done = messageTail.foreground(sessionId)
       messageTail.firstUse(asId(sessionId))

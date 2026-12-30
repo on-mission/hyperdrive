@@ -276,7 +276,12 @@ export const createMessageTail = (
     id: SessionId,
     epoch: string,
     canResume: (seq: number) => boolean
-  ) => void
+  ) => void,
+  prepareTurnIndex?: (
+    id: SessionId,
+    rebuild: boolean,
+    check: () => void
+  ) => Promise<void>
 ) => {
   let closed = false
   let activeSaver: ReturnType<typeof createMessageTailSaver> | undefined
@@ -314,6 +319,7 @@ export const createMessageTail = (
     sweeps.set(id, { slot: 0, after: undefined })
     queueCleanup(id, 0, 1, releaseCoverageSlot)
   }
+  const turnIndexRequested = new Map<SessionId, boolean>()
   const tailRequested = new Map<SessionId, symbol>()
   const jobs = createHistoryJobScheduler({
     assertOpen,
@@ -1078,6 +1084,18 @@ export const createMessageTail = (
   }
 
   async function prepareSession(id: SessionId, priority: boolean) {
+    const rebuild = turnIndexRequested.get(id)
+    if (rebuild !== undefined) {
+      try {
+        await prepareTurnIndex?.(id, rebuild, () => jobs.check(id))
+        if (turnIndexRequested.get(id) === rebuild)
+          turnIndexRequested.delete(id)
+      } catch (error) {
+        if (isParkedHistoryJob(error)) throw error
+        turnIndexRequested.delete(id)
+        if (!closed) report(`Could not update turn index: ${String(error)}`, id)
+      }
+    }
     const wanted = releaseRequests.get(id)
     if (!tailRequested.has(id) && wanted?.state !== 'queued')
       return runSweep(id)
@@ -1103,7 +1121,7 @@ export const createMessageTail = (
     }
 
     const tail = tailRequested.get(id)
-    let ordinary: 'idle' | void = undefined
+    let ordinary: 'idle' | void
     let retryOrdinary = false
     if (tail !== undefined) {
       try {
@@ -1839,6 +1857,11 @@ export const createMessageTail = (
     read,
     readEntries,
     requestReleases,
+    requestTurnIndex(id: SessionId, rebuild = false) {
+      if (closed || prepareTurnIndex === undefined) return
+      turnIndexRequested.set(id, rebuild || turnIndexRequested.get(id) === true)
+      jobs.request(id)
+    },
     seekCheckpoint,
     async close() {
       closed = true
@@ -1847,6 +1870,7 @@ export const createMessageTail = (
       releaseViews.clear()
       brokenReleases.clear()
       tailRequested.clear()
+      turnIndexRequested.clear()
       sweeps.clear()
       cleanups.clear()
       const finished = jobs.close()
@@ -1881,6 +1905,7 @@ export const createMessageTail = (
       releaseViews.delete(id)
       brokenReleases.delete(id)
       tailRequested.delete(id)
+      turnIndexRequested.delete(id)
       sweeps.delete(id)
       cleanups.delete(id)
       views.delete(id)

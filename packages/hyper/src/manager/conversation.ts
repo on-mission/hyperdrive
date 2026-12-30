@@ -65,6 +65,7 @@ export const conversationMethods = (options: {
   canFork(provider: string): boolean
   canDisableMemory(provider: string): boolean
   validate(sessionId: string): void
+  requestTurnIndex?(sessionId: SessionId, rebuild?: boolean): void
   historyReadActivity?(sessionId: string): () => void
   serialize<T>(sessionId: string, action: () => Promise<T>): Promise<T>
   changed(sessionId: string): void
@@ -351,10 +352,27 @@ export const conversationMethods = (options: {
             )
       return mutating(
         input.sessionId,
-        signal =>
-          measureChangeAsync(diagnostic, 'restore', () =>
-            restoreTo(host, input, { ...operations, diagnostic, signal })
-          ),
+        async signal => {
+          let requested: boolean | undefined
+          try {
+            return await measureChangeAsync(diagnostic, 'restore', () =>
+              restoreTo(host, input, {
+                ...operations,
+                diagnostic,
+                signal,
+                requestTurnIndex: (_id, rebuild = false) => {
+                  requested = rebuild || requested === true
+                }
+              })
+            )
+          } finally {
+            if (requested !== undefined)
+              options.requestTurnIndex?.(
+                input.sessionId as SessionId,
+                requested
+              )
+          }
+        },
         undefined,
         diagnostic
       )

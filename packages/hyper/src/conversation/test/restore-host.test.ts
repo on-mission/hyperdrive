@@ -20,6 +20,7 @@ import { planRestore, type RestoreHost, restoreTo } from '../restore.js'
 import { summarize } from '../summarize.js'
 import { handoff, switchSession } from '../switch.js'
 import { TurnIndex } from '../turn-index.js'
+import { extendTurnIndex } from '../turn-index-cache.js'
 import { entry, reassignedLateSteer, turns } from './history-fixture.js'
 
 const sessionId = 'session-1' as SessionId
@@ -40,28 +41,30 @@ const input = {
   at: { turnId: TurnId.nth(2) }
 }
 
-const fakeHost = (nativeFork: boolean) => {
-  const history: HistoryEntry<JsonValue>[] = [
-    {
-      type: 'batch',
-      cursor: { entry: 1, eventIndex: null },
-      incarnation: source,
-      definition,
-      resume: { vendorSessionId: 'original' },
-      batch: {
-        savedSeq: 1,
-        activeTurnId: null,
-        display: turns(['Keep me', 'Drop me']).map(event => ({
-          type: 'event',
-          key: event.id as SourceKey,
-          event
-        })),
-        raw: [],
-        ends: [],
-        resume: undefined
-      }
+const fakeHost = (
+  nativeFork: boolean,
+  batches = [turns(['Keep me', 'Drop me'])]
+) => {
+  const table = new Map<number, unknown>()
+  const history: HistoryEntry<JsonValue>[] = batches.map((events, index) => ({
+    type: 'batch',
+    cursor: { entry: index + 1, eventIndex: null },
+    incarnation: source,
+    definition,
+    resume: { vendorSessionId: 'original' },
+    batch: {
+      savedSeq: index + 1,
+      activeTurnId: null,
+      display: events.map(event => ({
+        type: 'event',
+        key: event.id as SourceKey,
+        event
+      })),
+      raw: [],
+      ends: [],
+      resume: undefined
     }
-  ]
+  }))
   const saved = new Map<string, ReplacementPlan>()
   const state = {
     forks: 0,
@@ -86,11 +89,19 @@ const fakeHost = (nativeFork: boolean) => {
   const open = (): RestoreHost &
     Pick<
       ReturnType<typeof import('../../host/host.js').createKeeperHost>,
-      'readHistory'
+      'readHistory' | 'readTurnIndexRow' | 'saveTurnIndex'
     > => ({
     historySnapshot: () => ({
       sessionId,
-      segments: [],
+      segments: [
+        {
+          incarnation: undefined,
+          base: 0,
+          last: history.length,
+          rewrite: null,
+          bindings: []
+        }
+      ],
       historyRevision: history.length,
       through: undefined,
       epoch: 'fixture',
@@ -115,6 +126,11 @@ const fakeHost = (nativeFork: boolean) => {
     *historyPages(view, options) {
       const from = options?.after?.entry ?? 0
       for (let i = from; i < view.historyRevision; i++) yield [history[i]!]
+    },
+    readTurnIndexRow: (_id, row) => structuredClone(table.get(row)),
+    saveTurnIndex: (_id, rows, fresh) => {
+      if (fresh) table.clear()
+      for (const row of rows) table.set(row.id, structuredClone(row.value))
     },
     readHistory: () => ({
       entries: [...history],
@@ -478,6 +494,10 @@ test.each([
   const request = { ...input, at: { turnId: TurnId.nth(5) } }
   const before = projectHistory(sessionId, host.readHistory({ sessionId }))
   const whole = planRestore(request, before.entries, before.initialBindingId)
+  await extendTurnIndex(host, sessionId, {
+    every: 3,
+    name: (_provider, model) => unreadModelName(model)
+  })
   const phases: string[] = []
   const result = await restoreTo(host, request, {
     diagnostic: phase => {
@@ -518,9 +538,6 @@ test.each([
   expect(phases.filter(phase => phase === 'generate-handoff')).toHaveLength(
     nativeFork ? 0 : 1
   )
-  expect(phases.filter(phase => phase === 'read-project-history')).toHaveLength(
-    1
-  )
   const final = projectHistory(sessionId, host.readHistory({ sessionId }))
   const suffix = [marker]
   if (!nativeFork && marker !== undefined)
@@ -538,6 +555,8 @@ test.each([
   expect(
     projectHistory(sessionId, host.readHistory({ sessionId })).entries
   ).toEqual(final.entries)
+  expect(phases).toContain('read-restore-window')
+  expect(phases).not.toContain('read-project-history')
 })
 
 test('repeating a restore after a crash continues the recorded fork without replanning', async () => {
@@ -807,4 +826,153 @@ test.each([
       options
     )
   ).resolves.toMatchObject({ delivery: { state: 'pending' } })
+})
+
+test.each([
+  true,
+  false
+])('indexed restore matches the whole plan with native fork %s', async native => {
+  const count = process.env.HYPER_RESTORE_MEASURE === '1' && native ? 7200 : 80
+  const log = turns(Array.from({ length: count }, (_, i) => `message ${i}`))
+  const pivot = count - 2
+  const late = entry('late', {
+    type: 'message.user',
+    messageId: 'late-steer',
+    text: 'late steer',
+    steer: true,
+    turnId: `vendor-${pivot - 1}`
+  })
+  log.splice((pivot - 1) * 4 + 2, 0, late)
+  const collapsed = [TurnId.nth(2), TurnId.nth(3)]
+  const compacted = entry('early-summary', {
+    type: 'session.compacted',
+    compactionId: 'summary',
+    direction: 'up',
+    pivotTurn: TurnId.nth(4),
+    collapsedTurns: { from: collapsed[0], to: collapsed[1] },
+    collapsedTurnIds: collapsed,
+    collapsedEventIds: ['e10', 'e20'],
+    summary: 'Kept summary',
+    composedText: 'Keep this text',
+    handoff: '',
+    userMessages: [],
+    filesChanged: [],
+    transcriptPath: null,
+    fromBindingId: source,
+    toBindingId: source,
+    nativePrefix: true
+  })
+  log.splice(16, 0, compacted)
+  const request = { ...input, at: { messageId: `message-${pivot}` } }
+  const runs = []
+  for (const warm of [false, true]) {
+    const fake = fakeHost(
+      native,
+      log.map(event => [event])
+    )
+    const host = fake.open()
+    let rows = 0
+    const pages = host.historyPages
+    host.historyPages = function* (...args) {
+      for (const page of pages(...args)) {
+        rows += page.length
+        yield page
+      }
+    }
+    if (warm)
+      await extendTurnIndex(host, sessionId, {
+        name: (_provider, model) => unreadModelName(model),
+        ...(count < 100 ? { every: 32 } : {})
+      })
+    rows = 0
+    const queued = vi.fn()
+    const start = performance.now()
+    const result = await restoreTo(host, request, { requestTurnIndex: queued })
+    const elapsed = performance.now() - start
+    if (warm) expect(queued).not.toHaveBeenCalled()
+    else expect(queued).toHaveBeenCalledOnce()
+    const operation = fake.saved.get(
+      native ? `prefix/${input.commandId}` : input.commandId
+    )!
+    const { restorationId, bindingId, ...cut } = result
+    runs.push({
+      cut,
+      handoff: operation.input.firstPrompt?.text,
+      mode: operation.input.mode,
+      rows
+    })
+    if (count > 100)
+      console.log(JSON.stringify({ native, warm, rows, elapsed }))
+  }
+  const { rows: coldRows, ...cold } = runs[0]!
+  const { rows: warmRows, ...warm } = runs[1]!
+  expect(warm).toEqual(cold)
+  if (native) expect(warmRows).toBeLessThan(coldRows / 4)
+})
+
+test('restore restarts a pinned window if a saved row is rewritten', async () => {
+  const log = turns(Array.from({ length: 40 }, (_, i) => `message ${i}`))
+  const fake = fakeHost(
+    true,
+    log.map(event => [event])
+  )
+  const host = fake.open()
+  let epoch = 'first'
+  const snapshot = host.historySnapshot
+  host.historySnapshot = id => ({ ...snapshot(id), epoch })
+  host.guardHistoryEpoch = (_id, pinned) => ({
+    check: () => epoch === pinned,
+    assertOpen: () => undefined,
+    close: () => undefined
+  })
+  await extendTurnIndex(host, sessionId, {
+    every: 16,
+    name: (_provider, model) => unreadModelName(model)
+  })
+  let rewrites = 0
+  const pages = host.historyPages
+  host.historyPages = function* (...args) {
+    for (const page of pages(...args)) {
+      if (args[1]?.after !== undefined && rewrites === 0) {
+        epoch = 'rewritten'
+        rewrites++
+      }
+      yield page
+    }
+  }
+  const queued = vi.fn()
+  const request = { ...input, at: { turnId: TurnId.nth(39) } }
+  const result = await restoreTo(host, request, { requestTurnIndex: queued })
+  expect(rewrites).toBe(1)
+  expect(queued).toHaveBeenCalledOnce()
+  expect(fake.state.replacements).toBe(1)
+  expect(result).toMatchObject({
+    pivotTurn: TurnId.nth(39),
+    discardedTurnIds: [TurnId.nth(39), TurnId.nth(40)],
+    restoredMessageText: 'message 38'
+  })
+})
+
+test('restore uses the whole cut and queues a rebuild if a published checkpoint is missing', async () => {
+  const log = turns(Array.from({ length: 40 }, (_, i) => `message ${i}`))
+  const fake = fakeHost(
+    true,
+    log.map(event => [event])
+  )
+  const host = fake.open()
+  await extendTurnIndex(host, sessionId, {
+    every: 16,
+    name: (_provider, model) => unreadModelName(model)
+  })
+  const read = host.readTurnIndexRow
+  host.readTurnIndexRow = (id, row) => (row === 0 ? read(id, row) : undefined)
+  const queued = vi.fn()
+  const request = { ...input, at: { turnId: TurnId.nth(39) } }
+  const result = await restoreTo(host, request, { requestTurnIndex: queued })
+  expect(queued.mock.calls).toEqual([[sessionId, true]])
+  expect(result).toMatchObject({
+    pivotTurn: TurnId.nth(39),
+    discardedTurnIds: [TurnId.nth(39), TurnId.nth(40)],
+    restoredMessageText: 'message 38'
+  })
 })
