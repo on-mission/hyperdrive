@@ -1476,7 +1476,7 @@ export const createMessageTail = (
   ) => {
     const through = rowEndSequence(view.historyRevision)
     if (through === undefined) throw sequenceCapacity(view.sessionId)
-    const done = foreground(view.sessionId)
+    let done: (() => void) | undefined
     queueSweep(view.sessionId)
     const reading = host.withRecentReader(view.sessionId, async active => {
       const typed = active.at(releaseCoverageSlot)
@@ -1484,6 +1484,10 @@ export const createMessageTail = (
         candidate => (candidate.releases().through(view.epoch) ?? -1) >= through
       )
       if (store === undefined) return undefined
+      // A miss reads only synchronous metadata. Polling must not repeatedly
+      // park the build that will satisfy it. A selected slot is pinned before
+      // the first yield and stays pinned through reconstruction.
+      done = foreground(view.sessionId)
       const packed = store.slot === releaseCoverageSlot
       const index = store.releases()
 
@@ -1768,7 +1772,7 @@ export const createMessageTail = (
         }
         return undefined
       })
-      .finally(done)
+      .finally(() => done?.())
   }
 
   const extendForRead = async (
