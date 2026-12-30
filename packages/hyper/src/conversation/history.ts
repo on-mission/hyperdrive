@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto'
+import { tryit } from 'radash'
 import { identifierSchema } from '../events/id.js'
 import { jsonValueSchema } from '../events/json.js'
 import { type LogEntry, logEntrySchema } from '../events/schema.js'
@@ -725,52 +726,108 @@ export const projectHistory = (
 
 type Snapshot = ReturnType<KeeperHost['historySnapshot']>
 
+/** Saved rows changed in place while they were being read. */
+class HistoryRewritten extends HyperFailure {
+  constructor(sessionId: string) {
+    super('other', 'The conversation changed while it was read.', { sessionId })
+  }
+}
+
+/** What reading at one epoch needs of a host. */
+export type EpochReads =
+  | 'historySnapshot'
+  | 'guardHistoryEpoch'
+  | 'prepareHistory'
+
+/** One snapshot to read, and the check that its saved rows are still those. */
+export type SnapshotRead = {
+  view: Snapshot
+  /** Throws once a row was rewritten. Call it right after each page is taken. */
+  check: () => void
+}
+
 /**
- * Where the history stands now, for work planned from `source`: a later
- * revision can still end at the same conversation entry. Read a page at a
- * time, and not at all when nothing was saved since or its agent was replaced.
+ * Reads one snapshot across event-loop turns. A rewrite of saved rows starts
+ * the read again from a fresh snapshot, so rows of two versions never meet.
+ * Rows appended meanwhile lie past the snapshot's end and restart nothing.
  */
-export const historyNow = async (
+export const readOneEpoch = async <Result>(
+  host: Pick<KeeperHost, EpochReads>,
+  sessionId: SessionId,
+  read: (at: SnapshotRead) => Promise<Result>
+): Promise<Result> => {
+  const slice = timeSlice()
+  for (;;) {
+    const view = host.historySnapshot(sessionId)
+    const guard = host.guardHistoryEpoch(sessionId, view.epoch)
+    try {
+      const result = await read({
+        view,
+        check: () => {
+          if (!guard.check()) throw new HistoryRewritten(sessionId)
+        }
+      })
+      if (guard.check()) return result
+    } catch (error) {
+      // A row half rewritten can fail to decode before the check sees it.
+      if (error instanceof HyperFailure && error.kind === 'cancelled')
+        throw error
+      const [unreadable, same] = tryit(() => guard.check())()
+      if (unreadable !== undefined || same) throw error
+    } finally {
+      guard.close()
+    }
+    // A repair of saved history may still be under way.
+    await host.prepareHistory(sessionId)
+    await slice()
+  }
+}
+
+/**
+ * Refuse when the conversation moved on since `source`: its agent was
+ * replaced, saved rows were rewritten, or a conversation entry was appended.
+ * Reads only the rows appended since.
+ */
+export const recheckHistory = async (
   host: Pick<KeeperHost, 'historySnapshot' | 'historyPages'>,
   sessionId: SessionId,
   source: Snapshot,
-  throughEventId: string,
   signal?: AbortSignal
-): Promise<{ expected: ConversationExpectation; unchanged: boolean }> => {
-  signal?.throwIfAborted()
-  const current = host.historySnapshot(sessionId)
-  const expected = {
-    incarnation: current.definition.incarnation,
-    historyRevision: current.historyRevision
-  }
-  if (current.version === source.version) return { expected, unchanged: true }
-  if (expected.incarnation !== source.definition.incarnation)
-    return { expected, unchanged: false }
-  const projection = createHistoryProjection()
-  const slice = timeSlice()
-  let through: string | undefined
-  for (const entries of host.historyPages(current, { raw: false })) {
-    signal?.throwIfAborted()
-    const part = projectHistory(sessionId, { ...current, entries }, projection)
-    through = Handoff.through(part.entries) ?? through
-    await slice()
-  }
-  signal?.throwIfAborted()
-  return { expected, unchanged: through === throughEventId }
-}
-
-/** Refuse when the conversation moved on since `source`. */
-export const recheckHistory = async (
-  ...args: Parameters<typeof historyNow>
 ): Promise<ConversationExpectation> => {
-  const [, sessionId] = args
-  const { expected, unchanged } = await historyNow(...args)
-  if (!unchanged)
-    throw new HyperFailure('invalid-request', Handoff.staleMessage, {
+  const stale = () =>
+    new HyperFailure('invalid-request', Handoff.staleMessage, {
       refusal: 'stale-handoff',
       sessionId
     })
-  return expected
+  signal?.throwIfAborted()
+  const current = host.historySnapshot(sessionId)
+  const { historyRevision, epoch } = current
+  const { incarnation } = current.definition
+  if (
+    incarnation !== source.definition.incarnation ||
+    epoch !== source.epoch ||
+    historyRevision < source.historyRevision
+  )
+    throw stale()
+  if (historyRevision > source.historyRevision) {
+    const slice = timeSlice()
+    for (const entries of host.historyPages(current, {
+      raw: false,
+      after: { entry: source.historyRevision, eventIndex: null }
+    })) {
+      signal?.throwIfAborted()
+      if (
+        conversationChangedSince(
+          { historyRevision, entries },
+          source.historyRevision
+        )
+      )
+        throw stale()
+      await slice()
+    }
+    signal?.throwIfAborted()
+  }
+  return { incarnation, historyRevision, epoch }
 }
 
 /** projectHistory over a snapshot's pages, handing the event loop back between them. */
@@ -778,7 +835,8 @@ export async function* projectedPages(
   view: ReturnType<KeeperHost['historySnapshot']>,
   pages: ReturnType<KeeperHost['historyPages']>,
   report?: (message: string, entryId: string) => void,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  check?: () => void
 ): AsyncGenerator<
   ReturnType<typeof projectHistory> & {
     rows: readonly HistoryEntry<JsonValue>[]
@@ -787,6 +845,7 @@ export async function* projectedPages(
   const projection = createHistoryProjection()
   const slice = timeSlice()
   for (const page of pages) {
+    check?.()
     if (signal?.aborted) throw new HyperFailure('cancelled', 'The reader left.')
     if (page.length > 0)
       yield {
@@ -817,48 +876,56 @@ export const changesSettings = (row: HistoryEntry<JsonValue>): boolean =>
       !Array.isArray(row.change) &&
       row.change['type'] === 'session.selection'
 
-/** The whole log as it stood when the read began, read in pages. */
+/**
+ * The whole log at one snapshot, read in pages. `follow` is called at the
+ * start of each read, again when a rewrite restarts it.
+ */
 export const projectHistoryInPages = async (
-  host: Pick<KeeperHost, 'historySnapshot' | 'historyPages'>,
+  host: Pick<KeeperHost, EpochReads | 'historyPages'>,
   sessionId: string,
   report?: (message: string, entryId: string) => void,
   signal?: AbortSignal,
-  onPage?: (
+  follow?: () => (
     rows: readonly HistoryEntry<JsonValue>[],
     part: ReturnType<typeof projectHistory>
   ) => void
-) => {
-  const view = host.historySnapshot(sessionId as SessionId)
-  const entries: LogEntry[] = []
-  let initialBindingId: string | undefined
-  let bindingId: string | undefined
-  let settingsRows: HistoryEntry<JsonValue>[] = []
-  for await (const part of projectedPages(
-    view,
-    host.historyPages(view, { raw: false }),
-    report,
-    signal
-  )) {
-    initialBindingId ??= part.initialBindingId
-    bindingId = part.bindingId
-    for (const entry of part.entries) entries.push(entry)
-    for (const row of part.rows)
-      if (row.incarnation !== view.definition.incarnation) settingsRows = []
-      else if (changesSettings(row)) settingsRows.push(row)
-    onPage?.(part.rows, part)
-  }
-  const { definition } = view
-  return {
-    source: view,
-    entries,
-    initialBindingId: initialBindingId ?? definition.incarnation,
-    bindingId: bindingId ?? definition.incarnation,
-    /** As the agent was started. */
-    definition,
-    /** With the selection made since. */
-    configured: {
-      ...definition,
-      settings: configuredSessionSettings({ definition, entries: settingsRows })
+) =>
+  readOneEpoch(host, sessionId as SessionId, async ({ view, check }) => {
+    const onPage = follow?.()
+    const entries: LogEntry[] = []
+    let initialBindingId: string | undefined
+    let bindingId: string | undefined
+    let settingsRows: HistoryEntry<JsonValue>[] = []
+    for await (const part of projectedPages(
+      view,
+      host.historyPages(view, { raw: false }),
+      report,
+      signal,
+      check
+    )) {
+      initialBindingId ??= part.initialBindingId
+      bindingId = part.bindingId
+      for (const entry of part.entries) entries.push(entry)
+      for (const row of part.rows)
+        if (row.incarnation !== view.definition.incarnation) settingsRows = []
+        else if (changesSettings(row)) settingsRows.push(row)
+      onPage?.(part.rows, part)
     }
-  }
-}
+    const { definition } = view
+    return {
+      source: view,
+      entries,
+      initialBindingId: initialBindingId ?? definition.incarnation,
+      bindingId: bindingId ?? definition.incarnation,
+      /** As the agent was started. */
+      definition,
+      /** With the selection made since. */
+      configured: {
+        ...definition,
+        settings: configuredSessionSettings({
+          definition,
+          entries: settingsRows
+        })
+      }
+    }
+  })

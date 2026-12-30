@@ -40,7 +40,10 @@ import { TurnIndex } from './turn-index.js'
 import { finishWorkInSlices, sliceWork } from './work.js'
 
 type Host = ReturnType<typeof createKeeperHost>
-type PlanHost = Pick<Host, 'historySnapshot' | 'historyPages'>
+type PlanHost = Pick<
+  Host,
+  'historySnapshot' | 'historyPages' | 'guardHistoryEpoch' | 'prepareHistory'
+>
 type Switched = Extract<LogEntry, { type: 'session.switched' }>
 type SwitchHost = Pick<
   Host,
@@ -142,15 +145,18 @@ const plan = async (
   input: Parameters<SessionManager['planSwitch']>[0],
   options: Pick<SwitchOptions, 'catalogue'>
 ) => {
-  const { onPage, previous: left } = followPrevious(input.provider)
+  let left = followPrevious(input.provider)
   const read = await projectHistoryInPages(
     host,
     input.sessionId,
     undefined,
     undefined,
-    onPage
+    () => {
+      left = followPrevious(input.provider)
+      return left.onPage
+    }
   )
-  const previous = left()
+  const previous = left.previous()
   const { entries, initialBindingId, source } = read
   const catalogue = await options.catalogue(input.provider)
   const model = catalogue?.models.find(item => item.id === input.model)
@@ -546,7 +552,8 @@ export const switchSession = async (
       operationId: id,
       expected: {
         incarnation: source.definition.incarnation,
-        historyRevision: source.historyRevision
+        historyRevision: source.historyRevision,
+        epoch: source.epoch
       },
       target,
       mode:

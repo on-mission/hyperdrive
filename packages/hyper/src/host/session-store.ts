@@ -141,6 +141,8 @@ export type ConversationExpectation = {
   incarnation: Incarnation
   /** Journal position at planning. Later bookkeeping rows can follow it. */
   historyRevision: number
+  /** The history epoch planned from. Checked at admission and never saved. */
+  epoch?: string
 }
 export type ConversationTarget = Pick<
   SessionDefinition,

@@ -152,10 +152,11 @@ export const createReplace = ({
   }
 
   async function replaceConversation(
-    input: ReplaceConversationInput,
+    { expected: { epoch, ...expected }, ...request }: ReplaceConversationInput,
     diagnostic?: ChangeDiagnostic
   ): Promise<ReplacementOutcome | { refused: Failure }> {
     lifecycle.signal().throwIfAborted()
+    let input: ReplaceConversationInput = { ...request, expected }
     const {
       index,
       store: sourceStore,
@@ -232,6 +233,7 @@ export const createReplace = ({
         live?.commands.hasInteractiveWork ||
         requestHoldsSession(live?.requests.values()) ||
         (activeTurnId !== null && !rejectedActivePrompt) ||
+        (epoch !== undefined && history.epoch(input.sessionId) !== epoch) ||
         !unchangedSince({
           history,
           sessionId: input.sessionId,

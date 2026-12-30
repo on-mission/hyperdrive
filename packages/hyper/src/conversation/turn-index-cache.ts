@@ -8,7 +8,9 @@ import { timeSlice } from '../host/time-slice.js'
 import {
   createHistoryProjection,
   foldSnapshotSettings,
-  projectHistory
+  projectHistory,
+  readOneEpoch,
+  type SnapshotRead
 } from './history.js'
 import {
   type IndexedConversationItem,
@@ -67,7 +69,12 @@ export const TURN_INDEX_LOGIC = 2
 
 type Host = Pick<
   ReturnType<typeof createKeeperHost>,
-  'historySnapshot' | 'historyPages' | 'readTurnIndexRow' | 'saveTurnIndex'
+  | 'historySnapshot'
+  | 'historyPages'
+  | 'guardHistoryEpoch'
+  | 'prepareHistory'
+  | 'readTurnIndexRow'
+  | 'saveTurnIndex'
 >
 type Names = (provider: string, model: string) => NamedModel
 
@@ -95,6 +102,8 @@ export type TurnIndexCut = {
 
 export type TurnIndexHead = {
   version: typeof version
+  /** The history epoch it was built at: rows rewritten since make it stale. */
+  epoch: string
   segments: Segment[]
   /** Projected entries covered. */
   position: number
@@ -230,16 +239,22 @@ export const extendTurnIndex = async (
     signal?: AbortSignal
     every?: number
     /** The log this build and any window taken from it must share. */
-    view?: ReturnType<Host['historySnapshot']>
+    at?: SnapshotRead
   }
 ): Promise<TurnIndexHead> => {
   const id = sessionId as SessionId
+  const { at } = options
+  if (at === undefined)
+    return readOneEpoch(host, id, at =>
+      extendTurnIndex(host, sessionId, { ...options, at })
+    )
   const every = options.every ?? turnIndexSpacing.every
-  const view = options.view ?? host.historySnapshot(id)
+  const { view, check } = at
   const current = segmentsOf(view)
   const stored = asHead(host.readTurnIndexRow(id, 0))
   const usable =
     stored !== undefined &&
+    stored.epoch === view.epoch &&
     stored.model === modelOf(view) &&
     prefixOf(stored.segments, current)
       ? stored
@@ -274,14 +289,15 @@ export const extendTurnIndex = async (
     from === undefined || usable === undefined
       ? undefined
       : { head: usable, from }
-  const run = await feed(host, view, current, resumed, every, options)
+  const run = await feed(host, at, current, resumed, every, options)
   // A cut of an entry fed before the checkpoint is only exact from the start.
   const result =
     run === 'from-start'
-      ? await feed(host, view, current, undefined, every, options)
+      ? await feed(host, at, current, undefined, every, options)
       : run
   if (result === 'from-start')
     throw new Error('A fresh turn index cannot need a fresh start.')
+  check()
   host.saveTurnIndex(
     id,
     [
@@ -300,7 +316,7 @@ export const extendTurnIndex = async (
 
 const feed = async (
   host: Host,
-  view: ReturnType<Host['historySnapshot']>,
+  { view, check }: SnapshotRead,
   segments: Segment[],
   resumed: { head: TurnIndexHead; from: TurnIndexCheckpointRow } | undefined,
   every: number,
@@ -395,6 +411,7 @@ const feed = async (
   })
   try {
     for (const page of pages) {
+      check()
       if (options.signal?.aborted)
         throw new HyperFailure('cancelled', 'The reader left.')
       // A checkpoint falls after every history entry numbered a multiple of
@@ -601,6 +618,7 @@ const feed = async (
   })
   const head: TurnIndexHead = {
     version,
+    epoch: view.epoch,
     segments,
     position,
     cursor,
@@ -664,12 +682,17 @@ export const readTurnWindow = async (
     signal?: AbortSignal
     every?: number
     /** One log for the head, the pages and coversEnd. */
-    view?: ReturnType<Host['historySnapshot']>
+    at?: SnapshotRead
   }
 ): Promise<TurnReadWindow | undefined> => {
   const id = sessionId as SessionId
-  const view = options.view ?? host.historySnapshot(id)
-  const head = await extendTurnIndex(host, sessionId, { ...options, view })
+  const { at } = options
+  if (at === undefined)
+    return readOneEpoch(host, id, at =>
+      readTurnWindow(host, sessionId, range, { ...options, at })
+    )
+  const { view, check } = at
+  const head = await extendTurnIndex(host, sessionId, { ...options, at })
   const spans = new Map(head.turns.map(span => [span.id, span]))
   const numbers = head.turns.map(span => numberOf(span.id))
   if (numbers.length === 0) return undefined
@@ -732,6 +755,7 @@ export const readTurnWindow = async (
       checkpoint === undefined
         ? undefined
         : asCheckpoint(host.readTurnIndexRow(id, checkpoint.row))
+    check()
     if (
       checkpoint !== undefined &&
       (row === undefined ||
@@ -768,6 +792,7 @@ export const readTurnWindow = async (
     })
     try {
       for (const page of pages) {
+        check()
         if (options.signal?.aborted)
           throw new HyperFailure('cancelled', 'The reader left.')
         const part = projectHistory(

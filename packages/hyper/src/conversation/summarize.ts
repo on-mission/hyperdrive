@@ -30,19 +30,16 @@ import type {
 import { timeSlice } from '../host/time-slice.js'
 import type { Diagnostic } from '../manager/public.js'
 import { formatHandoffInSteps } from './format-handoff.js'
-import {
-  earlierConversationEnd,
-  Handoff,
-  isConversationEvent
-} from './handoff.js'
+import { earlierConversationEnd, isConversationEvent } from './handoff.js'
 import {
   changesSettings,
   configuredSessionSettings,
   conversationChange,
-  historyNow,
   projectHistory,
   projectHistoryInPages,
-  recheckHistory
+  readOneEpoch,
+  recheckHistory,
+  type SnapshotRead
 } from './history.js'
 import { withImageReferences } from './image-text.js'
 import { handoffParts, prepareTurns } from './prepared-turns.js'
@@ -245,8 +242,7 @@ export function* planSummaryInSteps(
   } = {}
 ) {
   const { includePrefix = false, offset = 0 } = options
-  const throughEventId = Handoff.through(log)
-  if (throughEventId === undefined)
+  if (!log.some(entry => isConversationEvent(entry.type)))
     throw new HyperFailure('other', 'The session log is empty.', {
       sessionId: input.sessionId
     })
@@ -386,7 +382,6 @@ export function* planSummaryInSteps(
     pivotItem.turn.you === null ? undefined : byId.get(pivotItem.turn.you)
 
   return {
-    throughEventId,
     slice,
     collapsedEventIds,
     userMessages,
@@ -469,6 +464,8 @@ type SummaryHost = Pick<
   | 'readHistory'
   | 'historySnapshot'
   | 'historyPages'
+  | 'guardHistoryEpoch'
+  | 'prepareHistory'
   | 'sessionSnapshot'
   | 'send'
   | 'interactiveRequest'
@@ -533,21 +530,18 @@ const generateSummary = async (
   input: SummarizeRequest,
   options: SummaryOptions,
   view: SummaryView,
-  plan: Pick<
-    SummaryPlan,
-    'slice' | 'throughEventId' | 'pivotUserPreview' | 'collapsedLastItem'
-  >,
+  plan: Pick<SummaryPlan, 'slice' | 'pivotUserPreview' | 'collapsedLastItem'>,
   operationId: string,
   /** Set for summarizeRange. */
-  range?: { words?: number; whole: boolean; fallback?: false; pinned?: true }
+  range?: { words?: number; whole: boolean; fallback?: false }
 ): Promise<{
   summary: string
-  expected: ConversationExpectation
   summaryUsage: CompactedEntry['summaryUsage']
 }> => {
   const sessionId = input.sessionId as SessionId
   const { source, definition, bindingId } = view
-  let expected: ConversationExpectation = {
+  // Its admission allows for bookkeeping saved since.
+  const expected: ConversationExpectation = {
     incarnation: source.definition.incarnation,
     historyRevision: source.historyRevision
   }
@@ -615,20 +609,6 @@ const generateSummary = async (
             : undefined
       if (point !== undefined) {
         try {
-          // Connecting again to a running agent reads what it did meanwhile,
-          // which moves the revision without changing what was planned from. A
-          // window already pinned its expected revision to one snapshot, and
-          // reading the whole log again would replace that with a later one.
-          if (range?.pinned !== true) {
-            const now = await historyNow(
-              host,
-              sessionId,
-              source,
-              plan.throughEventId,
-              options.signal
-            )
-            if (now.unchanged) expected = now.expected
-          }
           options.signal?.throwIfAborted()
           const reply = await scratch(definition, prompt(), {
             kind: 'fork',
@@ -677,7 +657,7 @@ const generateSummary = async (
       { sessionId }
     )
 
-  return { summary, expected, summaryUsage }
+  return { summary, summaryUsage }
 }
 
 /** What `summarizeRange()` takes. */
@@ -723,15 +703,19 @@ export const failedSummary = (
 
 type IndexHost = Pick<
   ReturnType<typeof createKeeperHost>,
-  'historySnapshot' | 'historyPages' | 'readTurnIndexRow' | 'saveTurnIndex'
+  | 'historySnapshot'
+  | 'historyPages'
+  | 'guardHistoryEpoch'
+  | 'prepareHistory'
+  | 'readTurnIndexRow'
+  | 'saveTurnIndex'
 >
 
 const messageWindowHost = (host: SummaryHost): IndexHost | undefined => {
-  const { historySnapshot, historyPages, readTurnIndexRow, saveTurnIndex } =
-    host
+  const { readTurnIndexRow, saveTurnIndex } = host
   if (readTurnIndexRow === undefined || saveTurnIndex === undefined)
     return undefined
-  return { historySnapshot, historyPages, readTurnIndexRow, saveTurnIndex }
+  return { ...host, readTurnIndexRow, saveTurnIndex }
 }
 
 const indexNames = (_provider: string, model: string) => unreadModelName(model)
@@ -744,12 +728,12 @@ const messageWindow = async (
   options: {
     below: boolean
     signal?: AbortSignal
-    view: ReturnType<IndexHost['historySnapshot']>
+    at: SnapshotRead
   }
 ): Promise<TurnReadWindow | undefined> => {
   const named = {
     name: indexNames,
-    view: options.view,
+    at: options.at,
     ...(options.signal === undefined ? {} : { signal: options.signal })
   }
   try {
@@ -774,16 +758,16 @@ const messageWindow = async (
 
 /**
  * What a summary needs beyond a message window. When a fork is possible and
- * the window stops short of the log, the tail is folded only far enough to
- * learn the binding and the handoff's through-id.
+ * the window stops short of the log, the tail is folded only to learn the
+ * binding.
  */
 const viewFromWindow = async (
   host: IndexHost,
   sessionId: SessionId,
   part: TurnReadWindow,
-  source: ReturnType<IndexHost['historySnapshot']>,
+  { view: source, check }: SnapshotRead,
   signal?: AbortSignal
-): Promise<ReadForSummary & { throughEventId: string | undefined }> => {
+): Promise<ReadForSummary> => {
   const { entries, initialBindingId } = part
   // A warm index already folded this snapshot: its tail binding and its
   // settings. Decoding every page again would re-read the log the window
@@ -792,7 +776,6 @@ const viewFromWindow = async (
     return {
       entries,
       initialBindingId,
-      throughEventId: undefined,
       view: {
         source,
         bindingId: part.coversEnd ? part.bindingId : part.tailBindingId,
@@ -801,8 +784,7 @@ const viewFromWindow = async (
     }
   // One pass over this snapshot. Settings keep only the current
   // incarnation's rows. The tail is projected, not stored: the fork needs
-  // its binding and the last conversation event, not the entries themselves.
-  let throughEventId: string | undefined
+  // its binding, not the entries themselves.
   let settingsRows: HistoryEntry<JsonValue>[] = []
   const { definition } = source
   const { cursor } = part
@@ -812,6 +794,7 @@ const viewFromWindow = async (
       : undefined
   const slice = timeSlice()
   for (const page of host.historyPages(source, { raw: false })) {
+    check()
     signal?.throwIfAborted()
     for (const row of page)
       if (row.incarnation !== definition.incarnation) settingsRows = []
@@ -821,20 +804,13 @@ const viewFromWindow = async (
         ? []
         : page.filter(row => row.cursor.entry > cursor)
     if (fresh.length > 0) {
-      const folded = projectHistory(
-        sessionId,
-        { ...source, entries: fresh },
-        projection
-      )
-      for (const entry of folded.entries)
-        if (isConversationEvent(entry.type)) throughEventId = entry.id
+      projectHistory(sessionId, { ...source, entries: fresh }, projection)
     }
     await slice()
   }
   return {
     entries,
     initialBindingId,
-    throughEventId,
     view: {
       source,
       bindingId: projection?.bindingId ?? part.bindingId,
@@ -871,38 +847,39 @@ export const summarizeRange = async (
   const boundary = input.above ?? input.below
   const indexed = boundary === undefined ? undefined : messageWindowHost(host)
   // One snapshot for the message lookup, the window, its tail and the fork.
-  const snapshot =
+  const indexedRead =
     indexed === undefined || boundary === undefined
       ? undefined
-      : indexed.historySnapshot(sessionId)
-  const opened =
-    indexed === undefined || boundary === undefined || snapshot === undefined
-      ? undefined
-      : await messageWindow(indexed, sessionId, boundary.messageId, {
-          below: input.below !== undefined,
-          view: snapshot,
-          ...(input.signal === undefined ? {} : { signal: input.signal })
+      : await readOneEpoch(indexed, sessionId, async at => {
+          const window = await messageWindow(
+            indexed,
+            sessionId,
+            boundary.messageId,
+            {
+              below: input.below !== undefined,
+              at,
+              ...(input.signal === undefined ? {} : { signal: input.signal })
+            }
+          )
+          return window?.entries.some(
+            entry =>
+              entry.type === 'message.user' &&
+              (entry.id === boundary.messageId ||
+                entry.messageId === boundary.messageId)
+          )
+            ? {
+                window,
+                viewed: await viewFromWindow(
+                  indexed,
+                  sessionId,
+                  window,
+                  at,
+                  options.signal
+                )
+              }
+            : undefined
         })
-  const window =
-    opened !== undefined &&
-    opened.entries.some(
-      entry =>
-        entry.type === 'message.user' &&
-        (entry.id === boundary!.messageId ||
-          entry.messageId === boundary!.messageId)
-    )
-      ? opened
-      : undefined
-  const viewed =
-    window === undefined || indexed === undefined || snapshot === undefined
-      ? undefined
-      : await viewFromWindow(
-          indexed,
-          sessionId,
-          window,
-          snapshot,
-          options.signal
-        )
+  const { window, viewed } = indexedRead ?? {}
   const budget = sliceWork(options.signal)
   const { view, entries, initialBindingId } =
     viewed ??
@@ -974,10 +951,9 @@ export const summarizeRange = async (
   }
   const plan: Pick<
     SummaryPlan,
-    'slice' | 'throughEventId' | 'pivotUserPreview' | 'collapsedLastItem'
+    'slice' | 'pivotUserPreview' | 'collapsedLastItem'
   > = summaryOnly
     ? {
-        throughEventId: Handoff.through(entries)!,
         pivotUserPreview: '',
         collapsedLastItem: active.at(-1),
         slice: {
@@ -1000,8 +976,6 @@ export const summarizeRange = async (
         }),
         budget
       )
-  if (viewed?.throughEventId !== undefined)
-    plan.throughEventId = viewed.throughEventId
 
   try {
     const generated = await generateSummary(
@@ -1014,8 +988,7 @@ export const summarizeRange = async (
       {
         ...(input.words === undefined ? {} : { words: input.words }),
         whole,
-        ...(input.fallback === false ? { fallback: false } : {}),
-        ...(viewed === undefined ? {} : { pinned: true as const })
+        ...(input.fallback === false ? { fallback: false } : {})
       }
     )
     return { text: generated.summary }
@@ -1160,13 +1133,7 @@ export const summarize = async (
       input: {
         sessionId,
         operationId: id,
-        expected: await recheckHistory(
-          host,
-          sessionId,
-          source,
-          plan.throughEventId,
-          options.signal
-        ),
+        expected: await recheckHistory(host, sessionId, source, options.signal),
         mode,
         historyChange: conversationChange(id, fingerprint, marker),
         firstPrompt: { text: handoff }

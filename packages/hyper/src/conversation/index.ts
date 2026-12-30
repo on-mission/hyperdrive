@@ -15,7 +15,7 @@ export { handoff, planSwitch, switchSession } from './switch.js'
 
 type ConversationHost = Pick<
   ReturnType<typeof createKeeperHost>,
-  'historySnapshot' | 'historyPages'
+  'historySnapshot' | 'historyPages' | 'guardHistoryEpoch' | 'prepareHistory'
 > &
   Partial<
     Pick<
