@@ -153,13 +153,14 @@ export const createAttach = (
           promotion === undefined
             ? directory
             : files.incarnation(sessionId, promotion.incarnation)
-        store =
+        const opened =
           active === directory
             ? root
             : DurableSessionStore.open<JsonValue>(active, openOptions)
+        store = opened
         if (
           timeStartup('deferred-repair', sessionId, () =>
-            store.pendingHistoryRepairs()
+            opened.pendingHistoryRepairs()
           ).includes('grok-finished-tools')
         ) {
           // The Keeper can keep running. Restore its saved tool memory on
@@ -169,9 +170,9 @@ export const createAttach = (
           return { state: 'skipped' }
         }
         state = timeStartup('index-metadata', sessionId, () => {
-          const next = store.state()
-          store.historySummary()
-          store.restoreApprovalFacts()
+          const next = opened.state()
+          opened.historySummary()
+          opened.restoreApprovalFacts()
           return next
         })
       } catch (error) {
