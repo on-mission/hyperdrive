@@ -3287,7 +3287,9 @@ export class DurableSessionStore<Body extends JsonValue> {
   private historyRows(raw: HistoryRaw, where: string) {
     const releaseSizes =
       raw === 'prepare-slots'
-        ? ', length(history_raw.value) AS raw_length, history_raw.codec AS source_codec'
+        ? `, length(history_raw.value) AS raw_length, history_raw.codec AS source_codec,
+             CASE WHEN history_raw.codec = ${chunkedRawHistory}
+                  THEN substr(history_raw.value, 1, 4) END AS source_length_header`
         : ''
     const columns =
       raw === true
@@ -3436,6 +3438,7 @@ export class DurableSessionStore<Body extends JsonValue> {
         saved.issue,
         raw?.issue
       ].filter(issue => issue !== undefined)
+      const header = row['source_length_header']
       const releaseBytes =
         mode === 'prepare-slots'
           ? {
@@ -3452,7 +3455,13 @@ export class DurableSessionStore<Body extends JsonValue> {
                 row['raw_position'] == null ||
                 row['source_codec'] === literalRawHistory
                   ? Number(row['raw_length'] ?? 0)
-                  : Number.POSITIVE_INFINITY
+                  : header instanceof Uint8Array && header.byteLength === 4
+                    ? new DataView(
+                        header.buffer,
+                        header.byteOffset,
+                        4
+                      ).getUint32(0, true)
+                    : Number.POSITIVE_INFINITY
             }
           : undefined
       const head = {
