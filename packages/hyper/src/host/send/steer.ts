@@ -32,6 +32,7 @@ export const createSteers = ({
     let result: CommandResult | undefined
     let echoed: boolean
     for (;;) {
+      const observed = live.progress
       result = (await live.store.ledger.getCommand(id))?.result
       echoed = live.store.messageArrived(id)
       if (
@@ -45,7 +46,8 @@ export const createSteers = ({
         turnId != null &&
         stopRequested() &&
         live.store.state().activeTurnId !== turnId
-      if (!stopped && (await endedOrWait(live)) === 'waiting') continue
+      if (!stopped && (await endedOrWait(live, observed, signal)) === 'waiting')
+        continue
       const receipt = await lookup.command(sessionId, id)
       result = receipt.entry?.result
       echoed = receipt.echoed

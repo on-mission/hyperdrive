@@ -1,6 +1,7 @@
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { setImmediate } from 'node:timers/promises'
 import { expect, test, vi } from 'vitest'
 import type { KeeperClient } from '../../keeper/client.js'
 import { FakeKeeper, incarnation, sessionId } from '../../test/fake-keeper.js'
@@ -16,12 +17,15 @@ import { createRoster } from '../roster.js'
 import { DurableSessionStore } from '../session-store.js'
 
 test.each([
-  { waitAt: 'identify', savedOnShutdown: false },
-  { waitAt: 'commit', savedOnShutdown: true }
-])('shutdown timeout at $waitAt preserves exactly one copy of each event', async ({
-  waitAt,
-  savedOnShutdown
+  { ending: 'detach', waitAt: 'identify' },
+  { ending: 'detach', waitAt: 'commit' },
+  { ending: 'take-away', waitAt: 'identify' },
+  { ending: 'take-away', waitAt: 'commit' }
+])('$ending at $waitAt preserves exactly one copy of each event', async ({
+  ending,
+  waitAt
 }) => {
+  const detaching = ending === 'detach'
   const directory = await mkdtemp(join(tmpdir(), 'hyper-shutdown-flush-'))
   const store = DurableSessionStore.create(
     directory,
@@ -39,11 +43,6 @@ test.each([
   const keeper = new FakeKeeper()
   const provider = fakeProvider()
   const roster = createRoster<LiveAgent>()
-  const takeAway = createTakeAway({
-    processes: { connect: async () => null },
-    roster,
-    providerFor: () => provider
-  } as never)
   const runner = createAgentRunner({
     hooks: {},
     roster,
@@ -54,7 +53,24 @@ test.each([
       signal: () => new AbortController().signal
     }
   } as never)
-  const stop = () => takeAway(directory, sessionId, 'candidate')
+  const takeAway = createTakeAway({
+    processes: {
+      connect: async () => ({ ...keeper.connect(), close() {} }),
+      stop: async () => {}
+    },
+    stopSignals: { wait: (_id: string, stop: () => Promise<void>) => stop() },
+    roster,
+    runner,
+    providerFor: () => provider
+  } as never)
+  const stop = async () => {
+    if (!detaching) return takeAway(directory, sessionId, 'candidate')
+    const live = roster.get(sessionId, 'candidate')!
+    live.controller.abort()
+    await live.result
+    live.dispose()
+    roster.remove(sessionId, 'candidate')
+  }
   const display = (saved: typeof store) =>
     saved
       .history()
@@ -69,21 +85,19 @@ test.each([
   const allowCommit = Promise.withResolvers<void>()
   const reachedCommit = Promise.withResolvers<void>()
   const clientClosed = Promise.withResolvers<void>()
+  const identifying = Promise.withResolvers<void>()
+  let stallIdentify = false
   let pending: number | undefined
   let stopping: Promise<void> | undefined
   const client = {
     ...port,
     identify: () => {
-      if (stopping === undefined) return port.identify()
-      // Add a durable row during the shutdown sample so the live pump could
-      // not have persisted it before aborting.
-      pending = keeper.inbound(
-        line({ type: 'event', item: 'during-shutdown', text: 'pending' })
-      )
-      return waitAt === 'identify' ? withheld.promise : port.identify()
+      if (!stallIdentify) return port.identify()
+      identifying.resolve()
+      return withheld.promise
     },
-    close: vi.fn(() => {
-      withheld.reject(Error('Keeper control connection closed'))
+    close: vi.fn((reason?: unknown) => {
+      withheld.reject(reason ?? Error('Keeper control connection closed'))
       clientClosed.resolve()
     })
   }
@@ -101,17 +115,27 @@ test.each([
         await allowCommit.promise
         return commit(...args)
       })
+    } else {
+      await setImmediate()
+      stallIdentify = true
+      const live = roster.get(sessionId, 'candidate')!
+      void live.commands
+        .send('interrupt', { type: 'interrupt' })
+        .catch(() => {})
+      await identifying.promise
     }
+    pending = keeper.inbound(
+      line({ type: 'event', item: 'during-shutdown', text: 'pending' })
+    )
+    if (waitAt === 'commit') await reachedCommit.promise
     stopping = stop()
     void stopping.catch(() => undefined)
+    // A row that becomes durable only after the stop was asked for.
+    const late = keeper.inbound(
+      line({ type: 'event', item: 'late', text: 'late' })
+    )
+    await clientClosed.promise
     if (waitAt === 'commit') {
-      await Promise.race([
-        reachedCommit.promise,
-        stopping.then(() => {
-          throw Error('the shutdown flush did not reach commit')
-        })
-      ])
-      await clientClosed.promise
       expect(closeStore).not.toHaveBeenCalled()
       expect(store.state().savedSeq).toBe(committed)
       allowCommit.resolve()
@@ -124,22 +148,23 @@ test.each([
     const reopened = DurableSessionStore.open(directory)
     let handedOff = false
     try {
-      expect(reopened.state().savedSeq).toBe(
-        savedOnShutdown ? pending : committed
-      )
+      const saved = reopened.state().savedSeq!
+      if (detaching) expect(saved).toBeLessThan(late)
+      else expect(saved).toBe(late)
       const historyBeforeReplay = reopened.historyRevision()
       const reconnect = { ...keeper.connect(), close() {} }
       handedOff = true
       await expect(
         runner.run(reopened, reconnect as KeeperClient, provider, false)
       ).resolves.toBeNull()
-      expect(reopened.state().savedSeq).toBe(pending)
+      expect(reopened.state().savedSeq).toBe(late)
       expect(display(reopened)).toMatchObject([
         { event: { text: 'committed' } },
-        { event: { text: 'pending' } }
+        { event: { text: 'pending' } },
+        { event: { text: 'late' } }
       ])
       expect(reopened.historyRevision()).toBe(
-        historyBeforeReplay + (savedOnShutdown ? 0 : 1)
+        historyBeforeReplay + (detaching ? 1 : 0)
       )
     } finally {
       if (!handedOff) reopened.close()
