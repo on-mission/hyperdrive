@@ -9,6 +9,11 @@ vi.mock('../../keeper/client.js', async importOriginal => ({
 }))
 beforeEach(() => void connectKeeper.mockReset())
 
+const descriptor = {
+  incarnation: 'first',
+  keeper: { pid: 101, startedAt: { type: 'macos', unixSeconds: '1' } }
+}
+
 /** A Keeper whose lease someone else takes before each of our requests. */
 const fixture = (ownsFolder = true) => {
   let epoch = 0
@@ -19,6 +24,7 @@ const fixture = (ownsFolder = true) => {
   const stop = vi.fn(async () => {})
   const close = vi.fn()
   const contested = {
+    descriptor,
     identify: async () => ({ maxEpochSeen: epoch, protocolVersion: 1 }),
     acquire,
     stop,
@@ -49,7 +55,7 @@ const fixture = (ownsFolder = true) => {
     abort.abort()
     await stopping
   }
-  return { processes, acquire, stop, close, cutOff }
+  return { processes, contested, acquire, stop, close, cutOff }
 }
 const stale = { refusal: { code: 'stale-epoch' } }
 
@@ -76,4 +82,34 @@ test('without an unanswered request in the folder, a stale epoch is passed on at
   ).resolves.toMatchObject({ error: stale })
   expect(acquire).toHaveBeenCalledTimes(1)
   expect(stop).not.toHaveBeenCalled()
+})
+
+test.each([
+  { fresh: { ...descriptor, incarnation: 'second' }, seenGone: false },
+  {
+    fresh: { ...descriptor, keeper: { ...descriptor.keeper, pid: 102 } },
+    seenGone: false
+  },
+  { fresh: { ...descriptor, incarnation: 'second' }, seenGone: true }
+])('an unanswered request to an ended Keeper is forgotten once a fresh one is in its folder (%#)', async ({
+  fresh,
+  seenGone
+}) => {
+  const { processes, contested, acquire, cutOff } = fixture()
+  await cutOff()
+  if (seenGone) {
+    connectKeeper.mockRejectedValueOnce(
+      Object.assign(new Error('gone'), { code: 'ENOENT' })
+    )
+    await expect(processes.connect('folder')).resolves.toBe(null)
+  }
+  const keeper = { ...contested, descriptor: fresh }
+  connectKeeper.mockResolvedValue(keeper)
+  // Connecting takes no lease, and a stale epoch is not asked again.
+  await expect(processes.connect('folder')).resolves.toBe(keeper)
+  expect(acquire).not.toHaveBeenCalled()
+  await expect(
+    processes.stopEnded('folder', new AbortController().signal, undefined)
+  ).resolves.toMatchObject({ error: stale })
+  expect(acquire).toHaveBeenCalledTimes(1)
 })

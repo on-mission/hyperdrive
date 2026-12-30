@@ -2,6 +2,7 @@ import { readFile } from 'node:fs/promises'
 import { constants } from 'node:os'
 import { join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
+import { isDeepStrictEqual } from 'node:util'
 import type { JsonValue } from '../../events/values.js'
 import { HyperFailure } from '../../failure.js'
 import {
@@ -42,9 +43,9 @@ export const createKeeperProcesses = (options: {
   const ending = new Map<string, Promise<void>>()
   // Keepers that acknowledged a stop and may still be exiting, by folder.
   const stopped = new Map<string, KeeperDescriptor>()
-  // Folders where a request for the lease closed before its reply. The Keeper
-  // can still grant it.
-  const unanswered = new Set<string>()
+  // Keepers a request for the lease was cut off from before its reply, by
+  // folder. That Keeper can still grant it, and no later one in the folder.
+  const unanswered = new Map<string, KeeperDescriptor>()
 
   // Whether a failed connection shows the Keeper gone from its address:
   // nothing is there, or another Keeper answered.
@@ -76,6 +77,10 @@ export const createKeeperProcesses = (options: {
     }
   }
 
+  const sameKeeper = (one: KeeperDescriptor, other: KeeperDescriptor) =>
+    one.incarnation === other.incarnation &&
+    isDeepStrictEqual(one.keeper, other.keeper)
+
   /** Null when the folder's Keeper is gone. */
   const reach = async (
     directory: string,
@@ -86,7 +91,12 @@ export const createKeeperProcesses = (options: {
       if (await keeperGone(directory, error)) return null
       throw error
     })
-    if (keeper === null || !unanswered.has(directory)) return keeper
+    const asked = unanswered.get(directory)
+    if (asked === undefined) return keeper
+    if (keeper === null || !sameKeeper(asked, keeper.descriptor)) {
+      unanswered.delete(directory)
+      return keeper
+    }
     // Once this lease is granted, the unanswered request can only be refused.
     const close = () => keeper.close()
     signal?.addEventListener('abort', close, { once: true })
@@ -119,7 +129,8 @@ export const createKeeperProcesses = (options: {
         unanswered.delete(directory)
         return lease
       } catch (error) {
-        if (!(error instanceof KeeperRefusal)) unanswered.add(directory)
+        if (!(error instanceof KeeperRefusal))
+          unanswered.set(directory, keeper.descriptor)
         throw error
       }
     }
