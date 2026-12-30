@@ -166,16 +166,22 @@ test('a commit writes the type index, and a partial fill extended matches a full
 
 test('backfill commits a partial marker before yielding to the event loop', async () => {
   const directory = mkdtempSync(join(tmpdir(), 'hyper-history-type-chunks-'))
-  const store = DurableSessionStore.create<null>(directory, definition)
-  const observer = DurableSessionStore.open<null>(directory)
+  let store: DurableSessionStore<null> | undefined =
+    DurableSessionStore.create<null>(directory, definition)
+  let observer: DurableSessionStore<null> | undefined =
+    DurableSessionStore.open<null>(directory)
   try {
-    store.appendHistory(
+    store!.appendHistory(
       'old-history',
       Array.from({ length: 2001 }, (_, row) => ({
         kind: 'quit-turn',
         turnId: `turn-${row}`
       }))
     )
+    observer!.close()
+    observer = undefined
+    store!.close()
+    store = undefined
     const db = new DatabaseSync(join(directory, 'session.sqlite'))
     try {
       db.exec(
@@ -184,33 +190,41 @@ test('backfill commits a partial marker before yielding to the event loop', asyn
     } finally {
       db.close()
     }
+    store = DurableSessionStore.open<null>(directory)
+    observer = DurableSessionStore.open<null>(directory)
 
-    const during = setImmediate().then(() => observer.typedThrough())
-    const through = store.historyRevision()
+    const during = setImmediate().then(() => observer!.typedThrough())
+    const through = store!.historyRevision()
     const [partial] = await Promise.all([
       during,
-      store.ensureHistoryTypes(through)
+      store!.ensureHistoryTypes(through)
     ])
     expect(partial).toBeGreaterThan(0)
     expect(partial).toBeLessThan(through)
-    expect(observer.typedThrough()).toBe(through)
+    expect(observer!.typedThrough()).toBe(through)
     expect(
-      observer.historyTypePositions(['quit-turn'], 0, through)
+      observer!.historyTypePositions(['quit-turn'], 0, through)
     ).toHaveLength(through)
   } finally {
-    observer.close()
-    store.close()
+    observer?.close()
+    store?.close()
     rmSync(directory, { recursive: true, force: true })
   }
 })
 
 test('large raw rows yield before the typed backfill reaches its row limit', async () => {
   const directory = mkdtempSync(join(tmpdir(), 'hyper-history-type-bytes-'))
-  const store = DurableSessionStore.create<null>(directory, definition)
-  const observer = DurableSessionStore.open<null>(directory)
+  let store: DurableSessionStore<null> | undefined =
+    DurableSessionStore.create<null>(directory, definition)
+  let observer: DurableSessionStore<null> | undefined =
+    DurableSessionStore.open<null>(directory)
   try {
     const padding = 'x'.repeat(700 * 1024)
-    for (let seq = 1; seq <= 3; seq++) await commit(store, seq, padding)
+    for (let seq = 1; seq <= 3; seq++) await commit(store!, seq, padding)
+    observer!.close()
+    observer = undefined
+    store!.close()
+    store = undefined
     const baseline = readTypeIndex(directory)
     const db = new DatabaseSync(join(directory, 'session.sqlite'))
     try {
@@ -220,17 +234,19 @@ test('large raw rows yield before the typed backfill reaches its row limit', asy
     } finally {
       db.close()
     }
+    store = DurableSessionStore.open<null>(directory)
+    observer = DurableSessionStore.open<null>(directory)
     const [partial, complete] = await Promise.all([
-      setImmediate().then(() => observer.typedThrough()),
-      store.ensureHistoryTypes()
+      setImmediate().then(() => observer!.typedThrough()),
+      store!.ensureHistoryTypes()
     ])
     expect(partial).toBe(2)
     expect(complete).toBe(true)
-    expect(observer.typedThrough()).toBe(3)
+    expect(observer!.typedThrough()).toBe(3)
     expect(readTypeIndex(directory)).toEqual(baseline)
   } finally {
-    observer.close()
-    store.close()
+    observer?.close()
+    store?.close()
     rmSync(directory, { recursive: true, force: true })
   }
 })

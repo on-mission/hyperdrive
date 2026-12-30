@@ -433,12 +433,16 @@ export const createHistoryProjection = () => ({
   bindingId: undefined as string | undefined
 })
 
-export const projectHistory = (
+/**
+ * Projects one page. It stops after each row but the last, so a caller can
+ * hand the event loop back inside a page.
+ */
+export function* projectHistoryRows(
   sessionId: string,
   history: HostHistory,
   projection = createHistoryProjection(),
   report?: (message: string, entryId: string) => void
-) => {
+) {
   const entries: LogEntry[] = []
   const cursors = new Map<string, HistoryCursor>()
   const { starts, handoffs, compactions, finishedCompactions } = projection
@@ -525,6 +529,7 @@ export const projectHistory = (
   let bindingId =
     projection.bindingId ?? first?.incarnation ?? history.definition.incarnation
   for (const item of history.entries) {
+    if (item !== first) yield
     for (const [index, issue] of (item.decodeIssues ?? []).entries()) {
       rejected(
         item,
@@ -721,6 +726,16 @@ export const projectHistory = (
       ...history.definition,
       settings: configuredSessionSettings(history)
     }
+  }
+}
+
+export const projectHistory = (
+  ...input: Parameters<typeof projectHistoryRows>
+) => {
+  const rows = projectHistoryRows(...input)
+  for (;;) {
+    const row = rows.next()
+    if (row.done) return row.value
   }
 }
 

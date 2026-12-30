@@ -22,7 +22,8 @@ import type { SessionId } from '../events/values.js'
 import { HyperFailure } from '../failure.js'
 import {
   type HistorySnapshot,
-  pageRows
+  pageRows,
+  wholePages
 } from '../host/files/session-history.js'
 import type { createKeeperHost } from '../host/host.js'
 import {
@@ -346,7 +347,15 @@ export const createMessageTail = (
   ) =>
     rowsPerPage === undefined
       ? host.messageTailPages(view, from, through, raw)
-      : host.messageTailPages(view, from, through, raw, rowsPerPage)
+      : host.messageTailPages(view, from, through, raw, { rowsPerPage })
+
+  /** The same rows for a page read, where a page of many bytes comes in parts. */
+  const readPages = (
+    view: HistorySnapshot,
+    from: number,
+    through: number,
+    raw: boolean | 'slots'
+  ) => host.messageTailPages(view, from, through, raw, { parts: true })
 
   const observedSlots = new Map<
     SessionId,
@@ -1224,6 +1233,8 @@ export const createMessageTail = (
     const { from, last, point, newer } = range
     const entries: SharedEntry[] = []
     const raw = direction.raw === true ? true : 'slots'
+    const slice = timeSlice(view.beginYield)
+    await slice()
     if (legacy) {
       const start = point?.cursor ?? 0
       const project = createSharedProjection(
@@ -1235,7 +1246,11 @@ export const createMessageTail = (
       )
       let number = point?.entries ?? 0
       let work = 0
-      legacyWindow: for (const page of pages(view, start, last.page, raw)) {
+      // This projection depends on where a page ends, so it takes whole ones.
+      legacyWindow: for await (const page of wholePages(
+        readPages(view, start, last.page, raw),
+        slice
+      )) {
         if (raw !== true) rememberRawSlots(view, page)
         for (const entry of project.iterate({ ...view, entries: page }, true)) {
           if (number === last.entry) break legacyWindow
@@ -1245,16 +1260,12 @@ export const createMessageTail = (
             deliversEntry(entry, direction)
           )
             entries.push(entry)
-          if (++work === entryChunk) {
+          if (entry === undefined || ++work === entryChunk) {
             work = 0
-            const endYield = view.beginYield?.()
-            await setImmediate()
-            endYield?.()
+            await slice()
           }
         }
-        const endYield = view.beginYield?.()
-        await setImmediate()
-        endYield?.()
+        await slice()
       }
       if (number < last.entry)
         throw new UnreadableMessageTail(
@@ -1270,37 +1281,34 @@ export const createMessageTail = (
       const project = projection(id, point)
       let number = point?.entries ?? 0
       let work = 0
-      window: for (const page of pages(
+      window: for (const page of readPages(
         view,
         point?.cursor ?? 0,
         last.page,
         raw
       )) {
         if (raw !== true) rememberRawSlots(view, page)
-        for (const entry of projectPage(project, view, page)) {
-          // One look-ahead distinguishes a cut inside this row from a
-          // completed row without advancing the returned position further.
-          if (number === last.entry) break window
-          if (entry.seq === undefined) throw sequenceCapacity(id)
-          number++
-          if (number > from && deliversEntry(entry, direction))
-            entries.push(entry)
-          if (number === last.entry) {
-            covered = entry.seq
-            rowEnd =
-              rowEndSequence(Math.floor(covered / sequenceStride)) ?? covered
+        for (const row of page) {
+          for (const entry of projectPage(project, view, [row])) {
+            // One look-ahead distinguishes a cut inside this row from a
+            // completed row without advancing the returned position further.
+            if (number === last.entry) break window
+            if (entry.seq === undefined) throw sequenceCapacity(id)
+            number++
+            if (number > from && deliversEntry(entry, direction))
+              entries.push(entry)
+            if (number === last.entry) {
+              covered = entry.seq
+              rowEnd =
+                rowEndSequence(Math.floor(covered / sequenceStride)) ?? covered
+            }
+            // One row can release many held entries.
+            if (++work === entryChunk) {
+              work = 0
+              await slice()
+            }
           }
-          if (++work === entryChunk) {
-            work = 0
-            const endYield = view.beginYield?.()
-            await setImmediate()
-            endYield?.()
-          }
-        }
-        if (number < last.entry) {
-          const endYield = view.beginYield?.()
-          await setImmediate()
-          endYield?.()
+          await slice()
         }
       }
       if (covered === 0)
@@ -1596,27 +1604,27 @@ export const createMessageTail = (
     const project = projection(view.sessionId, head, false, false)
     const through = view.through ?? view.historyRevision
     const raw = direction.raw === true ? true : 'slots'
-    for (const page of pages(view, head.cursor, through, raw)) {
+    const slice = timeSlice(view.beginYield)
+    let work = 0
+    await slice()
+    assertOpen()
+    for (const page of readPages(view, head.cursor, through, raw)) {
       assertOpen()
       if (raw !== true) rememberRawSlots(view, page)
       tail.cursor = page.at(-1)?.cursor.entry ?? tail.cursor
-      let work = 0
-      for (const entry of projectPage(project, view, page)) {
-        if (entry.seq === undefined) throw sequenceCapacity(view.sessionId)
-        const message = addEntry(tail, entry)
-        if (message !== undefined) messages.push(message)
-        if (++work === entryChunk) {
-          work = 0
-          const endYield = view.beginYield?.()
-          await setImmediate()
-          endYield?.()
-          assertOpen()
+      for (const row of page) {
+        for (const entry of projectPage(project, view, [row])) {
+          if (entry.seq === undefined) throw sequenceCapacity(view.sessionId)
+          const message = addEntry(tail, entry)
+          if (message !== undefined) messages.push(message)
+          if (++work === entryChunk) {
+            work = 0
+            await slice()
+            assertOpen()
+          }
         }
-      }
-      if (tail.cursor < through) {
-        const endYield = view.beginYield?.()
-        await setImmediate()
-        endYield?.()
+        await slice()
+        assertOpen()
       }
     }
     return { tail, messages }

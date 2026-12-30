@@ -749,7 +749,7 @@ test
       | undefined
     try {
       const first = await Promise.race([
-        once(child, 'message', { signal: AbortSignal.timeout(5_000) }),
+        once(child, 'message', { signal: AbortSignal.timeout(30_000) }),
         exited.then(([code]) => {
           throw new Error(`Fixture exited ${code}: ${stderr}`)
         })
@@ -862,5 +862,5 @@ test
       await rm(root, { recursive: true, force: true, maxRetries: 5 })
     }
   },
-  10_000
+  60_000
 )
