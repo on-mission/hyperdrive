@@ -166,7 +166,7 @@ export const readRecordFiles = async (input: {
     // Every file's stats at once, before any file is read. One by one,
     // each waits its own turn of a busy host's event loop.
     const warm = input.direct ? input.stamp : input.fingerprint
-    const stamps = await parallel(concurrency, listing.files, path =>
+    const stamps = await parallel(concurrency, listing.files, async path =>
       warm === undefined ? null : warm(path).catch(() => null)
     )
     // A cached file is checked without a wait, so the loop lets the host's
