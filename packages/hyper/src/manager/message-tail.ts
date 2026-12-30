@@ -1,5 +1,4 @@
 import { randomUUID } from 'node:crypto'
-import { setImmediate } from 'node:timers/promises'
 import { deserialize, serialize } from 'node:v8'
 import {
   createSharedProjection,
@@ -50,7 +49,7 @@ import {
 } from '../host/message-tail-store.js'
 import { encodeSavedValue } from '../host/saved-value.js'
 import type { StoreWork } from '../host/store-work.js'
-import { timeSlice } from '../host/time-slice.js'
+import { backgroundTurn, readSlice, readTurn } from '../host/time-slice.js'
 import {
   createHistoryJobScheduler,
   isParkedHistoryJob,
@@ -497,7 +496,7 @@ export const createMessageTail = (
   ) => {
     await pause()
     while (index(id, store => store.at(slot).clearRows())) {
-      await setImmediate()
+      await backgroundTurn()
       await pause()
     }
   }
@@ -547,7 +546,7 @@ export const createMessageTail = (
       check()
     }
     const yieldPage = async () => {
-      await setImmediate()
+      await backgroundTurn()
       await pause()
     }
     let slice: ReturnType<NonNullable<typeof timing>['start']> | undefined
@@ -1256,7 +1255,7 @@ export const createMessageTail = (
             firstWrite = ` firstWriteMs=${(performance.now() - schemaStarted).toFixed(1)} firstWriteOpenMs=${schema.openMs.toFixed(1)} firstWriteSqlMs=${schema.sqlMs.toFixed(1)} firstWriteCommitMs=${schema.commitMs.toFixed(1)}`
             // Foreground work admitted during the first write gets a full
             // turn to start. Park off the scheduler until it has drained.
-            await setImmediate()
+            await backgroundTurn()
             jobs.checkAdmission()
           }
           await prepare(view, true, true, true)
@@ -1362,7 +1361,7 @@ export const createMessageTail = (
     const { from, last, point, newer } = range
     const entries: SharedEntry[] = []
     const raw = direction.raw === true ? true : 'slots'
-    const slice = timeSlice(view.beginYield)
+    const slice = readSlice(view.beginYield)
     await slice()
     if (legacy) {
       const start = point?.cursor ?? 0
@@ -1518,14 +1517,14 @@ export const createMessageTail = (
       const index = store.releases()
 
       const bound = before ?? through + 1
-      const slice = timeSlice()
+      const slice = readSlice()
       let steps = 0
       const pause = async () => {
         // A small operation budget also caps repeated SQLite fetches and
         // payload copies that individually finish inside the time budget.
         if (++steps === 4) {
           steps = 0
-          await setImmediate()
+          await readTurn()
         } else await slice()
         assertOpen()
       }
@@ -1706,7 +1705,7 @@ export const createMessageTail = (
       }
       const rawEntries = new Map<number, SharedEntry>()
       for (const [position, references] of rawByRow) {
-        await setImmediate()
+        await readTurn()
         assertOpen()
         // Keep just the selected frames. Each source row can be large, and
         // its frames may be interleaved with releases from other rows.
@@ -1829,7 +1828,7 @@ export const createMessageTail = (
     const project = projection(view.sessionId, head, false, false)
     const through = view.through ?? view.historyRevision
     const raw = direction.raw === true ? true : 'slots'
-    const slice = timeSlice(view.beginYield)
+    const slice = readSlice(view.beginYield)
     let work = 0
     await slice()
     assertOpen()

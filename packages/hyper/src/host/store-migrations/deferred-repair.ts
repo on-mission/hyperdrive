@@ -1,6 +1,6 @@
 import type { DatabaseSync, SQLInputValue } from 'node:sqlite'
-import { setImmediate } from 'node:timers/promises'
 import { decodeSavedValue } from '../saved-value.js'
+import { backgroundTurn } from '../time-slice.js'
 import { exists } from './values.js'
 
 export type HistoryRepair = 'codex-tool-page' | 'grok-finished-tools'
@@ -94,7 +94,7 @@ export const runHistoryRepair = async (
       const next = work.next()
       if (next.done) return next.value
       if (++rows >= 64 || performance.now() - started >= 10) {
-        await setImmediate()
+        await backgroundTurn()
         rows = 0
         started = performance.now()
       }

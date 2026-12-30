@@ -1,6 +1,6 @@
 import { existsSync } from 'node:fs'
-import { setImmediate } from 'node:timers/promises'
 import { Worker } from 'node:worker_threads'
+import { backgroundTurn } from './time-slice.js'
 
 type Operation =
   | ['value', number, unknown]
@@ -206,7 +206,7 @@ export const createMessageTailSaver = () => {
           worker.postMessage(batch)
           batch = []
           size = 0
-          await setImmediate()
+          await backgroundTurn()
           await beforeBatch()
         }
       }

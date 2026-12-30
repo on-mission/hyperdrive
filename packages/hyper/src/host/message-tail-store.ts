@@ -1,6 +1,5 @@
 import { existsSync } from 'node:fs'
 import type { DatabaseSync } from 'node:sqlite'
-import { setImmediate } from 'node:timers/promises'
 import { deserialize, serialize } from 'node:v8'
 import type { SharedProjectionCheckpoint } from '../events/projection.js'
 import { rowEndSequence } from '../events/sequence.js'
@@ -13,6 +12,7 @@ import {
 } from './message-tail-release.js'
 import { PackedReleases, packedReleaseSchema } from './packed-releases.js'
 import { messageTailSchema } from './store-migrations/12-message-tail.js'
+import { backgroundTurn, readTurn } from './time-slice.js'
 
 export type TailRawSlot = {
   file?: string
@@ -272,9 +272,7 @@ export class MessageTailStore {
         if (!(error instanceof UnreadableMessageTail)) throw error
       }
       cursor = position - 1
-      const endYield = beginYield?.()
-      await setImmediate()
-      endYield?.()
+      await readTurn(beginYield)
     }
     return undefined
   }
@@ -308,6 +306,8 @@ export class MessageTailStore {
     beforeChunk?: () => Promise<void>,
     beginYield?: () => () => void
   ): Promise<T | undefined> {
+    // Only a build passes beforeChunk; everything else is a read.
+    const turn = beforeChunk === undefined ? readTurn : backgroundTurn
     if (beforeChunk !== undefined) await beforeChunk()
     const row = this.prepare(
       `SELECT length(value) AS bytes FROM message_tail_${table} WHERE ${key} = ?`
@@ -334,9 +334,7 @@ export class MessageTailStore {
         )
       bytes.set(chunk, offset)
       if (offset + block < size) {
-        const endYield = beginYield?.()
-        await setImmediate()
-        endYield?.()
+        await turn(beginYield)
       }
     }
     if (before !== version?.get()?.['data_version'])
@@ -374,9 +372,7 @@ export class MessageTailStore {
           )
         payload.set(chunk, offset)
         if (offset + block < size) {
-          const endYield = beginYield?.()
-          await setImmediate()
-          endYield?.()
+          await turn(beginYield)
         }
       }
       value = decode(payload)

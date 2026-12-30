@@ -165,7 +165,7 @@ test.each([
     ).toEqual([
       expect.stringMatching(
         new RegExp(
-          `path=${path}${path === 'whole-walk' ? ' reason=no-checkpoint' : ''} rowsWalked=[1-9]\\d* openStores=\\d+ external=\\d+ arrayBuffers=\\d+$`
+          `path=${path}${path === 'whole-walk' ? ' reason=no-checkpoint' : ''} rowsWalked=[1-9]\\d* handBacks=\\d+ longestHandBackMs=\\d+\\.\\d openStores=\\d+ external=\\d+ arrayBuffers=\\d+$`
         )
       )
     ])
@@ -210,7 +210,7 @@ test('a message page reports awaited delivery at 500 ms of wall time', async () 
     await read(500)
     expect(pageNotes()).toEqual([
       expect.stringMatching(
-        /syncMs=0\.0 .*historyPagesMs=0\.0 wallMs=500\.0 checkpointMs=0\.0 suffixFoldMs=0\.0 windowReplayMs=0\.0 schedulerYieldsMs=0\.0 deliveryMs=500\.0 otherMs=0\.0 path=prepared-index rowsWalked=[1-9]\d* openStores=\d+ external=\d+ arrayBuffers=\d+$/
+        /syncMs=0\.0 .*historyPagesMs=0\.0 wallMs=500\.0 checkpointMs=0\.0 suffixFoldMs=0\.0 windowReplayMs=0\.0 schedulerYieldsMs=0\.0 deliveryMs=500\.0 otherMs=0\.0 path=prepared-index rowsWalked=[1-9]\d* handBacks=0 longestHandBackMs=0\.0 openStores=\d+ external=\d+ arrayBuffers=\d+$/
       )
     ])
   } finally {

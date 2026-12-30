@@ -106,7 +106,7 @@ import {
 import type { StoreMigrationProgress } from '../host/store-migrations/stores.js'
 import { storeOpenFailure } from '../host/store-migrations/stores.js'
 import { type StoreSlice, storeWork } from '../host/store-work.js'
-import { timeSlice } from '../host/time-slice.js'
+import { backgroundTurn, readSlice, timeSlice } from '../host/time-slice.js'
 import type { RequestId } from '../keeper/record.js'
 import { dataFolder } from '../platform/data-folder.js'
 import { isErrno } from '../platform/index.js'
@@ -522,11 +522,24 @@ const openSessionManager = async (
       return () => switchPhase(previous)
     }
     let rowsWalked = 0
+    let handBacks = 0
+    let longestHandBack = 0
     let fetchedPages = false
     return {
       view: {
         ...view,
-        beginYield: () => begin('schedulerYields'),
+        beginYield: () => {
+          const end = begin('schedulerYields')
+          const from = performance.now()
+          return () => {
+            handBacks++
+            longestHandBack = Math.max(
+              longestHandBack,
+              performance.now() - from
+            )
+            end()
+          }
+        },
         measurePage: (
           next: Parameters<NonNullable<typeof view.measurePage>>[0]
         ) => {
@@ -557,7 +570,8 @@ const openSessionManager = async (
           `wallMs=${wallMs.toFixed(1)} ${split} ` +
             (fetchedPages ? '' : 'historyPagesMs=0.0 ') +
             `otherMs=${Math.max(0, wallMs - accounted).toFixed(1)} ` +
-            `path=${path}${reason} rowsWalked=${rowsWalked}`,
+            `path=${path}${reason} rowsWalked=${rowsWalked} ` +
+            `handBacks=${handBacks} longestHandBackMs=${longestHandBack.toFixed(1)}`,
           { startedAt: started.wall, endedAt: Date.now(), elapsedMs: wallMs }
         )
       }
@@ -709,7 +723,7 @@ const openSessionManager = async (
           ? {}
           : { after: { entry: from, eventIndex: null } })
       })
-    const slice = timeSlice(view.beginYield)
+    const slice = readSlice(view.beginYield)
     let last: Entry | undefined
     try {
       for (;;) {
@@ -763,7 +777,7 @@ const openSessionManager = async (
       nameModel,
       reportRejectedEvent
     )
-    const slice = timeSlice(view.beginYield)
+    const slice = readSlice(view.beginYield)
     try {
       const pages =
         (types === undefined
@@ -874,7 +888,7 @@ const openSessionManager = async (
         if (host.historyEpoch(id) !== view.epoch) throw new HistoryRewritten(id)
       } catch (error) {
         if (!(error instanceof HistoryRewritten)) throw error
-        await timeSlice(pageView.beginYield)()
+        await readSlice(pageView.beginYield)()
         continue
       }
       if (part === undefined)
@@ -884,7 +898,7 @@ const openSessionManager = async (
           { sessionId: input.sessionId }
         )
       const endDelivery = measured?.begin('delivery')
-      const slice = timeSlice(pageView.beginYield)
+      const slice = readSlice(pageView.beginYield)
       for (const entry of part.entries) {
         await onEntry(entry)
         await slice()
@@ -1696,7 +1710,7 @@ const openSessionManager = async (
     dirtyHeads.add(id)
     if (advancingHeads) return
     advancingHeads = true
-    setImmediate(async () => {
+    void backgroundTurn().then(async () => {
       try {
         for (const id of dirtyHeads) {
           dirtyHeads.delete(id)
@@ -1734,7 +1748,7 @@ const openSessionManager = async (
               anchor = entry
               if (entry.type === 'turn.completed') turn = entry
             }
-            await new Promise<void>(resolve => setImmediate(resolve))
+            await backgroundTurn()
           }
           if (
             phase === 'open' &&
@@ -4204,7 +4218,7 @@ const openSessionManager = async (
       })
       let resumed = continuation
       let afterRowsWalked = 0
-      const slice = timeSlice(pageView.beginYield)
+      const slice = readSlice(pageView.beginYield)
       const guard = host.guardHistoryEpoch(id, epoch)
       const checkEpoch = () => {
         if (!guard.check())

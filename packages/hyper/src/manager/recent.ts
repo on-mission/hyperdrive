@@ -6,7 +6,7 @@ import {
   wholePages
 } from '../host/files/session-history.js'
 import type { createKeeperHost } from '../host/host.js'
-import { timeSlice } from '../host/time-slice.js'
+import { readSlice } from '../host/time-slice.js'
 
 type Host = ReturnType<typeof createKeeperHost>
 const recentRows = 2048
@@ -26,7 +26,7 @@ export const readRecent = async (
 ) => {
   if (Math.min(view.historyRevision, view.through ?? Infinity) > recentRows)
     return undefined
-  const slice = timeSlice(view.beginYield)
+  const slice = readSlice(view.beginYield)
   return readRecentWindow<SharedEntry>(count, direction, async consume => {
     const project = createSharedProjection(
       view.sessionId,

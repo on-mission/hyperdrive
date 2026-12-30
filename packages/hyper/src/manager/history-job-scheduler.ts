@@ -1,5 +1,5 @@
-import { setImmediate } from 'node:timers/promises'
 import type { SessionId } from '../events/values.js'
+import { backgroundTurn } from '../host/time-slice.js'
 
 const idlePublishMs = 250
 const retryStartMs = 50
@@ -14,7 +14,8 @@ export const retryHistoryJob = Symbol('history job awaiting repair')
  * Coalesce work by session and keep one background job running at a time.
  * Producers resume from the progress they published before parking. They
  * call check between bounded slices, with all statements and transactions
- * closed. Foreground work never waits on the scheduler.
+ * closed. Foreground work never waits on the scheduler, and a job starts
+ * only when no read is waiting for its turn.
  */
 export const createHistoryJobScheduler = ({
   assertOpen: assertProducerOpen,
@@ -107,7 +108,7 @@ export const createHistoryJobScheduler = ({
   function schedule(): void {
     if (closed || scheduled || running || dirty.size === 0) return
     scheduled = true
-    void setImmediate().then(() => {
+    void backgroundTurn().then(() => {
       scheduled = false
       if (closed) return
       const id =

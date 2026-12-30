@@ -66,7 +66,7 @@ test.each([
   })
   const paused = Promise.withResolvers<void>()
   const proceed = Promise.withResolvers<void>()
-  const slice = vi.spyOn(slices, 'timeSlice')
+  const slice = vi.spyOn(slices, 'readSlice')
   let stop: (() => void) | undefined
   try {
     const view = host.historySnapshot(sessionId)

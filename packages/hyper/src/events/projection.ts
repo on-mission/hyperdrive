@@ -6,7 +6,7 @@ import {
 } from '../conversation/history.js'
 import type { createKeeperHost } from '../host/host.js'
 import { applySessionState, type SessionState } from '../host/session-state.js'
-import { timeSlice } from '../host/time-slice.js'
+import { readSlice } from '../host/time-slice.js'
 import { sourceKeyPosition } from '../keeper/record.js'
 import { createId } from './id.js'
 import type { NamedModel } from './model-name.js'
@@ -741,7 +741,7 @@ export const subscribeEntries = ({
   }
   const drain = async (): Promise<void> => {
     // A long replay or burst hands the event loop back between entries.
-    const slice = timeSlice()
+    const slice = readSlice()
     try {
       for (;;) {
         await slice()

@@ -5,7 +5,6 @@ import {
   type StatementResultingChanges,
   type StatementSync
 } from 'node:sqlite'
-import { setImmediate } from 'node:timers/promises'
 import { isDeepStrictEqual } from 'node:util'
 import { deserialize, serialize } from 'node:v8'
 import { earlierConversationEnd } from '../conversation/handoff.js'
@@ -120,6 +119,7 @@ import {
 } from './store-migrations/index.js'
 import { exists } from './store-migrations/values.js'
 import type { StoreSlice, StoreWork } from './store-work.js'
+import { backgroundTurn } from './time-slice.js'
 
 const legacyConversationEnd =
   '[Conversation context restored. Reply with "Ready." only and do not call any tools until the next message.]'
@@ -2657,7 +2657,7 @@ export class DurableSessionStore<Body extends JsonValue> {
       } finally {
         slice?.end('indexTransaction')
       }
-      await setImmediate()
+      await backgroundTurn()
     }
   }
 
