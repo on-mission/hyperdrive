@@ -432,6 +432,7 @@ export const serveRequestSchema = z.discriminatedUnion('operation', [
     sessionId: identifierSchema,
     before: conversationCursorSchema.optional(),
     entries: z.number().int().positive(),
+    maxDecodeBytes: z.number().int().positive().optional(),
     raw: z.boolean().optional(),
     types: z.tuple([z.string().min(1)]).rest(z.string().min(1))
   }),

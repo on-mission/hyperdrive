@@ -507,6 +507,14 @@ test('typed entry windows warm without walking and page by exclusive position ov
       newer: false,
       entries: matches.slice(-2)
     })
+    expect(
+      await readEntryPage(client, { ...input, maxDecodeBytes: 1 })
+    ).toMatchObject({
+      ready: true,
+      older: true,
+      newer: false,
+      entries: matches.slice(-1)
+    })
     const epoch = full.epoch!
     const before = { epoch, seq: matches.at(-2)!.seq! }
     expect(await readEntryPage(client, { ...input, before })).toMatchObject({

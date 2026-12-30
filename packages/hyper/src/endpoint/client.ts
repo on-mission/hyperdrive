@@ -1402,6 +1402,9 @@ export const connectSessionManager = async (options: {
                 sessionId: input.sessionId,
                 entries: input.entries,
                 types: [...input.types],
+                ...(input.maxDecodeBytes === undefined
+                  ? {}
+                  : { maxDecodeBytes: input.maxDecodeBytes }),
                 ...(input.before === undefined ? {} : { before: input.before }),
                 ...(input.raw === undefined ? {} : { raw: input.raw })
               },

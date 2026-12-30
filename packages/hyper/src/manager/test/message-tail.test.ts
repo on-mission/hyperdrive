@@ -3436,7 +3436,7 @@ test.each(
   ).toEqual(Array.from({ length: 20 }, (_, i) => text(version, i + 20)))
 })
 
-test('a packed page cuts between checkpoint ranges and resumes at its oldest match', async () => {
+test('packed pages return all requested ranges by default and resume after a byte limit', async () => {
   const { append, reader, view, host } = fixture()
   const notices = Array.from({ length: 4 }, (_, i) =>
     item(`sparse-${i}`, { type: 'notice', message: `range ${i}` })
@@ -3451,13 +3451,29 @@ test('a packed page cuts between checkpoint ranges and resumes at its oldest mat
   const tail = reader()
   try {
     tail.requestReleases(snapshot)
-    const first = await vi.waitFor(async () => {
+    const uncapped = await vi.waitFor(async () => {
       const result = await tail.readEntries(
         snapshot,
         20,
         ['notice'],
         undefined,
         false
+      )
+      expect(result).toBeDefined()
+      return result!
+    })
+    expect(uncapped.entries.map(e => e.id)).toEqual(notices.map(e => e.id))
+    expect(uncapped).toMatchObject({ older: false, newer: false })
+
+    const limit = 1024 * 1024
+    const first = await vi.waitFor(async () => {
+      const result = await tail.readEntries(
+        snapshot,
+        20,
+        ['notice'],
+        undefined,
+        false,
+        limit
       )
       expect(result).toBeDefined()
       return result!
@@ -3469,7 +3485,8 @@ test('a packed page cuts between checkpoint ranges and resumes at its oldest mat
       20,
       ['notice'],
       first.entries[0]!.seq,
-      false
+      false,
+      limit
     )
     expect(second?.entries.map(e => e.id)).toEqual(['sparse-0', 'sparse-1'])
     expect(second).toMatchObject({ older: false, newer: true })
@@ -3716,7 +3733,7 @@ test.each([
 })
 
 test('first packed writes yield to queued reads, sends and commits between stores', async () => {
-  const { append, files, host, reader, view } = fixture()
+  const { append, files, host, view } = fixture()
   const second = 'second-schema-session' as SessionId
   DurableSessionStore.create<JsonValue>(
     files.root(second),
@@ -3744,11 +3761,18 @@ test('first packed writes yield to queued reads, sends and commits between store
   const firstPark = Promise.withResolvers<void>()
   const afterOrdinary = Promise.withResolvers<void>()
   let attempts = 0
-  const tail = reader(undefined, note => {
-    if (!note.startsWith('typed-release-coverage build ')) return
-    if (++attempts === 1) firstPark.resolve()
-    if (attempts === 2) afterOrdinary.resolve()
-  })
+  const tail = createMessageTail(
+    host,
+    undefined,
+    undefined,
+    () => {},
+    (note, id) => {
+      if (id !== sessionId || !note.startsWith('typed-release-coverage build '))
+        return
+      if (++attempts === 1) firstPark.resolve()
+      if (attempts === 2) afterOrdinary.resolve()
+    }
+  )
   const admitted = Promise.withResolvers<void>()
   const releaseRead = Promise.withResolvers<void>()
   const releaseSend = Promise.withResolvers<void>()

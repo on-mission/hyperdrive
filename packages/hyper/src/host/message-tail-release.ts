@@ -173,6 +173,13 @@ export class MessageTailReleases {
     return value instanceof Uint8Array ? value : undefined
   }
 
+  valueBytes(seq: number): number | undefined {
+    const bytes = this.prepare(
+      'SELECT length(value) AS bytes FROM message_tail_release WHERE seq = ?'
+    ).get(seq)?.['bytes']
+    return typeof bytes === 'number' ? bytes : undefined
+  }
+
   hasNewer(
     type: string,
     raw: boolean,

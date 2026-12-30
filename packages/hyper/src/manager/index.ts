@@ -3921,6 +3921,18 @@ const openSessionManager = async (
     read: trackRead(async (input, onEntry) => {
       const afterPosition =
         input.after !== null && typeof input.after === 'object'
+      if (
+        input.maxDecodeBytes !== undefined &&
+        (input.entries === undefined ||
+          input.after !== undefined ||
+          !Number.isSafeInteger(input.maxDecodeBytes) ||
+          input.maxDecodeBytes <= 0)
+      )
+        throw new HyperFailure(
+          'invalid-request',
+          'Use a positive decode byte limit with a typed entry window.',
+          { sessionId: input.sessionId }
+        )
       const pageStarted =
         (input.messages !== undefined || afterPosition) &&
         options.report !== undefined
@@ -3975,7 +3987,8 @@ const openSessionManager = async (
             input.entries,
             input.types,
             before?.seq,
-            input.raw === true
+            input.raw === true,
+            input.maxDecodeBytes
           )
           if (!guard.check())
             throw new HyperFailure(

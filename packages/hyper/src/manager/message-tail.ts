@@ -88,7 +88,6 @@ let packedBuilderRunning = false
 const rawReleaseBytes = 256 * 1024
 const packedRangeBytes = 512 * 1024
 const packedRangeEntries = 1024
-const packedPageBytes = 1024 * 1024
 const releaseWriteBytes = 128 * 1024
 const maxReleaseRetryMs = 60_000
 const legacyIndexLogic = `${projectionVersion}:2`
@@ -1498,7 +1497,8 @@ export const createMessageTail = (
     count: number,
     types: readonly SharedEntry['type'][],
     before: number | undefined,
-    raw: boolean
+    raw: boolean,
+    maxDecodeBytes?: number
   ) => {
     const through = rowEndSequence(view.historyRevision)
     if (through === undefined) throw sequenceCapacity(view.sessionId)
@@ -1540,7 +1540,7 @@ export const createMessageTail = (
       const selected: ReleaseKey[] = []
       const plannedRanges = new Set<number>()
       const plannedRaw = new Set<number>()
-      let budget = packedPageBytes
+      let budget = maxDecodeBytes
       let shortened = false
       for (;;) {
         for (const source of streams) {
@@ -1557,22 +1557,33 @@ export const createMessageTail = (
             latest = stream
         if (latest === undefined) break
         const next = latest.entries.shift()!
-        if (packed) {
+        if (budget !== undefined) {
           const range = next.checkpoint
           const source = next.source
           const newRange = range !== undefined && !plannedRanges.has(range)
           const newSource = source !== undefined && !plannedRaw.has(source)
-          const bytes = newRange
-            ? packedRangeBytes
-            : newSource
-              ? rawReleaseBytes
-              : (next.size ?? 0)
-          if (
-            selected.length > 0 &&
-            ((newRange && plannedRanges.size >= 2) ||
-              (newSource && plannedRaw.size >= 4) ||
-              bytes > budget)
-          ) {
+          let bytes: number
+          if (packed) {
+            bytes = newRange
+              ? packedRangeBytes
+              : newSource
+                ? rawReleaseBytes
+                : (next.size ?? 0)
+          } else if (next.mode === 'inline') {
+            bytes = index.valueBytes(next.seq) ?? Infinity
+          } else {
+            // Legacy replay and raw references do not carry a decode bound.
+            // The newest match can still make progress using that index.
+            bytes = Infinity
+            if (next.mode === 'payload') {
+              const marker = index.value(next.seq)
+              if (marker !== undefined) {
+                const size = decodeRelease<number>(marker)
+                if (Number.isSafeInteger(size) && size > 0) bytes = size
+              }
+            }
+          }
+          if (selected.length > 0 && bytes > budget) {
             shortened = true
             break
           }

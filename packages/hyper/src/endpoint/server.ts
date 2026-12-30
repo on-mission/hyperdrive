@@ -1231,6 +1231,9 @@ const writeRead = async (
             PublicEntry['type'],
             ...PublicEntry['type'][]
           ],
+          ...(body.maxDecodeBytes === undefined
+            ? {}
+            : { maxDecodeBytes: body.maxDecodeBytes }),
           ...(body.before === undefined ? {} : { before: body.before }),
           ...(body.raw === undefined ? {} : { raw: body.raw })
         },
