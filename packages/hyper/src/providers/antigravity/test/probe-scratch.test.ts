@@ -1,5 +1,5 @@
 import { readFileSync, writeFileSync } from 'node:fs'
-import { mkdtemp, rm, utimes } from 'node:fs/promises'
+import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { expect, onTestFinished, test, vi } from 'vitest'
@@ -12,8 +12,7 @@ const resolved = vi.hoisted(() => ({
   allowed: 1,
   path: '',
   launches: [] as Record<string, string>[],
-  commands: [] as { argv: readonly string[]; env: Record<string, string> }[],
-  touchAfterDryRun: false
+  commands: [] as { argv: readonly string[]; env: Record<string, string> }[]
 }))
 
 vi.mock('../../../platform/index.js', async original => {
@@ -31,13 +30,7 @@ vi.mock('../../../platform/index.js', async original => {
       env: Record<string, string>
     }) => {
       resolved.commands.push({ argv: input.argv, env: input.env })
-      return actual.runCommand(input).then(async result => {
-        if (resolved.touchAfterDryRun && input.argv.includes('--dry-run')) {
-          const later = new Date(Date.now() + 60_000)
-          await utimes(resolved.path, later, later)
-        }
-        return result
-      })
+      return actual.runCommand(input)
     },
     startAttached: (input: {
       argv: readonly string[]
@@ -188,7 +181,6 @@ const open = async (
   resolved.allowed = resolutions
   resolved.launches = []
   resolved.commands = []
-  resolved.touchAfterDryRun = false
   const dir = await mkdtemp(join(tmpdir(), 'hyper-agy-probe-'))
   const log = join(dir, 'argv.log')
   writeFileSync(log, '')
@@ -274,17 +266,6 @@ test('a signed-out refusal creates no session to delete', async () => {
   expect(lines().some(line => line.startsWith('conversations clean'))).toBe(
     false
   )
-})
-
-test('a changed agy binary is not used to delete the scratch', async () => {
-  const { service } = await open('signed-in')
-  resolved.touchAfterDryRun = true
-  await expect(service.account.read(signal())).rejects.toThrow(
-    'The Antigravity executable changed before the scratch conversation could be deleted. Its conversation was kept.'
-  )
-  expect(
-    resolved.commands.some(command => command.argv.includes('--yes'))
-  ).toBe(false)
 })
 
 test.each([

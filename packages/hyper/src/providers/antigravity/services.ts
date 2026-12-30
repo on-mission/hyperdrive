@@ -1,4 +1,3 @@
-import { stat } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { tryit } from 'radash'
 import type { AccountLimits } from '../../events/schema.js'
@@ -33,29 +32,6 @@ import { readVersionToken } from './version.js'
 const newInstallRegistry = installRecipe(antigravitySetup)
 
 const antigravityDisplayName = 'Antigravity'
-const executableChanged =
-  'The Antigravity executable changed before the scratch conversation could be deleted. Its conversation was kept.'
-
-/** Identity of the agy binary at the moment its path was resolved. */
-type ExecutableIdentity = {
-  dev: number
-  ino: number
-  size: number
-  mtimeMs: number
-}
-
-const identityOf = (info: ExecutableIdentity): ExecutableIdentity => ({
-  dev: info.dev,
-  ino: info.ino,
-  size: info.size,
-  mtimeMs: info.mtimeMs
-})
-
-const sameIdentity = (left: ExecutableIdentity, right: ExecutableIdentity) =>
-  left.dev === right.dev &&
-  left.ino === right.ino &&
-  left.size === right.size &&
-  left.mtimeMs === right.mtimeMs
 
 /** The outcome of the local install check. */
 type Install =
@@ -156,39 +132,28 @@ export const createAntigravityServices = (
    * `home` is taken at the same moment, so a later HOME change cannot point
    * the usage read at a different profile than the one agy was given.
    */
-  const captureProfile = async (
-    executable: string
-  ): Promise<{
-    executable: string
+  const captureProfile = (): {
     env: Record<string, string>
     home: string
-    identity: ExecutableIdentity
-  }> => {
+  } => {
     const env = antigravityProcessEnvironment()
-    return {
-      executable,
-      env,
-      home: env['HOME'] ?? homedir(),
-      identity: identityOf(await stat(executable))
-    }
+    return { env, home: env['HOME'] ?? homedir() }
   }
-  const launchProbe = async (): Promise<
+  const launchProbe = ():
     | {
         ok: true
         executable: string
         env: Record<string, string>
         home: string
-        identity: ExecutableIdentity
       }
-    | { ok: false; missing: HyperFailure }
-  > => {
+    | { ok: false; missing: HyperFailure } => {
     const [missing, executable] = tryit(getExecutable)()
     if (missing !== undefined) {
       if (missing instanceof HyperFailure && missing.kind === 'not-installed')
         return { ok: false, missing }
       throw missing
     }
-    return { ok: true, ...(await captureProfile(executable)) }
+    return { ok: true, executable, ...captureProfile() }
   }
   /** Starts `agy usage --json`, for a signed-in account only. */
   const startUsage = (
@@ -330,19 +295,6 @@ export const createAntigravityServices = (
       found: read.sources.some(report => report.files > 0)
     })
   }
-  /** Refuse --yes when agy is no longer the file that was resolved. */
-  const requireSameExecutable = async (
-    path: string,
-    identity: ExecutableIdentity
-  ) => {
-    let current: ExecutableIdentity
-    try {
-      current = identityOf(await stat(path))
-    } catch {
-      throw new Error(executableChanged)
-    }
-    if (!sameIdentity(identity, current)) throw new Error(executableChanged)
-  }
   const finishClean = async (
     path: string,
     env: Record<string, string>,
@@ -363,8 +315,7 @@ export const createAntigravityServices = (
     vendorSessionId: string,
     path: string,
     env: Record<string, string>,
-    home: string,
-    identity: ExecutableIdentity
+    home: string
   ) => {
     if (!scratchIdPattern.test(vendorSessionId))
       throw new Error('Antigravity did not identify the scratch conversation.')
@@ -378,7 +329,6 @@ export const createAntigravityServices = (
       throw new Error(
         'Antigravity probe session has usage to preserve. Its conversation was kept.'
       )
-    await requireSameExecutable(path, identity)
     await finishClean(path, env, vendorSessionId)
   }
   const textOf = (error: unknown): string =>
@@ -417,7 +367,6 @@ export const createAntigravityServices = (
       executable: string
       env: Record<string, string>
       home: string
-      identity: ExecutableIdentity
     },
     outcome: { ok: true; value: T } | { ok: false; error: unknown }
   ): Promise<T> => {
@@ -433,8 +382,7 @@ export const createAntigravityServices = (
           sessionId,
           launch.executable,
           launch.env,
-          launch.home,
-          launch.identity
+          launch.home
         )
       } catch (error) {
         cleanups.push(error)
@@ -627,7 +575,7 @@ export const createAntigravityServices = (
     if (!scratchIdPattern.test(vendorSessionId))
       throw new Error('Antigravity did not identify the scratch conversation.')
     const path = getExecutable()
-    const profile = await captureProfile(path)
+    const profile = captureProfile()
     if (!(await cleanIsSupported(path, profile.env))) return 'skipped'
     requireExactPreview(
       await runClean(path, profile.env, ['--dry-run', vendorSessionId]),
@@ -636,7 +584,6 @@ export const createAntigravityServices = (
     await preserveUsage(
       await scratchUsage(vendorSessionId, profile.env, profile.home)
     )
-    await requireSameExecutable(path, profile.identity)
     await finishClean(path, profile.env, vendorSessionId)
     return 'deleted'
   }
