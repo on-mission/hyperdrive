@@ -1,8 +1,9 @@
 import { setImmediate } from 'node:timers'
 import { expect, test, vi } from 'vitest'
 import { planRestore } from '../../conversation/restore.js'
-import { resolvePivotIndex } from '../../conversation/slice.js'
+import { resolvePivotIndexInSteps } from '../../conversation/slice.js'
 import { TurnIndex } from '../../conversation/turn-index.js'
+import { finishWork } from '../../conversation/work.js'
 import { eventId, makeEntry } from '../../events/projection.js'
 import type { LogEntry } from '../../events/schema.js'
 import type { createKeeperHost } from '../../host/host.js'
@@ -1229,11 +1230,13 @@ test.each([
     for (const messageId of messageIds) {
       const at = { messageId }
       expect(
-        resolvePivotIndex(
-          active,
-          new Map(entries.map(row => [row.id, row])),
-          at,
-          's'
+        finishWork(
+          resolvePivotIndexInSteps(
+            active,
+            new Map(entries.map(row => [row.id, row])),
+            at,
+            's'
+          )
         )
       ).toBe(0)
       expect(

@@ -2,13 +2,13 @@ import { expect, test } from 'vitest'
 import { TurnId } from '../../events/turn-id.js'
 import { withPages } from '../../test/paged-history.js'
 import { readConversation } from '../index.js'
-import { formatSliceForPrompt, planSummary } from '../summarize.js'
 import {
   entry,
   lateDecision,
   lateSteerBoundary,
   reassignedLateSteer
 } from './history-fixture.js'
+import { formatSliceForPrompt, planSummary } from './plan-summary.js'
 
 test('a reassigned late steer starts its own turn range', async () => {
   const definition = {

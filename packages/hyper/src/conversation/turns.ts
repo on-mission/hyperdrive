@@ -12,7 +12,7 @@ import { TurnId } from '../events/turn-id.js'
 import type { SessionId } from '../events/values.js'
 import { HyperFailure } from '../failure.js'
 import type { createKeeperHost } from '../host/host.js'
-import { projectHistoryInPages } from './history.js'
+import { projectHistoryInPages, readOneEpoch } from './history.js'
 import {
   type ConversationItem,
   conversationItemSchema,
@@ -136,7 +136,7 @@ export type ConversationPart = z.infer<typeof conversationPartSchema>
 
 type Host = Pick<
   ReturnType<typeof createKeeperHost>,
-  'historySnapshot' | 'historyPages'
+  'historySnapshot' | 'historyPages' | 'guardHistoryEpoch' | 'prepareHistory'
 > &
   Partial<
     Pick<
@@ -267,21 +267,27 @@ export async function* readTurns(
       ...(input.signal === undefined ? {} : { signal: input.signal })
     }
     try {
-      const view = indexing.historySnapshot(input.sessionId as SessionId)
-      const head = await extendTurnIndex(indexing, input.sessionId, {
-        ...options,
-        view
-      })
-      const turn = turnOfMessage(head, target.messageId)
-      const part =
-        turn === undefined
-          ? undefined
-          : await readTurnWindow(
-              indexing,
-              input.sessionId,
-              input.below === undefined ? { toTurn: turn } : { fromTurn: turn },
-              { ...options, view }
-            )
+      const part = await readOneEpoch(
+        indexing,
+        input.sessionId as SessionId,
+        async at => {
+          const head = await extendTurnIndex(indexing, input.sessionId, {
+            ...options,
+            at
+          })
+          const turn = turnOfMessage(head, target.messageId)
+          return turn === undefined
+            ? undefined
+            : readTurnWindow(
+                indexing,
+                input.sessionId,
+                input.below === undefined
+                  ? { toTurn: turn }
+                  : { fromTurn: turn },
+                { ...options, at }
+              )
+        }
+      )
       if (part !== undefined) {
         yield* turnsFromWindow(part, input, name)
         return

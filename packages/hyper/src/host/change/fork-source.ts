@@ -1,7 +1,4 @@
-import {
-  conversationChangedSince,
-  historyBatchThrough
-} from '../../conversation/history.js'
+import { historyBatchThrough } from '../../conversation/history.js'
 import type { JsonValue, SessionId } from '../../events/values.js'
 import { operationFailure } from '../../failure.js'
 import type { Incarnation } from '../../keeper/record.js'
@@ -23,6 +20,7 @@ import type {
 import type { ChangeContext } from './context.js'
 import type { Ensure } from './ensure.js'
 import type { Fork } from './fork.js'
+import { unchangedSince } from './unchanged.js'
 
 /** The operation a new session's fork is saved under in its source. */
 export const sourceForkOperation = (created: string) => `create/${created}`
@@ -73,14 +71,9 @@ export const createForkSource = ({
     const stopped = () =>
       sourceId !== undefined && roster.get(sourceId)?.ready !== true
     if (sourceId !== undefined && stopped()) {
-      const before = history.read({
-        sessionId: sourceId,
-        raw: false,
-        after: { entry: expected.historyRevision, eventIndex: null }
-      })
+      const { incarnation } = savedSnapshot(files, sourceId).definition
       if (
-        before.definition.incarnation !== expected.incarnation ||
-        conversationChangedSince(before, expected.historyRevision)
+        !unchangedSince({ history, sessionId: sourceId, incarnation, expected })
       )
         throw Object.assign(new Error('The source conversation changed.'), {
           code: 'source-changed'
@@ -153,14 +146,10 @@ export const createForkSource = ({
           'The source agent is running, but Hyper cannot reach it.'
         )
     }
-    const sourceCheck = history.read({
-      sessionId: sourceId,
-      raw: false,
-      after: { entry: expected.historyRevision, eventIndex: null }
-    })
+    const { incarnation } = (live?.store ?? savedSnapshot(files, sourceId))
+      .definition
     if (
-      expected.incarnation !== sourceCheck.definition.incarnation ||
-      conversationChangedSince(sourceCheck, expected.historyRevision)
+      !unchangedSince({ history, sessionId: sourceId, incarnation, expected })
     )
       throw Object.assign(new Error('The source conversation changed.'), {
         code: 'source-changed'

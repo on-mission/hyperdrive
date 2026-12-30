@@ -19,17 +19,15 @@ import { Handoff } from './handoff.js'
 import {
   conversationChange,
   createHistoryProjection,
-  projectHistory
+  projectHistory,
+  readOneEpoch,
+  recheckHistory
 } from './history.js'
+import { handoffParts } from './prepared-turns.js'
 import { prefixReplacement } from './replacement.js'
 import { inTurnRange, resolvePivotIndexInSteps, turnEventIds } from './slice.js'
 import { TurnIndex } from './turn-index.js'
-import {
-  type ConversationPart,
-  type PreparedTurns,
-  turnsFromEntries,
-  turnsFromEntriesInSteps
-} from './turns.js'
+import { type PreparedTurns, turnsFromEntries } from './turns.js'
 import { finishWork, finishWorkInSlices, sliceWork } from './work.js'
 
 /**
@@ -233,53 +231,12 @@ export type RestoreHost = Pick<
   ReturnType<typeof createKeeperHost>,
   | 'historySnapshot'
   | 'historyPages'
+  | 'guardHistoryEpoch'
+  | 'prepareHistory'
   | 'replaceConversation'
   | 'getConversationReplacement'
   | 'continueConversationReplacement'
 >
-
-type Snapshot = ReturnType<RestoreHost['historySnapshot']>
-
-const recheckRestore = async (
-  host: RestoreHost,
-  source: Snapshot,
-  throughEventId: string,
-  signal?: AbortSignal
-) => {
-  signal?.throwIfAborted()
-  const sessionId = source.sessionId
-  const current = host.historySnapshot(sessionId)
-  if (current.version !== source.version) {
-    if (current.definition.incarnation !== source.definition.incarnation)
-      throw new HyperFailure('invalid-request', Handoff.staleMessage, {
-        refusal: 'stale-handoff',
-        sessionId
-      })
-    const projection = createHistoryProjection()
-    const slice = timeSlice()
-    let through: string | undefined
-    for (const entries of host.historyPages(current, { raw: false })) {
-      signal?.throwIfAborted()
-      const part = projectHistory(
-        sessionId,
-        { ...current, entries },
-        projection
-      )
-      through = Handoff.through(part.entries) ?? through
-      await slice()
-    }
-    signal?.throwIfAborted()
-    if (through !== throughEventId)
-      throw new HyperFailure('invalid-request', Handoff.staleMessage, {
-        refusal: 'stale-handoff',
-        sessionId
-      })
-  }
-  return {
-    incarnation: current.definition.incarnation,
-    historyRevision: current.historyRevision
-  }
-}
 
 export const restoreTo = async (
   host: RestoreHost,
@@ -314,46 +271,75 @@ export const restoreTo = async (
   )
   if (replayed !== undefined) return restoreResultOf(replayed)
 
-  const source = measureChange(options.diagnostic, 'snapshot', () =>
-    host.historySnapshot(sessionId)
-  )
   const budget = sliceWork(options.signal)
-  const slice = timeSlice()
-  const log: LogEntry[] = []
-  const byId = new Map<string, LogEntry>()
-  const positions = new Map<string, number>()
-  const projection = createHistoryProjection()
-  let initialBindingId: string = source.definition.incarnation
-  let builder: ReturnType<typeof TurnIndex.builder> | undefined
-  let throughEventId: string | undefined
-  await measureChangeAsync(
-    options.diagnostic,
-    'read-project-history',
-    async () => {
-      for (const entries of host.historyPages(source, { raw: false })) {
-        options.signal?.throwIfAborted()
-        const part = projectHistory(
-          sessionId,
-          { ...source, entries },
-          projection
+  const {
+    source,
+    log,
+    byId,
+    positions,
+    projection,
+    initialBindingId,
+    builder,
+    throughEventId
+  } = await readOneEpoch(
+    {
+      guardHistoryEpoch: host.guardHistoryEpoch,
+      prepareHistory: host.prepareHistory,
+      historySnapshot: id =>
+        measureChange(options.diagnostic, 'snapshot', () =>
+          host.historySnapshot(id)
         )
-        if (builder === undefined && entries.length > 0) {
-          initialBindingId = part.initialBindingId
-          builder = TurnIndex.builder(initialBindingId)
+    },
+    sessionId,
+    ({ view: source, check }) =>
+      measureChangeAsync(
+        options.diagnostic,
+        'read-project-history',
+        async () => {
+          const slice = timeSlice()
+          const log: LogEntry[] = []
+          const byId = new Map<string, LogEntry>()
+          const positions = new Map<string, number>()
+          const projection = createHistoryProjection()
+          let initialBindingId: string = source.definition.incarnation
+          let builder: ReturnType<typeof TurnIndex.builder> | undefined
+          let throughEventId: string | undefined
+          for (const entries of host.historyPages(source, { raw: false })) {
+            check()
+            options.signal?.throwIfAborted()
+            const part = projectHistory(
+              sessionId,
+              { ...source, entries },
+              projection
+            )
+            if (builder === undefined && entries.length > 0) {
+              initialBindingId = part.initialBindingId
+              builder = TurnIndex.builder(initialBindingId)
+            }
+            for (const entry of part.entries) {
+              byId.set(entry.id, entry)
+              positions.set(entry.id, log.length)
+              log.push(entry)
+              const work = builder?.pushInSteps(entry)
+              if (work !== undefined) await finishWorkInSlices(work, budget)
+              const pause = budget()
+              if (pause !== undefined) await pause
+            }
+            throughEventId = Handoff.through(part.entries) ?? throughEventId
+            await slice()
+          }
+          return {
+            source,
+            log,
+            byId,
+            positions,
+            projection,
+            initialBindingId,
+            builder,
+            throughEventId
+          }
         }
-        for (const entry of part.entries) {
-          byId.set(entry.id, entry)
-          positions.set(entry.id, log.length)
-          log.push(entry)
-          const work = builder?.pushInSteps(entry)
-          if (work !== undefined) await finishWorkInSlices(work, budget)
-          const pause = budget()
-          if (pause !== undefined) await pause
-        }
-        throughEventId = Handoff.through(part.entries) ?? throughEventId
-        await slice()
-      }
-    }
+      )
   )
   const { prepared, plan } = await measureChangeAsync(
     options.diagnostic,
@@ -396,8 +382,8 @@ export const restoreTo = async (
         options.diagnostic,
         'generate-handoff',
         async () => {
-          const parts: ConversationPart[] = []
-          for (const part of turnsFromEntriesInSteps(
+          const parts = await handoffParts(
+            budget,
             log,
             initialBindingId,
             handoffDefinition,
@@ -407,11 +393,7 @@ export const restoreTo = async (
             { above: plan.pivotTurn },
             undefined,
             prepared
-          )) {
-            if (part !== undefined) parts.push(part)
-            const pause = budget()
-            if (pause !== undefined) await pause
-          }
+          )
           return (await finishWorkInSlices(formatHandoffInSteps(parts), budget))
             .text
         }
@@ -452,8 +434,7 @@ export const restoreTo = async (
         expected: await measureChangeAsync(
           options.diagnostic,
           'recheck-source',
-          () =>
-            recheckRestore(host, source, plan.throughEventId, options.signal)
+          () => recheckHistory(host, sessionId, source, options.signal)
         ),
         mode,
         historyChange: conversationChange(id, fingerprint, marker),

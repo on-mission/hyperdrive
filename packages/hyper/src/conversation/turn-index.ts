@@ -800,19 +800,32 @@ const activeItems = (
   )
 
 /** Active items saved after a handoff cursor, in conversation order. */
-const select = (
+const selectInSteps = function* (
   entries: readonly LogEntry[],
   index: TurnIndexResult,
   seenThrough: string | null
-): readonly IndexedConversationItem[] => {
+): Generator<void, readonly IndexedConversationItem[]> {
   if (seenThrough === null) return index.items
-  const position = entries.findIndex(entry => entry.id === seenThrough)
+  // The first entry with that id: a log can repeat one.
+  let position = -1
+  for (const [at, entry] of entries.entries()) {
+    if (entry.id === seenThrough) {
+      position = at
+      break
+    }
+    yield
+  }
   if (position < 0)
     throw new HyperFailure(
       'invalid-request',
       'The delta cursor is not in this session log.'
     )
-  return index.items.filter(item => item.position > position)
+  const items: IndexedConversationItem[] = []
+  for (const item of index.items) {
+    if (item.position > position) items.push(item)
+    yield
+  }
+  return items
 }
 
 const filePathsSchema = z.object({ paths: z.array(z.string()) })
@@ -1040,7 +1053,7 @@ type TurnIndexMembers = {
     entries: readonly LogEntry[],
     initialBindingId?: string | null
   ) => TurnIndexResult
-  select: typeof select
+  selectInSteps: typeof selectInSteps
   activeItems: typeof activeItems
   activeItemsInSteps: typeof activeItemsInSteps
   toolFiles: typeof toolFiles
@@ -1057,7 +1070,7 @@ type TurnIndexMembers = {
 export const TurnIndex: TurnIndexMembers = {
   builder,
   build,
-  select,
+  selectInSteps,
   activeItems,
   activeItemsInSteps,
   toolFiles,

@@ -58,6 +58,12 @@ export const fakeHost = (log: readonly LogEntry[]) => {
       resume: undefined,
       tail: { incarnation, position: state.through, entry: state.through }
     }),
+    prepareHistory: async () => undefined,
+    guardHistoryEpoch: () => ({
+      assertOpen: () => undefined,
+      check: () => true,
+      close: () => undefined
+    }),
     *historyPages(
       view: { segments: readonly { last: number }[] },
       options: { after?: { entry: number } } = {}
