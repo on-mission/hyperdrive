@@ -99,7 +99,8 @@ const fakeHost = (
           base: 0,
           last: history.length,
           rewrite: null,
-          bindings: []
+          bindings: [],
+          seeds: new Map()
         }
       ],
       historyRevision: history.length,
