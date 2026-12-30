@@ -1,5 +1,6 @@
 import { type NamedModel, unreadModelName } from '../events/model-name.js'
 import type { LogEntry } from '../events/schema.js'
+import type { SessionId } from '../events/values.js'
 import type { createKeeperHost } from '../host/host.js'
 import type { SessionManager } from '../manager/types.js'
 import { projectHistoryInPages } from './history.js'
