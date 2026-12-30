@@ -624,6 +624,7 @@ export type DescribedTool = {
   tool: ToolStart
   exitCode: number | null
   status: ToolItemStatus
+  nativeActivity?: true
 } & ToolBody
 
 export const isToolItem = (item: ThreadItem): item is ToolItem => {
@@ -789,6 +790,7 @@ export const toolOf = (item: ToolItem): DescribedTool => {
           output: [],
           processId: null
         },
+        nativeActivity: true,
         durationMs: item.durationMs,
         structured: item,
         exitCode: null,
@@ -814,6 +816,7 @@ export const toolOf = (item: ToolItem): DescribedTool => {
           ],
           processId: null
         },
+        nativeActivity: true,
         structured: item,
         exitCode: null,
         status: 'completed'

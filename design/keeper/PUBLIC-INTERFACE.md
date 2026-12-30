@@ -565,7 +565,9 @@ Only Grok sends these (seen in 1.0.116). While a session opens it may say `Hooks
 
 ### Codex wait and review activity
 
-Codex's native `sleep` item appears as `tool.started` and `tool.completed` with the item and turn IDs Codex supplied. Both events carry Codex's `durationMs`. It is the requested sleep duration, including when the wait ends early. Codex's hook prompts, function call outputs and review markers also appear as tool activity. When Codex reports a native activity completion, its completed event carries the original item in `structured`.
+Codex's native `sleep` item appears as `tool.started` and `tool.completed` with the item and turn IDs Codex supplied. Both events carry Codex's `durationMs`. It is the requested sleep duration, including when the wait ends early. Codex's hook prompts, function call outputs and review markers also appear as tool activity. When Codex reports a native activity completion before the turn closes it, its completed event carries the original item in `structured`. A later completion for an activity already closed at turn end is available in raw history.
+
+If an older Hyper takes over during an open Codex sleep, the saved tool can stay open after the turn and make `setHostTools` report the agent as busy until that agent exits.
 
 ### What a harness says about its MCP servers
 

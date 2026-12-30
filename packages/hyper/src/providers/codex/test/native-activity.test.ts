@@ -2,7 +2,9 @@ import { mkdtemp, rm } from 'node:fs/promises'
 import { join } from 'node:path'
 import { expect, inject, test, vi } from 'vitest'
 import type { PublicEntry } from '../../../events/schema.js'
+import type { SessionId } from '../../../events/values.js'
 import { createSessionManagerForKeeper } from '../../../manager/index.js'
+import { incarnation, stdio } from '../../../test/fake-keeper.js'
 import {
   testAgentEnvironment,
   testSocketRoot,
@@ -185,3 +187,101 @@ test.skipIf(keeperBinary === null).each([true, false])(
   },
   10000
 )
+
+test.each([
+  'live',
+  'reattached'
+] as const)('a late sleep completion stays raw after the turn closed it (%s)', mode => {
+  const { fold } = codex({ clientName: 'native-activity-test' }).agent
+  const start = {
+    mode: 'continue' as const,
+    nodeBinary: process.execPath,
+    sessionId: 'session' as SessionId,
+    incarnation,
+    folder: '/',
+    settings: {},
+    tools: { hash: '', tools: [] },
+    body: { thread: 'thread', settings: {} }
+  }
+  let { state } = fold.initial(start)
+  let seq = 0
+  const feed = (frame: object) => {
+    const stamp = { seq: ++seq, wallMs: seq, monoMs: seq, formatVersion: 1 }
+    const result = fold.apply(
+      state,
+      {
+        kind: 'bytes',
+        dir: 'in',
+        connection: stdio,
+        opId: null,
+        bytes: Buffer.from(`${JSON.stringify(frame)}\n`),
+        stamp
+      },
+      {
+        incarnation,
+        startByte: 0,
+        anchorAt: byteOffset => ({
+          incarnation,
+          connection: stdio,
+          dir: 'in',
+          seq: stamp.seq,
+          byteOffset
+        })
+      }
+    )
+    state = result.state
+    return result.out
+  }
+  const turn = { id: 'turn' }
+  const item = { type: 'sleep', id: 'wait', durationMs: 60000 }
+  feed({
+    method: 'turn/started',
+    params: { threadId: 'thread', turn }
+  })
+  expect(
+    feed({
+      method: 'item/started',
+      params: { threadId: 'thread', turnId: turn.id, item }
+    })
+  ).toContainEqual(
+    expect.objectContaining({
+      type: 'event',
+      event: expect.objectContaining({
+        type: 'tool.started',
+        toolCallId: item.id
+      })
+    })
+  )
+  const end = feed({
+    method: 'turn/completed',
+    params: {
+      threadId: 'thread',
+      turn: { ...turn, status: 'completed', items: [] }
+    }
+  })
+  expect(end).toContainEqual(
+    expect.objectContaining({
+      type: 'event',
+      event: expect.objectContaining({
+        type: 'tool.completed',
+        toolCallId: item.id
+      })
+    })
+  )
+  const boundary = end.find(output => output.type === 'turn-ended')
+  if (!boundary?.settled) throw new Error('Missing settled turn checkpoint')
+  if (mode === 'reattached')
+    state = fold.initial({ ...start, body: boundary.body }).state
+
+  const late = {
+    method: 'item/completed',
+    params: {
+      threadId: 'thread',
+      turnId: turn.id,
+      item: { ...item, startedAtMs: 1, completedAtMs: 2 }
+    }
+  }
+  expect(feed(late)).toEqual([
+    expect.objectContaining({ type: 'raw', frame: late })
+  ])
+})

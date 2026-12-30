@@ -1126,6 +1126,7 @@ export const createFold = (
           state.toolItems[id] = tracked
           start()
         }
+        if (described.nativeActivity) tracked.nativeActivity = true
         if (described.durationMs !== undefined)
           tracked.durationMs = described.durationMs
         if (item.type === 'commandExecution') {
@@ -2959,6 +2960,9 @@ export const createFold = (
               !tool.command
             ) {
               tool.digest = 'turn-ended'
+              // The activity's close is final. Keep its ID across a checkpoint
+              // so a later Codex frame stays raw without reopening the tool.
+              if (tool.nativeActivity) state.endedToolIds.add(toolId)
               out.push({
                 type: 'event',
                 key: sourceKey({
