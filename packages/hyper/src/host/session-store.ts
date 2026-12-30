@@ -278,7 +278,8 @@ export type HistoryEntry<Body extends JsonValue> = {
   decodeIssues?: readonly HistoryDecodeIssue[]
   missingRawSlots?: true
   rawSlots?: true
-  releaseBytes?: { display: number; raw: number }
+  /** Saved sizes. `decoded` is what reading this row decoded, raw included. */
+  releaseBytes?: { display: number; raw: number; decoded: number }
   incarnation: Incarnation
   definition: SessionDefinition
   resume: ResumeHandle | undefined
@@ -3630,6 +3631,7 @@ export class DurableSessionStore<Body extends JsonValue> {
       )
       let keys: readonly SourceKey[] | undefined
       let missingRawSlots: true | undefined
+      let decodedRaw = false
       if (row['raw_position'] != null) {
         const isChange = saved.value?.type === 'change'
         const side = row['raw_keys']
@@ -3660,6 +3662,7 @@ export class DurableSessionStore<Body extends JsonValue> {
             )
             const selected = readRaw.get(Number(row['position']))
             if (selected !== undefined) {
+              decodedRaw = true
               raw = this.unpackRawFrames(selected, isChange, onBytes)
               if (!isChange && Array.isArray(raw?.value))
                 keys = (raw.value as unknown as HistoryBatch<Body>['raw']).map(
@@ -3675,29 +3678,29 @@ export class DurableSessionStore<Body extends JsonValue> {
         raw?.issue
       ].filter(issue => issue !== undefined)
       const header = row['source_length_header']
+      const displayBytes =
+        value.byteLength +
+        (row['raw_keys'] instanceof Uint8Array ? row['raw_keys'].byteLength : 0)
+      const rawBytes =
+        row['raw_position'] == null || row['source_codec'] === literalRawHistory
+          ? Number(row['raw_length'] ?? 0)
+          : header instanceof Uint8Array && header.byteLength === 4
+            ? new DataView(header.buffer, header.byteOffset, 4).getUint32(
+                0,
+                true
+              )
+            : Number.POSITIVE_INFINITY
       const releaseBytes =
         mode === 'prepare-slots'
           ? {
               display:
-                value.byteLength +
-                (row['raw_keys'] instanceof Uint8Array
-                  ? row['raw_keys'].byteLength
-                  : 0) +
+                displayBytes +
                 // Legacy raw has to be materialized during replay until keys are saved.
                 (row['raw_position'] != null && keys === undefined
                   ? Number.POSITIVE_INFINITY
                   : 0),
-              raw:
-                row['raw_position'] == null ||
-                row['source_codec'] === literalRawHistory
-                  ? Number(row['raw_length'] ?? 0)
-                  : header instanceof Uint8Array && header.byteLength === 4
-                    ? new DataView(
-                        header.buffer,
-                        header.byteOffset,
-                        4
-                      ).getUint32(0, true)
-                    : Number.POSITIVE_INFINITY
+              raw: rawBytes,
+              decoded: displayBytes + (decodedRaw ? rawBytes : 0)
             }
           : undefined
       const head = {

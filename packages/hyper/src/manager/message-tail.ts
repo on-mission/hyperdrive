@@ -1528,11 +1528,28 @@ export const createMessageTail = (
   }
 
   type ReleaseKey = Omit<TailRelease, 'value'>
-  /** A suffix that went over a read's byte limit, and the bytes it reached. */
-  const largeSuffixes = new Map<
-    SessionId,
-    { epoch: string; cursor: number; bytes: number }
-  >()
+  /** Why a read could not fold a suffix. It holds until coverage advances. */
+  type DeclinedSuffix = {
+    epoch: string
+    cursor: number
+    covered: number
+    /** Passed by a read's byte limit. Zero when none was. */
+    bytes: number
+    /** Holds a raw frame whose source only the builder's worker decodes. */
+    largeRaw: boolean
+  }
+  const declinedSuffixes = new Map<SessionId, DeclinedSuffix>()
+  const declinedSuffix = (
+    view: HistorySnapshot,
+    { covered, cursor }: { covered: number; cursor: number }
+  ): DeclinedSuffix => {
+    const saved = declinedSuffixes.get(view.sessionId)
+    return saved?.epoch === view.epoch &&
+      saved.cursor === cursor &&
+      saved.covered === covered
+      ? saved
+      : { epoch: view.epoch, cursor, covered, bytes: 0, largeRaw: false }
+  }
 
   /** The typed coverage and saved head a read can fold a short suffix onto. */
   const partialCoverage = (view: HistorySnapshot, store: MessageTailStore) => {
@@ -1554,7 +1571,8 @@ export const createMessageTail = (
    * Typed entries released after the covered position, newest first by type.
    * Folds from the saved head in memory and saves nothing. Raw entries stay
    * references to their source rows, so only a selected one is decoded.
-   * Undefined once the decoded rows pass the byte limit.
+   * Undefined once the decoded rows pass the byte limit, or at a raw match
+   * whose oversized source would be decoded on this thread.
    */
   const foldReleaseSuffix = async (
     view: HistorySnapshot,
@@ -1588,11 +1606,10 @@ export const createMessageTail = (
       { parts: true }
     )) {
       for (const row of page) {
-        bytes += row.releaseBytes?.display ?? 0
+        bytes += row.releaseBytes?.decoded ?? 0
         if (bytes > maxBytes) {
-          largeSuffixes.set(view.sessionId, {
-            epoch: view.epoch,
-            cursor,
+          declinedSuffixes.set(view.sessionId, {
+            ...declinedSuffix(view, { covered, cursor }),
             bytes
           })
           return undefined
@@ -1617,6 +1634,13 @@ export const createMessageTail = (
             continue
           }
           const slot = isRawSlot(entry) ? entry[rawSlot] : undefined
+          if (slot !== undefined && slot.bytes > rawReleaseBytes) {
+            declinedSuffixes.set(view.sessionId, {
+              ...declinedSuffix(view, { covered, cursor }),
+              largeRaw: true
+            })
+            return undefined
+          }
           const key: ReleaseKey = {
             seq,
             type,
@@ -1683,15 +1707,15 @@ export const createMessageTail = (
       const suffixed = covered < through && !newerIndexed
       const partial = suffixed ? partialCoverage(view, store) : undefined
       if (suffixed && partial === undefined) return undefined
-      // Rows are only appended after this head, so its suffix stays too large.
-      const large = largeSuffixes.get(view.sessionId)
-      if (
-        partial !== undefined &&
-        large?.epoch === view.epoch &&
-        large.cursor === partial.cursor &&
-        large.bytes > (maxDecodeBytes ?? Infinity)
-      )
-        return undefined
+      // Rows are only appended, so a suffix declined once stays declined.
+      if (partial !== undefined) {
+        const { bytes, largeRaw } = declinedSuffix(view, partial)
+        if (
+          bytes > (maxDecodeBytes ?? Infinity) ||
+          (largeRaw && raw && types.includes('raw'))
+        )
+          return undefined
+      }
       // A miss reads only synchronous metadata. Polling must not repeatedly
       // park the build that will satisfy it. A selected slot is pinned before
       // the first yield and stays pinned through reconstruction.
@@ -2280,7 +2304,7 @@ export const createMessageTail = (
       releaseRequests.clear()
       releaseViews.clear()
       brokenReleases.clear()
-      largeSuffixes.clear()
+      declinedSuffixes.clear()
       tailRequested.clear()
       turnIndexRequested.clear()
       sweeps.clear()
@@ -2327,7 +2351,7 @@ export const createMessageTail = (
       releaseRequests.delete(id)
       releaseViews.delete(id)
       brokenReleases.delete(id)
-      largeSuffixes.delete(id)
+      declinedSuffixes.delete(id)
       tailRequested.delete(id)
       turnIndexRequested.delete(id)
       sweeps.delete(id)

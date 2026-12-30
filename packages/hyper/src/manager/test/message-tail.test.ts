@@ -4002,6 +4002,85 @@ test('a typed read decodes uncovered rows within its byte limit and otherwise wa
   expect((await read(1))!.entries.at(-1)?.id).toBe('notice-9')
 })
 
+test.each([
+  { slots: 'missing', row: undefined },
+  { slots: 'empty', row: null }
+])('a typed read counts the raw frames of an uncovered legacy row with $slots keys', async ({
+  row: savedKeys
+}) => {
+  const { append, commit, cover, directory, expected, host, tail, view } =
+    typedFixture()
+  const types = ['notice'] as const
+  append('covered', data([item('one', { type: 'notice', message: 'one' })]))
+  await cover()
+  await commit(1, [], ['x'.repeat(1024 * 1024)])
+  append('new', data([item('two', { type: 'notice', message: 'two' })]))
+  const db = new DatabaseSync(join(directory, 'session.sqlite'))
+  try {
+    // A copied row from before keys were saved. The copy keeps its epoch.
+    const trigger = db
+      .prepare(
+        "SELECT sql FROM sqlite_master WHERE name = 'history_generation_history_update'"
+      )
+      .get()!['sql'] as string
+    db.exec('DROP TRIGGER history_generation_history_update')
+    const { position, value } = db
+      .prepare("SELECT position, value FROM history WHERE source = 'keeper'")
+      .get()!
+    const { rawKeys: _rawKeys, ...legacy } = decodeSavedValue(
+      value as Uint8Array
+    ) as Record<string, unknown>
+    db.prepare('UPDATE history SET value = ? WHERE position = ?').run(
+      encodeSavedValue(legacy),
+      position!
+    )
+    db.prepare('DELETE FROM history_raw_slots WHERE position = ?').run(
+      position!
+    )
+    if (savedKeys === null)
+      db.prepare('INSERT INTO history_raw_slots VALUES (?, NULL)').run(
+        position!
+      )
+    db.exec(trigger)
+  } finally {
+    db.close()
+  }
+  const read = (limit?: number) =>
+    tail.readEntries(view(), 5, types, undefined, false, limit)
+  const pages = vi.spyOn(host, 'messageTailPages')
+  onTestFinished(() => pages.mockRestore())
+  expect(await read(600 * 1024)).toBeUndefined()
+  expect(pages).toHaveBeenCalled()
+  const page = expected(5, types, undefined, false)
+  expect(page.entries.map(entry => entry.id)).toEqual(['one', 'two'])
+  expect(await read(4 * 1024 * 1024)).toEqual(page)
+  expect(await read()).toEqual(page)
+})
+
+test('a typed raw read leaves an oversized uncovered source row to the build', async () => {
+  const { append, commit, cover, expected, host, tail, view } = typedFixture()
+  await commit(1, [], ['small'])
+  await cover()
+  await commit(2, [], ['x'.repeat(300 * 1024), 'beside it'])
+  append('new', data([item('new', { type: 'notice', message: 'new' })]))
+  const read = (types: readonly SharedEntry['type'][]) =>
+    tail.readEntries(view(), 1, types, undefined, true)
+  const pages = vi.spyOn(host, 'messageTailPages')
+  onTestFinished(() => pages.mockRestore())
+  expect(await read(['raw'])).toBeUndefined()
+  expect(pages.mock.calls.some(([, , , raw]) => raw === true)).toBe(false)
+  pages.mockClear()
+  expect(await read(['raw'])).toBeUndefined()
+  expect(pages).not.toHaveBeenCalled()
+  expect(await read(['notice'])).toEqual(
+    expected(1, ['notice'], undefined, true)
+  )
+  await cover()
+  await commit(3, [], ['small again'])
+  // The oversized row is covered now, so later small frames are served.
+  expect(await read(['raw'])).toEqual(expected(1, ['raw'], undefined, true))
+})
+
 test('a typed read builds coverage for a long uncovered tail and declines one past the row limit', async () => {
   const { append, builds, cover, expected, tail, view } = typedFixture()
   const types = ['message.user'] as const
