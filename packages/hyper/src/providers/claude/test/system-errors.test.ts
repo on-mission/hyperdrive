@@ -209,6 +209,58 @@ test('a system init reports every MCP server in one notice', () => {
   ])
 })
 
+test('a null MCP status stays in the list and is not an empty report', () => {
+  const { feed } = harness()
+  const incomplete = [{ name: 'example', status: null, source: 'user' }]
+  const noticeFrom = (servers: unknown) => {
+    const out = feed({
+      kind: 'message',
+      message: {
+        type: 'system',
+        subtype: 'init',
+        session_id: 'session',
+        mcp_servers: servers
+      }
+    })
+    const errors = out.filter(
+      item => item.type === 'event' && item.event.type === 'error'
+    )
+    const notices = out.flatMap(item =>
+      item.type === 'event' && item.event.type === 'notice' ? [item.event] : []
+    )
+    return { errors, notices }
+  }
+  const empty = noticeFrom([])
+  const partial = noticeFrom(incomplete)
+  expect(empty.notices).toEqual([
+    {
+      type: 'notice',
+      turnId: 'turn',
+      message: 'system/init',
+      vendorKind: 'system/init',
+      mcpServers: []
+    }
+  ])
+  expect(partial.notices).toEqual([
+    {
+      type: 'notice',
+      turnId: 'turn',
+      message: 'system/init',
+      vendorKind: 'system/init',
+      mcpServers: incomplete
+    }
+  ])
+  expect(partial.errors).toEqual([])
+  const saved = logEntrySchema.parse({
+    id: 'entry',
+    sessionId: 'session',
+    formatVersion: 1,
+    at: 1,
+    ...partial.notices[0]
+  })
+  expect(saved).toMatchObject({ mcpServers: incomplete })
+})
+
 test('an unreadable line is visible, while an unknown message is raw only', () => {
   const { feed } = harness()
   const unreadable = feed('not valid json', true)

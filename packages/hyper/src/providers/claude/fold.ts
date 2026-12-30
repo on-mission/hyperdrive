@@ -2761,13 +2761,7 @@ export const createFold = (): ProviderAgent<State, Body>['fold'] => ({
                   type: 'notice',
                   message: vendorKind,
                   vendorKind,
-                  mcpServers: message['mcp_servers'].flatMap(raw => {
-                    const server = object(raw)
-                    return typeof server['name'] === 'string' &&
-                      typeof server['status'] === 'string'
-                      ? [server as JsonValue]
-                      : []
-                  }),
+                  mcpServers: message['mcp_servers'] as JsonValue,
                   ...(turn === null ? {} : { turnId: turn })
                 }
               })

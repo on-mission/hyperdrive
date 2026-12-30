@@ -189,7 +189,7 @@ An offline test proves how Hyper handles recorded or made-up harness output. A s
 [^derived]: Hyper reads the time from the harness's message, which gives a clock time (Codex) or a duration (Antigravity).
 [^cursor-reset]: Cursor's message gives a date without a time. `planLimits()` has the end of the billing cycle.
 [^grok-reset]: Grok's error gives no time. `planLimits()` has the end of the billing period.
-[^claude-mcp]: At each process start, Claude's system init reports every MCP server. Hyper passes that list on as one notice with no kind: `message` and `vendorKind` are `system/init`, and `mcpServers` is the full list (`name`, `status`, and any other field Claude gave). The newest notice replaces the earlier list. A server that failed or needs a sign-in is still also an error.
+[^claude-mcp]: At each process start, Claude's system init reports every MCP server. Hyper passes that array on unchanged as one notice with no kind: `message` and `vendorKind` are `system/init`, and `mcpServers` is the full list, including an item whose `name` or `status` is missing or null. An empty list is a report with no servers. The newest notice replaces the earlier list. A server that failed or needs a sign-in is still also an error.
 [^agy-mcp]: On Gemini Enterprise, MCP servers (and so Hyper's host tools) work only where the organization's allow-list permits them; otherwise agy starts the session without them and gives no error.
 [^grok-tools]: Grok 1.0.116 runs host tools without asking, unless the person has a rule for them.
 [^agy-tools]: `permission: 'allow'` takes effect only at Full access (1.6.4).

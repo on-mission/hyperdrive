@@ -567,7 +567,7 @@ At each process start, when the harness reports the status of its MCP servers, H
 
 - **`message`** is the harness's own name for the report. Claude gives no sentence for it, so `message` is that name and nothing Hyper wrote.
 - **`vendorKind`** is the same name, verbatim: for Claude, its system init message's type and subtype as given, `system/init`.
-- **`mcpServers`** is every server in that report, in the harness's order. Each entry is the harness's own object: `name`, `status`, and any other field it gave, unchanged. It is the full current list, including servers that are fine. The newest notice replaces the earlier list. An empty list means the harness reported no servers. A server object with no string `name` or `status` is left out, so the notice can still be saved.
+- **`mcpServers`** is the harness's array, in its order, unchanged. Each entry is the harness's own object: `name`, `status`, and any other field it gave. `name` or `status` may be missing or null, and the entry stays. It is the full current list, including servers that are fine. The newest notice replaces the earlier list. An empty list means the harness reported no servers. A list that contains an incomplete server is a different report.
 
 Only Claude sends these (seen in 2.1.352), on its system init message. A later start of the same conversation sends the list again. `vendorKind` and `mcpServers` are optional fields, so an older Hyper reading the same log still gives the notice with its `message`.
 
