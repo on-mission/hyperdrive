@@ -48,6 +48,7 @@ import type {
 } from './ledger.js'
 import { hasImages, prepareImages } from './prepare-images.js'
 import { providerCommandOf } from './provider-command.js'
+import { takeLease } from './take-lease.js'
 
 type Display<Body extends JsonValue> = Extract<
   FoldOutput<Body>,
@@ -967,9 +968,8 @@ export const pump = async <
     ): Promise<void> => {
       try {
         if (last !== keeper) {
-          const { maxEpochSeen, protocolVersion } = await last.identify()
           // Fences whatever the closed connection still had in flight.
-          lease = await last.acquire(maxEpochSeen + 1, protocolVersion)
+          lease = (await takeLease(last)).lease
           keeper = last
         }
         const { durableSeq } = await keeper.identify()

@@ -29,6 +29,7 @@ import type {
 import type { ChangeDiagnostic } from '../change/diagnostic.js'
 import type { DurableSessionStore } from '../session-store.js'
 import { settledBefore } from '../settled-before.js'
+import { takeLease } from '../take-lease.js'
 
 export const createKeeperProcesses = (options: {
   keeperBinary: string
@@ -205,11 +206,7 @@ export const createKeeperProcesses = (options: {
     provider?: Provider,
     signal?: AbortSignal
   ): Promise<void> => {
-    const identity = await keeper.identify()
-    const lease = await keeper.acquire(
-      identity.maxEpochSeen + 1,
-      identity.protocolVersion
-    )
+    const { identity, lease } = await takeLease(keeper)
     const request =
       identity.child === null ? undefined : provider?.agent.endRunningWork?.()
     // The Keeper stop follows the wait however the wait ends.
@@ -259,10 +256,10 @@ export const createKeeperProcesses = (options: {
   /**
    * Stops a Keeper whose agent has exited, unless `abort` says before the stop
    * is sent that someone else now ends it. It asks over its own connection: an
-   * abort closes the agent's, and could lose the reply to a stop that was
-   * carried out. It does not wait for the Keeper to exit, and an abort ends its
-   * wait for the reply, so a pump can always finish. The next connect to the
-   * folder waits instead. Gives the error of a stop that failed before any
+   * abort closes the agent's, and this one only until the stop is sent. After
+   * that it could lose the reply to a stop that was carried out. It does not
+   * wait for the Keeper to exit, and an abort ends its wait for the reply, so a
+   * pump can always finish. The next connect to the folder waits instead. Gives the error of a stop that failed before any
    * abort.
    */
   const stopEnded = async (
@@ -273,19 +270,24 @@ export const createKeeperProcesses = (options: {
     if (abort.aborted) return null
     let failed: { error: unknown } | null = null
     const work = (async () => {
-      const keeper = await reach(directory, released)
+      const unsent = AbortSignal.any(
+        released === undefined ? [abort] : [abort, released]
+      )
+      const keeper = await reach(directory, unsent)
       if (keeper === null) return
       const close = () => keeper.close()
+      unsent.addEventListener('abort', close, { once: true })
       released?.addEventListener('abort', close, { once: true })
       try {
-        if (released?.aborted) return
-        const { maxEpochSeen, protocolVersion } = await keeper.identify()
-        const lease = await keeper.acquire(maxEpochSeen + 1, protocolVersion)
+        if (unsent.aborted) return
+        const { lease } = await takeLease(keeper)
         // Whoever ends the agent since then saves its last rows first.
-        if (abort.aborted) return
+        if (unsent.aborted) return
+        unsent.removeEventListener('abort', close)
         await keeper.stop(lease, 0)
         stopped.set(directory, keeper.descriptor)
       } finally {
+        unsent.removeEventListener('abort', close)
         released?.removeEventListener('abort', close)
         close()
       }

@@ -800,6 +800,64 @@ const exitingAfterRetry = async () => {
   return { ...exit, gone }
 }
 
+test.each([
+  { call: 'stopAgent', step: 'identify' },
+  { call: 'stopAgent', step: 'acquire' },
+  { call: 'deleteSession', step: 'acquire' }
+] as const)('$call closes a retried stop still waiting for the reply to $step, and stops the Keeper once itself', async ({
+  call,
+  step
+}) => {
+  const waiting = Promise.withResolvers<void>()
+  const close = vi.fn()
+  const { host, stopKeeper, atStop, outcome, onFailure } =
+    await exitBeforeOutcome(false, (keeper, stopKeeper) => {
+      stopKeeper.mockImplementationOnce(async () => {
+        const connect = connectKeeper.getMockImplementation()!
+        let late = async () => {}
+        connectKeeper.mockImplementationOnce(async () => {
+          const port = await connect()
+          const closed = Promise.withResolvers<never>()
+          void closed.promise.catch(() => undefined)
+          return {
+            ...port,
+            [step]: (...args: Parameters<KeeperPort['acquire']>) => {
+              if (step === 'acquire') late = () => port.acquire(...args)
+              waiting.resolve()
+              return closed.promise
+            },
+            close: () => {
+              close()
+              closed.reject(new Error('closed'))
+            }
+          }
+        })
+        connectKeeper.mockImplementationOnce(async () => {
+          const port = await connect()
+          return {
+            ...port,
+            // Keeper grants the closed connection's request only now.
+            identify: async () => {
+              const identity = await port.identify()
+              await late()
+              late = async () => {}
+              return identity
+            }
+          }
+        })
+        throw new Error('refused')
+      })
+      keeper.completeNext('written')
+    })
+  await waiting.promise
+  await expect(host[call]({ sessionId })).resolves.toMatchObject({ ok: true })
+  expect(close).toHaveBeenCalled()
+  // The refused one, then the one from the call.
+  expect(stopKeeper).toHaveBeenCalledTimes(2)
+  expect(atStop).toEqual([outcome])
+  expect(onFailure).not.toHaveBeenCalled()
+})
+
 /** The Keeper accepted a retried Stop, and has not replied yet. */
 const retryAwaitingReply = async () => {
   openClient.mockReset()

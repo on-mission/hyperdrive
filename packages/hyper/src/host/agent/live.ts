@@ -53,6 +53,7 @@ export type GoalReplies = Map<string, (result: GoalReply) => void>
 export const goalReplyKey = (sessionId: string, commandId: string): string =>
   `${sessionId}/${commandId}`
 
+import { takeLease } from '../take-lease.js'
 import { drive } from './drive.js'
 import { createEffects } from './effects.js'
 import { noteProgress } from './ended-or-wait.js'
@@ -585,8 +586,7 @@ export const createAgentRunner = ({
   }): Promise<void> => {
     // The lease first: a write from an older connection is either in the
     // record by now or refused, so nothing can land behind the sample.
-    const { maxEpochSeen, protocolVersion } = await keeper.identify()
-    await keeper.acquire(maxEpochSeen + 1, protocolVersion)
+    await takeLease(keeper)
     const { durableSeq } = await keeper.identify()
     const save = async (): Promise<Failed | null> => {
       let store = DurableSessionStore.open<JsonValue>(directory, openOptions)
