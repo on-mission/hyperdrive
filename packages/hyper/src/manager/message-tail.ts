@@ -1242,6 +1242,9 @@ export const createMessageTail = (
             store.at(releaseCoverageSlot).releases().through(view.epoch)
           ) ?? -1
         if (coverage() < through || brokenReleases.get(id)?.pending === true) {
+          // Ordinary tail work can run while admission is parked. Recheck
+          // even if the previous attempt already committed the schema.
+          jobs.checkAdmission()
           const schemaStarted = performance.now()
           const schema = index(id, store => {
             const openMs = performance.now() - schemaStarted

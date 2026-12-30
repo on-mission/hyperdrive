@@ -3739,9 +3739,16 @@ test('first packed writes yield to queued reads, sends and commits between store
     files.root(second)
   )
 
-  const tail = reader()
   const first = view()
   const other = host.historySnapshot(second)
+  const firstPark = Promise.withResolvers<void>()
+  const afterOrdinary = Promise.withResolvers<void>()
+  let attempts = 0
+  const tail = reader(undefined, note => {
+    if (!note.startsWith('typed-release-coverage build ')) return
+    if (++attempts === 1) firstPark.resolve()
+    if (attempts === 2) afterOrdinary.resolve()
+  })
   const admitted = Promise.withResolvers<void>()
   const releaseRead = Promise.withResolvers<void>()
   const releaseSend = Promise.withResolvers<void>()
@@ -3775,6 +3782,7 @@ test('first packed writes yield to queued reads, sends and commits between store
               'durable',
               data([item('durable', { type: 'notice', message: 'saved' })])
             )
+            tail.committed(sessionId)
             order.push('commit')
             endCommit()
           })
@@ -3794,10 +3802,10 @@ test('first packed writes yield to queued reads, sends and commits between store
     ).toBeUndefined()
     expect(order).toEqual([])
     await admitted.promise
+    await firstPark.promise
     releaseRead.resolve()
     releaseCommit.resolve()
-    await setImmediate()
-    await setImmediate()
+    await afterOrdinary.promise
     expect(order).toEqual(['first schema commit', 'read', 'commit'])
     expect(clear).not.toHaveBeenCalled()
     releaseSend.resolve()
