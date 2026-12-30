@@ -448,7 +448,7 @@ else
       try {
         for (const id of selected) {
           const status = await manager
-            .status({ providerId: id })
+            .status({ provider: id })
             .catch(() => undefined)
           versions[id] =
             status !== undefined && 'version' in status && status.version
@@ -506,6 +506,7 @@ for (const id of selected) {
     'limits',
     'usage-history',
     'commands',
+    'skill-from-text',
     'idle',
     'open-holds',
     'delete',

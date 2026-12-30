@@ -18,7 +18,7 @@ An option with a fixed list of choices.
 
 #### scope
 
-> **scope**: `"session"` \| `"server"` = `scopeSchema`
+> **scope**: `"server"` \| `"session"` = `scopeSchema`
 
 #### unset
 
@@ -36,7 +36,7 @@ An option with a fixed list of choices.
 
 #### contextWindow?
 
-> `optional` **contextWindow?**: \{ `source`: `"hyper"` \| `"vendor"` \| `"estimate"`; `tokens`: `number`; \} \| `null`
+> `optional` **contextWindow?**: \{ `source`: `"vendor"` \| `"hyper"` \| `"estimate"`; `tokens`: `number`; \} \| `null`
 
 #### description?
 
@@ -52,7 +52,7 @@ An option with a fixed list of choices.
 
 #### suspends?
 
-> `optional` **suspends?**: `"effort"` \| `"speed"` \| `"context"` \| `"permission"` \| `"interaction"`
+> `optional` **suspends?**: `"context"` \| `"permission"` \| `"effort"` \| `"interaction"` \| `"speed"`
 
 #### unavailable?
 
@@ -76,6 +76,11 @@ provider's mapping builds it from the model and settings.
 ### default?
 
 > `optional` **default?**: `string`
+
+The choice a start uses when none is given. With `unset: 'send-default'`
+Hyper sends it, so it can be a starting choice the vendor did not name:
+an Antigravity effort is the vendor's own only on the model marked
+`vendorDefault`.
 
 ***
 
@@ -105,4 +110,4 @@ provider's mapping builds it from the model and settings.
 
 ### role?
 
-> `optional` **role?**: `"effort"` \| `"speed"` \| `"context"` \| `"permission"` \| `"interaction"`
+> `optional` **role?**: `"context"` \| `"permission"` \| `"effort"` \| `"interaction"` \| `"speed"`

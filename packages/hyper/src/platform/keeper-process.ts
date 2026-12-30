@@ -75,7 +75,9 @@ export const sameStart = (
 export const floorMicros = (created: string): string =>
   `${created.slice(0, -1)}0`
 
-export const processView = (child: KeeperChild | undefined) => {
+export const processView = (
+  child: KeeperChild | KeeperDescriptor['keeper'] | undefined
+) => {
   if (child === undefined) return null
   const { pid, startedAt } = child
   // The public process owner uses the whole-second start from ps.

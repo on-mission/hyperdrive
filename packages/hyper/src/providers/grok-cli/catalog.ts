@@ -1,4 +1,4 @@
-import { boil, group, sift } from 'radash'
+import { group, sift } from 'radash'
 import { z } from 'zod'
 import type { JsonValue } from '../../events/json.js'
 import { HyperFailure, unreachable } from '../../failure.js'
@@ -8,7 +8,6 @@ import {
   type CatalogueModel,
   type Choice,
   catalogueSchema,
-  compareVersions,
   composedName,
   type ModelName,
   permissionOptionId,
@@ -177,14 +176,6 @@ const defaultEffortId = (model: ListedModel): string | null => {
   const markedName = markedEffort === undefined ? null : effortId(markedEffort)
   if (marked.length === 1 && markedName !== null) return markedName
   return text(model._meta?.reasoningEffort)
-}
-
-const newer = (left: string, right: string): boolean => {
-  const a = GrokModelId.parse(left).version
-  const b = GrokModelId.parse(right).version
-  if (a === null) return false
-  if (b === null) return true
-  return compareVersions(a, b) > 0
 }
 
 type GrokModelList = {
@@ -374,7 +365,6 @@ const sharedEffort = (
 const toCatalogueModel = (
   id: string,
   rows: readonly Draft[],
-  recommended: ReadonlySet<string>,
   currentModelId: string | null,
   onSkip: (detail: string) => void
 ): CatalogueModel => {
@@ -422,7 +412,6 @@ const toCatalogueModel = (
     displayName:
       standard?.displayName ?? composedName(name) ?? shown.displayName,
     ...(shown.description === null ? {} : { description: shown.description }),
-    recommended: recommended.has(id),
     ...(rows.some(row => row.id === currentModelId)
       ? { vendorDefault: true as const }
       : {}),
@@ -478,22 +467,10 @@ const catalogue = (input: {
   // Keys are vendor model ids, never integer-like, so key order is the
   // order each model was first listed.
   const grouped = group(drafts, draft => GrokModelId.parse(draft.id).model)
-  const versioned = Object.keys(grouped).filter(
-    id => GrokModelId.parse(id).version !== null
-  )
-  const newest = boil(versioned, (best, id) => (newer(id, best) ? id : best))
-  const recommended = new Set(
-    newest === null
-      ? []
-      : versioned.filter(
-          id =>
-            GrokModelId.parse(id).version === GrokModelId.parse(newest).version
-        )
-  )
   const models = Object.entries(grouped).flatMap(([id, rows]) =>
     rows === undefined
       ? []
-      : [toCatalogueModel(id, rows, recommended, currentModelId, input.onSkip)]
+      : [toCatalogueModel(id, rows, currentModelId, input.onSkip)]
   )
   const defaultModelId =
     currentModelId === null

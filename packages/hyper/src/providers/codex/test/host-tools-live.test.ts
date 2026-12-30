@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { expect, test, vi } from 'vitest'
 import { z } from 'zod'
-import type { SharedEntry } from '../../../events/schema.js'
+import type { PublicEntry } from '../../../events/schema.js'
 import { createSessionManager } from '../../../index.js'
 import { codex } from '../index.js'
 
@@ -51,11 +51,12 @@ test
         model: 'gpt-6.1-terra',
         settings: { permission },
         hostTools: ['alpha_code'],
-        text: 'Remember the word PAPAYA. Call alpha_code once and report its result.',
+        prompt:
+          'Remember the word PAPAYA. Call alpha_code once and report its result.',
         commandId: 'first'
       })
       const rows = async () => {
-        const out: SharedEntry[] = []
+        const out: PublicEntry[] = []
         await manager.read(session, e => {
           out.push(e)
         })
@@ -79,7 +80,8 @@ test
         queue: false,
         ...session,
         commandId: 'second',
-        text: 'Call beta_code once. Reply with its result, the word I asked you to remember, and whether alpha_code is available.'
+        prompt:
+          'Call beta_code once. Reply with its result, the word I asked you to remember, and whether alpha_code is available.'
       })
       await vi.waitFor(
         async () =>
@@ -158,7 +160,8 @@ test.skipIf(process.env['HYPER_CODEX_LIVE'] !== '1')(
         model: 'gpt-6.1-terra',
         settings: { permission: 'full' },
         hostTools: ['alpha_probe'],
-        text: 'Call alpha_probe, then call bravo_probe, and report both results.',
+        prompt:
+          'Call alpha_probe, then call bravo_probe, and report both results.',
         commandId: 'first'
       })
       await vi.waitFor(() => expect(calls).toContain('alpha_probe'), {
@@ -170,7 +173,7 @@ test.skipIf(process.env['HYPER_CODEX_LIVE'] !== '1')(
       release()
       await vi.waitFor(
         async () => {
-          const rows: SharedEntry[] = []
+          const rows: PublicEntry[] = []
           await manager.read(session, x => {
             rows.push(x)
           })

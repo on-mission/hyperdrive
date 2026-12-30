@@ -1,7 +1,7 @@
 import { existsSync } from 'node:fs'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { join } from 'node:path'
-import { afterEach, expect, test, vi } from 'vitest'
+import { afterEach, expect, type Mock, test, vi } from 'vitest'
 import type { JsonValue } from '../../events/values.js'
 import { spawnKeeper } from '../../keeper/client.js'
 import type { KeeperPort, Lease } from '../../keeper/port.js'
@@ -22,9 +22,11 @@ import { createKeeperHost } from '../host.js'
 import { DurableSessionStore } from '../session-store.js'
 
 const connectKeeper = vi.hoisted(() => vi.fn())
+const openClient = vi.hoisted(() => vi.fn())
 vi.mock('../../keeper/client.js', async importOriginal => ({
   ...(await importOriginal<typeof import('../../keeper/client.js')>()),
   connectKeeper,
+  openClient,
   spawnKeeper: vi.fn()
 }))
 
@@ -53,8 +55,13 @@ const fixture = async () => {
     { connection: stdio, bytes: Buffer.from('input') }
   ]
   const stopKeeper = vi.fn(async () => {})
+  // No process has this pid, so a stopped Keeper counts as gone.
+  const running = { pid: 2_147_483_647 }
   /** `change` applies to the connection that attaches, not to later ones. */
-  const attach = async (change: (port: KeeperPort) => object = () => ({})) => {
+  const attach = async (
+    change: (port: KeeperPort) => object = () => ({}),
+    onFailure: () => void = () => {}
+  ) => {
     let attaching = true
     const closed = Promise.withResolvers<never>()
     void closed.promise.catch(() => undefined)
@@ -62,14 +69,7 @@ const fixture = async () => {
       const port = keeper.connect()
       return {
         ...port,
-        // No process has this pid, so a stopped Keeper counts as gone.
-        identify: async () => {
-          const identity = await port.identify()
-          return {
-            ...identity,
-            keeper: { ...identity.keeper, pid: 2_147_483_647 }
-          }
-        },
+        descriptor: { keeper: running },
         stop: stopKeeper,
         ...(attaching
           ? {
@@ -84,7 +84,8 @@ const fixture = async () => {
       socketRoot: directory,
       keeperBinary: 'unused',
       nodeBinary: process.execPath,
-      providers: [provider]
+      providers: [provider],
+      onFailure
     })
     cleanup.push(() => host.release().catch(() => undefined))
     const result = await host.attach({ lockTimeoutMs: 100 })
@@ -92,7 +93,7 @@ const fixture = async () => {
     attaching = false
     return { host, closed: closed.promise }
   }
-  return { keeper, attach, session, stopKeeper }
+  return { keeper, attach, session, stopKeeper, directory, running }
 }
 const writes = (keeper: FakeKeeper) =>
   keeper.record.filter(entry => entry.kind === 'bytes' && entry.dir === 'out')
@@ -136,7 +137,7 @@ test('a write whose reply release interrupts is settled by the next host and nev
 })
 
 test('release keeps the folder and its history readers until a commit in progress is saved', async () => {
-  const { keeper, attach } = await fixture()
+  const { keeper, attach, directory } = await fixture()
   const { host } = await attach()
   const committing = Promise.withResolvers<void>()
   const allow = Promise.withResolvers<void>()
@@ -158,9 +159,7 @@ test('release keeps the folder and its history readers until a commit in progres
   await new Promise<void>(resolve => setImmediate(resolve))
   expect(() => reader.assertOpen()).not.toThrow()
   const waiting = createKeeperHost({
-    directory: host
-      .messageTailSourcePath(sessionId, incarnation)
-      .split('/sessions/')[0]!,
+    directory,
     socketRoot: 'unused',
     keeperBinary: 'unused',
     nodeBinary: process.execPath,
@@ -450,6 +449,54 @@ test('a stop is refused while the rows after an exit are out of reach, and the n
   expect(texts(session)).toEqual(['first', 'late'])
 })
 
+test("a stop that begins before the ended agent's own stop is sent saves the late row, and the Keeper is stopped once", async () => {
+  const { keeper, attach, session, stopKeeper } = await fixture()
+  const { host } = await attach(port => ({
+    // Ends cleanly once the exit row is durable, as Keeper does.
+    async *watch(from: number) {
+      let exited = false
+      for await (const item of port.watch(from)) {
+        yield item
+        if (exited && item.type === 'durable') return
+        exited ||= item.type === 'entry' && item.entry.kind === 'exit'
+      }
+    }
+  }))
+  const atStop: string[][] = []
+  stopKeeper.mockImplementation(async () => {
+    atStop.push(texts(session) as string[])
+  })
+  const identifying = Promise.withResolvers<void>()
+  const allow = Promise.withResolvers<void>()
+  cleanup.push(async () => allow.resolve())
+  const connect = connectKeeper.getMockImplementation()!
+  connectKeeper.mockClear()
+  connectKeeper.mockImplementationOnce(async () => {
+    const port = await connect()
+    return {
+      ...port,
+      identify: async () => {
+        identifying.resolve()
+        await allow.promise
+        return port.identify()
+      }
+    }
+  })
+  keeper.inbound(line({ type: 'event', item: 'first', text: 'first' }))
+  keeper.exit()
+  await identifying.promise
+
+  keeper.inbound(line({ type: 'event', item: 'late', text: 'late' }))
+  const abort = vi.spyOn(AbortController.prototype, 'abort')
+  const stopping = host.stopAgent({ sessionId })
+  await vi.waitFor(() => expect(abort).toHaveBeenCalled())
+  allow.resolve()
+  await expect(stopping).resolves.toEqual({ ok: true })
+  expect(connectKeeper).toHaveBeenCalledTimes(2)
+  expect(atStop).toEqual([['first', 'late']])
+  expect(texts(session)).toEqual(['first', 'late'])
+})
+
 test('a write the old connection lands just before the next stop takes over is saved', async () => {
   const { keeper, attach, session, stopKeeper } = await fixture()
   let old: { port: KeeperPort; lease: Lease } | undefined
@@ -562,4 +609,377 @@ test('the last save reads only the rows not saved yet, however long the open tur
   expect(watched[0]).toBeGreaterThan(saved)
   expect(watched).toHaveLength(1)
   expect(texts(session).slice(-2)).toEqual(['49', 'late'])
+})
+
+/**
+ * Sends a prompt, then exits. Its write ends only after the watch has. While
+ * `lost`, no other watch works, over this connection or a later one.
+ */
+const exitBeforeOutcome = async (
+  lost: boolean,
+  after: (
+    keeper: FakeKeeper,
+    stopKeeper: Mock<() => Promise<void>>,
+    running: { pid: number }
+  ) => void = keeper => {
+    keeper.completeNext('written')
+  },
+  release: Partial<Pick<KeeperPort, 'release'>> = {}
+) => {
+  const { keeper, attach, session, stopKeeper, running } = await fixture()
+  const saved = async () => {
+    const store = DurableSessionStore.open<JsonValue>(session)
+    try {
+      return {
+        seq: store.state().savedSeq,
+        delivery: (await store.ledger.getCommand('prompt'))?.result?.delivery
+      }
+    } finally {
+      store.close()
+    }
+  }
+  const atStop: Awaited<ReturnType<typeof saved>>[] = []
+  stopKeeper.mockImplementation(async () => {
+    atStop.push(await saved())
+  })
+  const watch = { lost, count: 0 }
+  const onFailure = vi.fn()
+  const { host } = await attach(
+    port => ({
+      ...release,
+      async *watch(from: number) {
+        watch.count += 1
+        if (watch.count > 1 && lost) throw new Error('it was lost')
+        let exited = false
+        for await (const item of port.watch(from)) {
+          yield item
+          if (item.type === 'entry' && item.entry.kind === 'exit') exited = true
+          if (exited && item.type === 'durable' && watch.count === 1) {
+            after(keeper, stopKeeper, running)
+            return
+          }
+        }
+      }
+    }),
+    onFailure
+  )
+  const close = vi.fn()
+  const connect = connectKeeper.getMockImplementation()!
+  connectKeeper.mockImplementation(async () => {
+    // A stopped Keeper has removed its socket.
+    if (atStop.length > 0)
+      throw Object.assign(new Error('gone'), { code: 'ENOENT' })
+    const port = await connect()
+    return {
+      ...port,
+      ...release,
+      close,
+      watch: (from: number) => {
+        watch.count += 1
+        if (watch.lost) throw new Error('it was lost')
+        return port.watch(from)
+      }
+    }
+  })
+  // A restart needs a conversation to resume.
+  keeper.inbound(line({ type: 'vendor-session', handle: 'conversation' }))
+  await host.send({
+    sessionId,
+    id: 'prompt',
+    command: { type: 'prompt', text: 'once' }
+  })
+  const outcome = { seq: keeper.exit() + 1, delivery: 'written' }
+  await vi.waitFor(() => expect(watch.count).toBeGreaterThan(1))
+  return {
+    host,
+    keeper,
+    stopKeeper,
+    atStop,
+    outcome,
+    onFailure,
+    watch,
+    saved,
+    running,
+    close
+  }
+}
+
+test('how a write ended is saved when Keeper records it after the exit', async () => {
+  const { atStop, outcome, onFailure } = await exitBeforeOutcome(false)
+  await vi.waitFor(() => expect(atStop).toEqual([outcome]))
+  expect(onFailure).not.toHaveBeenCalled()
+})
+
+test('a last save that fails once is retried with no call from the consumer', async () => {
+  const { atStop, outcome, onFailure, watch, keeper } =
+    await exitBeforeOutcome(true)
+  await vi.waitFor(() => expect(onFailure).toHaveBeenCalled())
+  watch.lost = false
+  await vi.waitFor(() => expect(atStop).toEqual([outcome]), { timeout: 3000 })
+  expect(writes(keeper)).toHaveLength(1)
+})
+
+test.each([
+  { lost: false, watches: 2 },
+  { lost: true, watches: 4 }
+])('a stop refused after the last save is retried without reading again (retried save: $lost)', async ({
+  lost,
+  watches
+}) => {
+  const { stopKeeper, atStop, outcome, watch, onFailure } =
+    await exitBeforeOutcome(lost, (keeper, stopKeeper) => {
+      stopKeeper.mockRejectedValueOnce(new Error('refused'))
+      keeper.completeNext('written')
+    })
+  if (lost) {
+    await vi.waitFor(() => expect(watch.count).toBe(3))
+    watch.lost = false
+  }
+  await vi.waitFor(() => expect(atStop).toEqual([outcome]), { timeout: 3000 })
+  expect(stopKeeper).toHaveBeenCalledTimes(2)
+  expect(watch.count).toBe(watches)
+  expect(onFailure).not.toHaveBeenCalledWith(
+    sessionId,
+    expect.objectContaining({ code: 'keeper-stop-failed' }),
+    expect.anything()
+  )
+})
+
+test.each([
+  { lost: false, release: 'works' },
+  { lost: false, release: 'fails' },
+  { lost: true, release: 'fails' }
+])('a last save the provider cannot fold is reported once and not retried (after a lost one: $lost, release $release)', async ({
+  lost,
+  release
+}) => {
+  const { host, stopKeeper, atStop, outcome, onFailure, watch } =
+    await exitBeforeOutcome(
+      lost,
+      keeper => void keeper.inbound(line({ type: 'problem' })),
+      release === 'works'
+        ? {}
+        : { release: () => Promise.reject(new Error('disconnected')) }
+    )
+  if (lost) {
+    await vi.waitFor(() => expect(onFailure).toHaveBeenCalled())
+    watch.lost = false
+  }
+  const problems = () =>
+    onFailure.mock.calls.filter(
+      ([, failure]) => failure.code === 'fake-problem'
+    )
+  await vi.waitFor(() => expect(problems()).toHaveLength(1), { timeout: 3000 })
+  const read = watch.count
+  if (!lost) expect(read).toBe(2)
+  // The first retry would come at once, and a later one within two seconds.
+  await new Promise(resolve => setTimeout(resolve, lost ? 2500 : 100))
+  expect(problems()).toHaveLength(1)
+  expect(watch.count).toBe(read)
+  expect(stopKeeper).not.toHaveBeenCalled()
+  // The next call ends the Keeper, with the row that failed saved too.
+  await expect(host.stopAgent({ sessionId })).resolves.toEqual({ ok: true })
+  expect(atStop.map(({ seq }) => seq)).toEqual([outcome.seq])
+})
+
+/** A retried Stop was acknowledged, and its Keeper has not exited yet. */
+const exitingAfterRetry = async () => {
+  openClient.mockReset()
+  openClient.mockImplementation(async () => ({ close() {} }))
+  const exit = await exitBeforeOutcome(false, (keeper, stopKeeper, running) => {
+    running.pid = process.pid
+    stopKeeper.mockRejectedValueOnce(new Error('refused'))
+    keeper.completeNext('written')
+  })
+  const gone = () => {
+    exit.running.pid = 2_147_483_647
+  }
+  cleanup.push(async () => gone())
+  await vi.waitFor(() => expect(exit.atStop).toEqual([exit.outcome]))
+  await vi.waitFor(() => expect(openClient).toHaveBeenCalled())
+  return { ...exit, gone }
+}
+
+test.each([
+  { call: 'stopAgent', step: 'identify' },
+  { call: 'stopAgent', step: 'acquire' },
+  { call: 'deleteSession', step: 'acquire' }
+] as const)('$call closes a retried stop still waiting for the reply to $step, and stops the Keeper once itself', async ({
+  call,
+  step
+}) => {
+  const waiting = Promise.withResolvers<void>()
+  const close = vi.fn()
+  const { host, stopKeeper, atStop, outcome, onFailure } =
+    await exitBeforeOutcome(false, (keeper, stopKeeper) => {
+      stopKeeper.mockImplementationOnce(async () => {
+        const connect = connectKeeper.getMockImplementation()!
+        let late = async () => {}
+        connectKeeper.mockImplementationOnce(async () => {
+          const port = await connect()
+          const closed = Promise.withResolvers<never>()
+          void closed.promise.catch(() => undefined)
+          return {
+            ...port,
+            [step]: (...args: Parameters<KeeperPort['acquire']>) => {
+              if (step === 'acquire') late = () => port.acquire(...args)
+              waiting.resolve()
+              return closed.promise
+            },
+            close: () => {
+              close()
+              closed.reject(new Error('closed'))
+            }
+          }
+        })
+        connectKeeper.mockImplementationOnce(async () => {
+          const port = await connect()
+          return {
+            ...port,
+            // Keeper grants the closed connection's request only now.
+            identify: async () => {
+              const identity = await port.identify()
+              await late()
+              late = async () => {}
+              return identity
+            }
+          }
+        })
+        throw new Error('refused')
+      })
+      keeper.completeNext('written')
+    })
+  await waiting.promise
+  await expect(host[call]({ sessionId })).resolves.toMatchObject({ ok: true })
+  expect(close).toHaveBeenCalled()
+  // The refused one, then the one from the call.
+  expect(stopKeeper).toHaveBeenCalledTimes(2)
+  expect(atStop).toEqual([outcome])
+  expect(onFailure).not.toHaveBeenCalled()
+})
+
+/** The Keeper accepted a retried Stop, and has not replied yet. */
+const retryAwaitingReply = async () => {
+  openClient.mockReset()
+  openClient.mockImplementation(async () => ({ close() {} }))
+  const reply = Promise.withResolvers<void>()
+  cleanup.push(async () => reply.resolve())
+  const exit = await exitBeforeOutcome(false, (keeper, stopKeeper, running) => {
+    running.pid = process.pid
+    const accept = stopKeeper.getMockImplementation()!
+    stopKeeper.mockRejectedValueOnce(new Error('refused'))
+    stopKeeper.mockImplementationOnce(async () => {
+      await accept()
+      await reply.promise
+    })
+    keeper.completeNext('written')
+  })
+  await vi.waitFor(() => expect(exit.atStop).toEqual([exit.outcome]))
+  return { ...exit, reply }
+}
+
+test.each([
+  'stopAgent',
+  'deleteSession'
+] as const)('%s joins a retried stop the Keeper has not replied to, then waits for its exit', async call => {
+  const { host, stopKeeper, onFailure, reply, running, close } =
+    await retryAwaitingReply()
+  const connects = connectKeeper.mock.calls.length
+  const closes = close.mock.calls.length
+  const ended = vi.fn()
+  const taking: Promise<unknown> = host[call]({ sessionId })
+  void taking.then(ended, ended)
+  const pause = () => new Promise(resolve => setTimeout(resolve, 100))
+  await pause()
+  expect(connectKeeper).toHaveBeenCalledTimes(connects)
+  expect(close).toHaveBeenCalledTimes(closes)
+  reply.resolve()
+  await pause()
+  expect(ended).not.toHaveBeenCalled()
+  running.pid = 2_147_483_647
+  await expect(taking).resolves.toMatchObject({ ok: true })
+  expect(stopKeeper).toHaveBeenCalledTimes(2)
+  expect(onFailure).not.toHaveBeenCalled()
+})
+
+test('release closes the connection of a retried stop the Keeper has not replied to', async () => {
+  const { host, close } = await retryAwaitingReply()
+  const closes = close.mock.calls.length
+  await host.release()
+  expect(close).toHaveBeenCalledTimes(closes + 1)
+})
+
+test('release ends the wait for a Keeper to exit after a retried stop', async () => {
+  const { host } = await exitingAfterRetry()
+  await host.release()
+  const polls = openClient.mock.calls.length
+  await new Promise(resolve => setTimeout(resolve, 100))
+  expect(openClient.mock.calls.length).toBeLessThanOrEqual(polls + 1)
+})
+
+test('a stop that takes over from a retried one waits for the Keeper to exit', async () => {
+  const { host, stopKeeper, onFailure, gone } = await exitingAfterRetry()
+  const ended = vi.fn()
+  const stop = host.stopAgent({ sessionId })
+  void stop.then(ended, ended)
+  await new Promise(resolve => setTimeout(resolve, 100))
+  expect(ended).not.toHaveBeenCalled()
+  gone()
+  await expect(stop).resolves.toEqual({ ok: true })
+  const polls = openClient.mock.calls.length
+  await new Promise(resolve => setTimeout(resolve, 100))
+  expect(openClient).toHaveBeenCalledTimes(polls)
+  expect(stopKeeper).toHaveBeenCalledTimes(2)
+  expect(onFailure).not.toHaveBeenCalled()
+})
+
+test('a stop takes over from the retries of a last save', async () => {
+  const { host, keeper, stopKeeper, atStop, outcome, onFailure, watch } =
+    await exitBeforeOutcome(true)
+  await vi.waitFor(() => expect(watch.count).toBeGreaterThan(2))
+  await vi.waitFor(() =>
+    expect(onFailure).toHaveBeenCalledWith(
+      sessionId,
+      expect.objectContaining({ code: 'watch-closed' }),
+      expect.anything()
+    )
+  )
+  expect(stopKeeper).not.toHaveBeenCalled()
+  watch.lost = false
+  await expect(host.stopAgent({ sessionId })).resolves.toEqual({ ok: true })
+  expect(atStop).toEqual([outcome])
+  expect(writes(keeper)).toHaveLength(1)
+})
+
+test('a new message after a failed last save settles the old one and is written once', async () => {
+  const { host, keeper, atStop, outcome, watch, saved } =
+    await exitBeforeOutcome(true)
+  await vi.waitFor(() => expect(watch.count).toBeGreaterThan(2))
+  watch.lost = false
+  const next = new FakeKeeper()
+  vi.mocked(spawnKeeper).mockImplementation(async input => {
+    const port = next.connect()
+    next.inbound(line({ type: 'vendor-session', handle: 'conversation' }))
+    next.inbound(line({ type: 'resume-status', status: 'confirmed' }))
+    return {
+      ...port,
+      identify: async () => ({
+        ...(await port.identify()),
+        incarnation: input.incarnation
+      }),
+      stop: async () => {},
+      close() {}
+    } as never
+  })
+  await expect(
+    host.send({
+      sessionId,
+      id: 'new',
+      command: { type: 'prompt', text: 'twice' }
+    })
+  ).resolves.toMatchObject({ delivery: 'queued' })
+  expect(atStop).toEqual([outcome])
+  expect((await saved()).delivery).toBe('written')
+  expect(writes(keeper)).toHaveLength(1)
+  expect(writes(next)).toHaveLength(1)
 })

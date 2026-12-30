@@ -4,12 +4,7 @@ import { join } from 'node:path'
 import { expect, test } from 'vitest'
 import { TurnId } from '../../events/turn-id.js'
 import { formatHandoff } from '../format-handoff.js'
-import {
-  formatSliceForPrompt,
-  planSummary,
-  type SummarizeInput,
-  summaryHandoff
-} from '../summarize.js'
+import type { SummarizeRequest } from '../summarize.js'
 import { writeSummaryTranscript } from '../transcript.js'
 import {
   entry,
@@ -17,6 +12,11 @@ import {
   reassignedLateSteer,
   turns
 } from './history-fixture.js'
+import {
+  formatSliceForPrompt,
+  planSummary,
+  summaryHandoff
+} from './plan-summary.js'
 
 test('both summary directions keep a reassigned late steer on its own turn', () => {
   const history = reassignedLateSteer()
@@ -65,7 +65,7 @@ test('summary splits a steer-started third turn without losing the second turn a
 })
 
 const history = turns(['First', 'Second', 'Pivot', 'Fourth'])
-const input: SummarizeInput = {
+const input: SummarizeRequest = {
   sessionId: 'session-1',
   direction: 'up',
   at: { messageId: 'message-3' }
@@ -388,7 +388,7 @@ test('summary handoff includes collapsed messages, but native prefixes do not re
   expect(explicit.composedText).toContain('T1 user: First')
 })
 
-test('a summary and its kept turns share one 60-turn selection', () => {
+test('a summary hands over every collapsed and kept turn', () => {
   const long = turns(
     Array.from({ length: 75 }, (_, index) => `message-${index + 1}`)
   )
@@ -401,8 +401,7 @@ test('a summary and its kept turns share one 60-turn selection', () => {
   const result = summaryHandoff(request, plan, 'complete summary', null, false)
   expect(result.composedText).toContain('T1 user: message-1')
   expect(result.handoff).toContain('complete summary')
-  expect(result.handoff.match(/^T\d+ user:/gmu)).toHaveLength(60)
-  expect(result.handoff).toContain('turns left out:')
+  expect(result.handoff.match(/^T\d+ user:/gmu)).toHaveLength(75)
 })
 
 test('caller summaries are kept exactly, with only the requested kept turns after them', () => {
@@ -461,7 +460,7 @@ test('summary prompts and handoffs name image paths and URLs without embedding i
   ]
   const slice = {
     sessionId: 's',
-    direction: 'up' as const,
+    direction: 'above' as const,
     pivotTurn: id,
     collapsedTurns: { from: id, to: id },
     collapsedTurnIds: [id],

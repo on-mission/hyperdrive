@@ -27,8 +27,8 @@ export const conversationItemSchema = z.discriminatedUnion('kind', [
     images: z.array(imageRefSchema).optional(),
     /** The consumer's data, as sent. */
     metadata: jsonObjectSchema.optional(),
-    /** The message's role, when it is not 'user'. (`kind` names the item.) */
-    messageKind: z.enum(['system', 'assistant']).optional(),
+    /** The message's role, when it is not 'user'. */
+    role: z.enum(['system', 'assistant']).optional(),
     /** Present when the harness reports a message this Hyper did not send. */
     sentBy: messageSentBySchema.optional()
   }),
@@ -112,7 +112,7 @@ export const itemOf = (
         text: entry.text,
         ...(entry.images === undefined ? {} : { images: entry.images }),
         ...(entry.metadata === undefined ? {} : { metadata: entry.metadata }),
-        ...(entry.kind === undefined ? {} : { messageKind: entry.kind }),
+        ...(entry.kind === undefined ? {} : { role: entry.kind }),
         ...(entry.sentBy === undefined ? {} : { sentBy: entry.sentBy })
       }
     case itemSources.answer:

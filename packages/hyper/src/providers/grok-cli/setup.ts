@@ -3,10 +3,9 @@ import type { HostTarget } from '../../platform/index.js'
 import {
   describeUnavailableLanes,
   type installMethodSchema,
-  neverAcceptsSecret,
   notYet,
-  type ProviderSetup,
-  providerSetupSchema
+  providerSetupSchema,
+  type SetupInfo
 } from '../setup.js'
 import { grokXaiKeyEnvironment } from './environment.js'
 import { pinnedGrokVersion, supportedGrokRange } from './version.js'
@@ -156,13 +155,13 @@ const grokRecipe = {
         ],
         start: {
           startable: false,
-          reason: `${neverAcceptsSecret} ${apiKeyNotUsable}`
+          reason: apiKeyNotUsable
         }
       }
     ]
   }
 } satisfies z.input<typeof providerSetupSchema>
 
-export const grokSetup: ProviderSetup = describeUnavailableLanes(
+export const grokSetup: SetupInfo = describeUnavailableLanes(
   providerSetupSchema.parse(grokRecipe)
 )

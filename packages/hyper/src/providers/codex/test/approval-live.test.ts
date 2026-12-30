@@ -4,7 +4,7 @@ import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { expect, test, vi } from 'vitest'
-import type { SharedEntry } from '../../../events/schema.js'
+import type { PublicEntry } from '../../../events/schema.js'
 import { createSessionManager } from '../../../index.js'
 import { codex } from '../index.js'
 import { liveApproval } from './live-choice.js'
@@ -30,9 +30,9 @@ test.skipIf(process.env['HYPER_CODEX_LIVE'] !== '1')(
         model: 'gpt-6.1-terra',
         settings: { permission: 'supervised' },
         commandId: 'command',
-        text: `Run exactly this command with elevated permissions: echo hi-${randomUUID()}. Then reply done.`
+        prompt: `Run exactly this command with elevated permissions: echo hi-${randomUUID()}. Then reply done.`
       })
-      const events: SharedEntry[] = []
+      const events: PublicEntry[] = []
       const unsubscribe = await manager.subscribe(
         { sessionId, after: null },
         event => {
@@ -104,9 +104,9 @@ test.skipIf(process.env['HYPER_CODEX_LIVE'] !== '1')(
         model: 'gpt-6.1-terra',
         settings: { permission: 'supervised', interaction: 'plan' },
         commandId: 'plan',
-        text: 'Make a one-step plan to say hi.'
+        prompt: 'Make a one-step plan to say hi.'
       })
-      const planEvents: SharedEntry[] = []
+      const planEvents: PublicEntry[] = []
       const stop = await manager.subscribe(
         { sessionId: plan.sessionId, after: null },
         event => {
@@ -130,7 +130,8 @@ test.skipIf(process.env['HYPER_CODEX_LIVE'] !== '1')(
         queue: false,
         sessionId: plan.sessionId,
         commandId: 'after-plan',
-        text: 'Run exactly this shell command: echo PLAN-EXIT-OK. Then reply done.'
+        prompt:
+          'Run exactly this shell command: echo PLAN-EXIT-OK. Then reply done.'
       })
       await vi.waitFor(
         () =>

@@ -2,10 +2,11 @@ import { createId } from '../events/id.js'
 import type { HarnessOptions } from '../events/json.js'
 import type { NamedModel } from '../events/model-name.js'
 import type { LogEntry } from '../events/schema.js'
-import type { SessionId } from '../events/values.js'
+import type { TurnId } from '../events/turn-id.js'
+import type { JsonValue, SessionId, SessionSettings } from '../events/values.js'
 import { HyperFailure, unsupportedByProvider } from '../failure.js'
 import type { createKeeperHost } from '../host/host.js'
-import type { ConversationTarget } from '../host/session-store.js'
+import type { ConversationTarget, HistoryEntry } from '../host/session-store.js'
 import type { SessionManager } from '../manager/types.js'
 import {
   Catalogue,
@@ -14,14 +15,21 @@ import {
   type Settings,
   settingsSchema
 } from '../providers/catalogue.js'
-import { formatHandoff } from './format-handoff.js'
+import type { ResumeHandle } from '../providers/contract.js'
+import { formatHandoffInSteps } from './format-handoff.js'
 import {
   Handoff,
   type SwitchPlan,
   type SwitchResult,
   type SwitchSessionInput
 } from './handoff.js'
-import { conversationChange, historyChange, projectHistory } from './history.js'
+import {
+  conversationChange,
+  historyChange,
+  type projectHistory,
+  projectHistoryInPages
+} from './history.js'
+import { handoffParts, prepareTurns } from './prepared-turns.js'
 import {
   finishReplacement,
   operationFingerprint,
@@ -29,14 +37,18 @@ import {
   unfinishedWork
 } from './replacement.js'
 import { TurnIndex } from './turn-index.js'
-import { turnsFromEntries } from './turns.js'
+import { finishWorkInSlices, sliceWork } from './work.js'
 
 type Host = ReturnType<typeof createKeeperHost>
-type History = ReturnType<Host['readHistory']>
+type PlanHost = Pick<
+  Host,
+  'historySnapshot' | 'historyPages' | 'guardHistoryEpoch' | 'prepareHistory'
+>
 type Switched = Extract<LogEntry, { type: 'session.switched' }>
 type SwitchHost = Pick<
   Host,
   | 'readHistory'
+  | keyof PlanHost
   | 'sessionSnapshot'
   | 'replaceConversation'
   | 'getConversationReplacement'
@@ -74,85 +86,78 @@ const windowOf = (model: CatalogueModel, settings: Settings): number | null =>
   model.contextWindow?.tokens ??
   null
 
-const currentModel = (history: History): string => {
-  const { model } = history.definition.settings
+const currentModel = (settings: SessionSettings): string => {
+  const { model } = settings
   return typeof model === 'string' && model.length > 0 ? model : 'unknown'
 }
 
-const previousBinding = (
-  history: History,
-  view: ReturnType<typeof projectHistory>,
-  provider: string
-) => {
-  const superseded = new Set<string>()
-  for (let index = view.entries.length - 1; index >= 0; index--) {
-    const event = view.entries[index]
-    if (
-      event?.type === 'session.restored' ||
-      event?.type === 'session.compacted' ||
-      event?.type === 'session.rebound'
-    )
-      superseded.add(event.fromBindingId)
-    if (
-      event?.type !== 'session.switched' ||
-      event.from.provider !== provider ||
-      superseded.has(event.from.bindingId)
-    )
-      continue
-    const cursor = view.cursors.get(event.id)
-    const source = history.entries.findLast(
-      entry =>
-        cursor !== undefined &&
-        entry.cursor.entry < cursor.entry &&
-        entry.definition.providerId === provider
-    )
-    if (source?.resume !== undefined)
-      return { ...event.from, resume: source.resume }
-    return undefined
-  }
-  return undefined
-}
+type Previous = Switched['from'] & { resume: ResumeHandle }
 
-const factsOf = (
-  history: History,
-  view: ReturnType<typeof projectHistory>,
-  seenThrough: string | null,
-  mode: SwitchPlan['mode'],
-  targetWindow: number | null
-): SwitchPlan => {
-  const selected = TurnIndex.select(
-    view.entries,
-    TurnIndex.build(view.entries, view.initialBindingId),
-    mode === 'delta' ? seenThrough : null
-  )
-  const ids = selected.flatMap(({ item }) =>
-    item.kind === 'compaction'
-      ? item.collapsedTurnIds.slice(0, 1)
-      : item.turnId === null
-        ? []
-        : [item.turnId]
-  )
-  return {
-    mode,
-    fromTurn: ids[0] ?? null,
-    toTurn: ids.at(-1) ?? null,
-    throughEventId:
-      Handoff.through(view.entries) ?? history.definition.incarnation,
-    targetWindow
+/**
+ * Follows the log, a page at a time, to the last binding the session left on
+ * `provider`: null when that conversation can't be resumed.
+ */
+const followPrevious = (provider: string) => {
+  let left: { from: Switched['from']; resume: ResumeHandle | undefined }[] = []
+  // The handle on the newest row of that provider so far.
+  let resume: ResumeHandle | undefined
+  const onPage = (
+    rows: readonly HistoryEntry<JsonValue>[],
+    { entries, cursors }: ReturnType<typeof projectHistory>
+  ) => {
+    const newest = (before = Infinity) => {
+      const row = rows.findLast(
+        ({ cursor, definition }) =>
+          cursor.entry < before && definition.providerId === provider
+      )
+      return row === undefined ? resume : row.resume
+    }
+    for (const event of entries) {
+      // A binding that was replaced since is not there to go back to.
+      if (
+        event.type === 'session.restored' ||
+        event.type === 'session.compacted' ||
+        event.type === 'session.rebound'
+      )
+        left = left.filter(({ from }) => from.bindingId !== event.fromBindingId)
+      else if (
+        event.type === 'session.switched' &&
+        event.from.provider === provider
+      )
+        left.push({
+          from: event.from,
+          resume: newest(cursors.get(event.id)?.entry)
+        })
+    }
+    resume = newest()
   }
+  const previous = (): Previous | undefined => {
+    const last = left.at(-1)
+    return last?.resume === undefined
+      ? undefined
+      : { ...last.from, resume: last.resume }
+  }
+  return { onPage, previous }
 }
 
 const plan = async (
-  host: Pick<Host, 'readHistory'>,
+  host: PlanHost,
   input: Parameters<SessionManager['planSwitch']>[0],
   options: Pick<SwitchOptions, 'catalogue'>
 ) => {
-  const history = host.readHistory({
-    sessionId: input.sessionId as SessionId,
-    raw: false
-  })
-  const view = projectHistory(input.sessionId, history)
-  const previous = previousBinding(history, view, input.provider)
+  let left = followPrevious(input.provider)
+  const read = await projectHistoryInPages(
+    host,
+    input.sessionId,
+    undefined,
+    undefined,
+    () => {
+      left = followPrevious(input.provider)
+      return left.onPage
+    }
+  )
+  const previous = left.previous()
+  const { entries, initialBindingId, source } = read
   const catalogue = await options.catalogue(input.provider)
   const model = catalogue?.models.find(item => item.id === input.model)
   const targetWindow =
@@ -162,14 +167,45 @@ const plan = async (
           model,
           Catalogue.resolve(catalogue, { model: model.id }).settings
         )
+  const budget = sliceWork()
+  const prepared = await prepareTurns(entries, initialBindingId, budget)
+  const factsOf = async (
+    mode: SwitchPlan['mode'],
+    targetWindow: number | null
+  ): Promise<SwitchPlan> => {
+    const selected = await finishWorkInSlices(
+      TurnIndex.selectInSteps(
+        entries,
+        prepared.index,
+        mode === 'delta' ? (previous?.seenThrough ?? null) : null
+      ),
+      budget
+    )
+    let fromTurn: TurnId | null = null
+    let toTurn: TurnId | null = null
+    for (const { item } of selected) {
+      const id =
+        item.kind === 'compaction' ? item.collapsedTurnIds[0] : item.turnId
+      fromTurn ??= id ?? null
+      toTurn = id ?? toTurn
+      const pause = budget()
+      if (pause !== undefined) await pause
+    }
+    return {
+      mode,
+      fromTurn,
+      toTurn,
+      throughEventId: Handoff.through(entries) ?? source.definition.incarnation,
+      targetWindow
+    }
+  }
   return {
-    history,
-    view,
+    read,
     previous,
-    facts: factsOf(
-      history,
-      view,
-      previous?.seenThrough ?? null,
+    prepared,
+    budget,
+    factsOf,
+    facts: await factsOf(
       previous === undefined ? 'full' : 'delta',
       targetWindow
     )
@@ -177,74 +213,81 @@ const plan = async (
 }
 
 export const planSwitch = async (
-  host: Pick<Host, 'readHistory'>,
+  host: PlanHost,
   input: Parameters<SessionManager['planSwitch']>[0],
   options: Pick<SwitchOptions, 'catalogue'>
 ): Promise<SwitchPlan> => (await plan(host, input, options)).facts
 
-const buildHandoff = (
-  history: History,
-  view: ReturnType<typeof projectHistory>,
+const buildHandoff = async (
+  { read, prepared, budget }: Awaited<ReturnType<typeof plan>>,
   facts: SwitchPlan,
   seenThrough: string | null,
   nameModel: SwitchOptions['nameModel'],
   summary?: string | null
 ) => {
-  const parts = [
-    ...turnsFromEntries(
-      view.entries,
-      view.initialBindingId,
-      history.definition,
-      {
-        sessionId: history.definition.sessionId,
-
-        ...(facts.mode === 'delta' && seenThrough !== null
-          ? { after: seenThrough }
-          : {})
-      },
-      nameModel,
-      true
-    )
-  ]
-  const result = formatHandoff(
-    parts,
-    summary === undefined
-      ? {}
-      : {
-          summary:
-            summary !== null && facts.fromTurn !== null && facts.toTurn !== null
-              ? { text: summary, from: facts.fromTurn, to: facts.toTurn }
-              : summary
-        }
+  const { definition } = read
+  const parts = await handoffParts(
+    budget,
+    read.entries,
+    read.initialBindingId,
+    definition,
+    {
+      sessionId: definition.sessionId,
+      ...(facts.mode === 'delta' && seenThrough !== null
+        ? { after: seenThrough }
+        : {})
+    },
+    nameModel,
+    true,
+    undefined,
+    undefined,
+    prepared
   )
-  const all = parts.flatMap(part => (part.kind === 'turn' ? [part.id] : []))
+  const result = await finishWorkInSlices(
+    formatHandoffInSteps(
+      parts,
+      summary === undefined
+        ? {}
+        : {
+            summary:
+              summary !== null &&
+              facts.fromTurn !== null &&
+              facts.toTurn !== null
+                ? { text: summary, from: facts.fromTurn, to: facts.toTurn }
+                : summary
+          }
+    ),
+    budget
+  )
   const selected = new Set(result.included)
   return {
     text: result.text,
     mode: facts.mode,
     turns: { first: facts.fromTurn, last: facts.toTurn },
     included: result.included,
-    omitted: all.filter(id => !selected.has(id)),
+    omitted: parts.flatMap(part =>
+      part.kind === 'turn' && !selected.has(part.id) ? [part.id] : []
+    ),
     estimatedTokens: Handoff.estimate(result.text)
   }
 }
 
 export const handoff = async (
-  host: Pick<Host, 'readHistory'>,
+  host: PlanHost,
   input: Parameters<SessionManager['handoff']>[0],
   options: Pick<SwitchOptions, 'catalogue' | 'nameModel'>,
   summary?: import('./summarize.js').SummarizeRangeResult
 ): ReturnType<SessionManager['handoff']> => {
-  const { history, view, previous, facts } = await plan(host, input, options)
+  const planned = await plan(host, input, options)
+  const { facts, previous } = planned
   return {
-    ...buildHandoff(
-      history,
-      view,
+    ...(await buildHandoff(
+      planned,
       facts,
       previous?.seenThrough ?? null,
       options.nameModel,
       summary?.text
-    ),
+    )),
     throughEventId: facts.throughEventId,
     ...(summary === undefined
       ? {}
@@ -265,6 +308,11 @@ export const switchSession = async (
   const fingerprint = operationFingerprint(input)
   const refusal = (message: string) =>
     new HyperFailure('invalid-request', message, { sessionId })
+  const stale = () =>
+    new HyperFailure('invalid-request', Handoff.staleMessage, {
+      refusal: 'stale-handoff',
+      sessionId
+    })
 
   const resultOf = (marker: Switched, pending: boolean): SwitchResult => ({
     bindingId: marker.to.bindingId,
@@ -361,12 +409,14 @@ export const switchSession = async (
     )
   }
 
-  const { history, view, previous, facts } = await plan(
+  const planned = await plan(
     host,
     { sessionId, provider: input.provider },
     options
   )
-  const provider = history.definition.providerId
+  const { previous, facts } = planned
+  const { entries, bindingId, source, definition, configured } = planned.read
+  const provider = definition.providerId
   if (provider === input.provider)
     throw new HyperFailure('invalid-request', Handoff.sameProviderMessage, {
       refusal: 'already-on-provider',
@@ -375,8 +425,7 @@ export const switchSession = async (
   if (!host.sessionSnapshot({ sessionId }).idle)
     throw refusal('A running turn, question, or approval prevents switching.')
   if (input.handoff.length === 0) throw refusal('The handoff is empty.')
-  if (facts.throughEventId !== input.throughEventId)
-    throw refusal(Handoff.staleMessage)
+  if (facts.throughEventId !== input.throughEventId) throw stale()
   // Waiting queued messages carry over to the new provider as they are.
   const unfinished = unfinishedWork(host, sessionId, 'switching')
   if (unfinished !== undefined) throw unfinished
@@ -393,11 +442,11 @@ export const switchSession = async (
       input.built.turns.first !== facts.fromTurn ||
       input.built.turns.last !== facts.toTurn)
   )
-    throw refusal(Handoff.staleMessage)
+    throw stale()
 
   const catalogue = await options.catalogue(input.provider)
   const model = catalogue?.models.find(item => item.id === input.model)
-  const { settings: storedSettings } = history.definition.settings
+  const { settings: storedSettings } = definition.settings
   const oldSettings = settingsSchema.safeParse(storedSettings)
   const selection = Catalogue.resolve(catalogue, {
     model: input.model,
@@ -412,15 +461,15 @@ export const switchSession = async (
     model === undefined ? null : windowOf(model, selection.settings)
   const target = await options.target({
     sessionId,
-    source: view.definition,
+    source: configured,
     provider: input.provider,
     harnessOptions: input.harnessOptions,
     selection
   })
-  const oldModel = currentModel(history)
-  const outgoing = view.entries.findLast(
+  const oldModel = currentModel(definition.settings)
+  const outgoing = entries.findLast(
     entry =>
-      entry.type === 'session.switched' && entry.to.bindingId === view.bindingId
+      entry.type === 'session.switched' && entry.to.bindingId === bindingId
   )
   const carrying = host.sessionSnapshot({
     sessionId,
@@ -430,32 +479,31 @@ export const switchSession = async (
     carrying !== undefined
       ? carrying !== null
       : outgoing?.type === 'session.switched' &&
-        !view.entries.some(
+        !entries.some(
           entry =>
             entry.type === 'session.handoff' &&
             entry.switchEntryId === outgoing.id
         )
   const seen = pendingHandoff
-    ? view.entries.findLast(
+    ? entries.findLast(
         entry =>
           entry.type === 'session.switched' &&
-          entry.from.bindingId === view.bindingId
+          entry.from.bindingId === bindingId
       )
     : undefined
   const seenThrough = pendingHandoff
     ? seen?.type === 'session.switched'
       ? seen.from.seenThrough
       : null
-    : (Handoff.through(view.entries) ?? null)
+    : (Handoff.through(entries) ?? null)
   const move = async (fallback: boolean): Promise<SwitchResult> => {
     const resume = fallback ? undefined : previous
     const id = fallback ? fullId : operationId
     const rebuilt =
       fallback && input.fullHandoff === undefined
-        ? buildHandoff(
-            history,
-            view,
-            factsOf(history, view, null, 'full', targetWindow),
+        ? await buildHandoff(
+            planned,
+            await planned.factsOf('full', targetWindow),
             null,
             options.nameModel
           )
@@ -466,7 +514,7 @@ export const switchSession = async (
         ? input.fullHandoff
         : (rebuilt?.text ?? input.handoff)
     const selectedFacts = fallback
-      ? factsOf(history, view, null, 'full', targetWindow)
+      ? await planned.factsOf('full', targetWindow)
       : facts
     const marker: Switched = {
       type: 'session.switched',
@@ -475,7 +523,7 @@ export const switchSession = async (
       sessionId,
       at: Date.now(),
       from: {
-        bindingId: view.bindingId,
+        bindingId: bindingId,
         provider,
         model: oldModel,
         modelName: options.nameModel(provider, oldModel),
@@ -502,7 +550,11 @@ export const switchSession = async (
     const result = await host.replaceConversation({
       sessionId,
       operationId: id,
-      expected: view.expected,
+      expected: {
+        incarnation: source.definition.incarnation,
+        historyRevision: source.historyRevision,
+        epoch: source.epoch
+      },
       target,
       mode:
         resume === undefined

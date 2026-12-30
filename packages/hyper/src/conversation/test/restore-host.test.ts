@@ -106,8 +106,15 @@ const fakeHost = (nativeFork: boolean) => {
         RestoreHost['historySnapshot']
       >['version']
     }),
-    *historyPages(view) {
-      for (let i = 0; i < view.historyRevision; i++) yield [history[i]!]
+    prepareHistory: async () => undefined,
+    guardHistoryEpoch: () => ({
+      assertOpen: () => undefined,
+      check: () => true,
+      close: () => undefined
+    }),
+    *historyPages(view, options) {
+      const from = options?.after?.entry ?? 0
+      for (let i = from; i < view.historyRevision; i++) yield [history[i]!]
     },
     readHistory: () => ({
       entries: [...history],
@@ -257,15 +264,18 @@ test.each([
 test.each([
   'unchanged',
   'bookkeeping',
-  'conversation'
-] as const)('restore rechecks only a changed snapshot (%s)', async kind => {
+  'conversation',
+  'rewritten'
+] as const)('restore rechecks only what was saved since it planned (%s)', async kind => {
   const fake = fakeHost(true)
   const host = fake.open()
   const historyPages = vi.spyOn(host, 'historyPages')
   const snapshot = host.historySnapshot
   let snapshots = 0
   host.historySnapshot = id => {
-    if (++snapshots === 2 && kind !== 'unchanged')
+    if (++snapshots === 2 && kind === 'rewritten')
+      return { ...snapshot(id), epoch: 'rewritten' }
+    if (snapshots === 2 && kind !== 'unchanged')
       fake.appendHistory({
         entries: [
           kind === 'bookkeeping'
@@ -283,14 +293,18 @@ test.each([
     return snapshot(id)
   }
   const result = restoreTo(host, input)
-  if (kind === 'conversation') {
-    await expect(result).rejects.toThrow()
+  if (kind === 'conversation' || kind === 'rewritten') {
+    await expect(result).rejects.toMatchObject({ refusal: 'stale-handoff' })
     expect(fake.state.replacements).toBe(0)
   } else {
     await expect(result).resolves.toMatchObject({ nativePrefix: true })
     expect(fake.state.replacements).toBe(1)
   }
-  expect(historyPages).toHaveBeenCalledTimes(kind === 'unchanged' ? 1 : 2)
+  expect(historyPages.mock.calls.map(([, options]) => options?.after)).toEqual(
+    kind === 'unchanged' || kind === 'rewritten'
+      ? [undefined]
+      : [undefined, { entry: 1, eventIndex: null }]
+  )
 })
 
 test('restore lists array-index IDs first and other IDs in first-seen order', async () => {
@@ -554,6 +568,7 @@ test('summarize publishes the transcript and marker together, and reuses its sav
     hasPendingPrompt: () => false,
     hasPendingSteer: () => false,
     hasPendingDeferredCommands: () => false,
+    forksAsItIs: async () => true,
     sessionSnapshot: () => ({
       definition,
       resume: undefined,
@@ -589,11 +604,12 @@ test('summarize publishes the transcript and marker together, and reuses its sav
       ...input,
       commandId: 'summary-once',
       direction: 'up' as const,
+      writeTranscriptFile: true,
       summarizer: vi.fn(async () => 'A summary')
     }
     const result = await summarize(host, compaction, options)
     expect(result).toMatchObject({
-      direction: 'up',
+      direction: 'above',
       collapsedTurnIds: ['T1'],
       summary: 'A summary'
     })
@@ -626,6 +642,7 @@ const switchSetup = (
     hasPendingPrompt: () => pending === 'prompt',
     hasPendingSteer: () => pending === 'steer',
     hasPendingDeferredCommands: () => pending === 'deferred',
+    forksAsItIs: async () => true,
     sessionSnapshot: () => ({
       definition,
       resume: undefined,
@@ -666,7 +683,6 @@ const switchSetup = (
             family: null,
             version: null,
             displayName: 'Second',
-            recommended: true,
             contextWindow: null,
             options: []
           }

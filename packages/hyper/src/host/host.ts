@@ -33,13 +33,14 @@ import { createSessionFactory } from './change/create.js'
 import { createDelete } from './change/delete.js'
 import { createEnsure } from './change/ensure.js'
 import { createExclusive } from './change/exclusively.js'
+import { createExitRetries } from './change/exit-retries.js'
 import { createFork } from './change/fork.js'
 import { createForkSource } from './change/fork-source.js'
 import { createLaunchAgent } from './change/launch-agent.js'
 import { createReplace } from './change/replace.js'
 import { createRestart } from './change/restart.js'
 import { createScratch } from './change/scratch.js'
-import { createTakeAway } from './change/take-away.js'
+import { createTakeAway, type TakeAway } from './change/take-away.js'
 import { blocksDelivery, requestHoldsSession } from './commands.js'
 import { createSessionFiles } from './files/session-files.js'
 import { createSessionHistory } from './files/session-history.js'
@@ -91,18 +92,26 @@ export const createKeeperHost = (options: KeeperHostOptions) => {
     attachedStore(sessionId)
   )
   const lookup = createSessionLookup(files)
+  const lifecycle = createLifecycle(options.directory)
   const processes = createKeeperProcesses({
     keeperBinary: options.keeperBinary,
     nodeBinary: options.nodeBinary,
-    socketRoot: options.socketRoot
+    socketRoot: options.socketRoot,
+    ownsFolder: lifecycle.ownsFolder
   })
   const roster = createRoster<LiveAgent>()
   attachedStore = sessionId => roster.get(sessionId)?.store
   const gates = createGates()
-  const lifecycle = createLifecycle(options.directory)
   const goalReplies: GoalReplies = new Map()
+  const exitRetries = createExitRetries({
+    attachOne: (sessionId, signal) => attach.attachOne(sessionId, signal),
+    processes,
+    lifecycle,
+    onFailure: options.onFailure
+  })
   const runner = createAgentRunner({
     goalReplies,
+    exitRetries,
     hooks: options,
     files,
     roster,
@@ -128,11 +137,16 @@ export const createKeeperHost = (options: KeeperHostOptions) => {
     runner,
     stopSignals
   }
-  const takeAway = createTakeAway(context)
+  const endAgent = createTakeAway(context)
+  const takeAway: TakeAway = (directory, sessionId, slot, diagnostic) => {
+    const end = () => endAgent(directory, sessionId, slot, diagnostic)
+    // Ending a replacement's candidate says nothing about the active agent.
+    return slot === 'candidate' ? end() : exitRetries.takeOver(sessionId, end)
+  }
   const launchAgent = createLaunchAgent(context)
   const change = createExclusive(context)
   const abandonment = createAbandonReplacement(context, takeAway)
-  const attach = createAttach(context, takeAway, abandonment)
+  const attach = createAttach(context, takeAway, abandonment, exitRetries)
   const forkConversation = createFork(context)
   const carryOut = createCarryOutReplacement({
     context,
@@ -172,7 +186,7 @@ export const createKeeperHost = (options: KeeperHostOptions) => {
     carryOut,
     abandonment
   })
-  const deleteScratch = createScratch(context, takeAway)
+  const deleteScratch = createScratch(context, attach, takeAway)
   const deletion = createDelete({ context, change, takeAway })
   const allSessions = createAllSessions({
     sessionsRoot,
@@ -271,7 +285,10 @@ export const createKeeperHost = (options: KeeperHostOptions) => {
 
   const attachDeferred = (sessionId: SessionId) =>
     lifecycle.phase() === 'live' && attach.deferred(sessionId)
-      ? attach.attachOne(sessionId, lifecycle.hostSignal())
+      ? // Shared by every call that needs it, so no one call's signal ends it.
+        lifecycle.runWith(lifecycle.hostSignal(), () =>
+          attach.attachOne(sessionId, lifecycle.hostSignal())
+        )
       : undefined
 
   // Unlike ensureAgent, this only connects to a Keeper that was left
@@ -315,14 +332,16 @@ export const createKeeperHost = (options: KeeperHostOptions) => {
     whileStopping: stopSignals.during,
     attach: allSessions.attachAll,
     retrySession: allSessions.retry,
-    release: (beforeClose?: Parameters<typeof allSessions.release>[0]) =>
-      allSessions.release(async () => {
+    release: (beforeClose?: Parameters<typeof allSessions.release>[0]) => {
+      exitRetries.cancelAll()
+      return allSessions.release(async () => {
         try {
           await beforeClose?.()
         } finally {
           list.close()
         }
-      }),
+      })
+    },
     batchResult: receipts.batchResult,
     batchTurn: receipts.batchTurn,
     wasNotSubmitted: receipts.wasNotSubmitted,
@@ -382,12 +401,14 @@ export const createKeeperHost = (options: KeeperHostOptions) => {
       view: Parameters<typeof history.pages>[0],
       from: number,
       through: number,
-      raw: boolean | 'slots' | 'prepare-slots' = false
+      raw: boolean | 'slots' | 'prepare-slots' = false,
+      options: { rowsPerPage?: number; parts?: boolean } = {}
     ) {
       return history.pages(
         { ...view, through },
         {
           raw: raw === false ? 'display' : raw,
+          ...options,
           ...(from === 0 ? {} : { after: { entry: from, eventIndex: null } })
         }
       )
@@ -456,6 +477,15 @@ export const createKeeperHost = (options: KeeperHostOptions) => {
     continueConversationReplacement:
       replacement.continueConversationReplacement,
     createSession,
+    /** Whether the conversation can be forked without starting its agent. */
+    async forksAsItIs(sessionId: SessionId): Promise<boolean> {
+      await lifecycle.duringWork(async () => reattachDeferred(sessionId))
+      return (
+        roster.get(sessionId)?.ready === true ||
+        providerFor(savedSnapshot(files, sessionId).definition.providerId)
+          ?.agent.forkRunsIn === 'candidate'
+      )
+    },
     deleteScratch,
     deleteSession: deletion.deleteSession,
     stopAgent: deletion.stopAgent,

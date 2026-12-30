@@ -14,7 +14,7 @@ One model a provider lists.
 
 ### contextWindow
 
-> **contextWindow**: \{ `source`: `"hyper"` \| `"vendor"` \| `"estimate"`; `tokens`: `number`; \} \| `null` = `contextWindowSchema`
+> **contextWindow**: \{ `source`: `"vendor"` \| `"hyper"` \| `"estimate"`; `tokens`: `number`; \} \| `null` = `contextWindowSchema`
 
 The model's window by default. With a variant option, the default
 choice's; each variant carries its own.
@@ -23,11 +23,10 @@ choice's; each variant carries its own.
 
 ### description?
 
-> `optional` **description?**: `string` = `oneLineDescriptionSchema`
+> `optional` **description?**: `string`
 
-One line about the model: the vendor's own, or, where the vendor
-sends none, a sentence the provider writes from the vendor's
-published model docs. Absent when there is neither.
+The vendor's own words about the model, as given. Absent when the
+vendor sends none.
 
 ***
 
@@ -69,13 +68,7 @@ Who makes it, as people name them: `Claude`, `GPT`, `Gemini`, `Grok`.
 
 ### options
 
-> **options**: (\{ `apply`: \{ `scope`: `"session"` \| `"server"`; `unset`: `"omit"` \| `"send-default"`; `when`: `"start"` \| `"anytime"`; \}; `choices`: `object`[]; `default?`: `string`; `description?`: `string`; `id`: `string`; `kind`: `"select"`; `label`: `string`; `role?`: `"effort"` \| `"speed"` \| `"context"` \| `"permission"` \| `"interaction"`; \} \| \{ `apply`: \{ `scope`: `"session"` \| `"server"`; `unset`: `"omit"` \| `"send-default"`; `when`: `"start"` \| `"anytime"`; \}; `default`: `boolean`; `description?`: `string`; `id`: `string`; `kind`: `"boolean"`; `label`: `string`; `role?`: `"effort"` \| `"speed"` \| `"context"` \| `"permission"` \| `"interaction"`; `unavailable?`: \{ `reason`: `string`; \}; \})[]
-
-***
-
-### recommended
-
-> **recommended**: `boolean`
+> **options**: (\{ `apply`: \{ `scope`: `"server"` \| `"session"`; `unset`: `"omit"` \| `"send-default"`; `when`: `"start"` \| `"anytime"`; \}; `choices`: `object`[]; `default?`: `string`; `description?`: `string`; `id`: `string`; `kind`: `"select"`; `label`: `string`; `role?`: `"context"` \| `"permission"` \| `"effort"` \| `"interaction"` \| `"speed"`; \} \| \{ `apply`: \{ `scope`: `"server"` \| `"session"`; `unset`: `"omit"` \| `"send-default"`; `when`: `"start"` \| `"anytime"`; \}; `default`: `boolean`; `description?`: `string`; `id`: `string`; `kind`: `"boolean"`; `label`: `string`; `role?`: `"context"` \| `"permission"` \| `"effort"` \| `"interaction"` \| `"speed"`; `unavailable?`: \{ `reason`: `string`; \}; \})[]
 
 ***
 

@@ -16,7 +16,7 @@ const startOptions = (
   settings: Record<string, unknown> = {},
   name?: string
 ) => {
-  const { out } = claude().agent.fold.initial({
+  const { out } = claude({ clientName: 'Hyper' }).agent.fold.initial({
     nodeBinary: process.execPath,
     mode: 'new',
     folder: '/work',
@@ -83,7 +83,7 @@ test('a host tool whose name has other characters gets its rule under the name C
 })
 
 test('a call Claude makes under its name for a host tool is that host tool', () => {
-  const provider = claude()
+  const provider = claude({ clientName: 'Hyper' })
   const { state } = provider.agent.fold.initial({
     nodeBinary: process.execPath,
     mode: 'new',

@@ -152,10 +152,11 @@ export const createReplace = ({
   }
 
   async function replaceConversation(
-    input: ReplaceConversationInput,
+    { expected: { epoch, ...expected }, ...request }: ReplaceConversationInput,
     diagnostic?: ChangeDiagnostic
   ): Promise<ReplacementOutcome | { refused: Failure }> {
     lifecycle.signal().throwIfAborted()
+    let input: ReplaceConversationInput = { ...request, expected }
     const {
       index,
       store: sourceStore,
@@ -236,7 +237,7 @@ export const createReplace = ({
           history,
           sessionId: input.sessionId,
           incarnation: activeStore.definition.incarnation,
-          expected: input.expected
+          expected: { ...input.expected, epoch }
         })
       )
         return {

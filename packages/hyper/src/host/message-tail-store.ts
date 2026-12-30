@@ -80,9 +80,14 @@ const checkpoint = (value: MessageTailPoint | undefined): boolean =>
           value.sequence.lastSeq <= value.sequence.through)) &&
       typeof value.sequence.overflow === 'boolean'))
 
-export type MessageTailSlot = 0 | 1
-const prefix = (slot: MessageTailSlot) =>
-  slot === 0 ? 'message_tail_' : 'message_tail_next_'
+export const releaseCoverageSlot = 2
+export type MessageTailSlot = 0 | 1 | typeof releaseCoverageSlot
+const prefixes = {
+  0: 'message_tail_',
+  1: 'message_tail_next_',
+  [releaseCoverageSlot]: 'message_tail_typed_'
+} as const
+const prefix = (slot: MessageTailSlot) => prefixes[slot]
 const trimRows = 128
 
 type PayloadPointer = { readonly messageTailPayload: string }
@@ -504,6 +509,28 @@ export class MessageTailStore {
     this.transaction(() => this.invalidateHead())
   }
 
+  beginClear(): void {
+    this.transaction(() => {
+      this.invalidateHead()
+      this.db.exec(
+        this.sql(`
+          CREATE TABLE IF NOT EXISTS message_tail_clear (
+            id INTEGER PRIMARY KEY
+          );
+          INSERT OR IGNORE INTO message_tail_clear VALUES (1);
+        `)
+      )
+    })
+  }
+
+  hasPendingClear(): boolean {
+    return (
+      this.exists(prefix(this.slot) + 'clear') &&
+      this.prepare('SELECT 1 FROM message_tail_clear WHERE id = 1').get() !==
+        undefined
+    )
+  }
+
   invalidatePublished(version: string): void {
     this.transaction(() => {
       const active = this.slots()?.['active'] ?? 0
@@ -518,6 +545,7 @@ export class MessageTailStore {
   invalidateForRepair(): void {
     this.invalidateHead()
     this.other().invalidateHead()
+    this.at(releaseCoverageSlot).invalidateHead()
   }
 
   /** Remove at most one batch from each retired or abandoned table. */
@@ -534,15 +562,76 @@ export class MessageTailStore {
         ['payload_ref', 'rowid']
       ] as const) {
         if (!this.exists(prefix(this.slot) + table)) continue
-        const limit = table.endsWith('payload') ? 4 : trimRows
+        const limit =
+          table.endsWith('payload') || table === 'checkpoint'
+            ? 2
+            : table === 'release'
+              ? 32
+              : trimRows
         const result = this.prepare(
           `DELETE FROM message_tail_${table} WHERE ${key} IN
           (SELECT ${key} FROM message_tail_${table} ORDER BY ${key} LIMIT ?)`
         ).run(limit)
         more ||= result.changes === limit
       }
+      if (!more && this.hasPendingClear())
+        this.prepare('DELETE FROM message_tail_clear WHERE id = 1').run()
     })
     return more
+  }
+
+  /**
+   * An old typed build could leave its replacement slot staged without a
+   * publication. The active slot's visible prefix must remain usable.
+   */
+  sweepLegacyRows(): boolean {
+    if (!this.exists(prefix(this.slot) + 'head')) return false
+    if (!this.isActive()) {
+      if (this.releases().publishedThrough() !== undefined) {
+        this.invalidate()
+        return true
+      }
+      if (!this.hasHead()) return this.clearRows()
+    }
+    if (!this.exists(prefix(this.slot) + 'release_progress')) return false
+    let more = false
+    this.transaction(() => {
+      more = this.releases().trimUnpublished()
+    })
+    return more
+  }
+
+  /** Scan keys only and remove at most two unreferenced 128 KiB chunks. */
+  sweepLegacyPayloads(after: number): number | undefined {
+    if (
+      !this.exists(prefix(this.slot) + 'payload') ||
+      !this.exists(prefix(this.slot) + 'payload_ref')
+    )
+      return undefined
+    let next: number | undefined
+    this.transaction(() => {
+      const candidates = this.prepare(`
+        SELECT part.rowid AS id, NOT EXISTS (
+          SELECT 1 FROM message_tail_payload_ref AS ref
+          WHERE ref.payload = part.payload
+        ) AS orphan
+        FROM message_tail_payload AS part WHERE part.rowid > ?
+        ORDER BY part.rowid LIMIT 128
+      `).all(after)
+      const remove = this.prepare(
+        'DELETE FROM message_tail_payload WHERE rowid = ?'
+      )
+      let removed = 0
+      for (const row of candidates) {
+        next = Number(row['id'])
+        if (row['orphan'] === 1) {
+          remove.run(next)
+          if (++removed === 2) return
+        }
+      }
+      if (candidates.length < 128) next = undefined
+    })
+    return next
   }
 
   finishRetirement(): void {
@@ -604,11 +693,30 @@ export class MessageTailStore {
         ON message_tail_payload_ref (payload)
     `)
     )
-    this.prepare('INSERT INTO message_tail_payload VALUES (?, ?, ?)').run(
-      payload,
-      part,
-      bytes
-    )
+    const write = () =>
+      this.prepare('INSERT INTO message_tail_payload VALUES (?, ?, ?)').run(
+        payload,
+        part,
+        bytes
+      )
+    if (part !== 0) {
+      write()
+      return
+    }
+    // Track the unfinished checkpoint across parking and exit.
+    this.transaction(() => {
+      this.prepare(
+        'INSERT OR REPLACE INTO message_tail_payload_ref VALUES (-2, ?)'
+      ).run(payload)
+      write()
+    })
+  }
+
+  stagedPayload(): string | undefined {
+    if (!this.exists(prefix(this.slot) + 'payload_ref')) return undefined
+    return this.prepare(
+      'SELECT payload FROM message_tail_payload_ref WHERE cursor = -2'
+    ).get()?.['payload'] as string | undefined
   }
 
   discardPayload(payload: string): boolean {
@@ -616,10 +724,16 @@ export class MessageTailStore {
     const removed = this.prepare(`
       DELETE FROM message_tail_payload WHERE rowid IN (
         SELECT rowid FROM message_tail_payload WHERE payload = ? AND
-          NOT EXISTS (SELECT 1 FROM message_tail_payload_ref WHERE payload = ?)
-          LIMIT 4
+          NOT EXISTS (
+            SELECT 1 FROM message_tail_payload_ref WHERE payload = ? AND cursor != -2
+          )
+        LIMIT 4
       )
     `).run(payload, payload).changes
+    if (removed !== 4)
+      this.prepare(
+        'DELETE FROM message_tail_payload_ref WHERE cursor = -2 AND payload = ?'
+      ).run(payload)
     return removed === 4
   }
 
@@ -689,6 +803,14 @@ export class MessageTailStore {
         }
         update(-1)
         if (checkpoint) update(head.cursor)
+        this.prepare(
+          'DELETE FROM message_tail_payload_ref WHERE cursor = -2'
+        ).run()
+        // Retirement may itself park partway through deleting its chunks.
+        if (retired !== undefined)
+          this.prepare(
+            'INSERT INTO message_tail_payload_ref VALUES (-2, ?)'
+          ).run(retired)
       }
       this.prepare(
         'INSERT OR REPLACE INTO message_tail_head VALUES (1, ?)'

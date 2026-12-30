@@ -44,9 +44,12 @@ session, without creating a conversation in the harness.
 
 > `readonly` **commandsFromText**: `boolean`
 
-True when the harness runs its own commands and skills from a message's
-text (`/name …`). False: a command typed as a message reaches the model
-as words. The provider's `startsCommand` states the harness's rule.
+True when the harness runs its own commands or skills from a message's
+text, in whatever form it takes them: `/name …`, or `$name` for a Codex
+skill. False: a command typed as a message reaches the model as words.
+The provider's `startsCommand` states the rule for text that must be
+sent as a turn of its own; Codex has none, since `$name` works anywhere
+in the text. Each listed command's `invoke` is the text that runs it.
 
 ***
 
@@ -105,7 +108,7 @@ provider can't set one. Facts for consumers, not checks.
 
 ### handoff
 
-> `readonly` **handoff**: [`HandoffSupport`](../../referenced-types/type-aliases/HandoffSupport.md)
+> `readonly` **handoff**: [`HandoffSupport`](HandoffSupport.md)
 
 `inlineContext`: a new session's first turn carries the session's
 `appendSystemPrompt` in front of its text, because the vendor takes
@@ -149,17 +152,17 @@ provider's capability. A socket that is down does not flip it to false.
 
 Images accepted in prompts; steer and path support are provider-specific.
 
-#### kinds?
-
-> `readonly` `optional` **kinds?**: readonly [`MessageKind`](../../referenced-types/type-aliases/MessageKind.md)[]
-
-The roles whose messages may carry images. Absent means every role in
-`messageKinds`. A message of another role with images is refused
-before anything is recorded.
-
 #### paths?
 
 > `readonly` `optional` **paths?**: `boolean`
+
+#### roles?
+
+> `readonly` `optional` **roles?**: readonly [`MessageRole`](MessageRole.md)[]
+
+The roles whose messages may carry images. Absent means every role in
+`messageRoles`. A message of another role with images is refused
+before anything is recorded.
 
 #### steer
 
@@ -180,9 +183,9 @@ consumers, not a check: each failure's `resetsAt` is the truth.
 
 ***
 
-### messageKinds
+### messageRoles
 
-> `readonly` **messageKinds**: readonly [`MessageKind`](../../referenced-types/type-aliases/MessageKind.md)[]
+> `readonly` **messageRoles**: readonly [`MessageRole`](MessageRole.md)[]
 
 The roles a message sent to a live session may take, as the harness
 accepts them. A role not listed is refused before anything is recorded.

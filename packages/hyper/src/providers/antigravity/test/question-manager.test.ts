@@ -74,7 +74,7 @@ it('an answer sent with metadata keeps it on the answer record and its conversat
       model: 'gemini-4-carbon',
       settings: { effort: 'medium' },
       commandId: 'ask-tagged',
-      text: 'ASK Which color?'
+      prompt: 'ASK Which color?'
     })
     await openForAnswer(manager, sessionId)
     const metadata = { tag: 'from-consumer', n: 1 }
@@ -83,7 +83,7 @@ it('an answer sent with metadata keeps it on the answer record and its conversat
         queue: false,
         sessionId,
         commandId: 'tagged',
-        text: 'red',
+        prompt: 'red',
         metadata
       })
     ).toBe('answered')
@@ -114,7 +114,7 @@ it('two questions are one ask, answered by one prompt that lists each answer', a
       model: 'gemini-4-carbon',
       settings: { effort: 'medium' },
       commandId: 'ask',
-      text: 'ASK Which color? | Which size?'
+      prompt: 'ASK Which color? | Which size?'
     })
     const questionId = await openForAnswer(manager, sessionId)
     const asked = await until(manager, sessionId, rows =>
@@ -131,7 +131,7 @@ it('two questions are one ask, answered by one prompt that lists each answer', a
     ])
     // Two questions: a plain message can't answer them.
     await expect(
-      manager.send({ queue: false, sessionId, text: 'red' })
+      manager.send({ queue: false, sessionId, prompt: 'red' })
     ).rejects.toMatchObject({ kind: 'invalid-request' })
     expect(
       await manager.answerQuestion({

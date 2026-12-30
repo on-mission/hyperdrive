@@ -28,7 +28,7 @@ const partial = {
   }
 }
 function fixture() {
-  const provider = codex()
+  const provider = codex({ clientName: 'Hyper' })
   const { state } = provider.agent.fold.initial({
     nodeBinary: process.execPath,
     mode: 'new',

@@ -36,7 +36,7 @@ const foldReplay = (
     ? never
     : Parameters<ReturnType<typeof cursor>['agent']['fold']['initial']>[0]
 ) => {
-  const base = cursor()
+  const base = cursor({ clientName: 'Hyper' })
   let state = base.agent.fold.initial(start).state
   const outputs: Observed[] = []
   for (const entry of entries) {
@@ -112,7 +112,7 @@ async function replayThroughPump(
 ) {
   const keeper = new FakeKeeper()
   await seedKeeper(keeper, name)
-  const base = cursor()
+  const base = cursor({ clientName: 'Hyper' })
   const observed: Observed[] = []
   const agent: ReturnType<typeof cursor>['agent'] = {
     ...base.agent,
@@ -269,7 +269,7 @@ test.each(
 })
 
 test('continue keeps append context until the first prompt goes out', () => {
-  const fold = cursor().agent.fold
+  const fold = cursor({ clientName: 'Hyper' }).agent.fold
   const settings = {
     model: 'composer-2.5',
     folder: '/tmp/work',

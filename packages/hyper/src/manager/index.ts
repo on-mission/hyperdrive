@@ -1,7 +1,8 @@
-import { existsSync } from 'node:fs'
+import { type Dirent, existsSync } from 'node:fs'
 import { readdir, stat } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
+import { tryit } from 'radash'
 import { compact } from '../conversation/compact.js'
 import { Handoff } from '../conversation/handoff.js'
 import {
@@ -12,6 +13,7 @@ import {
   stopOpenTool,
   withSessionSelection
 } from '../conversation/history.js'
+import { cleanupScratch } from '../conversation/scratch.js'
 import { assertIdentifier, createId, identifierSchema } from '../events/id.js'
 import { jsonValueSchema } from '../events/json.js'
 import type { NamedModel } from '../events/model-name.js'
@@ -29,6 +31,7 @@ import {
   rawSlot,
   subscribeEntries
 } from '../events/projection.js'
+import { publicEntry } from '../events/public-entry.js'
 import { readerCacheVersion } from '../events/reader-cache.js'
 import {
   readRecentWindow,
@@ -39,9 +42,11 @@ import type {
   GoalAction,
   GoalResult,
   LogEntry,
-  MessageKind
+  MessageRole,
+  SharedEntry
 } from '../events/schema.js'
 import { logEntrySchema } from '../events/schema.js'
+import { type StoredSend, storedSendOf } from '../events/send-input.js'
 import {
   type ConversationCursor,
   conversationCursorSchema,
@@ -76,7 +81,11 @@ import {
   appendDeletedBindings,
   sweepDeletedSessions
 } from '../host/deleted-sessions.js'
-import { pageRows } from '../host/files/session-history.js'
+import {
+  HistoryRewritten,
+  pageRows,
+  wholePages
+} from '../host/files/session-history.js'
 import type { SavedSnapshotTiming } from '../host/files/session-snapshot.js'
 import type { KeeperHostOptions } from '../host/host.js'
 import { createKeeperHost } from '../host/host.js'
@@ -88,9 +97,15 @@ import {
 import { UnreadableMessageTail } from '../host/message-tail-store.js'
 import type { SendResult } from '../host/send/types.js'
 import type { HistoryRaw } from '../host/session-store.js'
+import {
+  beginStartup,
+  createStartupPhases,
+  type StartupPhases,
+  withStartupPhases
+} from '../host/startup-phases.js'
 import type { StoreMigrationProgress } from '../host/store-migrations/stores.js'
 import { storeOpenFailure } from '../host/store-migrations/stores.js'
-import { type StoreSlice, slowWork, storeWork } from '../host/store-work.js'
+import { type StoreSlice, storeWork } from '../host/store-work.js'
 import { timeSlice } from '../host/time-slice.js'
 import type { RequestId } from '../keeper/record.js'
 import { dataFolder } from '../platform/data-folder.js'
@@ -105,7 +120,7 @@ import {
 import type { ProviderSupport } from '../providers/index.js'
 import { conversationMethods } from './conversation.js'
 import { checkHarnessOptions } from './harness-options.js'
-import { requireMessageKind } from './message-kind.js'
+import { requireMessageRole } from './message-role.js'
 import { createMessageTail, maxEntrySeekRows } from './message-tail.js'
 import { createProviderServices } from './provider-services.js'
 import type { Diagnostic } from './public.js'
@@ -134,6 +149,11 @@ export type KeeperInterfaceOptions = {
   hostTools?: AnyHostTools
   nameModel?: (provider: string, model: string) => NamedModel
   report?: (diagnostic: Diagnostic) => void
+  /**
+   * Startup phase timings. Only the consumer's `report`, so this never
+   * falls through to stderr.
+   */
+  startupReport?: (diagnostic: Diagnostic) => void
   holdShell?: () => { firstRead(): Promise<void>; release(): void }
   /** Progress while older session stores are brought up to date at open. */
   onStoreMigration?: (progress: StoreMigrationProgress) => void
@@ -186,11 +206,48 @@ const reject = (failure: Failure, sessionId: string): never => {
   throw operationFailure(failure, { sessionId })
 }
 
-export const createSessionManagerForKeeper = async (
+export const createSessionManagerForKeeper = (
   options: KeeperInterfaceOptions
 ): Promise<SessionManager> => {
+  const startupPhases =
+    options.startupReport === undefined ? undefined : createStartupPhases()
+  return withStartupPhases(startupPhases, () =>
+    openSessionManager(options, startupPhases)
+  )
+}
+
+const openSessionManager = async (
+  options: KeeperInterfaceOptions,
+  startupPhases: StartupPhases | undefined
+): Promise<SessionManager> => {
+  const startupWall = performance.now()
+  let startupReported = false
+  const reportStartup = (): void => {
+    if (startupReported || startupPhases === undefined) return
+    startupReported = true
+    try {
+      options.startupReport?.({
+        message: startupPhases.format(performance.now() - startupWall)
+      })
+    } catch {
+      // A report observer cannot change startup.
+    } finally {
+      startupPhases.close()
+    }
+  }
   const nodeBinary = resolve(options.nodeBinary)
-  for (const provider of options.providers) provider.configure?.({ nodeBinary })
+  try {
+    for (const provider of options.providers)
+      provider.configure?.({
+        nodeBinary,
+        report: diagnostic => {
+          tryit(() => options.report?.(diagnostic))()
+        }
+      })
+  } catch (error) {
+    reportStartup()
+    throw error
+  }
   const dataDirectory = resolve(options.dataDirectory)
   const hasSession = (id: SessionId) =>
     existsSync(join(dataDirectory, 'sessions', id, 'session.sqlite'))
@@ -409,10 +466,14 @@ export const createSessionManagerForKeeper = async (
         raw: value
       })
     })
-  const commandLog = (sessionId: string, commandId: string): LogEntry[] => {
+  const commandLog = (
+    sessionId: string,
+    commandId: string,
+    countStores?: (count: number) => void
+  ): LogEntry[] => {
     const id = asId(sessionId)
     if (!hasSession(id)) history(sessionId)
-    return indexedEntries(id, host.commandEvents(id, commandId))
+    return indexedEntries(id, host.commandEvents(id, commandId, countStores))
   }
   const nameModel = (provider: string, model: string): NamedModel =>
     options.nameModel?.(provider, model) ??
@@ -483,14 +544,6 @@ export const createSessionManagerForKeeper = async (
         }
       },
       begin,
-      checkpoint<T>(work: () => T): T {
-        const end = begin('checkpoint')
-        try {
-          return work()
-        } finally {
-          end()
-        }
-      },
       finish(path: 'prepared-index' | 'readRecent' | 'whole-walk') {
         const wallMs = performance.now() - started.clock
         if (wallMs < 500) return
@@ -614,8 +667,9 @@ export const createSessionManagerForKeeper = async (
       { sessionId }
     )
   const unreadable = (sessionId: string, cause: unknown) =>
-    cause instanceof HyperFailure &&
-    (cause.kind === 'session-not-found' || cause.kind === 'cancelled')
+    cause instanceof HistoryRewritten ||
+    (cause instanceof HyperFailure &&
+      (cause.kind === 'session-not-found' || cause.kind === 'cancelled'))
       ? cause
       : new HyperFailure('other', 'The session log could not be read.', {
           sessionId,
@@ -690,6 +744,161 @@ export const createSessionManagerForKeeper = async (
       pages.return(undefined)
     }
     return last
+  }
+  /**
+   * Walks a message page's whole history for a session without a usable
+   * index, handing the event loop back between rows. `consume` ends the walk
+   * by returning false. Pages stay whole for the projection, whose approval
+   * order depends on where a page ends.
+   */
+  const walkWhole = async (
+    view: ReturnType<KeeperHost['historySnapshot']>,
+    types: readonly Entry['type'][] | undefined,
+    raw: HistoryRaw,
+    consume: (entry: Entry) => boolean
+  ): Promise<void> => {
+    const { sessionId } = view
+    const project = createSharedProjection(
+      sessionId,
+      nameModel,
+      reportRejectedEvent
+    )
+    const slice = timeSlice(view.beginYield)
+    try {
+      const pages =
+        (types === undefined
+          ? undefined
+          : await host.historyPagesTyped(
+              view,
+              walkTypes(types),
+              raw,
+              true,
+              true
+            )) ?? host.historyPages(view, { raw, parts: true })
+      for await (const entries of wholePages(pages, slice)) {
+        const history = {
+          entries,
+          historyRevision: view.historyRevision,
+          definition: view.definition,
+          resume: view.resume
+        }
+        for (const entry of project.iterate(history, true))
+          if (entry === undefined) await slice()
+          else if (!consume(entry)) return
+        await slice()
+      }
+    } catch (cause) {
+      throw unreadable(sessionId, cause)
+    }
+  }
+  /**
+   * One message page or window. A rewrite of saved rows during the read
+   * starts it again from a fresh snapshot, before anything is delivered.
+   */
+  const readMessagePage = async (
+    input: Parameters<SessionManager['read']>[0],
+    indexed: Omit<Parameters<SessionManager['read']>[0], 'after' | 'before'> & {
+      after?: string | null
+      before?: string
+    },
+    count: number,
+    first: ReturnType<KeeperHost['historySnapshot']>,
+    pageStarted: { wall: number; clock: number } | undefined,
+    onEntry: (entry: SharedEntry) => void | Promise<void>
+  ) => {
+    const id = first.sessionId
+    for (let view = first; ; view = host.historySnapshot(id)) {
+      const measured =
+        pageStarted === undefined
+          ? undefined
+          : measureMessagePage(view, pageStarted)
+      const pageView = measured?.view ?? view
+      let path: 'prepared-index' | 'readRecent' | 'whole-walk' =
+        'prepared-index'
+      let part:
+        | (NonNullable<ReturnType<typeof recentPart<SharedEntry>>> & {
+            through?: number
+          })
+        | null
+        | undefined
+      try {
+        try {
+          part = await messageTail.readPrepared(
+            pageView,
+            count,
+            indexed,
+            measured?.begin
+          )
+        } catch (error) {
+          if (!(error instanceof UnreadableMessageTail)) throw error
+          part = null
+        }
+        if (part === null || (part !== undefined && part.through === undefined))
+          messageTail.firstUse(id)
+        if (part === null) {
+          const endReplay = measured?.begin('windowReplay')
+          try {
+            // A short session folds quickly while the tail index catches up.
+            path = 'readRecent'
+            part =
+              indexed.raw || indexed.types !== undefined
+                ? undefined
+                : await readRecent(
+                    host,
+                    pageView,
+                    count,
+                    indexed,
+                    nameModel,
+                    reportRejectedEvent
+                  )
+            if (part === undefined) {
+              path = 'whole-walk'
+              part = await readRecentWindow<Entry>(
+                count,
+                indexed,
+                async consume => {
+                  await walkWhole(
+                    pageView,
+                    indexed.types,
+                    indexed.raw === true ? true : 'slots',
+                    entry => !deliversEntry(entry, input) || consume(entry)
+                  )
+                  return true
+                }
+              )
+            }
+          } finally {
+            endReplay?.()
+          }
+        }
+        if (host.historyEpoch(id) !== view.epoch) throw new HistoryRewritten(id)
+      } catch (error) {
+        if (!(error instanceof HistoryRewritten)) throw error
+        await timeSlice(pageView.beginYield)()
+        continue
+      }
+      if (part === undefined)
+        throw new HyperFailure(
+          'invalid-request',
+          'That message id is not in this session.',
+          { sessionId: input.sessionId }
+        )
+      const endDelivery = measured?.begin('delivery')
+      const slice = timeSlice(pageView.beginYield)
+      for (const entry of part.entries) {
+        await onEntry(entry)
+        await slice()
+      }
+      endDelivery?.()
+      measured?.finish(path)
+      return {
+        older: part.older,
+        newer: part.newer,
+        historyVersion: view.version,
+        epoch: view.epoch,
+        ...(part.through === undefined ? {} : { through: part.through })
+      }
+    }
   }
   /** Hands on only the entries after `after`; `found` turns true once it has passed. */
   const afterAnchor = (
@@ -1972,7 +2181,13 @@ export const createSessionManagerForKeeper = async (
 
   const ids = async (): Promise<SessionId[]> => {
     const directory = join(dataDirectory, 'sessions')
-    const entries = await readdir(directory, { withFileTypes: true })
+    const endEntries = beginStartup('store-enumeration')
+    let entries: Dirent<string>[]
+    try {
+      entries = await readdir(directory, { withFileTypes: true })
+    } finally {
+      endEntries?.()
+    }
     const diagnosticSession = (name: string) =>
       identifierSchema.safeParse(name).success ? { sessionId: name } : {}
     const sessions = await Promise.all(
@@ -1984,16 +2199,22 @@ export const createSessionManagerForKeeper = async (
         .map(async entry => {
           if (unmigrated(entry.name as SessionId) !== undefined)
             return asId(entry.name)
-          const file = await stat(
-            join(directory, entry.name, 'session.sqlite')
-          ).catch(error => {
-            if (options.report !== undefined && !isErrno(error, 'ENOENT'))
-              report(
-                `${entry.name}: The session file could not be read. ${String(error)}`,
-                { ...diagnosticSession(entry.name), error }
-              )
-            return null
-          })
+          const endFile = beginStartup('store-enumeration', entry.name)
+          let file: Awaited<ReturnType<typeof stat>> | null
+          try {
+            file = await stat(
+              join(directory, entry.name, 'session.sqlite')
+            ).catch(error => {
+              if (options.report !== undefined && !isErrno(error, 'ENOENT'))
+                report(
+                  `${entry.name}: The session file could not be read. ${String(error)}`,
+                  { ...diagnosticSession(entry.name), error }
+                )
+              return null
+            })
+          } finally {
+            endFile?.()
+          }
           if (options.report !== undefined && file !== null && !file.isFile())
             report(
               `${entry.name}: The session store is not a file.`,
@@ -2375,46 +2596,55 @@ export const createSessionManagerForKeeper = async (
     },
     ...(options.report === undefined ? {} : { report: options.report })
   })
-  const opened = await host.attach({
-    lockTimeoutMs: options.lockTimeoutMs ?? 5_000,
-    ...(options.onStoreMigration === undefined
-      ? {}
-      : { onStoreMigration: options.onStoreMigration })
-  })
-  if (opened.lockHeldBy !== undefined) {
-    releaseShell()
-    await services.close({ providers: false })
-    throw new HyperFailure(
-      'already-running',
-      'A session manager is already running for this data folder.'
-    )
-  }
-  await sweepDeletedSessions(dataDirectory, (name, error) => {
-    try {
-      options.report?.({
-        message: `Could not remove deleted session folder ${name}: ${error.message}`,
-        error
-      })
-    } catch {
-      // A report observer cannot prevent opening the folder.
-    }
-  })
-  for (const id of opened.attached) {
-    known.add(id)
-    await recoverApprovals(id)
-    publishLater(id)
-  }
-  for (const detail of opened.failed)
-    recordFailure(detail.sessionId, detail.failure, detail)
-
-  host.startSessionList()
   let listSeedFailure: { error: unknown } | undefined
+  let startupAttachFinished = false
+  let scratchSessions: Awaited<ReturnType<typeof host.attach>>['scratches'] = []
   try {
-    host.seedSessionList(await ids())
-  } catch (error) {
-    // Match an enumeration failure without preventing the manager from
-    // opening other entry points.
-    listSeedFailure = { error }
+    const opened = await host.attach({
+      lockTimeoutMs: options.lockTimeoutMs ?? 5_000,
+      ...(options.onStoreMigration === undefined
+        ? {}
+        : { onStoreMigration: options.onStoreMigration })
+    })
+    if (opened.lockHeldBy !== undefined) {
+      releaseShell()
+      await services.close({ providers: false })
+      throw new HyperFailure(
+        'already-running',
+        'A session manager is already running for this data folder.'
+      )
+    }
+    await sweepDeletedSessions(dataDirectory, (name, error) => {
+      try {
+        options.report?.({
+          message: `Could not remove deleted session folder ${name}: ${error.message}`,
+          error
+        })
+      } catch {
+        // A report observer cannot prevent opening the folder.
+      }
+    })
+    for (const id of opened.attached) {
+      known.add(id)
+      await recoverApprovals(id)
+      publishLater(id)
+    }
+    for (const detail of opened.failed)
+      recordFailure(detail.sessionId, detail.failure, detail)
+    host.startSessionList()
+    try {
+      host.seedSessionList(await ids())
+    } catch (error) {
+      // Match an enumeration failure without preventing the manager from
+      // opening other entry points.
+      listSeedFailure = { error }
+    }
+    scratchSessions = opened.scratches
+    startupAttachFinished = true
+  } finally {
+    // A thrown attach still reports. The success path reports once the
+    // manager is about to be returned, after the opening session pass.
+    if (!startupAttachFinished) reportStartup()
   }
   let retryListSeed: Promise<void> | undefined
   const scheduleListSeed = () => {
@@ -2438,7 +2668,7 @@ export const createSessionManagerForKeeper = async (
   const requireImages = (
     provider: string,
     sessionId: string,
-    kind: MessageKind
+    role: MessageRole
   ) => {
     const images = services.metadata(provider)?.support.images
     if (images === undefined)
@@ -2448,74 +2678,87 @@ export const createSessionManagerForKeeper = async (
         `${provider} does not support images.`,
         sessionId
       )
-    if (images.kinds !== undefined && !images.kinds.includes(kind))
+    if (images.roles !== undefined && !images.roles.includes(role))
       throw unsupportedByProvider(
         provider,
         'images',
-        `${provider} does not take images with a ${kind} message.`,
+        `${provider} does not take images with a ${role} message.`,
         sessionId
       )
   }
   const send = async (
-    input: Parameters<SessionManager['send']>[0],
+    input: StoredSend,
     generation?: number,
     waitForRecovery = false
   ) => {
+    const started = options.report === undefined ? undefined : performance.now()
     const providerId = host.sessionSnapshot({
       sessionId: asId(input.sessionId)
     }).definition.providerId
+    const snapshotMs = started === undefined ? 0 : performance.now() - started
     if (input.images?.length)
       requireImages(providerId, input.sessionId, input.kind ?? 'user')
     const provider = findProvider(options.providers, providerId)
     if (provider !== undefined)
-      requireMessageKind({
+      requireMessageRole({
         provider,
-        kind: input.kind ?? 'user',
+        role: input.kind ?? 'user',
         sessionId: input.sessionId
       })
-    return slowWork(
-      options.report,
-      'routing-admission',
-      input.sessionId,
-      () =>
-        host.duringWork(() => routing.send(input, generation, waitForRecovery)),
-      input.commandId
+    return host.duringWork(() =>
+      routing.send(input, generation, waitForRecovery, started, snapshotMs)
     )
   }
-  for (const sessionId of await ids()) {
-    if (unmigrated(sessionId) !== undefined) {
-      atOpen.discard(sessionId)
-      continue
-    }
-    try {
-      const saved = openedSummaries.get(sessionId)
-      let summary: HistorySummary
-      try {
-        summary = saved ?? host.sessionSnapshot({ sessionId }).summary
-      } catch (error) {
-        const detail = storeOpenFailure(error)
-        failed.set(sessionId, {
-          failure: detail.failure,
-          options: detail.options
-        })
+  const scratches = new Set(scratchSessions.map(item => item.sessionId))
+  try {
+    for (const sessionId of await ids()) {
+      if (unmigrated(sessionId) !== undefined || scratches.has(sessionId)) {
         atOpen.discard(sessionId)
-        options.report?.({ message: detail.failure.message, sessionId, error })
         continue
       }
-      routing.restoreObserved(sessionId, summary.observedQueue)
-      await routing.reopen(sessionId)
-      atOpen.remember(sessionId, summary.leftAtOpen)
-      // A stopped session can be replaced without its own agent going live.
-      known.add(sessionId)
-      routing.wake(sessionId)
-    } catch (error) {
-      if (!(error instanceof HyperFailure) || !unreadableHistory.has(error))
-        throw error
-      atOpen.discard(sessionId)
-      options.report?.({ message: error.message })
+      try {
+        const saved = openedSummaries.get(sessionId)
+        let summary: HistorySummary
+        try {
+          summary = saved ?? host.sessionSnapshot({ sessionId }).summary
+        } catch (error) {
+          const detail = storeOpenFailure(error)
+          failed.set(sessionId, {
+            failure: detail.failure,
+            options: detail.options
+          })
+          atOpen.discard(sessionId)
+          options.report?.({
+            message: detail.failure.message,
+            sessionId,
+            error
+          })
+          continue
+        }
+        routing.restoreObserved(sessionId, summary.observedQueue)
+        await routing.reopen(sessionId)
+        atOpen.remember(sessionId, summary.leftAtOpen)
+        // A stopped session can be replaced without its own agent going live.
+        known.add(sessionId)
+        routing.wake(sessionId)
+      } catch (error) {
+        if (!(error instanceof HyperFailure) || !unreadableHistory.has(error))
+          throw error
+        atOpen.discard(sessionId)
+        options.report?.({ message: error.message })
+      }
     }
+  } catch (error) {
+    reportStartup()
+    throw error
   }
   openedSummaries.clear()
+  // Nothing waits for these: they are not listed, and one that can't be
+  // deleted now is tried again at the next open.
+  for (const { sessionId, operationId } of scratchSessions)
+    void host.cleanupWork(() =>
+      cleanupScratch(host, sessionId, operationId, options.report)
+    )
   const conversation = conversationMethods({
     host,
     reportRejectedEvent,
@@ -2541,6 +2784,8 @@ export const createSessionManagerForKeeper = async (
       resolveModelName(model, services.metadata(provider)?.parseModelId),
     canDeliverHandoff: provider =>
       services.metadata(provider)?.support?.handoff.deliver ?? true,
+    canFork: provider =>
+      services.metadata(provider)?.support.fork.latest ?? false,
     canDisableMemory: provider =>
       services
         .metadata(provider)
@@ -2693,8 +2938,15 @@ export const createSessionManagerForKeeper = async (
     )
   }
 
+  type ReadEntries = (
+    input: Parameters<SessionManager['read']>[0],
+    onEntry: (
+      entry: import('../events/schema.js').SharedEntry
+    ) => void | Promise<void>
+  ) => ReturnType<SessionManager['read']>
+
   const trackRead =
-    (read: SessionManager['read']): SessionManager['read'] =>
+    (read: ReadEntries): SessionManager['read'] =>
     async (input, onEntry) => {
       admitRead()
       const reader = host.trackHistoryRead(input.sessionId)
@@ -2711,7 +2963,7 @@ export const createSessionManagerForKeeper = async (
       try {
         const result = await read(input, entry => {
           checkDelivery()
-          return onEntry(entry)
+          return onEntry(publicEntry(entry))
         })
         checkDelivery()
         return result
@@ -2744,11 +2996,11 @@ export const createSessionManagerForKeeper = async (
           sessionId: id
         })
       if (input.images?.length)
-        requireImages(input.provider, id, input.kind ?? 'user')
+        requireImages(input.provider, id, input.role ?? 'user')
       if (selectedProvider !== undefined)
-        requireMessageKind({
+        requireMessageRole({
           provider: selectedProvider,
-          kind: input.kind ?? 'user',
+          role: input.role ?? 'user',
           sessionId: id
         })
       if (input.folder.length === 0 || input.model.length === 0)
@@ -2860,7 +3112,7 @@ export const createSessionManagerForKeeper = async (
             return id
           }
           if (
-            input.text.length === 0 &&
+            input.prompt.length === 0 &&
             !input.images?.length &&
             host.sessionSnapshot({ sessionId: id }).agentGone
           ) {
@@ -2939,11 +3191,11 @@ export const createSessionManagerForKeeper = async (
         signal.throwIfAborted()
         if (changeTools && input.hostTools !== undefined)
           await manager.setHostTools({ sessionId, hostTools: input.hostTools })
-        if (input.text.length > 0 || input.images?.length)
+        if (input.prompt.length > 0 || input.images?.length)
           await send(
             {
               sessionId,
-              text: input.text,
+              text: input.prompt,
               queue: false,
               ...(input.images === undefined ? {} : { images: input.images }),
               ...(input.commandId === undefined
@@ -2952,7 +3204,7 @@ export const createSessionManagerForKeeper = async (
               ...(input.metadata === undefined
                 ? {}
                 : { metadata: input.metadata }),
-              ...(input.kind === undefined ? {} : { kind: input.kind })
+              ...(input.role === undefined ? {} : { kind: input.role })
             },
             generation,
             true
@@ -2960,7 +3212,7 @@ export const createSessionManagerForKeeper = async (
         return { sessionId }
       })
     },
-    send,
+    send: input => send(storedSendOf(input)),
     releaseQueue: input => host.duringWork(() => routing.releaseQueue(input)),
     async continueTurn(input) {
       // A continue is never saved for the next host: it is refused while
@@ -3045,7 +3297,7 @@ export const createSessionManagerForKeeper = async (
       admitRead()
       if (input.sessionId === undefined)
         return services.listFolderCommands({
-          providerId: input.providerId,
+          providerId: input.provider,
           folder: input.folder,
           ...(input.signal === undefined ? {} : { signal: input.signal })
         })
@@ -3348,7 +3600,7 @@ export const createSessionManagerForKeeper = async (
               throw new HyperFailure(
                 'invalid-request',
                 'These settings require an agent restart. Try again when the session is idle.',
-                { sessionId }
+                { sessionId, refusal: 'restart-required' }
               )
             const replaced = await host.replaceConversation({
               sessionId: id,
@@ -3727,7 +3979,7 @@ export const createSessionManagerForKeeper = async (
               { sessionId: id }
             )
           if (part === undefined) {
-            messageTail.requestReleases(id)
+            messageTail.requestReleases(view)
             return { ...result, ready: false }
           }
           for (const entry of part.entries) {
@@ -3803,112 +4055,15 @@ export const createSessionManagerForKeeper = async (
         if (indexed.messages === undefined && view.historyRevision > pageRows)
           messageTail.firstUse(id)
         const historyVersion = view.version
-        if (indexed.messages !== undefined) {
-          const count = indexed.messages
-          const measured =
-            pageStarted === undefined
-              ? undefined
-              : measureMessagePage(view, pageStarted)
-          const pageView = measured?.view ?? view
-          let path: 'prepared-index' | 'readRecent' | 'whole-walk' =
-            'prepared-index'
-          let part:
-            | (NonNullable<ReturnType<typeof recentPart>> & {
-                through?: number
-              })
-            | null
-            | undefined
-          try {
-            part = await messageTail.readPrepared(
-              pageView,
-              count,
-              indexed,
-              measured?.begin
-            )
-          } catch (error) {
-            if (!(error instanceof UnreadableMessageTail)) throw error
-            part = null
-          }
-          if (
-            part === null ||
-            (part !== undefined && part.through === undefined)
+        if (indexed.messages !== undefined)
+          return readMessagePage(
+            input,
+            indexed,
+            indexed.messages,
+            view,
+            pageStarted,
+            onEntry
           )
-            messageTail.firstUse(id)
-          if (part === null) {
-            const endReplay = measured?.begin('windowReplay')
-            try {
-              // Keep using the untyped recent cache while the tail index catches up.
-              path = 'readRecent'
-              part =
-                indexed.raw || indexed.types !== undefined
-                  ? undefined
-                  : await readRecent(
-                      host,
-                      pageView,
-                      count,
-                      indexed,
-                      nameModel,
-                      reportRejectedEvent,
-                      report,
-                      undefined,
-                      undefined,
-                      false,
-                      measured?.checkpoint
-                    )
-              if (part === undefined) {
-                path = 'whole-walk'
-                part = await readRecentWindow<Entry>(
-                  count,
-                  indexed,
-                  async consume => {
-                    await projectPages(
-                      id,
-                      pageView,
-                      createSharedProjection(
-                        id,
-                        nameModel,
-                        reportRejectedEvent
-                      ),
-                      undefined,
-                      page => {
-                        for (const entry of page)
-                          if (deliversEntry(entry, input) && !consume(entry))
-                            return false
-                        return undefined
-                      },
-                      undefined,
-                      indexed.types,
-                      undefined,
-                      false,
-                      undefined,
-                      indexed.raw === true ? true : 'slots'
-                    )
-                    return true
-                  }
-                )
-              }
-            } finally {
-              endReplay?.()
-            }
-          }
-          if (part === undefined)
-            throw new HyperFailure(
-              'invalid-request',
-              'That message id is not in this session.',
-              { sessionId: input.sessionId }
-            )
-          const endDelivery = measured?.begin('delivery')
-          for (const entry of part.entries) await onEntry(entry)
-          endDelivery?.()
-          measured?.finish(path)
-          return {
-            older: part.older,
-            newer: part.newer,
-            historyVersion,
-            epoch: view.epoch,
-            ...(part.through === undefined ? {} : { through: part.through })
-          }
-        }
         const after = typeof input.after === 'string' ? input.after : null
         const { found } = await replay(
           input.sessionId,
@@ -4021,8 +4176,10 @@ export const createSessionManagerForKeeper = async (
       let lastDelivered: number | undefined
       const fromRow =
         continuation === undefined ? (saved?.row ?? 0) : continuation.row
+      const fullRead = cursor === undefined && window === undefined
       const pages = host.historyPages(pageView, {
         raw: raw ? true : 'slots',
+        parts: !fullRead,
         ...(fromRow === 0
           ? {}
           : { after: { entry: fromRow, eventIndex: null } })
@@ -4031,7 +4188,6 @@ export const createSessionManagerForKeeper = async (
       let afterRowsWalked = 0
       const slice = timeSlice(pageView.beginYield)
       const guard = host.guardHistoryEpoch(id, epoch)
-      const fullRead = cursor === undefined && window === undefined
       const checkEpoch = () => {
         if (!guard.check())
           throw new HyperFailure(
@@ -4050,12 +4206,13 @@ export const createSessionManagerForKeeper = async (
           if (page?.done) break
           if (measureAfter && pageStarted !== undefined && page !== undefined)
             afterRowsWalked += page.value.length
-          // A capped read retains only one release row across calls. Other
-          // reads project a whole materialized page at a time as before.
+          // A page or catch-up read may pause after any row, and a capped one
+          // retains only one release row across calls. A full read projects a
+          // whole materialized page at a time.
           const groups =
             page === undefined
               ? [[]]
-              : entryBound === undefined
+              : fullRead
                 ? [page.value]
                 : page.value.map(row => [row])
           for (const entries of groups) {
@@ -4144,6 +4301,7 @@ export const createSessionManagerForKeeper = async (
                 }
               }
             }
+            if (!fullRead) await slice()
           }
           await slice()
         }
@@ -4180,6 +4338,7 @@ export const createSessionManagerForKeeper = async (
           for (const entry of part.entries) {
             checkEpoch()
             await onEntry(entry)
+            await slice()
           }
           endDelivery?.()
           measured?.finish(
@@ -4290,7 +4449,9 @@ export const createSessionManagerForKeeper = async (
         after,
         async listener(entry) {
           if (cursor === undefined)
-            return listener(raw ? restoreRawSlot(id, entry) : entry)
+            return listener(
+              publicEntry(raw ? restoreRawSlot(id, entry) : entry)
+            )
           if (!epochGuard?.check()) {
             subscription?.drop?.('epoch-changed')
             return
@@ -4299,7 +4460,7 @@ export const createSessionManagerForKeeper = async (
             subscription?.drop?.('sequence-capacity')
             return
           }
-          await listener(raw ? restoreRawSlot(id, entry) : entry)
+          await listener(publicEntry(raw ? restoreRawSlot(id, entry) : entry))
           lastCursor = { epoch: cursor.epoch, seq: entry.seq }
         },
         initial: [],
@@ -4568,7 +4729,8 @@ export const createSessionManagerForKeeper = async (
     },
     async answerApproval(input) {
       if (phase !== 'open') throw releasedFolder()
-      assertIdentifier(input.commandId, 'The command id is not valid.')
+      const commandId = input.commandId ?? createId()
+      assertIdentifier(commandId, 'The command id is not valid.')
       const sessionId = asId(input.sessionId)
       const response = input.response !== undefined
       if (response === (input.choiceId !== undefined))
@@ -4590,18 +4752,18 @@ export const createSessionManagerForKeeper = async (
       const id = input.approvalId as RequestId
       // A subscriber can see an approval before the pump has opened it.
       await host.requestExposed(sessionId, id)
-      const entries = commandLog(sessionId, input.commandId)
+      const entries = commandLog(sessionId, commandId)
       const approvalEntries = indexedEntries(
         sessionId,
         host.approvalEvents(sessionId, input.approvalId)
       )
-      checkCommandKind(entries, input.commandId, 'approve', sessionId)
+      checkCommandKind(entries, commandId, 'approve', sessionId)
       const intent = entries.find(
         entry =>
           entry.type === 'command' &&
           entry.command === 'approve' &&
           entry.state === 'intent' &&
-          entry.commandId === input.commandId
+          entry.commandId === commandId
       )
       if (
         intent?.type === 'command' &&
@@ -4627,7 +4789,7 @@ export const createSessionManagerForKeeper = async (
           entry.type === 'command' &&
           entry.command === 'approve' &&
           entry.state === 'settled' &&
-          entry.commandId === input.commandId
+          entry.commandId === commandId
       )
       if (
         cached?.type === 'command' &&
@@ -4642,7 +4804,7 @@ export const createSessionManagerForKeeper = async (
       if (approvals.has(id)) throw closedApproval(sessionId)
       if (prior?.type === 'approval.resolved') {
         if (intent !== undefined) {
-          const receipt = await host.answerReceipt(sessionId, input.commandId)
+          const receipt = await host.answerReceipt(sessionId, commandId)
           if (
             receipt?.disposition === 'rejected' &&
             receipt.refused !== undefined
@@ -4686,7 +4848,7 @@ export const createSessionManagerForKeeper = async (
           { sessionId }
         )
       const attempt: ApprovalAttempt = {
-        commandId: input.commandId,
+        commandId,
         sessionId,
         ...(choice === undefined ? {} : { choice }),
         ...(input.note === undefined ? {} : { note: input.note }),
@@ -4705,7 +4867,7 @@ export const createSessionManagerForKeeper = async (
                 type: 'command',
                 command: 'approve',
                 state: 'intent',
-                commandId: input.commandId,
+                commandId,
                 approvalId: id,
                 ...(input.response === undefined
                   ? {
@@ -4714,12 +4876,12 @@ export const createSessionManagerForKeeper = async (
                     }
                   : { response: input.response })
               },
-              eventId(`approval/intent/${sessionId}/${input.commandId}`)
+              eventId(`approval/intent/${sessionId}/${commandId}`)
             )
           )
         const sent = await host.send({
           sessionId,
-          id: input.commandId,
+          id: commandId,
           command: {
             type: 'answer',
             request: id,
@@ -4763,7 +4925,7 @@ export const createSessionManagerForKeeper = async (
               type: 'command',
               command: 'approve',
               state: 'settled',
-              commandId: input.commandId,
+              commandId,
               result: {
                 ...result,
                 result:
@@ -4774,7 +4936,7 @@ export const createSessionManagerForKeeper = async (
                     : result.outcome
               }
             },
-            eventId(`approval/result/${sessionId}/${input.commandId}`)
+            eventId(`approval/result/${sessionId}/${commandId}`)
           )
         )
         return result
@@ -4788,14 +4950,14 @@ export const createSessionManagerForKeeper = async (
                 type: 'command',
                 command: 'approve',
                 state: 'settled',
-                commandId: input.commandId,
+                commandId,
                 outcome: 'failed',
                 failure: {
                   ...failureFields(attempt.failure),
                   cause: savedFailureCause(attempt.failure.cause)
                 }
               },
-              eventId(`approval/result/${sessionId}/${input.commandId}`)
+              eventId(`approval/result/${sessionId}/${commandId}`)
             )
           )
         throw error
@@ -4806,7 +4968,7 @@ export const createSessionManagerForKeeper = async (
 
     async stop(input) {
       if (phase === 'detached' || phase === 'closed') throw releasedFolder()
-      const { sessionId, commandId } = input
+      const { sessionId, commandId = createId() } = input
       assertIdentifier(commandId, 'The command id is not valid.')
       const entries = commandLog(sessionId, commandId)
       checkCommandKind(entries, commandId, 'stop', sessionId)
@@ -5078,5 +5240,6 @@ export const createSessionManagerForKeeper = async (
       }
     }
   }
+  reportStartup()
   return manager
 }

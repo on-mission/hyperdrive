@@ -52,7 +52,6 @@ test.skipIf(binary === null)(
                 family: null,
                 version: null,
                 displayName: 'Fixture',
-                recommended: true,
                 contextWindow: null,
                 options: []
               }
@@ -103,7 +102,7 @@ test.skipIf(binary === null)(
         model: 'fixture-model',
         folder: root,
         commandId: 'first',
-        text: 'first'
+        prompt: 'first'
       })
       await waitFor(async () =>
         expect((await manager.getSession(session)).activeTurnId).not.toBeNull()
@@ -131,7 +130,7 @@ test.skipIf(binary === null)(
       const sending = manager.send({
         ...session,
         commandId: 'follow',
-        text: 'follow',
+        prompt: 'follow',
         queue: false
       })
       void sending.catch(() => undefined)

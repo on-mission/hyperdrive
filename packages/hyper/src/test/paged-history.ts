@@ -17,8 +17,19 @@ export const withPages = <
   ...host,
   historySnapshot: () => {
     const history = host.readHistory()
-    return { ...history, resume: history.resume, through: undefined }
+    return {
+      ...history,
+      resume: history.resume,
+      through: undefined,
+      version: String(history.historyRevision)
+    }
   },
+  prepareHistory: async () => undefined,
+  guardHistoryEpoch: () => ({
+    assertOpen: () => undefined,
+    check: () => true,
+    close: () => undefined
+  }),
   *historyPages(view: { entries: readonly unknown[] }) {
     for (const row of view.entries) yield [row]
   }

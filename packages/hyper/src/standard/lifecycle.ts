@@ -76,7 +76,7 @@ const start = async (
     provider: id,
     folder: root,
     ...(await startSelection(manager, id)),
-    text: ''
+    prompt: ''
   })
   await processes(manager, sessionId)
   return session
@@ -87,7 +87,7 @@ const send = (
   sessionId: string,
   commandId: string,
   text: string
-) => manager.send({ queue: false, sessionId, commandId, text })
+) => manager.send({ queue: false, sessionId, commandId, prompt: text })
 
 const working = (manager: SessionManager, sessionId: string, seconds = 20) =>
   until(manager, sessionId, entries =>
@@ -102,7 +102,7 @@ const queue = (manager: SessionManager, sessionId: string) =>
   manager.send({
     sessionId,
     commandId: 'queued',
-    text: noTools('Reply with only QUEUED.'),
+    prompt: noTools('Reply with only QUEUED.'),
     queue: true
   })
 
@@ -404,7 +404,7 @@ export const recover = async (root: string, id: string, scenario: string) => {
         queue: false,
         sessionId,
         commandId: 'outgoing',
-        text: noTools('Reply with only OUTGOING.')
+        prompt: noTools('Reply with only OUTGOING.')
       })
       await Promise.allSettled([outgoing, manager.close()]).then(
         ([, closed]) => {
@@ -653,7 +653,7 @@ export const approval = async (root: string, id: string, side: string) => {
         provider: id,
         folder: root,
         model: model.id,
-        text: ''
+        prompt: ''
       }
       if (!canAsk) {
         const unavailable =
@@ -848,7 +848,7 @@ export const approvalNote = async (root: string, id: string) => {
       folder: root,
       model: selected.model,
       settings: { ...selected.settings, [permission.id]: cautious },
-      text: ''
+      prompt: ''
     })
     await processes(manager, sessionId)
     await send(
@@ -952,7 +952,7 @@ export const openHolds = async (root: string, id: string) => {
       await manager.send({
         sessionId,
         commandId: 'held',
-        text: noTools('Reply with only HELD.'),
+        prompt: noTools('Reply with only HELD.'),
         queue: true
       }),
       'queued'
@@ -1059,7 +1059,9 @@ export const queuedBatch = async (root: string, id: string) => {
         await manager.send({
           sessionId,
           commandId,
-          text: noTools(`Queued ${index + 1}: reply with only Q${index + 1}.`),
+          prompt: noTools(
+            `Queued ${index + 1}: reply with only Q${index + 1}.`
+          ),
           queue: true
         }),
         'queued'
@@ -1132,12 +1134,15 @@ export const queuedCommand = async (root: string, id: string) => {
   const command = providers[id]?.command
   const provider = providers[id]?.create(root)
   const runs = command !== undefined && provider?.startsCommand?.(command)
+  const fromText = provider?.support.commandsFromText === true
   await provider?.close?.()
   if (command === undefined || runs !== true) {
     process.send?.({
       type: 'outcome',
       outcome: 'not-supported',
-      reason: 'the harness runs no commands from text'
+      reason: fromText
+        ? 'the provider has no command that needs its own turn'
+        : 'the harness runs no commands from text'
     })
     return
   }
@@ -1152,7 +1157,7 @@ export const queuedCommand = async (root: string, id: string) => {
       ['q2', command]
     ] as const)
       assert.equal(
-        await manager.send({ sessionId, commandId, text, queue: true }),
+        await manager.send({ sessionId, commandId, prompt: text, queue: true }),
         'queued'
       )
     const rows = await until(
@@ -1216,7 +1221,7 @@ export const stopAfterSend = async (root: string, id: string) => {
       provider: id,
       folder: root,
       ...(await lowestSelection(manager, id)),
-      text: ''
+      prompt: ''
     })
     await processes(manager, sessionId)
     // Stop at once, then stop as soon as the message is recorded: the two

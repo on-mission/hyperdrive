@@ -1,4 +1,5 @@
 import { expect, test } from 'vitest'
+import { logEntrySchema } from '../../../events/schema.js'
 import type { SessionId } from '../../../events/values.js'
 import type { MessageAnchor } from '../../../keeper/record.js'
 import { FakeKeeper, incarnation, stdio } from '../../../test/fake-keeper.js'
@@ -30,7 +31,7 @@ const cases = [
 ] as const
 
 const harness = () => {
-  const bundle = claude(),
+  const bundle = claude({ clientName: 'Hyper' }),
     keeper = new FakeKeeper()
   const state = bundle.agent.fold.initial({
     nodeBinary: process.execPath,
@@ -123,6 +124,141 @@ test('failed MCP init servers are reported once with the original frame', () => 
       o => o.type === 'event' && o.event.type === 'error'
     )
   ).toHaveLength(0)
+})
+
+// Claude Code 2.1.352, a system init captured through Hyper. The tools list,
+// paths and the rest of the message are left out; the server objects are
+// unchanged, including `source`.
+const initServers = [
+  { name: 'plugin:vercel:vercel', status: 'needs-auth', source: 'plugin' },
+  { name: 'composio', status: 'needs-auth', source: 'user' },
+  { name: 'stripe', status: 'needs-auth', source: 'user' },
+  { name: 'claude-artifacts', status: 'connected', source: 'dynamic' },
+  { name: 'claude.ai Claude Docs', status: 'connected', source: 'claudeai' },
+  {
+    name: 'claude.ai Google Drive',
+    status: 'needs-auth',
+    source: 'claudeai'
+  },
+  { name: 'claude.ai Gmail', status: 'needs-auth', source: 'claudeai' },
+  {
+    name: 'claude.ai Google Calendar',
+    status: 'needs-auth',
+    source: 'claudeai'
+  }
+]
+
+test('a system init reports every MCP server in one notice', () => {
+  const { feed } = harness()
+  const message = {
+    type: 'system',
+    subtype: 'init',
+    session_id: 'session',
+    mcp_servers: initServers
+  }
+  const notices = feed({ kind: 'message', message }).flatMap(item =>
+    item.type === 'event' && item.event.type === 'notice' ? [item.event] : []
+  )
+  expect(notices).toEqual([
+    {
+      type: 'notice',
+      turnId: 'turn',
+      message: 'system/init',
+      vendorKind: 'system/init',
+      mcpServers: initServers
+    }
+  ])
+  expect(notices[0]).not.toHaveProperty('kind')
+  const saved = logEntrySchema.parse({
+    id: 'entry',
+    sessionId: 'session',
+    formatVersion: 1,
+    at: 1,
+    ...notices[0]
+  })
+  expect(saved).toMatchObject({
+    type: 'notice',
+    message: 'system/init',
+    vendorKind: 'system/init',
+    mcpServers: initServers
+  })
+  const again = feed({ kind: 'message', message }).flatMap(item =>
+    item.type === 'event' && item.event.type === 'notice' ? [item.event] : []
+  )
+  expect(again).toEqual(notices)
+  expect(
+    feed({
+      kind: 'message',
+      message: {
+        type: 'system',
+        subtype: 'init',
+        session_id: 'session',
+        mcp_servers: []
+      }
+    }).flatMap(item =>
+      item.type === 'event' && item.event.type === 'notice' ? [item.event] : []
+    )
+  ).toEqual([
+    {
+      type: 'notice',
+      turnId: 'turn',
+      message: 'system/init',
+      vendorKind: 'system/init',
+      mcpServers: []
+    }
+  ])
+})
+
+test('a null MCP status stays in the list and is not an empty report', () => {
+  const { feed } = harness()
+  const incomplete = [{ name: 'example', status: null, source: 'user' }]
+  const noticeFrom = (servers: unknown) => {
+    const out = feed({
+      kind: 'message',
+      message: {
+        type: 'system',
+        subtype: 'init',
+        session_id: 'session',
+        mcp_servers: servers
+      }
+    })
+    const errors = out.filter(
+      item => item.type === 'event' && item.event.type === 'error'
+    )
+    const notices = out.flatMap(item =>
+      item.type === 'event' && item.event.type === 'notice' ? [item.event] : []
+    )
+    return { errors, notices }
+  }
+  const empty = noticeFrom([])
+  const partial = noticeFrom(incomplete)
+  expect(empty.notices).toEqual([
+    {
+      type: 'notice',
+      turnId: 'turn',
+      message: 'system/init',
+      vendorKind: 'system/init',
+      mcpServers: []
+    }
+  ])
+  expect(partial.notices).toEqual([
+    {
+      type: 'notice',
+      turnId: 'turn',
+      message: 'system/init',
+      vendorKind: 'system/init',
+      mcpServers: incomplete
+    }
+  ])
+  expect(partial.errors).toEqual([])
+  const saved = logEntrySchema.parse({
+    id: 'entry',
+    sessionId: 'session',
+    formatVersion: 1,
+    at: 1,
+    ...partial.notices[0]
+  })
+  expect(saved).toMatchObject({ mcpServers: incomplete })
 })
 
 test('an unreadable line is visible, while an unknown message is raw only', () => {

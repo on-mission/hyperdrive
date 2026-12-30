@@ -1,4 +1,4 @@
-import { tryit, unique } from 'radash'
+import { tryit } from 'radash'
 import type {
   CommandRequestData,
   LogEntry,
@@ -13,7 +13,6 @@ import {
   type IndexedTurn,
   TurnIndex
 } from './turn-index.js'
-import { finishWork } from './work.js'
 
 export const inTurnRange = (
   { item, position, late }: IndexedConversationItem,
@@ -64,7 +63,7 @@ export type CompactionTurnItem =
 /** The turns a summarizer function is given. */
 export type CompactionSlice = {
   sessionId: string
-  direction: 'up' | 'down'
+  direction: 'above' | 'below'
   pivotTurn: TurnId
   collapsedTurns: { from: TurnId; to: TurnId }
   collapsedTurnIds: TurnId[]
@@ -88,12 +87,11 @@ export function* resolvePivotIndexInSteps(
   items: readonly ActiveLogItem[],
   byId: ReadonlyMap<string, LogEntry>,
   at: CommandRequestData['summarize']['target'],
-  sessionId: string,
-  cooperative = true
+  sessionId: string
 ): Generator<void, number> {
   let index = -1
   for (const [position, item] of items.entries()) {
-    if (cooperative) yield
+    yield
     if (item.kind !== 'turn') continue
     if ('turnId' in at) {
       if (item.turn.id === at.turnId) index = position
@@ -110,7 +108,7 @@ export function* resolvePivotIndexInSteps(
           index = position
           break
         }
-        if (cooperative) yield
+        yield
       }
     }
     if (index >= 0) break
@@ -130,14 +128,6 @@ export function* resolvePivotIndexInSteps(
     )
   return index
 }
-
-export const resolvePivotIndex = (
-  items: readonly ActiveLogItem[],
-  byId: ReadonlyMap<string, LogEntry>,
-  at: CommandRequestData['summarize']['target'],
-  sessionId: string
-): number =>
-  finishWork(resolvePivotIndexInSteps(items, byId, at, sessionId, false))
 
 export type SummaryRow = {
   position: number
@@ -213,7 +203,7 @@ type TurnSliceData = {
   turnId: TurnId
   rows: SummaryRow[]
   filesChanged: string[]
-  eventIds: string[]
+  eventIds: ReadonlySet<string>
 }
 
 const includedTurnEvent = (entry: LogEntry): boolean =>
@@ -228,7 +218,7 @@ const includedTurnEvent = (entry: LogEntry): boolean =>
   entry.type !== 'message.queued' &&
   entry.type !== 'message.resolved'
 
-/** The same ordered IDs extractTurnData returns, without constructing a transcript. */
+/** The same ordered IDs turnDataInSteps returns, without constructing a transcript. */
 export function* turnEventIds(
   turn: IndexedTurn,
   log: readonly LogEntry[],
@@ -247,13 +237,13 @@ export function* turnEventIds(
   }
 }
 
-export const extractTurnData = (
+export function* turnDataInSteps(
   turn: IndexedTurn,
   log: readonly LogEntry[],
   positions: ReadonlyMap<string, number>,
   /** Subtracted when `positions` are absolute and `log` is a window of them. */
   offset = 0
-): TurnSliceData => {
+): Generator<void, TurnSliceData> {
   const start = (positions.get(turn.started) ?? offset) - offset
   const end =
     turn.completed === null
@@ -261,10 +251,11 @@ export const extractTurnData = (
       : (positions.get(turn.completed) ?? start + offset) - offset
   const rows: SummaryRow[] = []
   const filesChanged: string[] = []
-  const eventIds: string[] = []
+  const eventIds = new Set<string>()
 
-  if (turn.batchMessages !== undefined) eventIds.push(...turn.batchMessages)
-  else if (turn.you !== null) eventIds.push(turn.you)
+  if (turn.batchMessages !== undefined)
+    for (const id of turn.batchMessages) eventIds.add(id)
+  else if (turn.you !== null) eventIds.add(turn.you)
 
   const toolNumbers = new Map<string, number>()
   for (const [offset, tool] of turn.tools.entries()) {
@@ -275,14 +266,18 @@ export const extractTurnData = (
     string,
     Extract<LogEntry, { type: 'tool.completed' }>
   >()
-  for (const entry of log.slice(start, end + 1)) {
+  for (let at = start; at <= end && at < log.length; at++) {
+    const entry = log[at]!
     if (entry.type === 'tool.completed') {
       completedTools.set(entry.toolCallId, entry)
     }
+    yield
   }
 
-  for (const entry of log.slice(start, end + 1)) {
-    if (includedTurnEvent(entry)) eventIds.push(entry.id)
+  for (let at = start; at <= end && at < log.length; at++) {
+    const entry = log[at]!
+    yield
+    if (includedTurnEvent(entry)) eventIds.add(entry.id)
     if (entry.type === 'reasoning.completed') {
       const item = {
         type: 'reasoning',
@@ -349,6 +344,6 @@ export const extractTurnData = (
     turnId: turn.id,
     rows,
     filesChanged,
-    eventIds: unique(eventIds)
+    eventIds
   }
 }

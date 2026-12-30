@@ -2,10 +2,35 @@ import { mkdtempSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { expect, inject, test } from 'vitest'
+import { expect, inject, test, vi } from 'vitest'
 import { createSessionManager } from '../../../index.js'
 import { nodeStandIn } from '../../../test/node-stand-in.js'
 import { antigravity } from '../index.js'
+
+vi.mock('../history.js', () => ({
+  readAntigravityHistory: async () => ({
+    records: [],
+    sources: [
+      {
+        provider: 'antigravity',
+        folders: ['Antigravity local history'],
+        found: true,
+        unlistedFolders: 0,
+        files: 1,
+        filesSkipped: 0,
+        filesFromCache: 0,
+        unreadableFiles: 0,
+        failedFiles: 0,
+        records: 0,
+        duplicates: 0,
+        malformed: 0,
+        pending: 0,
+        earliestAt: null,
+        durationMs: 0
+      }
+    ]
+  })
+}))
 
 const standIn = fileURLToPath(new URL('./stand-in-agy.cjs', import.meta.url))
 const keeper = inject('hyperKeeperBinary')
@@ -33,7 +58,7 @@ it('a model change agy takes, with its mode refused, shows the model applied and
         interaction: 'default'
       },
       commandId: 'first',
-      text: 'Reply with only ONE.'
+      prompt: 'Reply with only ONE.'
     })
     await expect(
       manager.changeSelection({

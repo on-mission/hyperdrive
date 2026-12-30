@@ -1,19 +1,20 @@
 import assert from 'node:assert/strict'
 import { randomBytes } from 'node:crypto'
 import { existsSync, readFileSync } from 'node:fs'
-import { mkdir, writeFile } from 'node:fs/promises'
+import { mkdir, rm, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import { crc32, deflateSync } from 'node:zlib'
 import { type CommandList, commandListSchema } from '../events/commands.js'
 import { accountLimitsSchema } from '../events/schema.js'
 import {
-  Catalogue,
   createSessionManager,
   HyperFailure,
   type SharedEntry
 } from '../index.js'
+import { Catalogue } from '../providers/catalogue.js'
 import {
   assertHistory,
+  count,
   hostServerOf,
   lowestSelection,
   noTools,
@@ -196,7 +197,7 @@ const modelCase = (root: string, id: string) => {
     ]
   }).then(manager => watchCaseRequests(withTreeReports(manager), {}))
   const selection = async (manager: Awaited<typeof opened>) => {
-    const listed = await manager.listCatalogue({ providerId: id })
+    const listed = await manager.listCatalogue({ provider: id })
     const small = entry.model
     const model = listed.models.find(item =>
       typeof small === 'string' ? item.id === small : small.test(item.id)
@@ -275,6 +276,33 @@ const modelRefusal = async (
   assert.ok(turn.failure.raw !== undefined, diagnostic)
 }
 
+/** Lets each harness read a new project's own skills. */
+const readProjectSkills = () => {
+  // Grok leaves project skills out of an untrusted folder, and a case's is
+  // new. A standard Claude session reads no settings; these read the project's.
+  process.env['GROK_FOLDER_TRUST'] = '0'
+  process.env['HYPER_STANDARD_CLAUDE_SOURCES'] = 'project'
+}
+
+/** Writes a project skill that replies with only `reply`. */
+const writeProjectSkill = async (root: string, id: string, reply: string) => {
+  // Each harness's own project folder.
+  const home: Readonly<Record<string, string>> = {
+    claude: '.claude',
+    codex: '.codex',
+    'grok-cli': '.grok',
+    antigravity: '.agents'
+  }
+  const name = `standard-${word().slice(0, 8)}`
+  const directory = join(root, home[id] ?? '.agents', 'skills', name)
+  await mkdir(directory, { recursive: true })
+  await writeFile(
+    join(directory, 'SKILL.md'),
+    `---\nname: ${name}\ndescription: A skill for the standard suite.\n---\n\nReply with only ${reply}.\n`
+  )
+  return { name, directory }
+}
+
 export const cases: Record<string, Case> = {
   // B7: a question from the harness reaches the consumer, and the next
   // message answers it, once.
@@ -301,7 +329,8 @@ export const cases: Record<string, Case> = {
         folder: root,
         ...(await lowestSelection(manager, id)),
         commandId: 'ask',
-        text: 'Use your tool for asking the user a question to ask me exactly one question: "Pick a color: RED or BLUE?", with the options RED and BLUE. Wait for my answer, then reply with only the color I picked.'
+        prompt:
+          'Use your tool for asking the user a question to ask me exactly one question: "Pick a color: RED or BLUE?", with the options RED and BLUE. Wait for my answer, then reply with only the color I picked.'
       })
       await processes(manager, sessionId)
       const asked = await until(
@@ -321,7 +350,7 @@ export const cases: Record<string, Case> = {
         await manager.send({
           sessionId,
           commandId: 'answer',
-          text: 'BLUE',
+          prompt: 'BLUE',
           queue: false
         }),
         'answered'
@@ -355,7 +384,7 @@ export const cases: Record<string, Case> = {
     }
     const manager = await open(root, [id], '')
     try {
-      const status = await manager.status({ providerId: id })
+      const status = await manager.status({ provider: id })
       if (status.status === 'not-installed') {
         process.send?.({
           type: 'outcome',
@@ -387,7 +416,7 @@ export const cases: Record<string, Case> = {
           model,
           settings: { permission: 'full' },
           commandId: 'hello',
-          text: noTools('Reply with only OK.')
+          prompt: noTools('Reply with only OK.')
         })
         const ended = await turns(manager, sessionId, 1)
         const turn = ended.findLast(row => row.type === 'turn.completed')
@@ -411,7 +440,7 @@ export const cases: Record<string, Case> = {
   async status({ root, id }) {
     const manager = await open(root, [id], '')
     try {
-      const status = await manager.status({ providerId: id })
+      const status = await manager.status({ provider: id })
       assert.equal(status.status, 'ready', JSON.stringify(status))
       assert.deepEqual(await manager.listSessions(), [])
       if ('plan' in status && status.plan)
@@ -454,7 +483,7 @@ export const cases: Record<string, Case> = {
         model: start.model,
         settings: start.settings,
         commandId: 'open',
-        text: ''
+        prompt: ''
       })
       const rows = await until(manager, sessionId, entries =>
         entries.some(
@@ -483,7 +512,7 @@ export const cases: Record<string, Case> = {
       await manager.send({
         sessionId,
         commandId: 'hello',
-        text: noTools('Reply with only MAPLE.')
+        prompt: noTools('Reply with only MAPLE.')
       })
       await turns(manager, sessionId, 1)
       const after = await manager.getSession({ sessionId })
@@ -515,7 +544,7 @@ export const cases: Record<string, Case> = {
   async limits({ root, id }) {
     const manager = await open(root, [id], '')
     try {
-      const limits = await manager.planLimits({ providerId: id })
+      const limits = await manager.planLimits({ provider: id })
       if (limits === null) {
         process.send?.({
           type: 'outcome',
@@ -543,28 +572,14 @@ export const cases: Record<string, Case> = {
   async commands({ root, id }) {
     const entry = providers[id]
     assert.ok(entry)
-    // Each harness's own project folder. Grok leaves project skills out of an
-    // untrusted folder, and this one is new. A standard Claude session reads
-    // no settings; this one reads the project's, where its skills are.
-    const home: Readonly<Record<string, string>> = {
-      claude: '.claude',
-      codex: '.codex',
-      'grok-cli': '.grok',
-      antigravity: '.agents'
-    }
-    process.env['GROK_FOLDER_TRUST'] = '0'
-    process.env['HYPER_STANDARD_CLAUDE_SOURCES'] = 'project'
+    readProjectSkills()
     const support = entry.create(root).support.commands
     const part = (name: string, outcome: string, reason?: string) =>
       process.send?.({ type: 'part', name, outcome, reason })
+    const written: string[] = []
     const write = async () => {
-      const name = `standard-${word().slice(0, 8)}`
-      const skill = join(root, home[id] ?? '.agents', 'skills', name)
-      await mkdir(skill, { recursive: true })
-      await writeFile(
-        join(skill, 'SKILL.md'),
-        `---\nname: ${name}\ndescription: A skill for the standard suite.\n---\n\nReply with only MAPLE.\n`
-      )
+      const { name, directory } = await writeProjectSkill(root, id, 'MAPLE')
+      written.push(directory)
       return name
     }
     const refusal = async (
@@ -592,76 +607,134 @@ export const cases: Record<string, Case> = {
       return list.commands.length
     }
     const first = await write()
-    const manager = await open(root, [id], '')
     try {
-      const withoutSession = manager.listCommands({
-        providerId: id,
-        folder: root
-      })
-      if (support === false) {
-        await refusal(withoutSession, 'commands')
-        process.send?.({
-          type: 'outcome',
-          outcome: 'not-supported',
-          reason: 'provider declares no commands'
+      const manager = await open(root, [id], '')
+      try {
+        const withoutSession = manager.listCommands({
+          provider: id,
+          folder: root
         })
-        return
-      }
-      if (support.withoutSession) {
-        const total = listed(await withoutSession, first)
-        assert.deepEqual(await manager.listSessions(), [])
+        if (support === false) {
+          await refusal(withoutSession, 'commands')
+          process.send?.({
+            type: 'outcome',
+            outcome: 'not-supported',
+            reason: 'provider declares no commands'
+          })
+          return
+        }
+        if (support.withoutSession) {
+          const total = listed(await withoutSession, first)
+          assert.deepEqual(await manager.listSessions(), [])
+          process.send?.({
+            type: 'observed',
+            name: 'commands',
+            value: `${total} without a session`
+          })
+          part('without-session', 'pass')
+        } else {
+          await refusal(withoutSession, 'commands.withoutSession')
+          part(
+            'without-session',
+            'not-supported',
+            'provider declares no commands without a session'
+          )
+        }
+        // The turn only has to reply, so it runs at the lowest level.
+        const { sessionId } = await manager.startSession({
+          provider: id,
+          folder: root,
+          ...(await lowestSelection(manager, id)),
+          commandId: 'hello',
+          prompt: noTools('Reply with only MAPLE.')
+        })
+        await processes(manager, sessionId)
+        await turns(manager, sessionId, 1)
+        const total = listed(await manager.listCommands({ sessionId }), first)
         process.send?.({
           type: 'observed',
-          name: 'commands',
-          value: `${total} without a session`
+          name: 'session commands',
+          value: String(total)
         })
-        part('without-session', 'pass')
-      } else {
-        await refusal(withoutSession, 'commands.withoutSession')
-        part(
-          'without-session',
-          'not-supported',
-          'provider declares no commands without a session'
-        )
-      }
-      // The turn only has to reply, so it runs at the lowest level.
-      const { sessionId } = await manager.startSession({
-        provider: id,
-        folder: root,
-        ...(await lowestSelection(manager, id)),
-        commandId: 'hello',
-        text: noTools('Reply with only MAPLE.')
-      })
-      await processes(manager, sessionId)
-      await turns(manager, sessionId, 1)
-      const total = listed(await manager.listCommands({ sessionId }), first)
-      process.send?.({
-        type: 'observed',
-        name: 'session commands',
-        value: String(total)
-      })
-      // A skill written while the session's agent runs is in its next list.
-      if (entry.noCommandChanges) {
-        part('late-skill', 'not-supported', 'harness announces no change')
-        return
-      }
-      const late = await write()
-      const startedAt = Date.now()
-      for (;;) {
-        const list = await manager.listCommands({ sessionId })
-        if (find(list, late) !== undefined) {
-          listed(list, late)
-          break
+        // A skill written while the session's agent runs is in its next list.
+        if (entry.noCommandChanges) {
+          part('late-skill', 'not-supported', 'harness announces no change')
+          return
         }
-        assert.ok(
-          Date.now() - startedAt < 60_000,
-          `The skill ${late} written after the session started is not listed`
-        )
-        await new Promise(resolve => setTimeout(resolve, 1_000))
+        const late = await write()
+        const startedAt = Date.now()
+        for (;;) {
+          const list = await manager.listCommands({ sessionId })
+          if (find(list, late) !== undefined) {
+            listed(list, late)
+            break
+          }
+          assert.ok(
+            Date.now() - startedAt < 60_000,
+            `The skill ${late} written after the session started is not listed`
+          )
+          await new Promise(resolve => setTimeout(resolve, 1_000))
+        }
+        part('late-skill', 'pass')
+      } finally {
+        await manager.close()
       }
-      part('late-skill', 'pass')
     } finally {
-      await manager.close()
+      // A not-supported outcome keeps the case's folder, so the skills go here.
+      for (const directory of written)
+        await rm(directory, { recursive: true, force: true })
+    }
+  },
+
+  // A6: a skill the harness runs from `$name` in a message's text runs from
+  // the middle of a sentence. The marker is only in the skill's own file, and
+  // the turn uses no tool, so the harness itself gave the skill to the model.
+  async 'skill-from-text'({ root, id }) {
+    const entry = providers[id]
+    assert.ok(entry)
+    readProjectSkills()
+    const notSupported = (reason: string): void => {
+      process.send?.({ type: 'outcome', outcome: 'not-supported', reason })
+    }
+    const provider = entry.create(root)
+    const commands = provider.support.commands
+    await provider.close?.()
+    if (commands === false) return notSupported('provider declares no commands')
+    if (!commands.withoutSession)
+      return notSupported('provider declares no commands without a session')
+    const marker = `SKILL${word().slice(0, 10).toUpperCase()}`
+    const written = await writeProjectSkill(root, id, marker)
+    try {
+      const manager = await open(root, [id], '')
+      try {
+        const list = await manager.listCommands({
+          provider: id,
+          folder: root
+        })
+        const skill = list.commands.find(
+          command => command.name === written.name
+        )
+        assert.ok(skill, `The project skill ${written.name} is not listed`)
+        if (!skill.invoke?.startsWith('$'))
+          return notSupported('the harness runs no skill from $name')
+        const { sessionId } = await manager.startSession({
+          provider: id,
+          folder: root,
+          ...(await lowestSelection(manager, id)),
+          commandId: 'skill',
+          prompt: noTools(`For this reply, use ${skill.invoke} please.`)
+        })
+        await processes(manager, sessionId)
+        const entries = await turns(manager, sessionId, 1)
+        const diagnostic = JSON.stringify(entries, null, 2)
+        assert.ok(replies(entries).includes(marker), diagnostic)
+        assert.equal(count(entries, 'tool.started'), 0, diagnostic)
+      } finally {
+        await manager.close()
+      }
+    } finally {
+      // A not-supported outcome keeps the case's folder, so the skill goes here.
+      await rm(written.directory, { recursive: true, force: true })
     }
   },
 
@@ -676,7 +749,7 @@ export const cases: Record<string, Case> = {
         folder: root,
         ...(await lowestSelection(manager, id)),
         commandId: 'hello',
-        text: noTools('Reply with only OK.')
+        prompt: noTools('Reply with only OK.')
       })
       await processes(manager, sessionId)
       await turns(manager, sessionId, 1)
@@ -725,7 +798,7 @@ export const cases: Record<string, Case> = {
         folder: root,
         ...(await lowestSelection(manager, id)),
         commandId: 'hello',
-        text: noTools('Reply with only OK.')
+        prompt: noTools('Reply with only OK.')
       })
       const { agent } = await processes(manager, sessionId)
       await turns(manager, sessionId, 1)
@@ -758,7 +831,7 @@ export const cases: Record<string, Case> = {
         ...(await lowestSelection(manager, id)),
         commandId: 'hello',
         // The reply word is not in the prompt, so an echo of it carries no reply.
-        text: noTools(
+        prompt: noTools(
           'Reply with only the word MAP followed by LE, as one word.'
         )
       })
@@ -800,7 +873,7 @@ export const cases: Record<string, Case> = {
         provider: id,
         folder: root,
         ...selection,
-        text: noTools('Reply only OK.'),
+        prompt: noTools('Reply only OK.'),
         commandId: 'hello'
       })
       await processes(manager, sessionId)
@@ -836,7 +909,7 @@ export const cases: Record<string, Case> = {
           folder: root,
           ...selection,
           model,
-          text: noTools('Reply only OK.'),
+          prompt: noTools('Reply only OK.'),
           commandId: 'missing-start'
         })
         return turns(manager, missing.sessionId, 1)
@@ -846,7 +919,7 @@ export const cases: Record<string, Case> = {
         provider: id,
         folder: root,
         ...selection,
-        text: noTools('Reply only OK.'),
+        prompt: noTools('Reply only OK.'),
         commandId: 'hello'
       })
       await processes(manager, session.sessionId)
@@ -864,7 +937,7 @@ export const cases: Record<string, Case> = {
           queue: false,
           ...session,
           commandId: 'missing-change',
-          text: noTools('Reply only OK.')
+          prompt: noTools('Reply only OK.')
         })
         return turns(manager, session.sessionId, 2)
       })
@@ -887,7 +960,7 @@ export const cases: Record<string, Case> = {
           ? {}
           : { model: providers[id].helperModel }),
         commandId: 'helper-turn',
-        text: `Start exactly one foreground sub-agent, with run_in_background false. Ask it to run the shell command node say.mjs ${helperWord} and reply with that word. Wait for it to finish. Then reply with only ${mainWord}; do not repeat the helper's word.`
+        prompt: `Start exactly one foreground sub-agent, with run_in_background false. Ask it to run the shell command node say.mjs ${helperWord} and reply with that word. Wait for it to finish. Then reply with only ${mainWord}; do not repeat the helper's word.`
       })
       await processes(manager, session.sessionId)
       const entries = await until(
@@ -1060,7 +1133,7 @@ export const cases: Record<string, Case> = {
         folder: root,
         ...selection,
         hostTools: [originalTool],
-        text: noTools('Say ready.'),
+        prompt: noTools('Say ready.'),
         commandId: 'first'
       })
       await turns(manager, session.sessionId, 1)
@@ -1091,7 +1164,7 @@ export const cases: Record<string, Case> = {
         queue: false,
         ...session,
         commandId: 'held',
-        text: `Call ${replacementTool} once, then reply with its exact result.`
+        prompt: `Call ${replacementTool} once, then reply with its exact result.`
       })
       // Wait for the call, or for that turn to end. A turn that finishes
       // without the call fails here. The case does not sit until its deadline.
@@ -1198,7 +1271,8 @@ export const cases: Record<string, Case> = {
             env: null
           }
         ],
-        text: 'Call the picturecheck read_picture tool once, then reply with the word done.'
+        prompt:
+          'Call the picturecheck read_picture tool once, then reply with the word done.'
       })
       const entries = await turns(manager, session.sessionId, 1)
       const images = entries.flatMap(entry =>
@@ -1263,7 +1337,8 @@ export const cases: Record<string, Case> = {
             env: null
           }
         ],
-        text: 'Call the show_card tool of the pagecheck MCP server once with the title Hello, then reply with the word done. Do not read, list or search any files or folders; if the tool is not available, reply with the word missing.'
+        prompt:
+          'Call the show_card tool of the pagecheck MCP server once with the title Hello, then reply with the word done. Do not read, list or search any files or folders; if the tool is not available, reply with the word missing.'
       })
       const entries = await turns(manager, session.sessionId, 1)
       const shown = entries.find(
@@ -1393,7 +1468,7 @@ export const cases: Record<string, Case> = {
         await assert.rejects(
           manager.startSession({
             ...input,
-            text: '',
+            prompt: '',
             hostTools: [originalTool]
           }),
           /host tool/i
@@ -1402,7 +1477,7 @@ export const cases: Record<string, Case> = {
       const request = {
         ...input,
         ...(host ? { hostTools: [originalTool] } : {}),
-        text: `${mcpBlocked ? '' : 'Call the inputcheck read_word tool'}${host ? `${mcpBlocked ? 'Call' : ' and'} the ${server} read_host_word tool once` : ''}. Reply with the exact tool output(s).`
+        prompt: `${mcpBlocked ? '' : 'Call the inputcheck read_word tool'}${host ? `${mcpBlocked ? 'Call' : ' and'} the ${server} read_host_word tool once` : ''}. Reply with the exact tool output(s).`
       }
       const session = await manager.startSession({
         ...request,

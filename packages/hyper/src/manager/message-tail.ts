@@ -22,7 +22,8 @@ import type { SessionId } from '../events/values.js'
 import { HyperFailure } from '../failure.js'
 import {
   type HistorySnapshot,
-  pageRows
+  pageRows,
+  wholePages
 } from '../host/files/session-history.js'
 import type { createKeeperHost } from '../host/host.js'
 import {
@@ -42,11 +43,16 @@ import type {
   TailPosition,
   TailRawSlot
 } from '../host/message-tail-store.js'
-import { UnreadableMessageTail } from '../host/message-tail-store.js'
+import {
+  releaseCoverageSlot,
+  UnreadableMessageTail
+} from '../host/message-tail-store.js'
 import { encodeSavedValue } from '../host/saved-value.js'
 import type { StoreWork } from '../host/store-work.js'
+import { timeSlice } from '../host/time-slice.js'
 import {
   createHistoryJobScheduler,
+  isParkedHistoryJob,
   retryHistoryJob
 } from './history-job-scheduler.js'
 
@@ -77,6 +83,7 @@ export const maxEntrySeekRows = 2 * checkpointRows + pageRows
 const entryChunk = 128
 const inlineReleaseBytes = 4 * 1024
 const releaseWriteBytes = 128 * 1024
+const maxReleaseRetryMs = 60_000
 const legacyIndexLogic = `${projectionVersion}:2`
 const indexLogic = `${legacyIndexLogic}:seq:${sequenceProjectionVersion}`
 const maxUnindexedRows = 2048
@@ -278,14 +285,51 @@ export const createMessageTail = (
     assertReadable()
   }
   const seen = new Set<SessionId>()
-  const releaseRequests = new Set<SessionId>()
+  type ReleaseDemand = {
+    epoch: string
+    version: string
+    revision: number
+    state: 'queued' | 'running' | 'complete' | 'failed'
+    failures: number
+    retryAt: number
+  }
+  const releaseRequests = new Map<SessionId, ReleaseDemand>()
+  const releaseViews = new Map<SessionId, HistorySnapshot>()
+  const brokenReleases = new Map<
+    SessionId,
+    { version: string; pending: boolean }
+  >()
+  type LegacySweep = { slot: 0 | 1; after: number | undefined }
+  const sweeps = new Map<SessionId, LegacySweep | null>()
+  const cleanups = new Map<SessionId, Set<MessageTailSlot>>()
+  const queueCleanup = (id: SessionId, ...slots: MessageTailSlot[]) => {
+    if (closed) return
+    const pending = cleanups.get(id) ?? new Set<MessageTailSlot>()
+    for (const slot of slots) pending.add(slot)
+    cleanups.set(id, pending)
+    jobs.request(id)
+  }
+  const queueSweep = (id: SessionId) => {
+    if (closed || sweeps.has(id)) return
+    sweeps.set(id, { slot: 0, after: undefined })
+    queueCleanup(id, 0, 1, releaseCoverageSlot)
+  }
+  const tailRequested = new Map<SessionId, symbol>()
   const jobs = createHistoryJobScheduler({
     assertOpen,
     run: prepareSession,
     report: (error, id) =>
       report(`Could not update message tail: ${String(error)}`, id)
   })
-  const { request, committed, foreground } = jobs
+  const { foreground } = jobs
+  const request = (id: SessionId, urgent = false) => {
+    tailRequested.set(id, Symbol())
+    jobs.request(id, urgent)
+  }
+  const committed = (id: SessionId) => {
+    tailRequested.set(id, Symbol())
+    jobs.committed(id)
+  }
   const views = new Map<SessionId, HistorySnapshot>()
   const invalid = new Map<
     SessionId,
@@ -298,8 +342,20 @@ export const createMessageTail = (
     view: HistorySnapshot,
     from: number,
     through = view.historyRevision,
-    raw: boolean | 'slots' | 'prepare-slots' = false
-  ) => host.messageTailPages(view, from, through, raw)
+    raw: boolean | 'slots' | 'prepare-slots' = false,
+    rowsPerPage?: number
+  ) =>
+    rowsPerPage === undefined
+      ? host.messageTailPages(view, from, through, raw)
+      : host.messageTailPages(view, from, through, raw, { rowsPerPage })
+
+  /** The same rows for a page read, where a page of many bytes comes in parts. */
+  const readPages = (
+    view: HistorySnapshot,
+    from: number,
+    through: number,
+    raw: boolean | 'slots'
+  ) => host.messageTailPages(view, from, through, raw, { parts: true })
 
   const observedSlots = new Map<
     SessionId,
@@ -451,21 +507,30 @@ export const createMessageTail = (
     index(id, store => store.at(retired).finishRetirement())
   }
 
+  const staleReleaseCoverage = Symbol('stale typed release coverage')
+
   const build = async (
     view: HistorySnapshot,
     background = false,
-    onIdle = true
+    onIdle = true,
+    indexReleases = false
   ): Promise<boolean> => {
     const id = view.sessionId
-    const timing = timedStoreWork?.('message-tail', id, view.tail.incarnation)
-    const publishOpen = () => onIdle && (!background || jobs.isQuiet(id))
+    const timing = timedStoreWork?.(
+      indexReleases ? 'typed-release-coverage' : 'message-tail',
+      id,
+      view.tail.incarnation
+    )
+    const publishOpen = () =>
+      indexReleases || (onIdle && (!background || jobs.isQuiet(id)))
     const wait = async () =>
       background ? jobs.check(id) : jobs.waitUntilIdle(id)
     await wait()
     const epoch = host.guardHistoryEpoch(id, view.epoch)
     const check = () => {
       assertOpen()
-      if (!epoch.check()) throw retryHistoryJob
+      if (!epoch.check())
+        throw indexReleases ? staleReleaseCoverage : retryHistoryJob
     }
     const pause = async () => {
       await wait()
@@ -478,6 +543,8 @@ export const createMessageTail = (
     let slice: ReturnType<NonNullable<typeof timing>['start']> | undefined
     let saver: ReturnType<typeof createMessageTailSaver> | undefined
     const through = stableThrough(view)
+    let unfinishedPayload: MessageTailSlot | undefined
+    let clearingReleases = false
     try {
       await pause()
       if (!onIdle && !invalid.has(id)) {
@@ -490,6 +557,18 @@ export const createMessageTail = (
       }
       slice = timing?.start()
       index(id, store => {
+        if (indexReleases) {
+          const typed = store.at(releaseCoverageSlot)
+          typed.ensure()
+          typed.releases().ensure()
+          const broken = brokenReleases.get(id)
+          if (broken?.pending === true) {
+            typed.beginClear()
+            clearingReleases = true
+            broken.pending = false
+          }
+          return
+        }
         store.ensure()
         const broken = invalid.get(id)
         if (broken !== undefined) {
@@ -501,38 +580,46 @@ export const createMessageTail = (
       slice?.end('selectSlot')
       slice = undefined
       const selection = await host.withRecentReader(id, async store => {
-        const indexReleases =
-          releaseRequests.has(id) ||
-          store.releases().through(view.epoch) !== undefined
-        const compatible = (
-          slot: MessageTailStore,
-          point: MessageTailHead | undefined
-        ) =>
-          validHead(view, point) &&
-          (!indexReleases ||
-            (slot.releases().through(view.epoch) ?? -1) >=
-              (rowEndSequence(point.cursor) ?? Infinity))
+        if (indexReleases) {
+          const typed = store.at(releaseCoverageSlot)
+          const saved = await readableHead(typed, pause)
+          return {
+            slot: typed.slot,
+            saved:
+              validHead(view, saved) &&
+              (typed.releases().through(view.epoch) ?? -1) >=
+                (rowEndSequence(saved.cursor) ?? Infinity)
+                ? saved
+                : undefined
+          }
+        }
         const active = await readableHead(store, pause)
-        if (compatible(store, active))
-          return { slot: store.slot, saved: active, indexReleases }
-        if (!store.hasHead())
-          return { slot: store.slot, saved: undefined, indexReleases }
+        if (validHead(view, active)) return { slot: store.slot, saved: active }
+        if (!store.hasHead()) return { slot: store.slot, saved: undefined }
         const staged = store.other()
         const saved = await readableHead(staged, pause)
         return {
           slot: staged.slot,
           retire: store.slot,
-          saved: compatible(staged, saved) ? saved : undefined,
-          indexReleases
+          saved: validHead(view, saved) ? saved : undefined
         }
       })
       await pause()
       slice = timing?.start()
-      const { slot, retire, indexReleases } = selection
+      const { slot, retire } = selection
       const write = <T>(use: (store: MessageTailStore) => T) => {
         check()
         if (background) jobs.check(id)
         return index(id, store => use(store.at(slot)))
+      }
+      const staged = write(store => store.stagedPayload())
+      if (staged !== undefined) {
+        unfinishedPayload = slot
+        slice?.end('loadHead')
+        slice = undefined
+        while (write(store => store.discardPayload(staged))) await yieldPage()
+        unfinishedPayload = undefined
+        slice = timing?.start()
       }
       const published = (point: MessageTailHead) => {
         checkpointPublished?.(id, view.epoch, seq => {
@@ -552,7 +639,6 @@ export const createMessageTail = (
           })
         })
       }
-      if (indexReleases) write(store => store.releases().ensure())
       const covered =
         indexReleases && selection.saved !== undefined
           ? (write(store => store.releases().through(view.epoch)) ?? 0)
@@ -570,7 +656,7 @@ export const createMessageTail = (
         }
       }
       slice?.phase('loadHead')
-      const observed = observedSlots.get(id)
+      const observed = indexReleases ? undefined : observedSlots.get(id)
       const heldLayouts =
         observed?.epoch === view.epoch ? [...observed.layouts.values()] : []
       const finishLayouts = () => {
@@ -581,7 +667,12 @@ export const createMessageTail = (
       if (head !== undefined) {
         const tail = write(store => store.open(view.version))
         slice?.phase('loadOpenTail')
-        if (tail !== undefined && retire === undefined) {
+        if (
+          tail !== undefined &&
+          retire === undefined &&
+          (!indexReleases ||
+            covered >= (rowEndSequence(view.historyRevision) ?? Infinity))
+        ) {
           if (heldLayouts.length === 0) return false
           if (!publishOpen()) return true
           write(store =>
@@ -590,7 +681,7 @@ export const createMessageTail = (
           finishLayouts()
           return false
         }
-        const previous = views.get(id)
+        const previous = (indexReleases ? releaseViews : views).get(id)
         if (
           retire === undefined &&
           previous !== undefined &&
@@ -647,10 +738,16 @@ export const createMessageTail = (
           }
         }
       } else {
-        write(store => store.invalidate())
+        if (indexReleases) {
+          if (!clearingReleases) write(store => store.beginClear())
+          clearingReleases = true
+        } else {
+          write(store => store.invalidate())
+        }
         slice?.end('resetIndex')
         slice = undefined
         await clearRows(id, slot, pause)
+        clearingReleases = false
         await pause()
         slice = timing?.start()
         const initial: MessageTailHead = {
@@ -740,8 +837,10 @@ export const createMessageTail = (
         for (const entry of projectPage(project, view, page, (id, provider) =>
           providers?.set(id, provider)
         )) {
-          const message = addEntry(tail, entry)
-          if (message !== undefined) messages.push(message)
+          if (!indexReleases) {
+            const message = addEntry(tail, entry)
+            if (message !== undefined) messages.push(message)
+          }
           if (indexReleases && entry.seq !== undefined && entry.seq > covered) {
             const release: TailRelease = {
               seq: entry.seq,
@@ -853,6 +952,7 @@ export const createMessageTail = (
           let value: Uint8Array | { messageTailPayload: string } = bytes
           if (bytes.byteLength > chunk) {
             const payload = randomUUID()
+            unfinishedPayload = slot
             for (let offset = 0; offset < bytes.byteLength; offset += chunk) {
               assertOpen()
               const writeSlice = timing?.start()
@@ -879,9 +979,10 @@ export const createMessageTail = (
               publication(saved.cursor)
             )
           )
+          unfinishedPayload = retired === undefined ? undefined : slot
           slice?.end('publishCheckpoint')
           slice = undefined
-          if (retire === undefined) published(saved)
+          if (!indexReleases && retire === undefined) published(saved)
           if (retired !== undefined) {
             for (;;) {
               assertOpen()
@@ -891,6 +992,7 @@ export const createMessageTail = (
               if (!more) break
               await yieldPage()
             }
+            unfinishedPayload = undefined
           }
           slice = timing?.start()
           head = saved
@@ -915,7 +1017,10 @@ export const createMessageTail = (
       // a complete fold can publish an open tail for this snapshot version.
       if (tail.cursor !== view.historyRevision || !publishOpen()) return true
       assertOpen()
-      while (write(store => store.trimMessages(tail.messages))) {
+      while (
+        !indexReleases &&
+        write(store => store.trimMessages(tail.messages))
+      ) {
         slice?.end('trimMessages')
         slice = undefined
         await yieldPage()
@@ -935,10 +1040,15 @@ export const createMessageTail = (
       finishLayouts()
       slice?.phase('saveTail')
       return false
+    } catch (error) {
+      if (error !== staleReleaseCoverage) throw error
+      return false
     } finally {
       slice?.end('tailBookkeeping')
       timing?.finish()
       epoch.close()
+      if (unfinishedPayload !== undefined) queueCleanup(id, unfinishedPayload)
+      if (clearingReleases) queueCleanup(id, releaseCoverageSlot)
       await saver?.close()
       if (activeSaver === saver) activeSaver = undefined
     }
@@ -949,15 +1059,29 @@ export const createMessageTail = (
   const prepare = (
     view: HistorySnapshot,
     background = false,
-    onIdle = true
+    onIdle = true,
+    indexReleases = false
   ) => {
-    const run = building.then(() => build(view, background, onIdle))
+    const run = building.then(() =>
+      build(view, background, onIdle, indexReleases)
+    )
     building = run.catch(() => {})
     return run
   }
 
+  const failRelease = (demand: ReleaseDemand | undefined) => {
+    if (demand === undefined || demand.state === 'complete') return
+    demand.state = 'failed'
+    demand.retryAt =
+      Date.now() + Math.min(maxReleaseRetryMs, 50 * 2 ** demand.failures)
+    demand.failures++
+  }
+
   async function prepareSession(id: SessionId, priority: boolean) {
-    const previous = views.get(id)
+    const wanted = releaseRequests.get(id)
+    if (!tailRequested.has(id) && wanted?.state !== 'queued')
+      return runSweep(id)
+    const previous = views.get(id) ?? releaseViews.get(id)
     const timing = timedStoreWork?.(
       'message-tail-snapshot',
       id,
@@ -970,29 +1094,132 @@ export const createMessageTail = (
         (previous === undefined
           ? undefined
           : host.extendHistorySnapshot(previous)) ?? host.historySnapshot(id)
+    } catch (error) {
+      if (wanted?.state === 'queued') failRelease(wanted)
+      throw error
     } finally {
       slice?.end('snapshot')
       timing?.finish()
     }
+
+    const tail = tailRequested.get(id)
+    let ordinary: 'idle' | void = undefined
+    let retryOrdinary = false
+    if (tail !== undefined) {
+      try {
+        if (
+          view.historyRevision > 0 &&
+          (view.version !== views.get(id)?.version || observedSlots.has(id))
+        ) {
+          const pause = async () => jobs.check(id)
+          await cleanRetired(id, pause)
+          if (await prepare(view, true, priority || jobs.isQuiet(id)))
+            ordinary = 'idle'
+          else {
+            views.set(id, view)
+            await cleanRetired(id, pause)
+          }
+        }
+        if (ordinary === undefined && tailRequested.get(id) === tail)
+          tailRequested.delete(id)
+      } catch (error) {
+        if (isParkedHistoryJob(error)) throw error
+        if (error === retryHistoryJob) retryOrdinary = true
+        else {
+          if (tailRequested.get(id) === tail) tailRequested.delete(id)
+          if (!closed)
+            report(`Could not update message tail: ${String(error)}`, id)
+        }
+      }
+    }
+
     if (
-      (view.version === previous?.version &&
-        !observedSlots.has(id) &&
-        !releaseRequests.has(id)) ||
-      view.historyRevision === 0
+      wanted?.state === 'queued' &&
+      wanted.epoch !== view.epoch &&
+      releaseRequests.get(id) === wanted
     )
-      return undefined
-    const pause = async () => jobs.check(id)
-    await cleanRetired(id, pause)
-    const onIdle = priority || jobs.isQuiet(id)
-    if (await prepare(view, true, onIdle)) return 'idle' as const
-    views.set(id, view)
-    await cleanRetired(id, pause)
-    return undefined
+      releaseRequests.delete(id)
+    if (wanted?.state === 'queued' && wanted.epoch === view.epoch) {
+      if (wanted.version !== view.version) {
+        wanted.version = view.version
+        wanted.revision = view.historyRevision
+        wanted.failures = 0
+      }
+      wanted.state = 'running'
+      try {
+        const through = rowEndSequence(wanted.revision)
+        if (through === undefined) throw sequenceCapacity(id)
+        const coverage = () =>
+          index(id, store =>
+            store.at(releaseCoverageSlot).releases().through(view.epoch)
+          ) ?? -1
+        if (coverage() < through || brokenReleases.get(id)?.pending === true) {
+          await prepare(view, true, true, true)
+          releaseViews.set(id, view)
+        }
+        wanted.state = coverage() >= through ? 'complete' : 'failed'
+        if (wanted.state === 'failed') failRelease(wanted)
+      } catch (error) {
+        if (isParkedHistoryJob(error)) {
+          wanted.state = 'queued'
+          throw error
+        }
+        failRelease(wanted)
+        if (!closed)
+          report(`Could not update typed entry coverage: ${String(error)}`, id)
+      }
+    }
+    if (retryOrdinary) throw retryHistoryJob
+    if (ordinary !== undefined) return ordinary
+    return runSweep(id)
+  }
+
+  function runSweep(id: SessionId): 'idle' | 'again' | void {
+    const sweep = sweeps.get(id)
+    const cleanup = cleanups.get(id)
+    if (sweep == null && cleanup === undefined) return
+    jobs.check(id)
+    if (tailRequested.has(id) || releaseRequests.get(id)?.state === 'queued')
+      return
+    if (!jobs.isQuiet(id)) return 'idle'
+
+    const pending = cleanup?.values().next().value
+    if (pending !== undefined) {
+      const more = index(id, store => {
+        const slot = store.at(pending)
+        if (slot.hasPendingClear()) return slot.clearRows()
+        const payload = slot.stagedPayload()
+        return payload !== undefined && slot.discardPayload(payload)
+      })
+      if (!more) {
+        cleanup?.delete(pending)
+        if (cleanup?.size === 0) cleanups.delete(id)
+      }
+      if (more || cleanups.has(id) || sweep != null) return 'again'
+      return
+    }
+
+    if (sweep == null) return
+    if (sweep.after === undefined) {
+      const more = index(id, store => store.at(sweep.slot).sweepLegacyRows())
+      if (!more) sweep.after = 0
+    } else {
+      const after = sweep.after
+      sweep.after = index(id, store =>
+        store.at(sweep.slot).sweepLegacyPayloads(after)
+      )
+      if (sweep.after === undefined) {
+        if (sweep.slot === 1) sweeps.set(id, null)
+        else sweep.slot = 1
+      }
+    }
+    return 'again'
   }
 
   const firstUse = (id: SessionId): void => {
     if (closed || seen.has(id)) return
     seen.add(id)
+    queueSweep(id)
     request(id, true)
   }
 
@@ -1006,6 +1233,8 @@ export const createMessageTail = (
     const { from, last, point, newer } = range
     const entries: SharedEntry[] = []
     const raw = direction.raw === true ? true : 'slots'
+    const slice = timeSlice(view.beginYield)
+    await slice()
     if (legacy) {
       const start = point?.cursor ?? 0
       const project = createSharedProjection(
@@ -1017,7 +1246,11 @@ export const createMessageTail = (
       )
       let number = point?.entries ?? 0
       let work = 0
-      legacyWindow: for (const page of pages(view, start, last.page, raw)) {
+      // This projection depends on where a page ends, so it takes whole ones.
+      legacyWindow: for await (const page of wholePages(
+        readPages(view, start, last.page, raw),
+        slice
+      )) {
         if (raw !== true) rememberRawSlots(view, page)
         for (const entry of project.iterate({ ...view, entries: page }, true)) {
           if (number === last.entry) break legacyWindow
@@ -1027,16 +1260,12 @@ export const createMessageTail = (
             deliversEntry(entry, direction)
           )
             entries.push(entry)
-          if (++work === entryChunk) {
+          if (entry === undefined || ++work === entryChunk) {
             work = 0
-            const endYield = view.beginYield?.()
-            await setImmediate()
-            endYield?.()
+            await slice()
           }
         }
-        const endYield = view.beginYield?.()
-        await setImmediate()
-        endYield?.()
+        await slice()
       }
       if (number < last.entry)
         throw new UnreadableMessageTail(
@@ -1052,37 +1281,34 @@ export const createMessageTail = (
       const project = projection(id, point)
       let number = point?.entries ?? 0
       let work = 0
-      window: for (const page of pages(
+      window: for (const page of readPages(
         view,
         point?.cursor ?? 0,
         last.page,
         raw
       )) {
         if (raw !== true) rememberRawSlots(view, page)
-        for (const entry of projectPage(project, view, page)) {
-          // One look-ahead distinguishes a cut inside this row from a
-          // completed row without advancing the returned position further.
-          if (number === last.entry) break window
-          if (entry.seq === undefined) throw sequenceCapacity(id)
-          number++
-          if (number > from && deliversEntry(entry, direction))
-            entries.push(entry)
-          if (number === last.entry) {
-            covered = entry.seq
-            rowEnd =
-              rowEndSequence(Math.floor(covered / sequenceStride)) ?? covered
+        for (const row of page) {
+          for (const entry of projectPage(project, view, [row])) {
+            // One look-ahead distinguishes a cut inside this row from a
+            // completed row without advancing the returned position further.
+            if (number === last.entry) break window
+            if (entry.seq === undefined) throw sequenceCapacity(id)
+            number++
+            if (number > from && deliversEntry(entry, direction))
+              entries.push(entry)
+            if (number === last.entry) {
+              covered = entry.seq
+              rowEnd =
+                rowEndSequence(Math.floor(covered / sequenceStride)) ?? covered
+            }
+            // One row can release many held entries.
+            if (++work === entryChunk) {
+              work = 0
+              await slice()
+            }
           }
-          if (++work === entryChunk) {
-            work = 0
-            const endYield = view.beginYield?.()
-            await setImmediate()
-            endYield?.()
-          }
-        }
-        if (number < last.entry) {
-          const endYield = view.beginYield?.()
-          await setImmediate()
-          endYield?.()
+          await slice()
         }
       }
       if (covered === 0)
@@ -1094,12 +1320,36 @@ export const createMessageTail = (
     return { entries, older: from > 0, newer, through: covered }
   }
 
-  const requestReleases = (id: SessionId): void => {
-    // An index poll is demand, not a commit. It must not extend the quiet
-    // deadline or a consumer polling for readiness can prevent publication.
-    const alreadyRequested = releaseRequests.has(id)
-    releaseRequests.add(id)
-    if (!alreadyRequested || !jobs.isRunning(id)) request(id, true)
+  const requestReleases = (view: HistorySnapshot): void => {
+    const id = view.sessionId
+    const previous = releaseRequests.get(id)
+    if (
+      previous?.epoch === view.epoch &&
+      previous.revision > view.historyRevision
+    )
+      return
+    const same =
+      previous?.version === view.version && previous.epoch === view.epoch
+    const broken = brokenReleases.get(id)
+    if (
+      same &&
+      (previous.state === 'queued' ||
+        previous.state === 'running' ||
+        (previous.state === 'failed' && Date.now() < previous.retryAt) ||
+        (previous.state === 'complete' &&
+          broken?.version === view.version &&
+          !broken.pending))
+    )
+      return
+    releaseRequests.set(id, {
+      epoch: view.epoch,
+      version: view.version,
+      revision: view.historyRevision,
+      state: 'queued',
+      failures: same ? previous.failures : 0,
+      retryAt: 0
+    })
+    jobs.request(id, true)
   }
 
   const decodeRelease = <Value>(bytes: Uint8Array): Value => {
@@ -1122,29 +1372,43 @@ export const createMessageTail = (
   ) => {
     const through = rowEndSequence(view.historyRevision)
     if (through === undefined) throw sequenceCapacity(view.sessionId)
-    let slot: MessageTailSlot | undefined
-    const reading = host.withRecentReader(view.sessionId, async store => {
-      slot = store.slot
+    const done = foreground(view.sessionId)
+    queueSweep(view.sessionId)
+    const reading = host.withRecentReader(view.sessionId, async active => {
+      const typed = active.at(releaseCoverageSlot)
+      const store =
+        (typed.releases().through(view.epoch) ?? -1) >= through ? typed : active
       const index = store.releases()
       if ((index.through(view.epoch) ?? -1) < through) return undefined
 
       const bound = before ?? through + 1
-      const batch = 64
+      const slice = timeSlice()
+      let steps = 0
+      const pause = async () => {
+        // A small operation budget also caps repeated SQLite fetches and
+        // payload copies that individually finish inside the time budget.
+        if (++steps === 4) {
+          steps = 0
+          await setImmediate()
+        } else await slice()
+        assertOpen()
+      }
+      const batch = 16
+      type ReleaseKey = Omit<TailRelease, 'value'>
       const streams = [...new Set(types)].map(type => ({
         type,
         bound,
-        entries: [] as TailRelease[],
+        entries: [] as ReleaseKey[],
         more: true
       }))
-      const selected: TailRelease[] = []
+      const selected: ReleaseKey[] = []
       for (;;) {
         for (const source of streams) {
           if (source.more && source.entries.length === 0) {
             source.entries = index.before(source.type, raw, source.bound, batch)
             source.more = source.entries.length === batch
             source.bound = source.entries.at(-1)?.seq ?? source.bound
-            await setImmediate()
-            assertOpen()
+            await pause()
           }
         }
         let latest: (typeof streams)[number] | undefined
@@ -1153,6 +1417,7 @@ export const createMessageTail = (
             latest = stream
         if (latest === undefined) break
         selected.push(latest.entries.shift()!)
+        await pause()
         if (selected.length > count) break
       }
       const older = selected.length > count
@@ -1165,9 +1430,18 @@ export const createMessageTail = (
 
       const entries: SharedEntry[] = []
       const replayed = new Map<number, SharedEntry>()
-      const needed = new Set(
-        selected.filter(item => item.mode === 'replay').map(item => item.seq)
-      )
+      const needed = new Set<number>()
+      let lastReplayRow = 0
+      for (const release of selected) {
+        if (release.mode === 'replay') {
+          needed.add(release.seq)
+          lastReplayRow = Math.max(
+            lastReplayRow,
+            Math.floor(release.seq / sequenceStride)
+          )
+        }
+        await pause()
+      }
       const restoreReplay = async (seq: number) => {
         const row = Math.floor(seq / sequenceStride)
         const point = await store.checkpointAtOrBefore(
@@ -1181,24 +1455,19 @@ export const createMessageTail = (
             'A typed entry has no compatible replay checkpoint.'
           )
         const project = projection(view.sessionId, point)
+        const start = point?.cursor ?? 0
+        const end = Math.min(start + releaseReplayRows, lastReplayRow)
         let work = 0
-        for (const page of pages(
-          view,
-          point?.cursor ?? 0,
-          row,
-          raw ? true : 'slots'
-        )) {
+        for (const page of pages(view, start, end, raw ? true : 'slots', 8)) {
           for (const entry of projectPage(project, view, page)) {
             if (entry.seq !== undefined && needed.has(entry.seq))
               replayed.set(entry.seq, entry)
-            if (++work === entryChunk) {
+            if (++work === 16) {
               work = 0
-              await setImmediate()
-              assertOpen()
+              await pause()
             }
           }
-          await setImmediate()
-          assertOpen()
+          await pause()
         }
       }
       const rawByRow = new Map<
@@ -1206,15 +1475,18 @@ export const createMessageTail = (
         { frame: Extract<SharedEntry, { type: 'raw' }>; offset: number }[]
       >()
       for (const release of selected) {
-        if (release.mode !== 'raw' || release.value === null) continue
+        if (release.mode !== 'raw') continue
+        const value = index.value(release.seq)
+        if (value === undefined) continue
         const { frame, position, offset } = decodeRelease<{
           frame: Extract<SharedEntry, { type: 'raw' }>
           position: number
           offset: number
-        }>(release.value)
+        }>(value)
         const group = rawByRow.get(position)
         if (group === undefined) rawByRow.set(position, [{ frame, offset }])
         else group.push({ frame, offset })
+        await pause()
       }
       const rawEntries = new Map<number, SharedEntry>()
       for (const [position, references] of rawByRow) {
@@ -1245,26 +1517,37 @@ export const createMessageTail = (
             ...(saved.label === undefined ? {} : { label: saved.label }),
             frame: saved.frame
           })
+          await pause()
         }
       }
-      for (const release of selected.reverse()) {
+      for (let i = selected.length - 1; i >= 0; i--) {
+        const release = selected[i]!
         let entry: SharedEntry | undefined
         if (release.mode === 'replay') {
           if (!replayed.has(release.seq)) await restoreReplay(release.seq)
           entry = replayed.get(release.seq)
-        } else if (release.value !== null) {
-          switch (release.mode) {
-            case 'inline':
-              entry = decodeRelease<SharedEntry>(release.value)
-              break
-            case 'raw':
-              entry = rawEntries.get(release.seq)
-              break
-            case 'payload': {
-              const size = decodeRelease<number>(release.value)
-              const bytes = await index.payload(release.seq, size, assertOpen)
-              if (bytes !== undefined) entry = decodeRelease<SharedEntry>(bytes)
-              break
+        } else if (release.mode === 'raw') {
+          entry = rawEntries.get(release.seq)
+        } else {
+          const value = index.value(release.seq)
+          if (value !== undefined && release.mode === 'inline')
+            entry = decodeRelease<SharedEntry>(value)
+          else if (value !== undefined) {
+            const size = decodeRelease<number>(value)
+            const bytes = await index.payload(
+              release.seq,
+              size,
+              assertOpen,
+              pause
+            )
+            // Give a multi-chunk value a fresh turn for its final decode.
+            if (bytes !== undefined) {
+              if (bytes.byteLength > releasePayloadChunk) {
+                await setImmediate()
+                steps = 0
+                assertOpen()
+              } else await pause()
+              entry = decodeRelease<SharedEntry>(bytes)
             }
           }
           if (
@@ -1283,18 +1566,25 @@ export const createMessageTail = (
             'Could not reconstruct an indexed typed entry.'
           )
         entries.push(entry)
+        await pause()
       }
       return { entries, older, newer }
     })
-    return reading.catch(error => {
-      if (!(error instanceof UnreadableMessageTail) || slot === undefined)
-        throw error
-      invalid.set(view.sessionId, { slot, version: view.version })
-      views.delete(view.sessionId)
-      requestReleases(view.sessionId)
-      committed(view.sessionId)
-      return undefined
-    })
+    return reading
+      .catch(error => {
+        if (!(error instanceof UnreadableMessageTail)) throw error
+        // One attempt to replace a damaged derived index for this snapshot.
+        // A corrupt source must not trigger an unending rebuild on each poll.
+        if (brokenReleases.get(view.sessionId)?.version !== view.version) {
+          brokenReleases.set(view.sessionId, {
+            version: view.version,
+            pending: true
+          })
+          releaseRequests.delete(view.sessionId)
+        }
+        return undefined
+      })
+      .finally(done)
   }
 
   const extendForRead = async (
@@ -1314,27 +1604,27 @@ export const createMessageTail = (
     const project = projection(view.sessionId, head, false, false)
     const through = view.through ?? view.historyRevision
     const raw = direction.raw === true ? true : 'slots'
-    for (const page of pages(view, head.cursor, through, raw)) {
+    const slice = timeSlice(view.beginYield)
+    let work = 0
+    await slice()
+    assertOpen()
+    for (const page of readPages(view, head.cursor, through, raw)) {
       assertOpen()
       if (raw !== true) rememberRawSlots(view, page)
       tail.cursor = page.at(-1)?.cursor.entry ?? tail.cursor
-      let work = 0
-      for (const entry of projectPage(project, view, page)) {
-        if (entry.seq === undefined) throw sequenceCapacity(view.sessionId)
-        const message = addEntry(tail, entry)
-        if (message !== undefined) messages.push(message)
-        if (++work === entryChunk) {
-          work = 0
-          const endYield = view.beginYield?.()
-          await setImmediate()
-          endYield?.()
-          assertOpen()
+      for (const row of page) {
+        for (const entry of projectPage(project, view, [row])) {
+          if (entry.seq === undefined) throw sequenceCapacity(view.sessionId)
+          const message = addEntry(tail, entry)
+          if (message !== undefined) messages.push(message)
+          if (++work === entryChunk) {
+            work = 0
+            await slice()
+            assertOpen()
+          }
         }
-      }
-      if (tail.cursor < through) {
-        const endYield = view.beginYield?.()
-        await setImmediate()
-        endYield?.()
+        await slice()
+        assertOpen()
       }
     }
     return { tail, messages }
@@ -1554,6 +1844,11 @@ export const createMessageTail = (
       closed = true
       observedSlots.clear()
       releaseRequests.clear()
+      releaseViews.clear()
+      brokenReleases.clear()
+      tailRequested.clear()
+      sweeps.clear()
+      cleanups.clear()
       const finished = jobs.close()
       await activeSaver?.close()
       await finished
@@ -1583,6 +1878,11 @@ export const createMessageTail = (
       observedSlots.delete(id)
       jobs.forget(id)
       releaseRequests.delete(id)
+      releaseViews.delete(id)
+      brokenReleases.delete(id)
+      tailRequested.delete(id)
+      sweeps.delete(id)
+      cleanups.delete(id)
       views.delete(id)
       invalid.delete(id)
     }

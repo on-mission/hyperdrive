@@ -14,8 +14,8 @@ import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { serialize } from 'node:v8'
 import { Worker } from 'node:worker_threads'
-import { expect, test } from 'vitest'
-import type { SessionId } from '../../events/values.js'
+import { expect, test, vi } from 'vitest'
+import type { JsonValue, SessionId } from '../../events/values.js'
 import { HyperFailure } from '../../failure.js'
 import type { Incarnation, RequestId, SourceKey } from '../../keeper/record.js'
 import { incarnation, stdio } from '../../test/fake-keeper.js'
@@ -29,6 +29,73 @@ import {
 } from '../session-store.js'
 
 const testSession = 'session' as SessionId
+
+test('slow appends report store spans and extended SQLite errors without saved payloads', () => {
+  const directory = mkdtempSync(join(testTempRoot(), 'hyper-write-spans-'))
+  const store = DurableSessionStore.create(
+    directory,
+    {
+      sessionId: testSession,
+      providerId: 'fake',
+      bodyVersion: 1,
+      settings: {},
+      incarnation,
+      declaredTools: { tools: [], hash: 'empty' }
+    },
+    true
+  )
+  const report = vi.fn()
+  const clock = vi.spyOn(performance, 'now')
+  try {
+    clock.mockReturnValue(10)
+    store.appendHistory(
+      'fast',
+      [{ id: 'fast', text: 'private fixture contents' }],
+      report
+    )
+    expect(report).not.toHaveBeenCalled()
+    let now = 0
+    clock.mockImplementation(() => {
+      now += 100
+      return now
+    })
+    store.appendHistory(
+      'slow',
+      [{ id: 'slow', text: 'private fixture contents' }],
+      report
+    )
+    expect(report).toHaveBeenCalledExactlyOnceWith({
+      sessionId: testSession,
+      message: expect.stringMatching(
+        /connectionId=\d+ .*journalMode=persist openMs=.+ beginSqlMs=100\.0 rawInsertMs=0\.0 mainInsertMs=100\.0 lookupInsertMs=100\.0 commitSqlMs=100\.0$/u
+      )
+    })
+    const db = new DatabaseSync(join(directory, 'session.sqlite'))
+    try {
+      db.exec(
+        "CREATE TRIGGER fail_history BEFORE INSERT ON history BEGIN SELECT raise(ABORT, 'private error'); END"
+      )
+    } finally {
+      db.close()
+    }
+    expect(() =>
+      store.appendHistory(
+        'failed',
+        [{ id: 'failed', text: 'private fixture contents' }],
+        report
+      )
+    ).toThrow()
+    expect(report.mock.lastCall?.[0].message).toMatch(
+      /sqliteExtendedCode=1811/u
+    )
+    for (const [message] of report.mock.calls)
+      expect(message.message).not.toContain('private')
+  } finally {
+    clock.mockRestore()
+    store.close()
+    rmSync(directory, { recursive: true, force: true })
+  }
+})
 
 test('stores keep their rollback journal between commits', () => {
   const directory = mkdtempSync(join(testTempRoot(), 'hyper-journal-'))
@@ -203,7 +270,8 @@ test('the durable store reopens cursor, output, settled state and ledger togethe
     } finally {
       first.close()
     }
-    const second = DurableSessionStore.open<null>(directory)
+    let second: DurableSessionStore<null> | undefined =
+      DurableSessionStore.open<null>(directory)
     try {
       expect(second.definition).toEqual(definition)
       expect(second.pumpStore()).toMatchObject({
@@ -226,12 +294,15 @@ test('the durable store reopens cursor, output, settled state and ledger togethe
           raw: [{ key: rawKey }]
         }
       ])
+      second.close()
+      second = undefined
       const db = new DatabaseSync(join(directory, 'session.sqlite'))
       try {
         db.prepare('UPDATE history_raw SET value = ?').run(Buffer.from([0]))
       } finally {
         db.close()
       }
+      second = DurableSessionStore.open<null>(directory)
       expect(second.history(false)).toMatchObject([
         { batch: { display: [{ key: displayKey }], raw: [] } }
       ])
@@ -251,6 +322,8 @@ test('the durable store reopens cursor, output, settled state and ledger togethe
         }
       ])
       second.appendHistory('later', [{ type: 'notice', id: 'later' }])
+      second.close()
+      second = undefined
       const corrupt = new DatabaseSync(join(directory, 'session.sqlite'))
       try {
         corrupt
@@ -259,6 +332,7 @@ test('the durable store reopens cursor, output, settled state and ledger togethe
       } finally {
         corrupt.close()
       }
+      second = DurableSessionStore.open<null>(directory)
       const history = second.history(false)
       expect(history[1]).toMatchObject({
         cursor: { entry: 2 },
@@ -273,7 +347,7 @@ test('the durable store reopens cursor, output, settled state and ledger togethe
         ]
       })
       expect(history[2]).toMatchObject({ change: { id: 'later' } })
-      expect(() => second.commandEvents('selected')).toThrow(
+      expect(() => second!.commandEvents('selected')).toThrow(
         expect.objectContaining({
           constructor: HistoryDecodeError,
           position: 2,
@@ -285,7 +359,7 @@ test('the durable store reopens cursor, output, settled state and ledger togethe
         state: 'dispatched'
       })
     } finally {
-      second.close()
+      second?.close()
     }
   } finally {
     rmSync(directory, { recursive: true, force: true })
@@ -556,14 +630,15 @@ test('a replayed attribution recovers only a written pending prompt against save
 test('a damaged raw change retains its envelope through every history reader', () => {
   const directory = mkdtempSync(join(testTempRoot(), 'hyper-raw-change-'))
   try {
-    const store = DurableSessionStore.create(directory, {
-      sessionId: 'session' as SessionId,
-      providerId: 'fake',
-      bodyVersion: 1,
-      settings: {},
-      incarnation,
-      declaredTools: { tools: [], hash: 'empty' }
-    })
+    let store: DurableSessionStore<JsonValue> | undefined =
+      DurableSessionStore.create(directory, {
+        sessionId: 'session' as SessionId,
+        providerId: 'fake',
+        bodyVersion: 1,
+        settings: {},
+        incarnation,
+        declaredTools: { tools: [], hash: 'empty' }
+      })
     try {
       const before = store.historyTail()
       const raw = {
@@ -576,6 +651,8 @@ test('a damaged raw change retains its envelope through every history reader', (
         frame: { text: 'fixture output' }
       }
       store.appendHistory('raw-change', [raw])
+      store.close()
+      store = undefined
       const db = new DatabaseSync(join(directory, 'session.sqlite'))
       try {
         db.prepare('UPDATE history_raw SET value = ? WHERE position = 1').run(
@@ -584,6 +661,7 @@ test('a damaged raw change retains its envelope through every history reader', (
       } finally {
         db.close()
       }
+      store = DurableSessionStore.open<JsonValue>(directory)
       store.appendHistory('later', [{ type: 'notice', id: 'later' }])
       for (const entries of [
         store.history(true),
@@ -603,7 +681,7 @@ test('a damaged raw change retains its envelope through every history reader', (
         ])
       }
     } finally {
-      store.close()
+      store?.close()
     }
   } finally {
     rmSync(directory, { recursive: true, force: true })

@@ -1,5 +1,6 @@
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { acquireHostLock, type HostLock } from './host-lock.js'
+import { beginStartup } from './startup-phases.js'
 
 /** Whether the host is open, and what is cancelled when it closes. */
 export const createLifecycle = (directory: string) => {
@@ -61,11 +62,17 @@ export const createLifecycle = (directory: string) => {
       const controller = new AbortController()
       attachController = controller
       const task = (async () => {
-        const acquired = await acquireHostLock(
-          directory,
-          lockTimeoutMs,
-          controller.signal
-        )
+        const endLease = beginStartup('folder-lease')
+        let acquired: Awaited<ReturnType<typeof acquireHostLock>>
+        try {
+          acquired = await acquireHostLock(
+            directory,
+            lockTimeoutMs,
+            controller.signal
+          )
+        } finally {
+          endLease?.()
+        }
         if ('heldBy' in acquired) return acquired
         ownership = acquired.lock
         controller.signal.throwIfAborted()

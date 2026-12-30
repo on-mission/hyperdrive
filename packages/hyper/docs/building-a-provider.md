@@ -10,7 +10,7 @@ Someone building on Hyper can swap your harness in for Codex or Claude and every
 
 ## What you write
 
-Export one plain object that fits `Provider` from `src/providers/<id>/`. Codex talks directly to a CLI. Claude runs an SDK in a worker. Use the corresponding provider as a reference. The factory and public exports live in `index.ts`. Use `launch.ts` for process setup, `driver.ts` for encoding, `fold.ts` for replay and event mapping, `state.ts` for shared state, `services.ts` for provider services, and `test/` for tests and fixtures.
+Export one plain object that fits `Provider`. The types and helpers for writing one come from `@on-mission/hyperdrive/provider`. A provider in this repository lives in `src/providers/<id>/`. Codex talks directly to a CLI. Claude runs an SDK in a worker. Use the corresponding provider as a reference. The factory and public exports live in `index.ts`. Use `launch.ts` for process setup, `driver.ts` for encoding, `fold.ts` for replay and event mapping, `state.ts` for shared state, `services.ts` for provider services, and `test/` for tests and fixtures.
 
 | Part | Its job |
 |---|---|
@@ -52,6 +52,7 @@ A `compaction.started` event must name a turn that has already started, or use `
 13. **Continue only on the harness's own path.** Declare `support.continueTurn` as `false` unless your harness can carry on a cut-off turn with no new message. If it can, encode the `continue` command as that request and nothing else: never an empty or made-up message. Mark the turn that follows `startedBy: { kind: 'continue', turnId }` with the `turnId` the command gave you. When the harness has nothing to continue, refuse with kind `invalid-request` and its own code in `vendorCode`: from `encode` when you can tell beforehand, or with `prompt-rejected` and its `failure` when the harness tells you after the write. A refused continue starts no turn.
 14. **Goals in the harness's own form.** Declare `support.goals` as `false` unless your harness has a goal the consumer can set. If it has, encode `set-goal`, `pause-goal`, `resume-goal` and `clear-goal` as its own call or typed command, and answer each with `goal-result` once the harness has taken it: the goal it answered with, or `null`, and the turn the request ran as when it is one; or its refusal. Report each goal frame the harness sends as one `goal.updated` or `goal.cleared`, with its goal in `raw`, and only where you declare `state`. Record every turn the harness starts for the goal as `startedBy: { kind: 'vendor' }`. Refuse what you don't declare (`goalPause`, `goalTokenBudget`): a budget is never dropped. If your harness takes a pause or clear for a conversation it has not loaded, list those commands in your agent's `beforeResume`: a call for a stopped agent then arrives as `StartInput.beforeResume`; send it before you resume the conversation, resume after its answer, and answer it with `goal-result`.
 15. **Tool changes stay in place.** Apply `setHostTools()` within the same conversation or surface the refusal. An empty session can accept the tool list for its first conversation.
+16. **Never print.** Don't write to the process's stdout or stderr. Hyper hands `configure` a `report` function for a problem no call returns: it reaches the consumer's own, and nobody when they gave none.
 
 ### A pending handoff, and commands typed as messages
 
@@ -59,7 +60,7 @@ After a switch, restore or summarize, Hyper holds a handoff text that goes with 
 
 - **By default Hyper puts it in front of the prompt's text,** with a blank line between. Your driver needs to do nothing, and the handoff is never dropped.
 - **Declare `handoffAsItem: true` on your driver to take it as an item of its own.** A `prompt` or `prompt-batch` then carries the handoff as `context` and every message's `text` unchanged. Send `context` as a separate content block or input item in front of the first message. (Without the declaration, a batch has the handoff in front of its first message's text. This changed: a batch used to carry the handoff as `context` for every driver. A provider that reads `context` from a batch and does not declare `handoffAsItem` now finds the handoff in the first message's text instead; to keep receiving it as `context`, declare the flag.) Do this when your harness reads something from the start of the message's text, such as a `/command`: joined in front, the handoff would hide it.
-- **If your harness runs its own commands from a message's text,** say so with `support.commandsFromText: true` and give the rule as `startsCommand(text)` on the provider: true when this text, sent alone, would run a command. Hyper then sends such a queued message as a turn of its own and never in one request with other messages. Without the function, queued messages are batched as `queuedPromptFormat` allows. If the function throws, the message is treated as not a command.
+- **If your harness runs its own commands from a message's text,** say so with `support.commandsFromText: true` and give the rule as `startsCommand(text)` on the provider: true when this text, sent alone, would run a command. Hyper then sends such a queued message as a turn of its own and never in one request with other messages. Without the function, queued messages are batched as `queuedPromptFormat` allows. Leave it out when a command works anywhere in the text, as Codex's `$name` does. If the function throws, the message is treated as not a command.
 
 **The one exception:** remove the API-key and base-URL variables from the environment, using the account and backend variable list for your harness.
 
@@ -80,4 +81,4 @@ You also write, for your own harness:
 - Never commit raw recordings, account details or machine paths.
 - After a live run, check that no agent was left running.
 
-Set `agent.unconfirmedSteer: 'missed'` only if the harness confirms every steer it takes. Hyper will hold an unconfirmed queued message for delivery again once that agent is gone.
+Set `agent.steerMayStaySilent: true` if the harness may accept a steer and never report it again. Stop then doesn't wait for that report once the interrupted turn has ended.

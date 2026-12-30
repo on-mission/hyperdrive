@@ -6,7 +6,7 @@ import { claude } from '../index.js'
 import { required } from './required.js'
 
 test('fold retains finished turn fork points across settled body and correlates SDK result', async () => {
-  const bundle = claude()
+  const bundle = claude({ clientName: 'Hyper' })
   const keeper = new FakeKeeper()
   const writer = keeper.connect()
   await writer.identify()

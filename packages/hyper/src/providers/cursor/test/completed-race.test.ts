@@ -6,7 +6,7 @@ import { FakeKeeper, incarnation, stdio } from '../../../test/fake-keeper.js'
 import { cursor } from '../index.js'
 
 test('a successful SDK finish stays completed even after a mid-turn stop note', async () => {
-  const bundle = cursor()
+  const bundle = cursor({ clientName: 'Hyper' })
   const start = {
     nodeBinary: process.execPath,
     mode: 'new' as const,

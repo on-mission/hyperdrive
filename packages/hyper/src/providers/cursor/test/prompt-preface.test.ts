@@ -4,7 +4,7 @@ import { incarnation } from '../../../test/fake-keeper.js'
 import { cursor } from '../index.js'
 
 test('prompt encode joins context and the composed text', () => {
-  const bundle = cursor()
+  const bundle = cursor({ clientName: 'Hyper' })
   const state = bundle.agent.fold.initial({
     nodeBinary: process.execPath,
     mode: 'new',

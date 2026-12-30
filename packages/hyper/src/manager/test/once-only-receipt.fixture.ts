@@ -17,15 +17,17 @@ registerHooks({
     const loaded = nextLoad(url, context)
     if (role !== 'a' || !url.endsWith('/manager/routing.ts')) return loaded
     const source = String(loaded.source)
+    // Match the settled-send write across indentation and timing changes.
     const marker =
-      "      record(\n        sessionId,\n        {\n          type: 'command',\n          command: 'send',\n          state: 'settled',\n          commandId: id,\n          result"
-    if (!source.includes(marker)) throw new Error('Receipt gate not found')
+      /record\(\s*sessionId,\s*\{\s*type: 'command',\s*command: 'send',\s*state: 'settled',\s*commandId: id,\s*result\s*\}/u
+    if (!marker.test(source)) throw new Error('Receipt gate not found')
     return {
       ...loaded,
       source: source.replace(
         marker,
-        "      if (id === 'original') { process.send?.({type: 'before-result'}); process.kill(process.pid, 'SIGSTOP') }\n" +
-          marker
+        matched =>
+          "if (id === 'original') { process.send?.({type: 'before-result'}); process.kill(process.pid, 'SIGSTOP') }\n" +
+          matched
       )
     }
   }
@@ -60,7 +62,6 @@ const provider = {
             family: null,
             version: null,
             displayName: 'Fixture',
-            recommended: true,
             contextWindow: null,
             options: []
           }
@@ -81,13 +82,13 @@ if (role === 'a') {
     provider: 'codex',
     model: 'fixture-model',
     folder: root,
-    text: ''
+    prompt: ''
   })
   await manager.send({
     queue: false,
     ...session,
     commandId: 'original',
-    text: 'hello'
+    prompt: 'hello'
   })
   throw new Error('The receipt gate did not stop the first host')
 }
@@ -109,13 +110,13 @@ try {
     queue: false,
     ...session,
     commandId: 'second',
-    text: 'second'
+    prompt: 'second'
   })
   await waitTurns(2)
   await manager.summarize({
     ...session,
-    direction: 'up',
-    at: { turnId: TurnId.nth(2) },
+
+    above: { turnId: TurnId.nth(2) },
     summary: 'Remember hello.'
   })
   await manager.detach()
@@ -124,7 +125,7 @@ try {
     queue: false,
     ...session,
     commandId: 'original',
-    text: 'hello'
+    prompt: 'hello'
   })
   process.send?.({ type: 'done', result })
 } finally {

@@ -6,6 +6,6 @@
 
 # Type Alias: ContinueTurnResult
 
-> **ContinueTurnResult** = `"started"` \| `"handed-over"`
+> **ContinueTurnResult** = `"handed-over"` \| `"started"`
 
 What is known when `continueTurn()` resolves.

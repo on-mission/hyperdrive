@@ -4,7 +4,7 @@ import type { TurnId } from '../../events/turn-id.js'
 import type { SourceKey } from '../../keeper/record.js'
 import { projectHistoryInPages } from '../history.js'
 import { readConversation } from '../index.js'
-import { planSummary, summarizeRange } from '../summarize.js'
+import { summarizeRange } from '../summarize.js'
 import {
   extendTurnIndex,
   readTurnWindow,
@@ -14,8 +14,16 @@ import {
 } from '../turn-index-cache.js'
 import { type ConversationPart, readTurns, turnsFromEntries } from '../turns.js'
 import { entry, turns } from './history-fixture.js'
+import { planSummary } from './plan-summary.js'
 import { fakeHost, name, sessionId } from './turn-index-fake-host.js'
 import { generated } from './turn-index-generator.js'
+
+/** A fixture whose saved rows are never rewritten. */
+const unchanged = () => ({
+  assertOpen: () => undefined,
+  check: () => true,
+  close: () => undefined
+})
 
 const collect = async (parts: AsyncIterable<ConversationPart>) => {
   const all: ConversationPart[] = []
@@ -593,6 +601,8 @@ test('after a relaunch, summarizing above an old message still forks', async () 
   const host = {
     readHistory: () => snapshot(),
     historySnapshot: () => snapshot(),
+    prepareHistory: async () => undefined,
+    guardHistoryEpoch: unchanged,
     *historyPages(
       view: { segments: readonly { last: number }[] },
       options: { after?: { entry: number } } = {}
@@ -614,6 +624,7 @@ test('after a relaunch, summarizing above an old message still forks', async () 
       if (fresh) table.clear()
       for (const row of written) table.set(row.id, structuredClone(row.value))
     },
+    forksAsItIs: async () => true,
     sessionSnapshot: () => ({
       idle: true,
       agentGone: false,
@@ -708,6 +719,8 @@ test('a windowed summary keeps the saved model and settings', async () => {
   const host = {
     readHistory: () => snapshot(),
     historySnapshot: () => snapshot(),
+    prepareHistory: async () => undefined,
+    guardHistoryEpoch: unchanged,
     *historyPages(
       view: { segments: readonly { last: number }[] },
       options: { after?: { entry: number } } = {}
@@ -729,6 +742,7 @@ test('a windowed summary keeps the saved model and settings', async () => {
       if (fresh) table.clear()
       for (const row of written) table.set(row.id, structuredClone(row.value))
     },
+    forksAsItIs: async () => false,
     sessionSnapshot: () => ({
       idle: true,
       agentGone: true,
@@ -824,6 +838,8 @@ test('a window and its fork share one snapshot when a row is appended', async ()
         ? viewOf(1, entries.length)
         : viewOf(snaps, withAppend.length)
     },
+    prepareHistory: async () => undefined,
+    guardHistoryEpoch: unchanged,
     *historyPages(
       view: { historyRevision: number; segments: readonly { last: number }[] },
       options: { after?: { entry: number } } = {}
@@ -846,6 +862,7 @@ test('a window and its fork share one snapshot when a row is appended', async ()
       for (const item of written)
         table.set(item.id, structuredClone(item.value))
     },
+    forksAsItIs: async () => true,
     sessionSnapshot: () => ({
       idle: true,
       agentGone: false,
@@ -1059,6 +1076,8 @@ test('a forkable window folds a rebound in its tail without reading the log agai
       return snapshot()
     },
     historySnapshot: () => snapshot(),
+    prepareHistory: async () => undefined,
+    guardHistoryEpoch: unchanged,
     *historyPages(
       view: { segments: readonly { last: number }[] },
       options: { after?: { entry: number } } = {}
@@ -1082,6 +1101,7 @@ test('a forkable window folds a rebound in its tail without reading the log agai
       if (fresh) table.clear()
       for (const row of written) table.set(row.id, structuredClone(row.value))
     },
+    forksAsItIs: async () => true,
     sessionSnapshot: () => ({
       idle: true,
       agentGone: false,
@@ -1116,65 +1136,6 @@ test('a forkable window folds a rebound in its tail without reading the log agai
     text: null,
     reason: 'A fork of the source agent is unavailable.'
   })
-})
-
-test('a summary range without a window refreshes the fork revision', async () => {
-  const definition = {
-    sessionId,
-    providerId: 'fake' as const,
-    incarnation: 'binding',
-    settings: { model: 'm' },
-    declaredTools: { hash: 'none', tools: [] },
-    bodyVersion: 1
-  }
-  const entries = turns(['one']).map((change, index) => ({
-    type: 'change' as const,
-    cursor: { entry: index + 1, eventIndex: null as null },
-    incarnation: definition.incarnation,
-    definition,
-    resume: undefined,
-    change
-  }))
-  let reads = 0
-  let revision: number | undefined
-  const host = {
-    readHistory: () => {
-      reads++
-      return {
-        sessionId,
-        historyRevision: reads,
-        definition,
-        resume: { vendorSessionId: 'vendor' },
-        entries
-      }
-    },
-    sessionSnapshot: () => ({
-      idle: true,
-      agentGone: false,
-      pendingHandoff: null
-    }),
-    cleanupWork: <T>(action: () => Promise<T>) => action(),
-    interactiveRequest: () => undefined,
-    createSession: async (input: {
-      start?: { expected?: { historyRevision: number } }
-    }) => {
-      revision = input.start?.expected?.historyRevision
-      throw new Error('fork started')
-    },
-    send: async () => {
-      throw new Error('sent')
-    },
-    deleteScratch: async () => ({ status: 'deleted' }),
-    deleteSession: async () => ({})
-  }
-  const result = await summarizeRange(
-    host as never,
-    { sessionId, fallback: false },
-    { sessionDirectory: () => '', scratchTarget: async source => source }
-  )
-  expect(result).toMatchObject({ text: null, reason: 'fork started' })
-  expect(reads).toBe(2)
-  expect(revision).toBe(2)
 })
 
 test('a warm summary above a message decodes only the window', async () => {
@@ -1240,6 +1201,8 @@ test('a warm summary above a message decodes only the window', async () => {
   const host = {
     readHistory: () => snapshot(),
     historySnapshot: () => snapshot(),
+    prepareHistory: async () => undefined,
+    guardHistoryEpoch: unchanged,
     *historyPages(
       view: { segments: readonly { last: number }[] },
       options: { after?: { entry: number } } = {}
@@ -1262,6 +1225,7 @@ test('a warm summary above a message decodes only the window', async () => {
       if (fresh) table.clear()
       for (const row of written) table.set(row.id, structuredClone(row.value))
     },
+    forksAsItIs: async () => false,
     sessionSnapshot: () => ({
       idle: true,
       agentGone: true,
@@ -1408,6 +1372,8 @@ test('a warm summary after a relaunch uses the new incarnation settings', async 
   const host = {
     readHistory: () => snapshot(),
     historySnapshot: () => snapshot(),
+    prepareHistory: async () => undefined,
+    guardHistoryEpoch: unchanged,
     *historyPages(
       view: { segments: readonly { last: number }[] },
       options: { after?: { entry: number } } = {}
@@ -1428,6 +1394,7 @@ test('a warm summary after a relaunch uses the new incarnation settings', async 
       if (fresh) table.clear()
       for (const row of written) table.set(row.id, structuredClone(row.value))
     },
+    forksAsItIs: async () => false,
     sessionSnapshot: () => ({
       idle: true,
       agentGone: true,

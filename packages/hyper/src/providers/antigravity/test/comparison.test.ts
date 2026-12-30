@@ -274,7 +274,7 @@ const run = async (scenario: Scenario): Promise<Record<string, unknown>[]> => {
       model: 'gemini-4-carbon',
       settings: { effort: 'medium' },
       commandId: 'first',
-      text: scenario.text
+      prompt: scenario.text
     })
     const entries: Entry[] = []
     let acted = false

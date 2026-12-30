@@ -6,7 +6,7 @@
 
 # Type Alias: Role
 
-> **Role** = `"effort"` \| `"speed"` \| `"context"` \| `"permission"` \| `"interaction"`
+> **Role** = `"context"` \| `"permission"` \| `"effort"` \| `"interaction"` \| `"speed"`
 
 What an option controls, so an app can place it without knowing the
 provider.

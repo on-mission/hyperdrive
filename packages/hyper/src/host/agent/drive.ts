@@ -4,8 +4,10 @@ import type { AnyProvider as Provider } from '../../providers/contract.js'
 import type { Failed } from '../failed.js'
 import { type PumpEffects, pump } from '../pump.js'
 import type { PendingHandoff } from '../session-store.js'
+import { beginStartup } from '../startup-phases.js'
 import { slowWork, storeWork } from '../store-work.js'
 import type { LiveAgent } from './live.js'
+import { reportLost } from './report-lost.js'
 import { startInput } from './start-input.js'
 
 type PumpInput = Parameters<typeof pump>[0]
@@ -42,11 +44,26 @@ export const drive = async (
   }
 ): Promise<Failed | null> => {
   const { agent } = provider
-  const { store, keeper } = live
+  const { store } = live
   const start = startInput({ provider, store, socketRoot, nodeBinary })
   if ('failure' in start) return start
   // Reattaching within one host tenure still requires a new Keeper lease.
-  const identity = await keeper.identify()
+  const lost = new Set<unknown>()
+  const endedBy = (error: unknown): never => {
+    if (lost.has(error)) live.keeperLost = true
+    throw error
+  }
+  const keeper = reportLost(live.keeper, lost)
+  const endIdentify = beginStartup(
+    'keeper-identify',
+    store.definition.sessionId
+  )
+  let identity: Awaited<ReturnType<typeof keeper.identify>>
+  try {
+    identity = await keeper.identify().catch(endedBy)
+  } finally {
+    endIdentify?.()
+  }
   const recoverPromptStarts = (state: unknown) => {
     for (const { commandId, turnId } of agent.recoveredPromptStarts?.(state) ??
       []) {
@@ -82,6 +99,12 @@ export const drive = async (
     lastKeeper: () => live.lastKeeper,
     onRecordSaved: () => {
       live.recordSaved = true
+    },
+    onWatchLost: () => {
+      live.keeperLost = true
+    },
+    onRecordUnread: () => {
+      live.recordUnread = true
     },
     hasPendingHostOperations: () =>
       live.tools.any() || store.hasPendingDeferredCommands(),
@@ -134,7 +157,7 @@ export const drive = async (
           )
         } finally {
           finishActivity?.()
-          timing?.finish()
+          timing?.finish(undefined, undefined, store)
         }
         if (pending != null && store.state().pendingHandoff === null)
           onHandoffDelivered(pending)
@@ -161,7 +184,7 @@ export const drive = async (
         }
       }
     }
-  })
+  }).catch(endedBy)
   return 'failed' in result
     ? { failure: result.failed, options: result.options }
     : null

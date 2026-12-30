@@ -2,7 +2,8 @@ import { randomBytes } from 'node:crypto'
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { expect, inject, test } from 'vitest'
+import { expect, inject, test, vi } from 'vitest'
+import * as keeperClient from '../../keeper/client.js'
 import {
   connectKeeper,
   type KeeperClient,
@@ -74,7 +75,8 @@ test.skipIf(keeperBinary === null)(
       const processes = createKeeperProcesses({
         keeperBinary,
         nodeBinary: process.execPath,
-        socketRoot
+        socketRoot,
+        ownsFolder: () => true
       })
       await expect(processes.connect(join(directory, 'ended'))).resolves.toBe(
         null
@@ -83,6 +85,37 @@ test.skipIf(keeperBinary === null)(
       if (again === null) throw new Error('The newer Keeper reads as gone.')
       expect((await again.identify()).incarnation).toBe('newer-incarnation')
       again.close()
+
+      // A stopped Keeper whose pid passed on before its exit was seen: to a
+      // process that is no Keeper, then to the newer Keeper. Pid 1 is running
+      // and started in another second, the finest start macOS reports. Windows
+      // has no pid 1, and tells the test runner's start from the Keeper's.
+      const other = process.platform === 'win32' ? process.ppid : 1
+      for (const descriptor of [
+        { ...stale, keeper: { ...stale.keeper, pid: other } },
+        {
+          ...stale,
+          socketPath: current.socketPath,
+          keeper: { ...stale.keeper, pid: current.keeper.pid }
+        }
+      ]) {
+        const connect = vi
+          .spyOn(keeperClient, 'connectKeeper')
+          .mockResolvedValue({
+            descriptor,
+            identify: async () => ({ maxEpochSeen: 0, protocolVersion: 1 }),
+            acquire: async () => ({ epoch: 1 }),
+            stop: async () => {},
+            close() {}
+          } as never)
+        await processes.stopEnded(
+          'reused',
+          new AbortController().signal,
+          undefined
+        )
+        connect.mockRestore()
+        await expect(processes.exited('reused')).resolves.toBeUndefined()
+      }
     } finally {
       try {
         if (newer !== undefined) await stopTestKeeper(newer, 0)

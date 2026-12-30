@@ -24,7 +24,8 @@ import {
 } from '../events/schema.js'
 import type {
   AnswerQuestionInput,
-  DeclineQuestionInput
+  DeclineQuestionInput,
+  StoredSend
 } from '../events/send-input.js'
 import type { SessionView } from '../events/session-types.js'
 import type { Failure, SessionId } from '../events/values.js'
@@ -54,7 +55,7 @@ import type { QueuedPromptFormat } from '../providers/contract.js'
 import type { SessionManager as PublicManager } from './types.js'
 
 type Host = ReturnType<typeof createKeeperHost>
-type Input = Parameters<PublicManager['send']>[0]
+type Input = StoredSend
 
 /** An open ask: its request, public id, and questions when they could be read. */
 export type OpenAsk = {
@@ -105,7 +106,11 @@ const turnEndedBeforeWrite = (result: CommandResult): boolean =>
  * An act-now send while it runs. `ended` is set when it returns: `cancelled`
  * only when it was stopped before its message was written.
  */
-export type InFlightSend = { ended: 'cancelled' | 'other' | undefined }
+export type InFlightSend = {
+  ended: 'cancelled' | 'other' | undefined
+  snapshotMs?: number
+  directDeliveryMs?: number
+}
 
 class PromptTurnRunning extends Error {
   readonly turnId: string | null
@@ -143,7 +148,11 @@ export const checkCommandKind = (
 
 export const createRouting = (options: {
   host: Host
-  commandLog(sessionId: string, commandId: string): LogEntry[]
+  commandLog(
+    sessionId: string,
+    commandId: string,
+    countStores?: (count: number) => void
+  ): LogEntry[]
   hasHistoryEvent(sessionId: string, id: string): boolean
   append(sessionId: string, entry: LogEntry): void
   appendBatch(
@@ -495,235 +504,266 @@ export const createRouting = (options: {
     id: string,
     generation: number,
     retry: boolean,
-    settledPrompt = false
+    settledPrompt = false,
+    timing?: InFlightSend
   ): Promise<SendRoute> => {
-    const sessionId = input.sessionId as SessionId
-    const body = outgoingTextOf(input)
-    const steerId = privateCommandId(id, 'steer')
-    const stopRequested = () => generation !== generationForSend(sessionId)
-    let steerMissed = false
-    if (retry) {
-      if (options.phase() !== 'open')
-        throw new HyperFailure(
-          'hyper-unavailable',
-          'The session manager has released this folder.',
-          { sessionId }
-        )
-      const prompt = { type: 'prompt' as const, ...body }
-      const { entry, deferred, echoed, missing, active } =
-        await options.host.readCommand(sessionId, id, prompt)
-      if (
-        (entry?.command.type === 'prompt' || deferred !== undefined) &&
-        options.host.promptDelivery(sessionId, id).state === 'confirmed'
-      )
-        return 'started'
-      if (
-        deferred?.delivery === 'queued' &&
-        (entry === null ||
-          entry.unsubmitted === true ||
-          entry.result?.delivery === 'not-written')
-      ) {
-        if (active) return 'queued'
-        requireDelivery({ delivery: 'unknown' }, sessionId)
-      }
-      if (entry?.command.type === 'reply' || entry?.command.type === 'prompt') {
-        const command = entry.command
-        const sent = entry.result
-        if (entry.unsubmitted !== true && sent?.delivery !== 'not-written') {
-          if (entry.confirmsAnswers === true && sent?.refused === undefined) {
-            if (sent?.disposition === 'accepted') return 'answered'
-            throw new HyperFailure(
-              'other',
-              'The provider may have received the message; delivery is unknown.',
-              {
-                sessionId,
-                delivery: 'unknown',
-                cause: 'answer-outcome-unknown'
-              }
-            )
-          }
-          if (sent?.delivery === 'queued') {
-            if (
-              active &&
-              options.host.promptDelivery(sessionId, id).state !== 'unknown'
-            )
-              return 'queued'
-            requireDelivery({ delivery: 'unknown' }, sessionId)
-          }
-          if (sent === undefined)
-            requireDelivery({ delivery: 'unknown' }, sessionId)
-          else requireDelivery(sent, sessionId)
-        } else {
-          checkSendGeneration(sessionId, generation)
-          requireDelivery(
-            await options.host.send({ sessionId, id, command, stopRequested }),
-            sessionId
+    const directStarted =
+      settledPrompt && timing !== undefined ? performance.now() : undefined
+    try {
+      const sessionId = input.sessionId as SessionId
+      const body = outgoingTextOf(input)
+      const steerId = privateCommandId(id, 'steer')
+      const stopRequested = () => generation !== generationForSend(sessionId)
+      let steerMissed = false
+      if (retry) {
+        if (options.phase() !== 'open')
+          throw new HyperFailure(
+            'hyper-unavailable',
+            'The session manager has released this folder.',
+            { sessionId }
           )
+        const prompt = { type: 'prompt' as const, ...body }
+        const { entry, deferred, echoed, missing, active } =
+          await options.host.readCommand(sessionId, id, prompt)
+        if (
+          (entry?.command.type === 'prompt' || deferred !== undefined) &&
+          options.host.promptDelivery(sessionId, id).state === 'confirmed'
+        )
+          return 'started'
+        if (
+          deferred?.delivery === 'queued' &&
+          (entry === null ||
+            entry.unsubmitted === true ||
+            entry.result?.delivery === 'not-written')
+        ) {
+          if (active) return 'queued'
+          requireDelivery({ delivery: 'unknown' }, sessionId)
         }
-        return command.type === 'reply'
-          ? 'answered'
-          : promptRoute(sessionId, id, active !== false)
-      }
-      if (missing) requireDelivery({ delivery: 'unknown' }, sessionId)
-      if (deferred !== undefined) {
-        requireDelivery(deferred, sessionId)
-        return deferred.delivery === 'written'
-          ? promptRoute(sessionId, id, active !== false)
-          : 'queued'
-      }
-      if (echoed) requireDelivery({ delivery: 'unknown' }, sessionId)
-      if (settledPrompt) requireDelivery({ delivery: 'unknown' }, sessionId)
-      const priorSteer = await options.host.readCommand(sessionId, steerId)
-      if (priorSteer.entry !== null) {
-        const result = await options.host.steerHandover(
-          sessionId,
-          steerId,
-          true,
-          stopRequested
-        )
-        if (result.outcome === 'delivered') return 'steered'
-        checkSendGeneration(
-          sessionId,
-          generation,
-          steerWaitStopped,
-          result.outcome !== 'missed'
-        )
-        if (result.outcome !== 'missed')
-          throw unknownSteer('failure' in result ? result.failure : undefined)
-        steerMissed = true
-      }
-    }
-    if (options.phase() === 'releasing') {
-      requireDelivery(
-        await options.host.send({
-          sessionId,
-          id,
-          command: { type: 'prompt', ...body }
-        }),
-        sessionId
-      )
-      return 'queued'
-    }
-    if (options.question(sessionId) === undefined) {
-      const cancelled = Promise.withResolvers<void>()
-      cancelPromptWait.set(sessionId, cancelled.resolve)
-      try {
-        await options.host.waitForPendingPrompt(sessionId, cancelled.promise)
-      } finally {
-        cancelPromptWait.delete(sessionId)
-      }
-      checkSendGeneration(sessionId, generation)
-      if (options.phase() !== 'open')
-        throw new HyperFailure(
-          'hyper-unavailable',
-          'The session manager has released this folder.',
-          { sessionId }
-        )
-    }
-    const turnId =
-      options.question(sessionId) === undefined
-        ? options.host.sessionSnapshot({ sessionId }).activeTurnId
-        : null
-    if (turnId !== null) {
-      if (input.images?.length && !options.imageSteer(sessionId))
-        throw new PromptTurnRunning(turnId)
-      const steer = steerMissed
-        ? ({ delivery: 'not-written', steer: 'missed' } as const)
-        : await options.host.send({
+        if (
+          entry?.command.type === 'reply' ||
+          entry?.command.type === 'prompt'
+        ) {
+          const command = entry.command
+          const sent = entry.result
+          if (entry.unsubmitted !== true && sent?.delivery !== 'not-written') {
+            if (entry.confirmsAnswers === true && sent?.refused === undefined) {
+              if (sent?.disposition === 'accepted') return 'answered'
+              throw new HyperFailure(
+                'other',
+                'The provider may have received the message; delivery is unknown.',
+                {
+                  sessionId,
+                  delivery: 'unknown',
+                  cause: 'answer-outcome-unknown'
+                }
+              )
+            }
+            if (sent?.delivery === 'queued') {
+              if (
+                active &&
+                options.host.promptDelivery(sessionId, id).state !== 'unknown'
+              )
+                return 'queued'
+              requireDelivery({ delivery: 'unknown' }, sessionId)
+            }
+            if (sent === undefined)
+              requireDelivery({ delivery: 'unknown' }, sessionId)
+            else requireDelivery(sent, sessionId)
+          } else {
+            checkSendGeneration(sessionId, generation)
+            requireDelivery(
+              await options.host.send({
+                sessionId,
+                id,
+                command,
+                stopRequested
+              }),
+              sessionId
+            )
+          }
+          return command.type === 'reply'
+            ? 'answered'
+            : promptRoute(sessionId, id, active !== false)
+        }
+        if (missing) requireDelivery({ delivery: 'unknown' }, sessionId)
+        if (deferred !== undefined) {
+          requireDelivery(deferred, sessionId)
+          return deferred.delivery === 'written'
+            ? promptRoute(sessionId, id, active !== false)
+            : 'queued'
+        }
+        if (echoed) requireDelivery({ delivery: 'unknown' }, sessionId)
+        if (settledPrompt) requireDelivery({ delivery: 'unknown' }, sessionId)
+        const priorSteer = await options.host.readCommand(sessionId, steerId)
+        if (priorSteer.entry !== null) {
+          const result = await options.host.steerHandover(
             sessionId,
-            id: steerId,
-            owningTurnId: turnId,
-            command: { type: 'steer', ...body },
-            messageId: id,
+            steerId,
+            true,
             stopRequested
-          })
-      if (steer.steer === 'accepted') return 'steered'
-      checkSendGeneration(
-        sessionId,
-        generation,
-        steerWaitStopped,
-        steer.delivery !== 'not-written' && steer.steer !== 'missed'
-      )
-      if (steer.steer === 'missed') {
-        throw new PromptTurnRunning(turnId)
-      } else if (!turnEndedBeforeWrite(steer)) {
-        requireDelivery(steer, sessionId)
-        throw unknownSteer()
+          )
+          if (result.outcome === 'delivered') return 'steered'
+          checkSendGeneration(
+            sessionId,
+            generation,
+            steerWaitStopped,
+            result.outcome !== 'missed'
+          )
+          if (result.outcome !== 'missed')
+            throw unknownSteer('failure' in result ? result.failure : undefined)
+          steerMissed = true
+        }
       }
-    }
-    checkSendGeneration(sessionId, generation)
-    const question = options.question(sessionId)
-    if (question !== undefined) {
-      requireUserAnswer(input)
-      if (input.images?.length)
-        throw new HyperFailure(
-          'invalid-request',
-          'An image cannot answer an open question.',
-          { sessionId }
-        )
-      const unknownCause = options.host.questionConfirmsAnswers(
-        sessionId,
-        question
-      )
-        ? 'answer-outcome-unknown'
-        : undefined
-      const answer = textReply(sessionId, input.text)
-      const release = claimAnswer(sessionId, question, 'send')
-      let delivered = false
-      try {
+      if (options.phase() === 'releasing') {
         requireDelivery(
           await options.host.send({
             sessionId,
             id,
-            stopRequested,
-            command: {
-              type: 'reply',
-              request: question,
-              reply: answer,
-              ...(input.metadata === undefined
-                ? {}
-                : { metadata: input.metadata })
-            }
+            command: { type: 'prompt', ...body }
           }),
-          sessionId,
-          unknownCause
+          sessionId
         )
-        delivered = true
-      } finally {
-        release(delivered)
+        return 'queued'
       }
-      return 'answered'
-    }
-    const waitForStart =
-      queue(sessionId).queued.length > 0 ? { idleOnly: true as const } : {}
-    const beforePrompt = options.host.sessionSnapshot({ sessionId })
-    const prompt = await options.host.send({
-      sessionId,
-      id,
-      command: { type: 'prompt', ...body },
-      ...waitForStart,
-      stopRequested
-    })
-    if (
-      prompt.delivery === 'not-written' &&
-      prompt.refused?.code === 'turn-running'
-    ) {
+      if (options.question(sessionId) === undefined) {
+        const cancelled = Promise.withResolvers<void>()
+        cancelPromptWait.set(sessionId, cancelled.resolve)
+        try {
+          await options.host.waitForPendingPrompt(sessionId, cancelled.promise)
+        } finally {
+          cancelPromptWait.delete(sessionId)
+        }
+        checkSendGeneration(sessionId, generation)
+        if (options.phase() !== 'open')
+          throw new HyperFailure(
+            'hyper-unavailable',
+            'The session manager has released this folder.',
+            { sessionId }
+          )
+      }
+      let turnId: string | null = null
+      if (options.question(sessionId) === undefined) {
+        const started = timing === undefined ? 0 : performance.now()
+        turnId = options.host.sessionSnapshot({ sessionId }).activeTurnId
+        if (timing !== undefined)
+          timing.snapshotMs =
+            (timing.snapshotMs ?? 0) + performance.now() - started
+      }
+      if (turnId !== null) {
+        if (input.images?.length && !options.imageSteer(sessionId))
+          throw new PromptTurnRunning(turnId)
+        const steer = steerMissed
+          ? ({ delivery: 'not-written', steer: 'missed' } as const)
+          : await options.host.send({
+              sessionId,
+              id: steerId,
+              owningTurnId: turnId,
+              command: { type: 'steer', ...body },
+              messageId: id,
+              stopRequested
+            })
+        if (steer.steer === 'accepted') return 'steered'
+        checkSendGeneration(
+          sessionId,
+          generation,
+          steerWaitStopped,
+          steer.delivery !== 'not-written' && steer.steer !== 'missed'
+        )
+        if (steer.steer === 'missed') {
+          throw new PromptTurnRunning(turnId)
+        } else if (!turnEndedBeforeWrite(steer)) {
+          requireDelivery(steer, sessionId)
+          throw unknownSteer()
+        }
+      }
       checkSendGeneration(sessionId, generation)
-      throw new PromptTurnRunning(
-        options.host.sessionSnapshot({ sessionId }).activeTurnId,
-        beforePrompt.savedSeq ?? null
-      )
+      const question = options.question(sessionId)
+      if (question !== undefined) {
+        requireUserAnswer(input)
+        if (input.images?.length)
+          throw new HyperFailure(
+            'invalid-request',
+            'An image cannot answer an open question.',
+            { sessionId }
+          )
+        const unknownCause = options.host.questionConfirmsAnswers(
+          sessionId,
+          question
+        )
+          ? 'answer-outcome-unknown'
+          : undefined
+        const answer = textReply(sessionId, input.text)
+        const release = claimAnswer(sessionId, question, 'send')
+        let delivered = false
+        try {
+          requireDelivery(
+            await options.host.send({
+              sessionId,
+              id,
+              stopRequested,
+              command: {
+                type: 'reply',
+                request: question,
+                reply: answer,
+                ...(input.metadata === undefined
+                  ? {}
+                  : { metadata: input.metadata })
+              }
+            }),
+            sessionId,
+            unknownCause
+          )
+          delivered = true
+        } finally {
+          release(delivered)
+        }
+        return 'answered'
+      }
+      const waitForStart =
+        queue(sessionId).queued.length > 0 ? { idleOnly: true as const } : {}
+      const snapshotStarted = timing === undefined ? 0 : performance.now()
+      const beforePrompt = options.host.sessionSnapshot({ sessionId })
+      if (timing !== undefined)
+        timing.snapshotMs =
+          (timing.snapshotMs ?? 0) + performance.now() - snapshotStarted
+      const prompt = await options.host.send({
+        sessionId,
+        id,
+        command: { type: 'prompt', ...body },
+        ...waitForStart,
+        stopRequested
+      })
+      if (
+        prompt.delivery === 'not-written' &&
+        prompt.refused?.code === 'turn-running'
+      ) {
+        checkSendGeneration(sessionId, generation)
+        const started = timing === undefined ? 0 : performance.now()
+        const current = options.host.sessionSnapshot({ sessionId })
+        if (timing !== undefined)
+          timing.snapshotMs =
+            (timing.snapshotMs ?? 0) + performance.now() - started
+        throw new PromptTurnRunning(
+          current.activeTurnId,
+          beforePrompt.savedSeq ?? null
+        )
+      }
+      requireDelivery(prompt, sessionId)
+      if (prompt.delivery === 'queued') {
+        const evidence = options.host.promptDelivery(sessionId, id)
+        if (evidence.state === 'confirmed') return 'started'
+        if ('idleOnly' in waitForStart && evidence.state === 'handed-over')
+          return 'handed-over'
+        return 'queued'
+      }
+      return promptRoute(sessionId, id)
+    } finally {
+      if (timing !== undefined && directStarted !== undefined)
+        timing.directDeliveryMs =
+          (timing.directDeliveryMs ?? 0) + performance.now() - directStarted
     }
-    requireDelivery(prompt, sessionId)
-    if (prompt.delivery === 'queued') {
-      const evidence = options.host.promptDelivery(sessionId, id)
-      if (evidence.state === 'confirmed') return 'started'
-      if ('idleOnly' in waitForStart && evidence.state === 'handed-over')
-        return 'handed-over'
-      return 'queued'
-    }
-    return promptRoute(sessionId, id)
   }
+
   const settleSteers = async (sessionId: string): Promise<void> => {
     const session = sessionId as SessionId
     for (const message of queue(sessionId).queued) {
@@ -1351,10 +1391,18 @@ export const createRouting = (options: {
   const send = async (
     input: Input,
     generation = generationForSend(input.sessionId),
-    waitForRecovery = false
+    waitForRecovery = false,
+    startedAt?: number,
+    snapshotMs = 0
   ): Promise<SendRoute> => {
     if (input.queue !== false)
-      return routeSend(input, generation, waitForRecovery)
+      return routeSend(
+        input,
+        generation,
+        waitForRecovery,
+        startedAt,
+        snapshotMs
+      )
     const { sessionId } = input
     const started: InFlightSend = { ended: undefined }
     sendsStarted.set(sessionId, [
@@ -1362,7 +1410,14 @@ export const createRouting = (options: {
       started
     ])
     try {
-      const route = await routeSend(input, generation, waitForRecovery)
+      const route = await routeSend(
+        input,
+        generation,
+        waitForRecovery,
+        startedAt,
+        snapshotMs,
+        startedAt === undefined ? undefined : started
+      )
       started.ended = 'other'
       return route
     } catch (error) {
@@ -1377,10 +1432,18 @@ export const createRouting = (options: {
       if (sends.length === 0) sendsStarted.delete(sessionId)
     }
   }
+  // Lookup and count delivery are synchronous. Reuse the sink across sends.
+  let commandStoresOpened = 0
+  const countCommandStores = (count: number) => {
+    commandStoresOpened = count
+  }
   const routeSend = async (
     input: Input,
     generation: number,
-    waitForRecovery: boolean
+    waitForRecovery: boolean,
+    startedAt: number | undefined,
+    snapshotMs: number,
+    timing?: InFlightSend
   ): Promise<SendRoute> => {
     if (options.phase() === 'detached' || options.phase() === 'closed')
       throw new HyperFailure(
@@ -1390,289 +1453,366 @@ export const createRouting = (options: {
     const id = input.commandId ?? createId()
     assertIdentifier(id, 'The command id is not valid.')
     const { sessionId } = input
-    const queueSend = input.queue ?? true
-    const admittedWhileReleasing = options.phase() === 'releasing'
-    const session = sessionId as SessionId
-    const recoveryPending =
-      !waitForRecovery &&
-      !queueSend &&
-      options.phase() === 'open' &&
-      options.host.sessionSnapshot({ sessionId: session }).agentGone
-    const text = { ...outgoingTextOf(input), queue: queueSend }
-    const identity = (
-      message: {
-        text: string
-        images?: unknown
-        metadata?: unknown
-        kind?: string | undefined
-      },
-      queues: boolean
-    ) => [
-      message.text,
-      message.images,
-      message.metadata,
-      message.kind ?? 'user',
-      queues
-    ]
-    const operation = async (): Promise<SendRoute> => {
-      if (!queueSend && !admittedWhileReleasing && options.phase() !== 'open')
-        throw new HyperFailure(
-          'hyper-unavailable',
-          'The session manager has released this folder.',
-          { sessionId }
-        )
-      const log = options.commandLog(sessionId, id)
-      checkCommandKind(log, id, 'send', sessionId)
-      const previous = log.find(
-        entry =>
-          entry.type === 'command' &&
-          entry.command === 'send' &&
-          entry.state === 'intent' &&
-          entry.commandId === id
-      )
-      if (
-        previous?.type === 'command' &&
-        previous.command === 'send' &&
-        previous.state === 'intent' &&
-        !isDeepStrictEqual(
-          identity(previous, previous.queue ?? true),
-          identity(input, queueSend)
-        )
-      )
-        throw new HyperFailure(
-          'invalid-request',
-          'That command id was already used for a different request.',
-          { sessionId, refusal: 'command-id-conflict' }
-        )
-      const queuedInLog = log.some(
-        entry => entry.type === 'message.queued' && entry.messageId === id
-      )
-      const settled = log.findLast(
-        entry =>
-          entry.type === 'command' &&
-          entry.command === 'send' &&
-          entry.state === 'settled' &&
-          entry.commandId === id
-      )
-      const recovering =
-        !queueSend &&
-        !waitForRecovery &&
-        options.phase() === 'open' &&
-        (recoveryPending ||
-          options.host.sessionSnapshot({ sessionId: session }).agentGone)
-      // A retry must consult the earlier delivery before it can enter the queue.
-      const durableQueue =
-        queueSend ||
-        queuedInLog ||
-        (recovering &&
-          (previous === undefined ||
-            (settled === undefined &&
-              (await options.host.wasNotSubmitted(session, id)) &&
-              (await options.host.wasNotSubmitted(
-                session,
-                privateCommandId(id, 'steer')
-              )))))
-      if (
-        settled?.type === 'command' &&
-        settled.command === 'send' &&
-        settled.state === 'settled' &&
-        'result' in settled &&
-        settled.result !== undefined
-      ) {
-        if (
-          !durableQueue &&
-          (settled.result === 'started' ||
-            settled.result === 'handed-over' ||
-            settled.result === 'queued')
-        )
-          return routeActNow(input, id, generation, true, true)
-        // The consumer asking again for its still-waiting message lets go of
-        // a hold no Stop has renewed since its intent; the caller wakes the
-        // drain. A Stop after the intent is a newer instruction: only a new
-        // send or releaseQueue lifts it.
-        if (
-          durableQueue &&
-          settled.result === 'queued' &&
-          options.phase() === 'open' &&
-          isHeld(queue(sessionId)) &&
-          retryMayRelease(queue(sessionId), id, true)
-        )
-          releaseForQueuedSend(sessionId, id)
-        return settled.result
+    const measured = startedAt !== undefined
+    let commandLogMs = 0
+    let storesOpened = 0
+    let intentMs = 0
+    let queueMs = 0
+    let settledMs = 0
+    let deliveryMs = 0
+    let recoverySnapshotMs = 0
+    try {
+      const queueSend = input.queue ?? true
+      const admittedWhileReleasing = options.phase() === 'releasing'
+      const session = sessionId as SessionId
+      let recoveryPending = false
+      if (!waitForRecovery && !queueSend && options.phase() === 'open') {
+        const before = measured ? performance.now() : 0
+        recoveryPending = options.host.sessionSnapshot({
+          sessionId: session
+        }).agentGone
+        if (measured) recoverySnapshotMs += performance.now() - before
       }
-      if (
-        settled?.type === 'command' &&
-        settled.state === 'settled' &&
-        settled.outcome === 'failed' &&
-        settled.failure !== undefined
-      )
-        throw failureFromFields(settled.failure, { sessionId })
-      // An act-now send answers an open question: refuse before recording.
-      if (
-        previous === undefined &&
-        !queueSend &&
-        options.question(sessionId as SessionId) !== undefined
-      ) {
-        requireUserAnswer(input)
-        textReply(sessionId, input.text)
-      }
-      if (!queueSend && durableQueue && !queuedInLog)
-        checkSendGeneration(sessionId, generation)
-      if (previous === undefined)
-        record(
-          sessionId,
-          {
-            type: 'command',
-            command: 'send',
-            state: 'intent',
-            commandId: id,
-            ...text
-          },
-          `send/intent/${sessionId}/${id}`
-        )
-      // A send lets go of the hold without starting an agent for it: the
-      // send's own path starts one if it needs one. A queued send asked
-      // again after a crash before it settled lets go only as a retry may.
-      const release =
-        options.phase() === 'open' &&
-        isHeld(queue(sessionId)) &&
-        (previous === undefined ||
-          !durableQueue ||
-          retryMayRelease(queue(sessionId), id, queuedInLog))
-      let result: SendRoute
-      if (durableQueue) {
-        if (release) releaseForQueuedSend(sessionId, id)
-        if (!queuedInLog) {
-          const entry = makeEntry(
-            sessionId,
-            {
-              type: 'message.queued',
-              messageId: id,
-              ...outgoingTextOf(input),
-              ...(queueSend ? {} : { actNow: true })
-            },
-            eventId(`queued/${sessionId}/${id}`)
+      const text = { ...outgoingTextOf(input), queue: queueSend }
+      const identity = (
+        message: {
+          text: string
+          images?: unknown
+          metadata?: unknown
+          kind?: string | undefined
+        },
+        queues: boolean
+      ) => [
+        message.text,
+        message.images,
+        message.metadata,
+        message.kind ?? 'user',
+        queues
+      ]
+      const operation = async (): Promise<SendRoute> => {
+        if (!queueSend && !admittedWhileReleasing && options.phase() !== 'open')
+          throw new HyperFailure(
+            'hyper-unavailable',
+            'The session manager has released this folder.',
+            { sessionId }
           )
-          options.append(sessionId, entry)
-        }
-
-        result = 'queued'
-      } else {
-        if (release)
-          await releaseStopHold(sessionId, id, options.host.releaseHeldQueue)
+        let phaseStart = measured ? performance.now() : 0
+        let log: ReturnType<typeof options.commandLog>
         try {
-          checkSendGeneration(sessionId, generation)
-          result = await routeActNow(
-            input,
+          if (measured) commandStoresOpened = 0
+          log = options.commandLog(
+            sessionId,
             id,
-            generation,
-            previous !== undefined
+            measured ? countCommandStores : undefined
           )
-        } catch (error) {
+        } finally {
+          if (measured) {
+            commandLogMs += performance.now() - phaseStart
+            storesOpened += commandStoresOpened
+          }
+        }
+        checkCommandKind(log, id, 'send', sessionId)
+        const previous = log.find(
+          entry =>
+            entry.type === 'command' &&
+            entry.command === 'send' &&
+            entry.state === 'intent' &&
+            entry.commandId === id
+        )
+        if (
+          previous?.type === 'command' &&
+          previous.command === 'send' &&
+          previous.state === 'intent' &&
+          !isDeepStrictEqual(
+            identity(previous, previous.queue ?? true),
+            identity(input, queueSend)
+          )
+        )
+          throw new HyperFailure(
+            'invalid-request',
+            'That command id was already used for a different request.',
+            { sessionId, refusal: 'command-id-conflict' }
+          )
+        const queuedInLog = log.some(
+          entry => entry.type === 'message.queued' && entry.messageId === id
+        )
+        const settled = log.findLast(
+          entry =>
+            entry.type === 'command' &&
+            entry.command === 'send' &&
+            entry.state === 'settled' &&
+            entry.commandId === id
+        )
+        let recovering = false
+        if (!queueSend && !waitForRecovery && options.phase() === 'open') {
+          phaseStart = measured ? performance.now() : 0
+          recovering =
+            recoveryPending ||
+            options.host.sessionSnapshot({ sessionId: session }).agentGone
+          if (measured && !recoveryPending)
+            recoverySnapshotMs += performance.now() - phaseStart
+        }
+        // A retry must consult the earlier delivery before it can enter the queue.
+        const durableQueue =
+          queueSend ||
+          queuedInLog ||
+          (recovering &&
+            (previous === undefined ||
+              (settled === undefined &&
+                (await options.host.wasNotSubmitted(session, id)) &&
+                (await options.host.wasNotSubmitted(
+                  session,
+                  privateCommandId(id, 'steer')
+                )))))
+        if (
+          settled?.type === 'command' &&
+          settled.command === 'send' &&
+          settled.state === 'settled' &&
+          'result' in settled &&
+          settled.result !== undefined
+        ) {
           if (
-            error instanceof HyperFailure &&
-            (error.kind === 'cancelled' ||
-              error.cause === 'steer-outcome-unknown')
+            !durableQueue &&
+            (settled.result === 'started' ||
+              settled.result === 'handed-over' ||
+              settled.result === 'queued')
+          ) {
+            return routeActNow(input, id, generation, true, true, timing)
+          }
+          // The consumer asking again for its still-waiting message lets go of
+          // a hold no Stop has renewed since its intent; the caller wakes the
+          // drain. A Stop after the intent is a newer instruction: only a new
+          // send or releaseQueue lifts it.
+          if (
+            durableQueue &&
+            settled.result === 'queued' &&
+            options.phase() === 'open' &&
+            isHeld(queue(sessionId)) &&
+            retryMayRelease(queue(sessionId), id, true)
           )
+            releaseForQueuedSend(sessionId, id)
+          return settled.result
+        }
+        if (
+          settled?.type === 'command' &&
+          settled.state === 'settled' &&
+          settled.outcome === 'failed' &&
+          settled.failure !== undefined
+        )
+          throw failureFromFields(settled.failure, { sessionId })
+        // An act-now send answers an open question: refuse before recording.
+        if (
+          previous === undefined &&
+          !queueSend &&
+          options.question(sessionId as SessionId) !== undefined
+        ) {
+          requireUserAnswer(input)
+          textReply(sessionId, input.text)
+        }
+        if (!queueSend && durableQueue && !queuedInLog)
+          checkSendGeneration(sessionId, generation)
+        if (previous === undefined) {
+          phaseStart = measured ? performance.now() : 0
+          try {
             record(
               sessionId,
               {
                 type: 'command',
                 command: 'send',
-                state: 'settled',
+                state: 'intent',
                 commandId: id,
-                outcome: 'failed',
-                failure: failureFields(error)
+                ...text
               },
-              `send/result/${sessionId}/${id}`
+              `send/intent/${sessionId}/${id}`
             )
-          throw error
-        }
-        if (generation === generationForSend(sessionId))
-          options.host.releaseHeldQueue(sessionId as SessionId)
-      }
-      record(
-        sessionId,
-        {
-          type: 'command',
-          command: 'send',
-          state: 'settled',
-          commandId: id,
-          result
-        },
-        `send/result/${sessionId}/${id}`
-      )
-      return result
-    }
-    // A queued send with the same id waits for this one, then takes the retry
-    // path against its settled result. An answer or act-now retry keeps its
-    // own handling: an answer whose delivery is pending reports unknown at
-    // once, and an act-now retry joins the call in flight.
-    const once = () =>
-      queueSend || recoveryPending
-        ? oneAtATime(JSON.stringify(['send', sessionId, id]), operation)
-        : operation()
-    // Durable enqueue is independent of a slow steer or tool in this host.
-    const question = options.question(sessionId as SessionId)
-    if (
-      queueSend ||
-      recoveryPending ||
-      options.phase() === 'releasing' ||
-      (question !== undefined &&
-        options.host.questionConfirmsAnswers(sessionId as SessionId, question))
-    ) {
-      const result = await once()
-      wake(sessionId)
-      return result
-    }
-    const callKey = JSON.stringify([sessionId, id])
-    const prior = actNowCalls.get(callKey)
-    if (prior !== undefined) {
-      if (!isDeepStrictEqual(prior.input, text))
-        throw new HyperFailure(
-          'invalid-request',
-          'That command id was already used for a different request.',
-          {
-            sessionId,
-            refusal: 'command-id-conflict'
+          } finally {
+            if (measured) intentMs += performance.now() - phaseStart
           }
-        )
-      return prior.promise
-    }
-    const joined = Promise.withResolvers<SendRoute>()
-    void joined.promise.catch(() => {})
-    actNowCalls.set(callKey, { input: text, promise: joined.promise })
-    actNowSending.set(sessionId, (actNowSending.get(sessionId) ?? 0) + 1)
-    try {
-      for (;;) {
+        }
+        // A send lets go of the hold without starting an agent for it: the
+        // send's own path starts one if it needs one. A queued send asked
+        // again after a crash before it settled lets go only as a retry may.
+        const release =
+          options.phase() === 'open' &&
+          isHeld(queue(sessionId)) &&
+          (previous === undefined ||
+            !durableQueue ||
+            retryMayRelease(queue(sessionId), id, queuedInLog))
+        let result: SendRoute
+        if (durableQueue) {
+          if (release) releaseForQueuedSend(sessionId, id)
+          if (!queuedInLog) {
+            const entry = makeEntry(
+              sessionId,
+              {
+                type: 'message.queued',
+                messageId: id,
+                ...outgoingTextOf(input),
+                ...(queueSend ? {} : { actNow: true })
+              },
+              eventId(`queued/${sessionId}/${id}`)
+            )
+            phaseStart = measured ? performance.now() : 0
+            try {
+              options.append(sessionId, entry)
+            } finally {
+              if (measured) queueMs += performance.now() - phaseStart
+            }
+          }
+
+          result = 'queued'
+        } else {
+          if (release)
+            await releaseStopHold(sessionId, id, options.host.releaseHeldQueue)
+          try {
+            checkSendGeneration(sessionId, generation)
+            phaseStart = measured ? performance.now() : 0
+            try {
+              result = await routeActNow(
+                input,
+                id,
+                generation,
+                previous !== undefined,
+                false,
+                timing
+              )
+            } finally {
+              if (measured) deliveryMs += performance.now() - phaseStart
+            }
+          } catch (error) {
+            if (
+              error instanceof HyperFailure &&
+              (error.kind === 'cancelled' ||
+                error.cause === 'steer-outcome-unknown')
+            )
+              record(
+                sessionId,
+                {
+                  type: 'command',
+                  command: 'send',
+                  state: 'settled',
+                  commandId: id,
+                  outcome: 'failed',
+                  failure: failureFields(error)
+                },
+                `send/result/${sessionId}/${id}`
+              )
+            throw error
+          }
+          if (generation === generationForSend(sessionId))
+            options.host.releaseHeldQueue(sessionId as SessionId)
+        }
+        phaseStart = measured ? performance.now() : 0
         try {
-          const result = await serializeSession(sessionId, operation)
-          joined.resolve(result)
-          return result
-        } catch (error) {
-          if (!(error instanceof PromptTurnRunning)) throw error
-          checkSendGeneration(sessionId, generation)
-          await waitForTurnOrQuestion(
-            sessionId as SessionId,
-            error.turnId,
-            generation,
-            error.revision
+          record(
+            sessionId,
+            {
+              type: 'command',
+              command: 'send',
+              state: 'settled',
+              commandId: id,
+              result
+            },
+            `send/result/${sessionId}/${id}`
           )
+        } finally {
+          if (measured) settledMs += performance.now() - phaseStart
+        }
+        return result
+      }
+      // A queued send with the same id waits for this one, then takes the retry
+      // path against its settled result. An answer or act-now retry keeps its
+      // own handling: an answer whose delivery is pending reports unknown at
+      // once, and an act-now retry joins the call in flight.
+      const once = () =>
+        queueSend || recoveryPending
+          ? oneAtATime(JSON.stringify(['send', sessionId, id]), operation)
+          : operation()
+      // Durable enqueue is independent of a slow steer or tool in this host.
+      const question = options.question(sessionId as SessionId)
+      if (
+        queueSend ||
+        recoveryPending ||
+        options.phase() === 'releasing' ||
+        (question !== undefined &&
+          options.host.questionConfirmsAnswers(
+            sessionId as SessionId,
+            question
+          ))
+      ) {
+        const result = await once()
+        wake(sessionId)
+        return result
+      }
+      const callKey = JSON.stringify([sessionId, id])
+      const prior = actNowCalls.get(callKey)
+      if (prior !== undefined) {
+        if (!isDeepStrictEqual(prior.input, text))
+          throw new HyperFailure(
+            'invalid-request',
+            'That command id was already used for a different request.',
+            {
+              sessionId,
+              refusal: 'command-id-conflict'
+            }
+          )
+        return prior.promise
+      }
+      const joined = Promise.withResolvers<SendRoute>()
+      void joined.promise.catch(() => {})
+      actNowCalls.set(callKey, { input: text, promise: joined.promise })
+      actNowSending.set(sessionId, (actNowSending.get(sessionId) ?? 0) + 1)
+      try {
+        for (;;) {
+          try {
+            const result = await serializeSession(sessionId, operation)
+            joined.resolve(result)
+            return result
+          } catch (error) {
+            if (!(error instanceof PromptTurnRunning)) throw error
+            checkSendGeneration(sessionId, generation)
+            await waitForTurnOrQuestion(
+              sessionId as SessionId,
+              error.turnId,
+              generation,
+              error.revision
+            )
+          }
+        }
+      } catch (error) {
+        joined.reject(error)
+        throw error
+      } finally {
+        actNowCalls.delete(callKey)
+        const remaining = (actNowSending.get(sessionId) ?? 1) - 1
+        if (remaining === 0) actNowSending.delete(sessionId)
+        else actNowSending.set(sessionId, remaining)
+        wake(sessionId)
+      }
+    } finally {
+      if (startedAt !== undefined && options.report !== undefined) {
+        const elapsed = performance.now() - startedAt
+        if (elapsed >= 500) {
+          const now = Date.now()
+          deliveryMs += timing?.directDeliveryMs ?? 0
+          const deliverySnapshotMs = timing?.snapshotMs ?? 0
+          const measuredSnapshotMs =
+            snapshotMs + recoverySnapshotMs + deliverySnapshotMs
+          const syncMs =
+            measuredSnapshotMs + commandLogMs + intentMs + queueMs + settledMs
+          try {
+            options.report({
+              sessionId,
+              message: `Slow store work routing-admission session=${sessionId} commandId=${id} startedAt=${new Date(now - elapsed).toISOString()} endedAt=${new Date(now).toISOString()} elapsedMs=${elapsed.toFixed(1)} sessionSnapshotMs=${measuredSnapshotMs.toFixed(1)} commandLogMs=${commandLogMs.toFixed(1)} commandStoresOpened=${storesOpened} intentAppendPublishMs=${intentMs.toFixed(1)} queueAppendPublishMs=${queueMs.toFixed(1)} settledAppendPublishMs=${settledMs.toFixed(1)} observedSyncMs=${syncMs.toFixed(1)} deliveryElapsedMs=${deliveryMs.toFixed(1)} deliverySnapshotMs=${deliverySnapshotMs.toFixed(1)} otherElapsedMs=${Math.max(0, elapsed - syncMs - deliveryMs + deliverySnapshotMs).toFixed(1)}`
+            })
+          } catch {
+            // Diagnostic observers cannot change a send's result.
+          }
         }
       }
-    } catch (error) {
-      joined.reject(error)
-      throw error
-    } finally {
-      actNowCalls.delete(callKey)
-      const remaining = (actNowSending.get(sessionId) ?? 1) - 1
-      if (remaining === 0) actNowSending.delete(sessionId)
-      else actNowSending.set(sessionId, remaining)
-      wake(sessionId)
     }
   }
 
-  // One at a time per key. Not serializeSession, which callers may already hold.
   const chains = new Map<string, Promise<unknown>>()
   const oneAtATime = <T>(key: string, action: () => Promise<T>): Promise<T> => {
     const previous = chains.get(key) ?? Promise.resolve()
@@ -1731,7 +1871,7 @@ export const createRouting = (options: {
 
   const releaseQueue: PublicManager['releaseQueue'] = input =>
     serializeSession(input.sessionId, async () => {
-      const { sessionId, commandId } = input
+      const { sessionId, commandId = createId() } = input
       assertIdentifier(commandId, 'The command id is not valid.')
       const entries = options.commandLog(sessionId, commandId)
       checkCommandKind(entries, commandId, 'release-queue', sessionId)

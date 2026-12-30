@@ -2,7 +2,7 @@ import { z } from 'zod'
 import type {
   AccountLimits,
   HeldWorkKind,
-  MessageKind
+  MessageRole
 } from '../events/schema.js'
 import type { vendorToolsSchema } from '../events/session-types.js'
 import type { Catalogue } from './catalogue.js'
@@ -194,10 +194,10 @@ export type ProviderSupport = {
     readonly paths?: boolean
     /**
      * The roles whose messages may carry images. Absent means every role in
-     * `messageKinds`. A message of another role with images is refused
+     * `messageRoles`. A message of another role with images is refused
      * before anything is recorded.
      */
-    readonly kinds?: readonly MessageKind[]
+    readonly roles?: readonly MessageRole[]
   }
 
   /**
@@ -319,7 +319,7 @@ export type ProviderSupport = {
    * The roles a message sent to a live session may take, as the harness
    * accepts them. A role not listed is refused before anything is recorded.
    */
-  readonly messageKinds: readonly MessageKind[]
+  readonly messageRoles: readonly MessageRole[]
   /**
    * The harness's own compaction, asked for with `compact()`, or false when
    * the provider can't ask for it. `instructions`: the harness takes a text
@@ -341,9 +341,12 @@ export type ProviderSupport = {
    */
   readonly goals: GoalSupport
   /**
-   * True when the harness runs its own commands and skills from a message's
-   * text (`/name …`). False: a command typed as a message reaches the model
-   * as words. The provider's `startsCommand` states the harness's rule.
+   * True when the harness runs its own commands or skills from a message's
+   * text, in whatever form it takes them: `/name …`, or `$name` for a Codex
+   * skill. False: a command typed as a message reaches the model as words.
+   * The provider's `startsCommand` states the rule for text that must be
+   * sent as a turn of its own; Codex has none, since `$name` works anywhere
+   * in the text. Each listed command's `invoke` is the text that runs it.
    */
   readonly commandsFromText: boolean
   /**

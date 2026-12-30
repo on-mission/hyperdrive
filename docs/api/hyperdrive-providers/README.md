@@ -16,6 +16,12 @@ Everything exported from `@on-mission/hyperdrive/providers`.
 
 - [builtInProviders](variables/builtInProviders.md)
 
+## Functions
+
+- [checkForUpdate](functions/checkForUpdate.md)
+- [readProviderLimits](functions/readProviderLimits.md)
+- [readProviderStatus](functions/readProviderStatus.md)
+
 ## References
 
 ### ProviderOptions

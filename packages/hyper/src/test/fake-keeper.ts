@@ -49,6 +49,7 @@ export class FakeKeeper {
   private readonly broken = new Set<string>()
   private readonly queues = new Map<string, OpId[]>()
   private stoppedWatch = false
+  private exited = false
   private nextSeq = 0
   private firstSeq = 0
   private floor = 0
@@ -236,6 +237,7 @@ export class FakeKeeper {
 
   /** The agent's exit. Keeper can still record rows after it. */
   exit(): Seq {
+    this.exited = true
     return this.append({ kind: 'exit', code: 0, signal: null })
   }
 
@@ -302,7 +304,7 @@ export class FakeKeeper {
       keeperVersion: 'fake',
       incarnation,
       keeper: { pid: 1, startedAt: start },
-      child: { pid: 2, pgid: 2, startedAt: start },
+      child: this.exited ? null : { pid: 2, pgid: 2, startedAt: start },
       clock: 'CLOCK_BOOTTIME',
       firstSeq: this.firstSeq,
       durableSeq: this.durable,
@@ -361,6 +363,8 @@ export class FakeKeeper {
                   value: { type: 'entry', entry: structuredClone(entry) }
                 }
               }
+              // Keeper closes a watch that has sent all of an ended record.
+              if (this.exited) break
               await new Promise<void>(resolve => {
                 wake = () => {
                   if (wake !== undefined) this.listeners.delete(wake)

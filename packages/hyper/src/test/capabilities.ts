@@ -18,7 +18,7 @@ export const noCapabilities = {
   approvalNotes: false,
   toolImages: false,
   toolUi: false,
-  messageKinds: ['user'],
+  messageRoles: ['user'],
   commandsFromText: false,
   compaction: false,
   goals: false,
