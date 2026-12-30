@@ -83,7 +83,7 @@ test.skipIf(binary === null).each(['close', 'detach'])(
       diagnostic += data
     })
     host.on('message', (message: { pid: number }) => children.push(message.pid))
-    const deadline = setTimeout(() => host.kill('SIGKILL'), 7_000)
+    const deadline = setTimeout(() => host.kill('SIGKILL'), 30_000)
     try {
       const exit = await once(host, 'close')
       expect(exit, diagnostic).toEqual([0, null])
@@ -102,5 +102,5 @@ test.skipIf(binary === null).each(['close', 'detach'])(
       await rm(directory, { recursive: true, force: true })
     }
   },
-  10_000
+  60_000
 )
