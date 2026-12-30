@@ -82,4 +82,12 @@ test('spawn headers can exceed 64 KiB while ordinary headers remain capped', asy
   expect(() => encodeKeeperFrame(ordinary)).toThrow(
     'Keeper header is too large.'
   )
+  const header = Buffer.from(JSON.stringify({ ...ordinary, bytes: null }))
+  const ordinaryFrame = Buffer.alloc(8 + header.length)
+  ordinaryFrame.writeUInt32BE(4 + header.length, 0)
+  ordinaryFrame.writeUInt32BE(header.length, 4)
+  header.copy(ordinaryFrame, 8)
+  await expect(
+    decodeKeeperFrames(Readable.from([ordinaryFrame])).next()
+  ).rejects.toThrow('Invalid Keeper header length.')
 })

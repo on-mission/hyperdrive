@@ -69,6 +69,12 @@ const parseBody = (body: Buffer): JsonObject => {
   if (length === 0 || length > body.length - 4) {
     throw new Error('Invalid Keeper header length.')
   }
+  const spawnPrefix = body
+    .toString('utf8', 4, 4 + Math.min(length, 32))
+    .startsWith('{"formatVersion":')
+  if (length > (spawnPrefix ? MAX_SPAWN_HEADER_BYTES : MAX_HEADER_BYTES)) {
+    throw new Error('Invalid Keeper header length.')
+  }
   const raw = body.subarray(4 + length)
   if (raw.length > MAX_MESSAGE_BYTES)
     throw new Error('Keeper payload is too large.')

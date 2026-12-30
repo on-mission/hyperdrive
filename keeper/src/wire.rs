@@ -293,6 +293,18 @@ mod tests {
         frame.clear();
         assert!(encode(&mut frame, &mut note).is_err());
         assert!(frame.is_empty());
+
+        let header = serde_json::to_vec(&serde_json::json!({
+            "type": "note",
+            "epoch": 0,
+            "opId": "x".repeat(MAX_WIRE_HEADER_BYTES),
+            "bytes": null,
+        }))
+        .unwrap();
+        frame.extend_from_slice(&((4 + header.len()) as u32).to_be_bytes());
+        frame.extend_from_slice(&(header.len() as u32).to_be_bytes());
+        frame.extend_from_slice(&header);
+        assert!(decode::<_, Request>(frame.as_slice()).is_err());
     }
 
     #[test]

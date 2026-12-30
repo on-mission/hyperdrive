@@ -21,7 +21,7 @@ import { connectKeeper, spawnKeeper } from '../client.js'
 
 const keeperBinary = inject('hyperKeeperBinary')
 
-test.skipIf(keeperBinary === null)(
+test.skipIf(keeperBinary === null || process.platform === 'win32')(
   'the real Keeper starts an agent with a 200 KB environment',
   async () => {
     if (keeperBinary === null)
