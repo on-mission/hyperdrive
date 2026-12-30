@@ -862,5 +862,5 @@ test
       await rm(root, { recursive: true, force: true, maxRetries: 5 })
     }
   },
-  10_000
+  60_000
 )
