@@ -427,7 +427,14 @@ test('typed entry windows warm without walking and page by exclusive position ov
       }
     })
   onTestFinished(() => host.mockRestore())
-  const { root, manager, path } = await fixture()
+  const published = Promise.withResolvers<void>()
+  const { root, manager, path } = await fixture(undefined, ({ message }) => {
+    if (
+      message.startsWith('typed-release-coverage build ') &&
+      message.includes('state=complete')
+    )
+      published.resolve()
+  })
   const store = DurableSessionStore.open(path)
   try {
     store.appendHistory(
@@ -488,14 +495,13 @@ test('typed entry windows warm without walking and page by exclusive position ov
       modelName: expect.anything()
     })
     walk.mockClear()
-    await expect
-      .poll(() => readEntryPage(client, input))
-      .toMatchObject({
-        ready: true,
-        older: true,
-        newer: false,
-        entries: matches.slice(-2)
-      })
+    await published.promise
+    expect(await readEntryPage(client, input)).toMatchObject({
+      ready: true,
+      older: true,
+      newer: false,
+      entries: matches.slice(-2)
+    })
     const epoch = full.epoch!
     const before = { epoch, seq: matches.at(-2)!.seq! }
     expect(await readEntryPage(client, { ...input, before })).toMatchObject({
