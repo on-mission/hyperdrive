@@ -5,7 +5,7 @@ import { FakeKeeper, incarnation, stdio } from '../../../test/fake-keeper.js'
 import { claude } from '../index.js'
 
 test('a replaced host attributes a helper tool after the root turn and exposes turnless approvals and questions', () => {
-  const bundle = claude()
+  const bundle = claude({ clientName: 'Hyper' })
   const keeper = new FakeKeeper()
   const a = bundle.agent.fold.initial({
     nodeBinary: process.execPath,
@@ -180,7 +180,7 @@ test('a replaced host attributes a helper tool after the root turn and exposes t
 })
 
 test('a held helper callback replays across host replacement before its tool start', () => {
-  const bundle = claude()
+  const bundle = claude({ clientName: 'Hyper' })
   const keeper = new FakeKeeper()
   const a = bundle.agent.fold.initial({
     nodeBinary: process.execPath,

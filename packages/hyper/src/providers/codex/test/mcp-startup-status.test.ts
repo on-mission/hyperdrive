@@ -27,7 +27,7 @@ const base = {
   sessionId: 'session' as SessionId,
   incarnation
 }
-const fold = codex().agent.fold
+const fold = codex({ clientName: 'Hyper' }).agent.fold
 const stream = (start: StartInput<Body>) => {
   const { state } = fold.initial(start)
   let seq = 0

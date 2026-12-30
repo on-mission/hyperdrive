@@ -69,6 +69,6 @@ The plugin's name or id, when the harness names it.
 
 ### source?
 
-> `optional` **source?**: `"user"` \| `"built-in"` \| `"project"` \| `"plugin"` \| `"admin"`
+> `optional` **source?**: `"built-in"` \| `"user"` \| `"project"` \| `"plugin"` \| `"admin"`
 
 Where it comes from, when the harness says so in a word the provider knows.

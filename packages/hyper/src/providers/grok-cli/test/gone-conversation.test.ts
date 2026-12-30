@@ -70,7 +70,7 @@ lines.on('line', line => {
         provider: 'grok-cli',
         folder,
         model: 'grok-4.7',
-        text: 'Hello'
+        prompt: 'Hello'
       })
       const read = async () => {
         const entries: SharedEntry[] = []
@@ -97,7 +97,7 @@ lines.on('line', line => {
           .filter(line => line === 'session/resume').length
       const before = await asked()
       const send = (commandId: string) =>
-        manager.send({ queue: false, sessionId, commandId, text: 'Again' })
+        manager.send({ queue: false, sessionId, commandId, prompt: 'Again' })
       const failed = async (messageId: string, failure: object) => {
         await expect(send(messageId)).resolves.toBe('queued')
         await vi.waitFor(async () => {

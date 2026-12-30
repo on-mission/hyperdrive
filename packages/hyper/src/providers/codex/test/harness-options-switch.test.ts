@@ -25,7 +25,7 @@ test.skipIf(keeper === null).each(['running', 'gone'] as const)(
     if (keeper === null) return
     const root = await mkdtemp(join(testTempRoot(), 'hyper-switch-options-'))
     const frames = join(root, 'claude-options')
-    const first = codex()
+    const first = codex({ clientName: 'Hyper' })
     first.agent.launchSpec = () => ({
       command: process.execPath,
       args: [
@@ -36,7 +36,7 @@ test.skipIf(keeper === null).each(['running', 'gone'] as const)(
       env: testAgentEnvironment(),
       channels: [{ type: 'stdio', id: 'stdio' }]
     })
-    const second = claude()
+    const second = claude({ clientName: 'Hyper' })
     second.agent.launchSpec = () => ({
       command: process.execPath,
       args: [
@@ -67,7 +67,7 @@ test.skipIf(keeper === null).each(['running', 'gone'] as const)(
         provider: 'codex',
         model: 'gpt-6-luna',
         folder: root,
-        text: 'hi',
+        prompt: 'hi',
         harnessOptions: {
           codex: { review_model: 'A' },
           claude: { maxTurns: 3 }
@@ -114,7 +114,7 @@ test.skipIf(keeper === null).each(['running', 'gone'] as const)(
         handoff: 'history'
       })
       if (status === 'gone')
-        await manager.send({ queue: false, sessionId, text: 'continue' })
+        await manager.send({ queue: false, sessionId, prompt: 'continue' })
       await vi.waitFor(async () =>
         expect(JSON.parse(await readFile(frames, 'utf8'))).toMatchObject({
           maxTurns: 5

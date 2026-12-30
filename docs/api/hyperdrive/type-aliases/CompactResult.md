@@ -30,7 +30,7 @@ The harness's own words on a failure.
 
 ### outcome
 
-> **outcome**: `"cancelled"` \| `"failed"` \| `"completed"` \| `"interrupted"`
+> **outcome**: `"cancelled"` \| `"completed"` \| `"failed"` \| `"interrupted"`
 
 ***
 

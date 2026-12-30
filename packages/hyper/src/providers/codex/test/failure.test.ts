@@ -10,7 +10,7 @@ const incarnation = 'failure-fixture' as Incarnation
 const connection = 'stdio#0' as ConnectionId
 
 const fixture = () => {
-  const { fold } = codex().agent
+  const { fold } = codex({ clientName: 'Hyper' }).agent
   let { state } = fold.initial({
     nodeBinary: process.execPath,
     mode: 'continue',

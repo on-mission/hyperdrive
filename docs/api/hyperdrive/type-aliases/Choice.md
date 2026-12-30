@@ -14,7 +14,7 @@ One value of a select option.
 
 ### contextWindow?
 
-> `optional` **contextWindow?**: \{ `source`: `"hyper"` \| `"vendor"` \| `"estimate"`; `tokens`: `number`; \} \| `null`
+> `optional` **contextWindow?**: \{ `source`: `"vendor"` \| `"hyper"` \| `"estimate"`; `tokens`: `number`; \} \| `null`
 
 ***
 
@@ -38,7 +38,7 @@ One value of a select option.
 
 ### suspends?
 
-> `optional` **suspends?**: `"effort"` \| `"speed"` \| `"context"` \| `"permission"` \| `"interaction"`
+> `optional` **suspends?**: `"context"` \| `"permission"` \| `"effort"` \| `"interaction"` \| `"speed"`
 
 ***
 

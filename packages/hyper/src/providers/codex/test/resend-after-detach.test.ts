@@ -55,7 +55,6 @@ const setup = async () => {
               family: null,
               version: null,
               displayName: 'Fixture',
-              recommended: true,
               contextWindow: null,
               options: []
             }
@@ -103,7 +102,7 @@ test.skipIf(keeperBinary === null)(
         provider: 'codex',
         model: 'fixture',
         folder: root,
-        text: 'first',
+        prompt: 'first',
         commandId: 'first'
       })
       await vi.waitFor(
@@ -115,7 +114,7 @@ test.skipIf(keeperBinary === null)(
       const message = {
         ...session,
         commandId: 'retry',
-        text: 'preface\n\nhello',
+        prompt: 'preface\n\nhello',
         queue: false
       }
       const sending = manager.send(message)
@@ -169,7 +168,7 @@ test.skipIf(keeperBinary === null).each(['two'] as const)(
         provider: 'codex',
         model: 'fixture',
         folder: root,
-        text: 'first',
+        prompt: 'first',
         commandId: 'first'
       })
       void first.catch(() => undefined)
@@ -179,7 +178,7 @@ test.skipIf(keeperBinary === null).each(['two'] as const)(
       const message = {
         ...session,
         commandId: 'retry',
-        text: 'preface\n\nhello',
+        prompt: 'preface\n\nhello',
         queue: false
       }
       const sending = manager.send(message)
@@ -188,7 +187,7 @@ test.skipIf(keeperBinary === null).each(['two'] as const)(
       const secondMessage = {
         ...session,
         commandId: 'retry-two',
-        text: 'second preface\n\nsecond',
+        prompt: 'second preface\n\nsecond',
         queue: false
       }
       const second = manager.send(secondMessage)

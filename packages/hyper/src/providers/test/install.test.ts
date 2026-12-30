@@ -21,7 +21,7 @@ import type {
   InstallMethod,
   InstallRun,
   InstallStart,
-  ProviderSetup
+  SetupInfo
 } from '../setup.js'
 
 const createInstallRegistry = (
@@ -52,7 +52,7 @@ type TestBeginInput = Omit<BeginInstallInput, 'state'> & {
   } | null
 }
 
-const testRegistry = (setup: ProviderSetup, providerId: string) => {
+const testRegistry = (setup: SetupInfo, providerId: string) => {
   const recipe = structuredClone(setup)
   const state = {
     registry: createInstallRegistry(recipe, providerId, {
@@ -118,7 +118,7 @@ const setupFor = (input?: {
   command?: string
   notOffered?: string
   env?: Record<string, string>
-}): ProviderSetup => ({
+}): SetupInfo => ({
   docsUrl: 'https://example.com/docs',
   install: {
     hosts: [...everyHost],
@@ -153,7 +153,7 @@ const setupFor = (input?: {
   }
 })
 
-const host = (setup: ProviderSetup) => {
+const host = (setup: SetupInfo) => {
   const chosen = setup.install.methods.macos
   if (chosen === undefined) throw new Error('the test setup has no method')
   return { platform: 'macos' as const, method: chosen }

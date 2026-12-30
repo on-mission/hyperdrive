@@ -2,7 +2,7 @@ import { mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { expect, test, vi } from 'vitest'
-import type { SharedEntry } from '../../../events/schema.js'
+import type { PublicEntry } from '../../../events/schema.js'
 import { createSessionManager } from '../../../manager/public.js'
 import { claude } from '../index.js'
 import { useBuiltWorker } from './built-worker.js'
@@ -52,20 +52,20 @@ test
             ? { permission: 'supervised', interaction: 'plan' }
             : { permission: 'supervised' },
         folder: root,
-        text:
+        prompt:
           mode === 'plan'
             ? 'Plan to run `printf hi` with Bash. Submit the plan for approval, then carry it out.'
             : 'Use Bash to run `rm -f scratch.tmp` twice, as separate calls.'
       })
       const read = async () => {
-        const entries: SharedEntry[] = []
+        const entries: PublicEntry[] = []
         await manager.read({ sessionId }, entry => {
           entries.push(entry)
         })
         return entries
       }
       let selected:
-        | Extract<SharedEntry, { type: 'approval.requested' }>
+        | Extract<PublicEntry, { type: 'approval.requested' }>
         | undefined
       await vi.waitFor(
         async () => {
@@ -73,7 +73,7 @@ test
           selected = entries.find(
             (
               entry
-            ): entry is Extract<SharedEntry, { type: 'approval.requested' }> =>
+            ): entry is Extract<PublicEntry, { type: 'approval.requested' }> =>
               entry.type === 'approval.requested' &&
               (mode === 'suggestion'
                 ? entry.choices.some(choice =>

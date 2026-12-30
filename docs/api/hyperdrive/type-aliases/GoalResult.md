@@ -14,7 +14,7 @@ What a goal call returns once the harness has taken it.
 
 ### goal
 
-> **goal**: \{ `objective`: `string`; `raw`: `JsonValue`; `secondsUsed?`: `number`; `status`: `"complete"` \| `"active"` \| `"paused"` \| `"halted"`; `tokenBudget?`: `number`; `tokensUsed?`: `number`; `vendorStatus`: `string`; \} \| `null`
+> **goal**: \{ `objective`: `string`; `raw`: `JsonValue`; `secondsUsed?`: `number`; `status`: `"active"` \| `"paused"` \| `"halted"` \| `"complete"`; `tokenBudget?`: `number`; `tokensUsed?`: `number`; `vendorStatus`: `string`; \} \| `null`
 
 ***
 

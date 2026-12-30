@@ -139,7 +139,7 @@ export const promptTurn = async (
   commandId: string,
   text: string
 ) => {
-  await manager.send({ queue: false, sessionId, commandId, text })
+  await manager.send({ queue: false, sessionId, commandId, prompt: text })
   return until(manager, sessionId, entries => {
     const message = entries.findIndex(
       entry => entry.type === 'message.user' && entry.messageId === commandId
@@ -188,7 +188,7 @@ export const assertHistory = (
 export const catalogueFor = async (manager: SessionManager, id: string) => {
   const entry = providers[id]
   assert.ok(entry)
-  const catalogue = await manager.listCatalogue({ providerId: id })
+  const catalogue = await manager.listCatalogue({ provider: id })
   const { models } = catalogue
   const model = models.find(({ id }) =>
     typeof entry.model === 'string' ? id === entry.model : entry.model.test(id)

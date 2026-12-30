@@ -21,7 +21,7 @@ const entry = (
 })
 
 test('compaction attempt id is stable when the host is replaced mid-compaction', () => {
-  const bundle = cursor()
+  const bundle = cursor({ clientName: 'Hyper' })
   let state = bundle.agent.fold.initial({
     nodeBinary: process.execPath,
     mode: 'new',

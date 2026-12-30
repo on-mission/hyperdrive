@@ -4,6 +4,47 @@ All notable changes to `@on-mission/hyperdrive` and its Keeper packages. The pro
 
 ## Unreleased
 
+Breaking changes to names. Saved sessions are unchanged and need no migration.
+
+- `startSession()`, `send()` and `ask()` take `prompt` instead of `text`.
+- Every call that took `providerId` takes `provider`.
+- A message's role is `role` everywhere: on `send()` and `startSession()` (was `kind`), on `message.user` and `message.queued` entries (was `kind`), on conversation messages (was `messageKind`), and on the prompts a provider receives (was `kind`). `support.messageKinds` is `support.messageRoles`, and `support.images.kinds` is `support.images.roles`.
+- `summarize()` takes the turn or message as `above` or `below`, as `summarizeRange()` and `readTurns()` do (was `direction: 'up' | 'down'` with `at`). `below` includes the named turn. The `direction` of a `summarize()` result, a `session.compacted` entry and the slice a summarizer function gets is `'above'` or `'below'`.
+- `commandId` is optional on `stop()`, `releaseQueue()` and `answerApproval()`, as on every other call that takes one.
+
+Breaking changes to exports.
+
+- A new entry point, `@on-mission/hyperdrive/provider`, holds what a provider author needs: the contract types, the record types and helpers such as `stdio`, `sourceKey`, `decodeJsonLines`, `ToolSocket`, `TurnFailure` and `PlanId`. They are no longer in the root entry. `ProviderSetup` there is the contract's; the shape its `read()` returns is `SetupInfo`.
+- `readProviderStatus`, `readProviderLimits` and `checkForUpdate` moved to `@on-mission/hyperdrive/providers`.
+- The root entry now exports the types of every manager call's input and result.
+- Hyper's internal helpers are no longer exported: `Handoff`, `TurnIndex`, `createId`, `applyProjection`, `emptyProjection`, `windowUsedPercent`, `summarizeUsage`, `hostValue`, `hostOperatingSystem`, `toolSubjectMaxLength`, `hasUnreadableApprovalText`, `hasUnreadableApprovalCommand`, `approvalCancelChoiceId`, `defaultHostToolMessages`, `planKinds`, `sessionStoreVersion`, and the zod schemas for catalogues, images and MCP servers.
+- Each built-in provider has one factory: `createCodexProvider`, `createClaudeProvider`, `createCursor` and `createAntigravityProvider` are gone. Every factory requires `clientName`, the name your app gives the vendor.
+- A switch, restore or summary whose handoff is out of date is refused with `refusal: 'stale-handoff'`.
+- A `plan` entry saved before plans had a `role` is given one when it is read.
+
+Breaking changes to behavior.
+
+- A catalogue model has no `recommended` flag: which model to suggest is your app's choice. `defaultModelId` and `vendorDefault` still say which model the vendor starts with. Claude's `defaultModelId` is absent when Claude names no default; it used to fall back to Opus.
+- A model's `description` is the vendor's text as given. It used to be cut to one line, and Antigravity's was dropped when it held a control character.
+- `install()` runs the vendor's installer with your process's whole environment. It used to pass a fixed list of variables, and refused to run when a proxy variable held a password.
+- A provider may offer a sign-in that takes a secret, such as an API key. The input goes to the provider as given.
+- `handoff()`, `restoreTo()` and `summarize()` hand over every turn whole. They used to cut messages at 1,500 characters and answers at 3,000, and to leave out turns past 60. `formatHandoff()` shortens only by the `limits` you give it.
+- A summary request asks only for a summary. It used to ask for four fixed headings, and `summarizeRange()` for at most 300 words. `words` still asks for a length.
+- `summarize()` takes `prompt` as a string, like `summarizeRange()` (was `{ system, template }`), and sends `instructions` along with it. Both used to drop part of what you gave when a prompt was set.
+- `summarize()` saves a transcript file only with `writeTranscriptFile: true`.
+- `hostTools.messages` is `{ thrown?, timeout? }`. The other overrides were never sent. The `HostToolCutoff` type is gone.
+- Values Hyper never produced are gone from the types: `buffer-full` as a reason a subscriber was dropped, and `timeout` as a reason `install()` failed.
+- A call the running agent can't do until it is restarted, such as listing commands an older agent never announced, is refused with `refusal: 'restart-required'` and kind `invalid-request`. So is a `changeSelection()` that needs a restart while the session is busy. The kind was `other`, with the reason only in `cause`.
+- When Claude lists one model in several rows, its first row describes the model. Hyper used to choose the row by its own ranking of aliases.
+- An Antigravity model started without an `effort` uses the variant agy is currently on, or else the first one agy lists. It used to prefer `medium`. The first one listed is where Hyper starts, not a default agy names: only the model agy is on is marked `vendorDefault`. Pass `effort` for a particular level.
+- `summarize()` with another provider as `summarizer` and no `model` is refused when that provider names no default model. It used to take the first model listed.
+- `ask()` is a side question. It is asked in a temporary copy of the conversation and leaves the conversation unchanged; it used to add an ordinary turn. It returns `{ text, usage? }` (was a string) and takes a `signal`. To add a turn, use `send()`.
+- `ask()` and `summarize()` don't start a stopped agent, and `forkSession()` doesn't on Codex and Antigravity. `summarize()` and `forkSession()` used to start it first.
+- The temporary sessions behind `ask()` and summaries are not in `listSessions()`, their host-tool calls carry the session they work for with `turnId: null`, and one left by a crash is deleted at the next open. A copy the harness fails to delete is reported and tried again at each open.
+- Hyper never prints to your process's stdout or stderr. Problems no call returns go to the `report` function you give `createSessionManager()`, and nowhere without one. `serveSessionManager(manager, { report })` takes one too. A provider gets it through `configure({ nodeBinary, report })`.
+
+Other changes.
+
 - `status()` for Claude reports `not-installed` when the provider has no `dataDirectory`, instead of ready. Starting a session already failed then, because Hyper runs the Claude Agent SDK from that folder.
 
 ## 0.1.1

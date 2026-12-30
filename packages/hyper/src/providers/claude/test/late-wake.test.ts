@@ -55,7 +55,7 @@ test('an unstamped wake before the next prompt starts cannot consume its turn', 
       }
     }
   )
-  const bundle = claude(),
+  const bundle = claude({ clientName: 'Hyper' }),
     keeper = new FakeKeeper()
   const state = bundle.agent.fold.initial({
     nodeBinary: process.execPath,
@@ -164,7 +164,7 @@ test('stamps start ordinary prompts without lifecycle and a prior stamped result
     }
   )
   const run = () => {
-    const bundle = claude(),
+    const bundle = claude({ clientName: 'Hyper' }),
       keeper = new FakeKeeper()
     const state = bundle.agent.fold.initial({
       nodeBinary: process.execPath,

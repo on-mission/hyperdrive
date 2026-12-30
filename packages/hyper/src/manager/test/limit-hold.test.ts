@@ -1,7 +1,7 @@
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { expect, inject, test, vi } from 'vitest'
-import type { SharedEntry } from '../../events/schema.js'
+import type { PublicEntry } from '../../events/schema.js'
 import { catalogueSchema } from '../../providers/catalogue.js'
 import { codex } from '../../providers/codex/index.js'
 import { createTestSessionManager } from '../../test/session-manager.js'
@@ -77,7 +77,6 @@ test.skipIf(binary === null)(
                     displayName: 'Fixture',
                     family: null,
                     version: null,
-                    recommended: true,
                     contextWindow: null,
                     options: []
                   }
@@ -89,7 +88,7 @@ test.skipIf(binary === null)(
     })
     const session = { sessionId: 'session' }
     const failedTurns = async () => {
-      const entries: SharedEntry[] = []
+      const entries: PublicEntry[] = []
       await manager.read(session, entry => {
         entries.push(entry)
       })
@@ -105,16 +104,16 @@ test.skipIf(binary === null)(
         provider: 'codex',
         model: 'fixture',
         folder: root,
-        text: 'work',
+        prompt: 'work',
         commandId: 'work'
       })
       await vi.waitFor(async () =>
         expect((await manager.getSession(session)).activeTurnId).not.toBeNull()
       )
       for (const text of ['one', 'two'])
-        expect(await manager.send({ ...session, commandId: text, text })).toBe(
-          'queued'
-        )
+        expect(
+          await manager.send({ ...session, commandId: text, prompt: text })
+        ).toBe('queued')
       await writeFile(join(root, 'release'), '')
       await vi.waitFor(async () =>
         expect(await failedTurns()).toMatchObject([

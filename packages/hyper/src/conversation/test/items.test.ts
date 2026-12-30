@@ -387,7 +387,7 @@ test('a message item keeps the consumer metadata and a non-user role as given', 
       id: 'tagged',
       kind: 'message',
       metadata,
-      messageKind: 'system'
+      role: 'system'
     })
   )
 })

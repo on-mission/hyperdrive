@@ -26,7 +26,7 @@
 
 ### account
 
-> `readonly` **account**: [`ProviderAccount`](../../hyperdrive/type-aliases/ProviderAccount.md)\<`Method`\>
+> `readonly` **account**: [`ProviderAccount`](../../hyperdrive-provider/type-aliases/ProviderAccount.md)\<`Method`\>
 
 ### close()
 
@@ -38,14 +38,14 @@
 
 ### models
 
-> `readonly` **models**: [`ProviderModels`](../../hyperdrive/type-aliases/ProviderModels.md) & `object`
+> `readonly` **models**: [`ProviderModels`](../../hyperdrive-provider/type-aliases/ProviderModels.md) & `object`
 
 #### Type Declaration
 
 ##### parseModelId?
 
-> `optional` **parseModelId?**: [`ModelMapping`](ModelMapping.md)\<`ModelVariant`\>\[`"parse"`\]
+> `optional` **parseModelId?**: [`ModelMapping`](../../hyperdrive-provider/type-aliases/ModelMapping.md)\<[`ModelVariant`](../../hyperdrive-provider/type-aliases/ModelVariant.md)\>\[`"parse"`\]
 
 ### setup
 
-> `readonly` **setup**: `Required`\<[`AgentSetup`](../../hyperdrive/interfaces/AgentSetup.md)\>
+> `readonly` **setup**: `Required`\<[`ProviderSetup`](../../hyperdrive-provider/interfaces/ProviderSetup.md)\>

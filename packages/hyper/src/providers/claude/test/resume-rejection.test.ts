@@ -16,7 +16,7 @@ test.each([
       'utf8'
     )
   ) as { result: Record<string, unknown>; error: Record<string, unknown> }
-  const bundle = claude(),
+  const bundle = claude({ clientName: 'Hyper' }),
     keeper = new FakeKeeper()
   const state = bundle.agent.fold.initial({
     nodeBinary: process.execPath,
@@ -120,7 +120,7 @@ test.each([
 })
 
 test('stream failure finishes open text, tools and helpers once', () => {
-  const bundle = claude()
+  const bundle = claude({ clientName: 'Hyper' })
   const keeper = new FakeKeeper()
   const state = bundle.agent.fold.initial({
     nodeBinary: process.execPath,

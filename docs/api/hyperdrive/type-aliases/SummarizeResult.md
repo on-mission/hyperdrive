@@ -58,7 +58,7 @@ What `summarize()` returns.
 
 ### direction
 
-> **direction**: `"up"` \| `"down"`
+> **direction**: `"above"` \| `"below"` = `summarySideSchema`
 
 ***
 

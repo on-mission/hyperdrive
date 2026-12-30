@@ -143,7 +143,10 @@ const isNewWork = (entry: LogEntry): boolean =>
   entry.type === 'session.restored' ||
   entry.type === 'session.rebound'
 
-/** What a switch whose handoff is out of date is refused with. */
+/**
+ * What a handoff that is out of date is refused with. A caller tells it by
+ * the failure's `stale-handoff` refusal, never by these words.
+ */
 const staleMessage = 'The handoff is stale.'
 
 /**

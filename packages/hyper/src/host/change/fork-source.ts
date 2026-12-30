@@ -16,6 +16,7 @@ import type { SessionHistory } from '../files/session-history.js'
 import { savedSnapshot } from '../files/session-snapshot.js'
 import type {
   CreateSessionInput,
+  DurableSessionStore,
   HistoryEntry,
   SessionDefinition
 } from '../session-store.js'
@@ -23,23 +24,28 @@ import type { ChangeContext } from './context.js'
 import type { Ensure } from './ensure.js'
 import type { Fork } from './fork.js'
 
+/** The operation a new session's fork is saved under in its source. */
+export const sourceForkOperation = (created: string) => `create/${created}`
+
 /** Prepare a fork source and its saved seed at the caller's boundaries. */
 export const createForkSource = ({
   context,
   ensureAgent,
   forkConversation
 }: {
-  context: Pick<ChangeContext, 'files' | 'history' | 'lifecycle' | 'roster'>
+  context: Pick<
+    ChangeContext,
+    'files' | 'history' | 'lifecycle' | 'processes' | 'roster'
+  >
   ensureAgent: Ensure
   forkConversation: Fork
 }) => {
-  const { history, lifecycle, roster, files } = context
+  const { history, lifecycle, processes, roster, files } = context
   const forkSource = async ({
     input,
     start,
     sessionId,
     provider,
-    requireRunningSource,
     gateSource,
     sourceChanging
   }: {
@@ -47,13 +53,11 @@ export const createForkSource = ({
     start: NonNullable<CreateSessionInput['start']>
     sessionId: SessionId
     provider: Provider
-    requireRunningSource: boolean
     gateSource: (id: SessionId) => void
     sourceChanging: (id: SessionId) => boolean
   }) => {
     let sourceHistory: ReturnType<typeof history.read> | undefined
     let forkHandoff: string | undefined
-    let initialResume: ResumeHandle | undefined
     let initialFork:
       | {
           source: ResumeHandle
@@ -65,7 +69,10 @@ export const createForkSource = ({
     const sourceId = start.sourceSessionId ?? input.seedHistory?.sourceSessionId
     const point = start.point
     let expected = start.expected
-    if (sourceId !== undefined && roster.get(sourceId)?.ready !== true) {
+    const inCandidate = provider.agent.forkRunsIn === 'candidate'
+    const stopped = () =>
+      sourceId !== undefined && roster.get(sourceId)?.ready !== true
+    if (sourceId !== undefined && stopped()) {
       const before = history.read({
         sessionId: sourceId,
         raw: false,
@@ -78,23 +85,34 @@ export const createForkSource = ({
         throw Object.assign(new Error('The source conversation changed.'), {
           code: 'source-changed'
         })
-      if (requireRunningSource)
-        throw new Error('The source agent is no longer running.')
-      const available = await lifecycle.runWith(lifecycle.hostSignal(), () =>
-        ensureAgent(sourceId)
-      )
-      if ('refused' in available)
-        throw Object.assign(
-          new Error(available.refused.message),
-          available.refused
+      // A candidate forks from the saved handle. Otherwise the source's own
+      // agent has to fork, and a temporary session never starts it.
+      if (!inCandidate) {
+        if (input.scratch !== undefined)
+          throw new Error('The source agent is no longer running.')
+        const available = await lifecycle.runWith(lifecycle.hostSignal(), () =>
+          ensureAgent(sourceId)
         )
-      expected = {
-        ...expected,
-        incarnation: savedSnapshot(files, sourceId).definition.incarnation
+        if ('refused' in available)
+          throw Object.assign(
+            new Error(available.refused.message),
+            available.refused
+          )
+        expected = {
+          ...expected,
+          incarnation: savedSnapshot(files, sourceId).definition.incarnation
+        }
       }
     }
-    const source = sourceId === undefined ? undefined : roster.get(sourceId)
-    const handle = source?.store.state().resume
+    const live =
+      sourceId === undefined || stopped() ? undefined : roster.get(sourceId)
+    const saved =
+      sourceId === undefined || live !== undefined || !inCandidate
+        ? undefined
+        : savedSnapshot(files, sourceId)
+    const source = live?.store.state() ?? saved
+    const handle = source?.resume
+    const sourceProvider = (live?.store ?? saved)?.definition.providerId
     if (
       point.kind === 'latest'
         ? !provider.support.fork.latest
@@ -108,15 +126,14 @@ export const createForkSource = ({
       source === undefined ||
       sourceId === undefined ||
       handle === undefined ||
-      source.store.definition.providerId !== input.providerId
+      sourceProvider !== input.providerId
     )
       throw new Error('The requested source fork is unavailable.')
     if (
-      !source.ready ||
       sourceChanging(sourceId) ||
-      source.commands.hasInteractiveWork ||
-      requestHoldsSession(source.requests.values()) ||
-      source.store.state().activeTurnId !== null
+      live?.commands.hasInteractiveWork ||
+      requestHoldsSession(live?.requests.values()) ||
+      source.activeTurnId !== null
     )
       throw Object.assign(new Error('The source conversation is busy.'), {
         code: 'source-changed'
@@ -125,6 +142,17 @@ export const createForkSource = ({
     if (seedSource !== undefined && seedSource !== sourceId)
       throw new Error('The fork and its seed must use the same source.')
     gateSource(sourceId)
+    if (live === undefined) {
+      const keeper = await processes.connect(
+        files.active(sourceId),
+        lifecycle.hostSignal()
+      )
+      keeper?.close()
+      if (keeper !== null)
+        throw new Error(
+          'The source agent is running, but Hyper cannot reach it.'
+        )
+    }
     const sourceCheck = history.read({
       sessionId: sourceId,
       raw: false,
@@ -139,40 +167,49 @@ export const createForkSource = ({
       })
     if (input.seedHistory !== undefined) {
       sourceHistory = history.read({ sessionId: sourceId, raw: true })
-      loadLegacyHandoff(files, source.store)
-      forkHandoff = source.store.state().pendingHandoff?.text
+      const readHandoff = (store: DurableSessionStore<JsonValue>) => {
+        loadLegacyHandoff(files, store)
+        return store.state().pendingHandoff?.text
+      }
+      forkHandoff =
+        live === undefined
+          ? files.withActive(sourceId, readHandoff)
+          : readHandoff(live.store)
     }
     const { ephemeral } = start
-    if (provider.agent.forkRunsIn === 'candidate') {
+    let runFork: (() => Promise<ResumeHandle>) | undefined
+    if (inCandidate) {
       initialFork = {
         source: handle,
         point,
         ...(ephemeral === undefined ? {} : { ephemeral })
       }
     } else {
-      const result = await forkConversation(
-        {
-          sessionId: sourceId,
-          operationId: `create/${input.operationId ?? sessionId}`,
-          point,
-          expected,
-          ...(ephemeral === undefined ? {} : { ephemeral })
-        },
-        true
-      )
-      if (!('resume' in result))
-        throw 'refused' in result
-          ? Object.assign(
-              operationFailure(result.refused, {
-                sessionId: sourceId,
-                provider: provider.id
-              }),
-              { code: result.refused.code }
-            )
-          : new Error('The fork outcome is unknown.')
-      initialResume = result.resume
+      runFork = async () => {
+        const result = await forkConversation(
+          {
+            sessionId: sourceId,
+            operationId: sourceForkOperation(input.operationId ?? sessionId),
+            point,
+            expected,
+            ...(ephemeral === undefined ? {} : { ephemeral })
+          },
+          true
+        )
+        if (!('resume' in result))
+          throw 'refused' in result
+            ? Object.assign(
+                operationFailure(result.refused, {
+                  sessionId: sourceId,
+                  provider: provider.id
+                }),
+                { code: result.refused.code }
+              )
+            : new Error('The fork outcome is unknown.')
+        return result.resume
+      }
     }
-    return { sourceHistory, forkHandoff, initialResume, initialFork }
+    return { sourceHistory, forkHandoff, runFork, initialFork }
   }
   const seedEntries = ({
     seedHistory,

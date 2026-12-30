@@ -25,8 +25,11 @@ test.skipIf(keeperBinary === null)(
   async () => {
     if (keeperBinary === null) throw new Error('Keeper is unavailable.')
     const directory = await mkdtemp(join(testTempRoot(), 'hyper-stuck-close-'))
-    const original = cursor()
-    original.configure?.({ nodeBinary: process.execPath })
+    const original = cursor({ clientName: 'Hyper' })
+    original.configure?.({
+      nodeBinary: process.execPath,
+      report: () => undefined
+    })
     const manager = await createSessionManager({
       dataDirectory: directory,
       keeperBinary,
@@ -46,7 +49,6 @@ test.skipIf(keeperBinary === null)(
                   family: null,
                   version: null,
                   displayName: 'Fixture',
-                  recommended: false,
                   contextWindow: null,
                   options: []
                 }
@@ -74,7 +76,7 @@ test.skipIf(keeperBinary === null)(
         provider: original.id,
         model: 'fixture',
         folder: directory,
-        text: 'first',
+        prompt: 'first',
         commandId: 'first'
       })
       await vi.waitFor(async () => {

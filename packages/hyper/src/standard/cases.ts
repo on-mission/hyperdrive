@@ -7,11 +7,11 @@ import { crc32, deflateSync } from 'node:zlib'
 import { type CommandList, commandListSchema } from '../events/commands.js'
 import { accountLimitsSchema } from '../events/schema.js'
 import {
-  Catalogue,
   createSessionManager,
   HyperFailure,
   type SharedEntry
 } from '../index.js'
+import { Catalogue } from '../providers/catalogue.js'
 import {
   assertHistory,
   hostServerOf,
@@ -196,7 +196,7 @@ const modelCase = (root: string, id: string) => {
     ]
   }).then(manager => watchCaseRequests(withTreeReports(manager), {}))
   const selection = async (manager: Awaited<typeof opened>) => {
-    const listed = await manager.listCatalogue({ providerId: id })
+    const listed = await manager.listCatalogue({ provider: id })
     const small = entry.model
     const model = listed.models.find(item =>
       typeof small === 'string' ? item.id === small : small.test(item.id)
@@ -301,7 +301,8 @@ export const cases: Record<string, Case> = {
         folder: root,
         ...(await lowestSelection(manager, id)),
         commandId: 'ask',
-        text: 'Use your tool for asking the user a question to ask me exactly one question: "Pick a color: RED or BLUE?", with the options RED and BLUE. Wait for my answer, then reply with only the color I picked.'
+        prompt:
+          'Use your tool for asking the user a question to ask me exactly one question: "Pick a color: RED or BLUE?", with the options RED and BLUE. Wait for my answer, then reply with only the color I picked.'
       })
       await processes(manager, sessionId)
       const asked = await until(
@@ -321,7 +322,7 @@ export const cases: Record<string, Case> = {
         await manager.send({
           sessionId,
           commandId: 'answer',
-          text: 'BLUE',
+          prompt: 'BLUE',
           queue: false
         }),
         'answered'
@@ -355,7 +356,7 @@ export const cases: Record<string, Case> = {
     }
     const manager = await open(root, [id], '')
     try {
-      const status = await manager.status({ providerId: id })
+      const status = await manager.status({ provider: id })
       if (status.status === 'not-installed') {
         process.send?.({
           type: 'outcome',
@@ -387,7 +388,7 @@ export const cases: Record<string, Case> = {
           model,
           settings: { permission: 'full' },
           commandId: 'hello',
-          text: noTools('Reply with only OK.')
+          prompt: noTools('Reply with only OK.')
         })
         const ended = await turns(manager, sessionId, 1)
         const turn = ended.findLast(row => row.type === 'turn.completed')
@@ -411,7 +412,7 @@ export const cases: Record<string, Case> = {
   async status({ root, id }) {
     const manager = await open(root, [id], '')
     try {
-      const status = await manager.status({ providerId: id })
+      const status = await manager.status({ provider: id })
       assert.equal(status.status, 'ready', JSON.stringify(status))
       assert.deepEqual(await manager.listSessions(), [])
       if ('plan' in status && status.plan)
@@ -454,7 +455,7 @@ export const cases: Record<string, Case> = {
         model: start.model,
         settings: start.settings,
         commandId: 'open',
-        text: ''
+        prompt: ''
       })
       const rows = await until(manager, sessionId, entries =>
         entries.some(
@@ -483,7 +484,7 @@ export const cases: Record<string, Case> = {
       await manager.send({
         sessionId,
         commandId: 'hello',
-        text: noTools('Reply with only MAPLE.')
+        prompt: noTools('Reply with only MAPLE.')
       })
       await turns(manager, sessionId, 1)
       const after = await manager.getSession({ sessionId })
@@ -515,7 +516,7 @@ export const cases: Record<string, Case> = {
   async limits({ root, id }) {
     const manager = await open(root, [id], '')
     try {
-      const limits = await manager.planLimits({ providerId: id })
+      const limits = await manager.planLimits({ provider: id })
       if (limits === null) {
         process.send?.({
           type: 'outcome',
@@ -595,7 +596,7 @@ export const cases: Record<string, Case> = {
     const manager = await open(root, [id], '')
     try {
       const withoutSession = manager.listCommands({
-        providerId: id,
+        provider: id,
         folder: root
       })
       if (support === false) {
@@ -630,7 +631,7 @@ export const cases: Record<string, Case> = {
         folder: root,
         ...(await lowestSelection(manager, id)),
         commandId: 'hello',
-        text: noTools('Reply with only MAPLE.')
+        prompt: noTools('Reply with only MAPLE.')
       })
       await processes(manager, sessionId)
       await turns(manager, sessionId, 1)
@@ -676,7 +677,7 @@ export const cases: Record<string, Case> = {
         folder: root,
         ...(await lowestSelection(manager, id)),
         commandId: 'hello',
-        text: noTools('Reply with only OK.')
+        prompt: noTools('Reply with only OK.')
       })
       await processes(manager, sessionId)
       await turns(manager, sessionId, 1)
@@ -725,7 +726,7 @@ export const cases: Record<string, Case> = {
         folder: root,
         ...(await lowestSelection(manager, id)),
         commandId: 'hello',
-        text: noTools('Reply with only OK.')
+        prompt: noTools('Reply with only OK.')
       })
       const { agent } = await processes(manager, sessionId)
       await turns(manager, sessionId, 1)
@@ -758,7 +759,7 @@ export const cases: Record<string, Case> = {
         ...(await lowestSelection(manager, id)),
         commandId: 'hello',
         // The reply word is not in the prompt, so an echo of it carries no reply.
-        text: noTools(
+        prompt: noTools(
           'Reply with only the word MAP followed by LE, as one word.'
         )
       })
@@ -800,7 +801,7 @@ export const cases: Record<string, Case> = {
         provider: id,
         folder: root,
         ...selection,
-        text: noTools('Reply only OK.'),
+        prompt: noTools('Reply only OK.'),
         commandId: 'hello'
       })
       await processes(manager, sessionId)
@@ -836,7 +837,7 @@ export const cases: Record<string, Case> = {
           folder: root,
           ...selection,
           model,
-          text: noTools('Reply only OK.'),
+          prompt: noTools('Reply only OK.'),
           commandId: 'missing-start'
         })
         return turns(manager, missing.sessionId, 1)
@@ -846,7 +847,7 @@ export const cases: Record<string, Case> = {
         provider: id,
         folder: root,
         ...selection,
-        text: noTools('Reply only OK.'),
+        prompt: noTools('Reply only OK.'),
         commandId: 'hello'
       })
       await processes(manager, session.sessionId)
@@ -864,7 +865,7 @@ export const cases: Record<string, Case> = {
           queue: false,
           ...session,
           commandId: 'missing-change',
-          text: noTools('Reply only OK.')
+          prompt: noTools('Reply only OK.')
         })
         return turns(manager, session.sessionId, 2)
       })
@@ -887,7 +888,7 @@ export const cases: Record<string, Case> = {
           ? {}
           : { model: providers[id].helperModel }),
         commandId: 'helper-turn',
-        text: `Start exactly one foreground sub-agent, with run_in_background false. Ask it to run the shell command node say.mjs ${helperWord} and reply with that word. Wait for it to finish. Then reply with only ${mainWord}; do not repeat the helper's word.`
+        prompt: `Start exactly one foreground sub-agent, with run_in_background false. Ask it to run the shell command node say.mjs ${helperWord} and reply with that word. Wait for it to finish. Then reply with only ${mainWord}; do not repeat the helper's word.`
       })
       await processes(manager, session.sessionId)
       const entries = await until(
@@ -1060,7 +1061,7 @@ export const cases: Record<string, Case> = {
         folder: root,
         ...selection,
         hostTools: [originalTool],
-        text: noTools('Say ready.'),
+        prompt: noTools('Say ready.'),
         commandId: 'first'
       })
       await turns(manager, session.sessionId, 1)
@@ -1091,7 +1092,7 @@ export const cases: Record<string, Case> = {
         queue: false,
         ...session,
         commandId: 'held',
-        text: `Call ${replacementTool} once, then reply with its exact result.`
+        prompt: `Call ${replacementTool} once, then reply with its exact result.`
       })
       // Wait for the call, or for that turn to end. A turn that finishes
       // without the call fails here. The case does not sit until its deadline.
@@ -1198,7 +1199,8 @@ export const cases: Record<string, Case> = {
             env: null
           }
         ],
-        text: 'Call the picturecheck read_picture tool once, then reply with the word done.'
+        prompt:
+          'Call the picturecheck read_picture tool once, then reply with the word done.'
       })
       const entries = await turns(manager, session.sessionId, 1)
       const images = entries.flatMap(entry =>
@@ -1263,7 +1265,8 @@ export const cases: Record<string, Case> = {
             env: null
           }
         ],
-        text: 'Call the show_card tool of the pagecheck MCP server once with the title Hello, then reply with the word done. Do not read, list or search any files or folders; if the tool is not available, reply with the word missing.'
+        prompt:
+          'Call the show_card tool of the pagecheck MCP server once with the title Hello, then reply with the word done. Do not read, list or search any files or folders; if the tool is not available, reply with the word missing.'
       })
       const entries = await turns(manager, session.sessionId, 1)
       const shown = entries.find(
@@ -1393,7 +1396,7 @@ export const cases: Record<string, Case> = {
         await assert.rejects(
           manager.startSession({
             ...input,
-            text: '',
+            prompt: '',
             hostTools: [originalTool]
           }),
           /host tool/i
@@ -1402,7 +1405,7 @@ export const cases: Record<string, Case> = {
       const request = {
         ...input,
         ...(host ? { hostTools: [originalTool] } : {}),
-        text: `${mcpBlocked ? '' : 'Call the inputcheck read_word tool'}${host ? `${mcpBlocked ? 'Call' : ' and'} the ${server} read_host_word tool once` : ''}. Reply with the exact tool output(s).`
+        prompt: `${mcpBlocked ? '' : 'Call the inputcheck read_word tool'}${host ? `${mcpBlocked ? 'Call' : ' and'} the ${server} read_host_word tool once` : ''}. Reply with the exact tool output(s).`
       }
       const session = await manager.startSession({
         ...request,

@@ -18,7 +18,7 @@ An on or off option.
 
 #### scope
 
-> **scope**: `"session"` \| `"server"` = `scopeSchema`
+> **scope**: `"server"` \| `"session"` = `scopeSchema`
 
 #### unset
 
@@ -62,7 +62,7 @@ An on or off option.
 
 ### role?
 
-> `optional` **role?**: `"effort"` \| `"speed"` \| `"context"` \| `"permission"` \| `"interaction"`
+> `optional` **role?**: `"context"` \| `"permission"` \| `"effort"` \| `"interaction"` \| `"speed"`
 
 ***
 

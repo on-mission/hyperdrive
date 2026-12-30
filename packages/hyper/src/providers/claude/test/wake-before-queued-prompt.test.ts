@@ -20,7 +20,7 @@ test("a prompt written while Claude runs its own wakeup gets its own turn, after
       'utf8'
     )
   ) as Fixture
-  const provider = claude()
+  const provider = claude({ clientName: 'Hyper' })
   const { state } = provider.agent.fold.initial({
     nodeBinary: process.execPath,
     mode: 'new',

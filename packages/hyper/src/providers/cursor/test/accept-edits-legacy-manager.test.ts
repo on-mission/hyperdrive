@@ -2,7 +2,7 @@ import { cp, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { expect, inject, test, vi } from 'vitest'
 import { createId } from '../../../events/id.js'
-import type { SharedEntry } from '../../../events/schema.js'
+import type { PublicEntry } from '../../../events/schema.js'
 import { createSessionManager } from '../../../index.js'
 import { testTempRoot } from '../../../test/temp-root.js'
 import { registerCursorKeeperLaunch, workerLaunch } from '../launch.js'
@@ -82,7 +82,7 @@ test.skipIf(keeperBinary === null)(
             model: 'grok-4.7',
             settings: { permission: 'accept-edits' },
             commandId: createId(),
-            text: 'hi'
+            prompt: 'hi'
           })
         ).rejects.toMatchObject({
           message: expect.stringMatching(/1\.6\.1/)
@@ -146,7 +146,7 @@ readline.createInterface({ input: process.stdin }).on('line', line => {
           model: 'grok-4.7',
           settings: { permission: 'accept-edits' },
           commandId: createId(),
-          text: 'first'
+          prompt: 'first'
         })
         await vi.waitFor(
           async () => {
@@ -171,10 +171,10 @@ readline.createInterface({ input: process.stdin }).on('line', line => {
         })
         const commandId = createId()
         await expect(
-          manager.send({ queue: false, sessionId, commandId, text: 'run' })
+          manager.send({ queue: false, sessionId, commandId, prompt: 'run' })
         ).resolves.toBe('queued')
         await vi.waitFor(async () => {
-          const entries: SharedEntry[] = []
+          const entries: PublicEntry[] = []
           await manager.read({ sessionId }, entry => {
             entries.push(entry)
           })
