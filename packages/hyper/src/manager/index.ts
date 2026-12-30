@@ -1983,7 +1983,11 @@ export const createSessionManagerForKeeper = async (
       openedSummaries.set(sessionId, summary)
     },
     onSteer: publishLater,
-    onCommitActivity: id => messageTail.foreground(id),
+    onCommitActivity(id) {
+      const done = messageTail.foreground(id)
+      const schema = messageTail.schemaWork(id)
+      return schema === undefined ? done : schema.then(() => done)
+    },
     onCommit(sessionId, batch, harnessAdvanced) {
       changedHistory.add(sessionId)
       if (
@@ -2120,7 +2124,8 @@ export const createSessionManagerForKeeper = async (
       const pending = positionContinuations.get(id)
       if (pending?.epoch === epoch && canResume(pending.through))
         positionContinuations.delete(id)
-    }
+    },
+    (id, work) => routing.trySerializeSession(id, work)
   )
   const savedSettings = (sessionId: string, value: unknown) => {
     if (value === undefined) return {}
@@ -2433,8 +2438,11 @@ export const createSessionManagerForKeeper = async (
         }
   }
 
-  const getSession = async ({ sessionId }: { sessionId: string }) =>
-    viewOf(sessionId)
+  const getSession = async ({ sessionId }: { sessionId: string }) => {
+    const schema = messageTail.schemaWork(sessionId)
+    if (schema !== undefined) await schema
+    return viewOf(sessionId)
+  }
 
   const routing = createRouting({
     host,
@@ -2624,6 +2632,8 @@ export const createSessionManagerForKeeper = async (
     generation?: number,
     waitForRecovery = false
   ) => {
+    const schema = messageTail.schemaWork(input.sessionId)
+    if (schema !== undefined) await schema
     const providerId = host.sessionSnapshot({
       sessionId: asId(input.sessionId)
     }).definition.providerId
@@ -2888,6 +2898,8 @@ export const createSessionManagerForKeeper = async (
           )
       }
       try {
+        const schema = messageTail.schemaWork(input.sessionId)
+        if (schema !== undefined) await schema
         const result = await read(input, entry => {
           checkDelivery()
           return onEntry(publicEntry(entry))
@@ -3146,6 +3158,8 @@ export const createSessionManagerForKeeper = async (
       // this one is letting go.
       if (phase !== 'open') throw releasedFolder()
       const sessionId = asId(input.sessionId)
+      const schema = messageTail.schemaWork(sessionId)
+      if (schema !== undefined) await schema
       const attaching = host.reattachDeferred(sessionId)
       if (attaching !== undefined) await attaching
       const snapshot = host.sessionSnapshot({ sessionId })
@@ -3821,6 +3835,8 @@ export const createSessionManagerForKeeper = async (
 
     async listSessions() {
       admitRead()
+      const schema = messageTail.schemaWork()
+      if (schema !== undefined) await schema
       if (listSeedFailure !== undefined) {
         scheduleListSeed()
         throw listSeedFailure.error
@@ -4322,6 +4338,8 @@ export const createSessionManagerForKeeper = async (
     }),
     async subscribe(input, listener) {
       admitRead()
+      const schema = messageTail.schemaWork(input.sessionId)
+      if (schema !== undefined) await schema
       const id = asId(input.sessionId)
       if (!hasSession(id)) history(input.sessionId)
       const fromEnd = input.after === 'end'
@@ -4582,6 +4600,8 @@ export const createSessionManagerForKeeper = async (
     async answerQuestion(input) {
       if (phase !== 'open') throw releasedFolder()
       const sessionId = asId(input.sessionId)
+      const schema = messageTail.schemaWork(sessionId)
+      if (schema !== undefined) await schema
       const providerId = host.sessionSnapshot({ sessionId }).definition
         .providerId
       if (services.metadata(providerId)?.support.questions === false)
@@ -4598,6 +4618,8 @@ export const createSessionManagerForKeeper = async (
     async declineQuestion(input) {
       if (phase !== 'open') throw releasedFolder()
       const sessionId = asId(input.sessionId)
+      const schema = messageTail.schemaWork(sessionId)
+      if (schema !== undefined) await schema
       const providerId = host.sessionSnapshot({ sessionId }).definition
         .providerId
       if (services.metadata(providerId)?.support.questions === false)
@@ -4616,6 +4638,8 @@ export const createSessionManagerForKeeper = async (
       if (input.commandId !== undefined)
         assertIdentifier(input.commandId, 'The command id is not valid.')
       const sessionId = asId(input.sessionId)
+      const schema = messageTail.schemaWork(sessionId)
+      if (schema !== undefined) await schema
       const providerId = host.sessionSnapshot({ sessionId }).definition
         .providerId
       const support = services.metadata(providerId)?.support.compaction
@@ -4656,6 +4680,8 @@ export const createSessionManagerForKeeper = async (
       const commandId = input.commandId ?? createId()
       assertIdentifier(commandId, 'The command id is not valid.')
       const sessionId = asId(input.sessionId)
+      const schema = messageTail.schemaWork(sessionId)
+      if (schema !== undefined) await schema
       const response = input.response !== undefined
       if (response === (input.choiceId !== undefined))
         throw new HyperFailure(

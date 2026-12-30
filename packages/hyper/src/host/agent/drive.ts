@@ -33,7 +33,9 @@ export const drive = async (
     nodeBinary: string
     epoch: number
     effects: PumpEffects<JsonValue>
-    onCommitActivity?: ((sessionId: SessionId) => () => void) | undefined
+    onCommitActivity?:
+      | ((sessionId: SessionId) => (() => void) | Promise<() => void>)
+      | undefined
     onReady: NonNullable<PumpInput['onReady']>
     canDispatchTool: () => boolean
     notifyStopWaiters: () => void
@@ -107,25 +109,26 @@ export const drive = async (
     effects: {
       ...effects,
       async commit(batch, harnessAdvanced) {
-        const pending = batch.display.some(
-          ({ event }) => event.type === 'turn.completed'
-        )
-          ? store.state().pendingHandoff
-          : undefined
-        const unconfirmedSteers = live.steers.unconfirmedAt(
-          batch.display.flatMap(({ event }) =>
-            event.type === 'turn.completed' ? [event['turnId']] : []
-          )
-        )
         const { sessionId, incarnation } = store.definition
-        const timing = storeWork(
-          report,
-          'keeper-commit',
-          sessionId,
-          incarnation
-        )
-        const finishActivity = onCommitActivity?.(sessionId)
+        const activity = onCommitActivity?.(sessionId)
+        const finishActivity =
+          typeof activity === 'function' || activity === undefined
+            ? activity
+            : await activity
+        let timing: ReturnType<typeof storeWork> | undefined
+        let pending: PendingHandoff | null | undefined
         try {
+          pending = batch.display.some(
+            ({ event }) => event.type === 'turn.completed'
+          )
+            ? store.state().pendingHandoff
+            : undefined
+          const unconfirmedSteers = live.steers.unconfirmedAt(
+            batch.display.flatMap(({ event }) =>
+              event.type === 'turn.completed' ? [event['turnId']] : []
+            )
+          )
+          timing = storeWork(report, 'keeper-commit', sessionId, incarnation)
           await store.commit(
             { ...batch, unconfirmedSteers },
             agent.turnEnd.bodyVersion,

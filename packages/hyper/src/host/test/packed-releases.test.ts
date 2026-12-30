@@ -1,8 +1,12 @@
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
-import { expect, test } from 'vitest'
+import { expect, onTestFinished, test } from 'vitest'
 import { entrySequence } from '../../events/sequence.js'
 import { MessageTailReleases } from '../message-tail-release.js'
 import { MessageTailStore, releaseCoverageSlot } from '../message-tail-store.js'
+import { initializePackedReleaseSchema } from '../packed-release-schema.js'
 import { PackedReleases } from '../packed-releases.js'
 
 test('packed directories seek past unrelated blocks and use canonical mid-row positions', () => {
@@ -76,25 +80,27 @@ test('legacy coverage becomes cold atomically when packed retirement begins', ()
   expect(db.prepare('PRAGMA user_version').get()?.['user_version']).toBe(15)
 })
 
-test('interrupted packed schema setup resumes one object at a time', () => {
-  using db = new DatabaseSync(':memory:')
-  const store = new MessageTailStore(db, releaseCoverageSlot)
-  expect(store.initializePackedStep()).toBe('head')
-  expect(store.releases().through('epoch')).toBeUndefined()
-  expect(
-    db.prepare('SELECT count(*) AS count FROM sqlite_schema').get()?.['count']
-  ).toBe(1)
-
-  const reopened = new MessageTailStore(db, releaseCoverageSlot)
-  const steps: string[] = []
-  for (;;) {
-    const created = reopened.initializePackedStep()
-    if (created === undefined) break
-    steps.push(created)
+test('the schema worker finishes an older partial setup without publishing coverage', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'hyper-packed-schema-'))
+  onTestFinished(() => rmSync(root, { recursive: true, force: true }))
+  const file = join(root, 'session.sqlite')
+  {
+    using db = new DatabaseSync(file)
+    db.exec(`
+      PRAGMA user_version = 15;
+      CREATE TABLE message_tail_packed_v1_head (id INTEGER PRIMARY KEY, value BLOB NOT NULL);
+    `)
+    expect(
+      new MessageTailStore(db, releaseCoverageSlot).hasPackedSchema()
+    ).toBe(false)
   }
-  expect(steps.at(-1)).toBe('release_progress')
-  expect(steps).not.toContain('head')
+  await initializePackedReleaseSchema(file)
+
+  using db = new DatabaseSync(file)
+  const reopened = new MessageTailStore(db, releaseCoverageSlot)
+  expect(reopened.hasPackedSchema()).toBe(true)
   expect(reopened.releases().through('epoch')).toBeUndefined()
   reopened.releases().publish({ epoch: 'epoch', through: 10, entries: [] })
   expect(reopened.releases().through('epoch')).toBe(10)
+  expect(db.prepare('PRAGMA user_version').get()?.['user_version']).toBe(15)
 })

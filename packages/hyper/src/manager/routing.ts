@@ -334,6 +334,16 @@ export const createRouting = (options: {
       }
     }
   }
+  const trySerializeSession = <T>(
+    sessionId: string,
+    action: () => Promise<T>
+  ): Promise<T> | undefined =>
+    inFlight.has(sessionId) ||
+    workers.has(sessionId) ||
+    actNowSending.has(sessionId) ||
+    actNowCalls.has(sessionId)
+      ? undefined
+      : serializeSession(sessionId, action)
   const checkSendGeneration = (
     sessionId: string,
     generation: number,
@@ -2249,6 +2259,7 @@ export const createRouting = (options: {
 
   return {
     serializeSession,
+    trySerializeSession,
     observe,
     restoreObserved(sessionId: string, state: ObservedQueue | undefined) {
       const restored = state ?? initialObservedQueue()

@@ -48,6 +48,7 @@ import {
   releaseCoverageSlot,
   UnreadableMessageTail
 } from '../host/message-tail-store.js'
+import { initializePackedReleaseSchema } from '../host/packed-release-schema.js'
 import { encodeSavedValue } from '../host/saved-value.js'
 import type { StoreWork } from '../host/store-work.js'
 import { timeSlice } from '../host/time-slice.js'
@@ -283,9 +284,16 @@ export const createMessageTail = (
     id: SessionId,
     epoch: string,
     canResume: (seq: number) => boolean
-  ) => void
+  ) => void,
+  admitSchema?: (
+    id: SessionId,
+    work: () => Promise<void>
+  ) => Promise<void> | undefined
 ) => {
   let closed = false
+  let schema: { id: SessionId; ready: Promise<void> } | undefined
+  const schemaWork = (id?: string) =>
+    id === undefined || schema?.id === id ? schema?.ready : undefined
   let activeSaver: ReturnType<typeof createMessageTailSaver> | undefined
   const assertOpen = () => {
     if (closed) throw new Error('The message tail is closed.')
@@ -567,18 +575,30 @@ export const createMessageTail = (
           return true
       }
       if (indexReleases) {
-        for (;;) {
-          const ddl = timing?.start()
-          const created = index(id, store =>
-            store.at(releaseCoverageSlot).initializePackedStep()
-          )
-          ddl?.end(
-            created === undefined
-              ? 'checkPackedSchema'
-              : `createPackedSchema-${created}`
-          )
-          if (created === undefined) break
-          await yieldPage()
+        const lookup = timing?.start()
+        const present = index(id, store => store.hasPackedSchema())
+        lookup?.end('checkPackedSchema')
+        if (!present) {
+          const start = async () => {
+            await pause()
+            // Fence this session until the derived writer has closed. The
+            // writer never owns a host-thread SQLite connection.
+            const ready = Promise.withResolvers<void>()
+            schema = { id, ready: ready.promise }
+            try {
+              await initializePackedReleaseSchema(
+                host.messageTailSourcePath(id)
+              )
+            } finally {
+              schema = undefined
+              ready.resolve()
+            }
+            await pause()
+          }
+          const pending =
+            admitSchema === undefined ? start() : admitSchema(id, start)
+          if (pending === undefined) throw retryHistoryJob
+          await pending
         }
       }
       slice = timing?.start()
@@ -1267,6 +1287,10 @@ export const createMessageTail = (
           wanted.state = 'queued'
           throw error
         }
+        if (error === retryHistoryJob) {
+          wanted.state = 'queued'
+          throw error
+        }
         if (error === deprioritizeReleases) {
           wanted.state = 'queued'
           return jobs.isQuiet(id) ? 'again' : 'idle'
@@ -1489,6 +1513,10 @@ export const createMessageTail = (
     const through = rowEndSequence(view.historyRevision)
     if (through === undefined) throw sequenceCapacity(view.sessionId)
     let done: (() => void) | undefined
+    // The manager fences SQLite for this one-time schema transaction. A
+    // low-level typed poll can report not-ready without opening its tables.
+    if (schemaWork(view.sessionId) !== undefined)
+      return Promise.resolve(undefined)
     queueSweep(view.sessionId)
     const reading = host.withRecentReader(view.sessionId, async active => {
       const typed = active.at(releaseCoverageSlot)
@@ -2072,6 +2100,7 @@ export const createMessageTail = (
     },
     committed,
     foreground,
+    schemaWork,
     async withoutBuild<T>(id: SessionId, work: () => Promise<T>): Promise<T> {
       // The exceptional raw worker may have a SQLite file open on Windows.
       // Park scheduled work and let that handle close before deleting the store.

@@ -75,7 +75,7 @@ export type HostHooks = {
   /** A steer outcome or agent exit may settle a queued handover. */
   onSteer?(sessionId: SessionId): void
   onLive?(sessionId: SessionId, foldedDurableSeq: Seq | null): void
-  onCommitActivity?(sessionId: SessionId): () => void
+  onCommitActivity?(sessionId: SessionId): (() => void) | Promise<() => void>
   onCommit?(
     sessionId: SessionId,
     batch: HistoryBatch<JsonValue>,

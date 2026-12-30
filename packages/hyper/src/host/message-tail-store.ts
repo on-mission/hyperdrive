@@ -11,7 +11,7 @@ import {
   type TailRelease,
   UnreadableMessageTail
 } from './message-tail-release.js'
-import { PackedReleases, packedReleaseSchema } from './packed-releases.js'
+import { PackedReleases } from './packed-releases.js'
 import { messageTailSchema } from './store-migrations/12-message-tail.js'
 
 export type TailRawSlot = {
@@ -97,18 +97,6 @@ const prefixes = {
 } as const
 const prefix = (slot: MessageTailSlot) => prefixes[slot]
 const trimRows = 128
-const packedSchemaSteps = `${messageTailSchema}
-${packedReleaseSchema}`
-  .split(';')
-  .map(statement => statement.trim())
-  .filter(Boolean)
-  .map(statement => {
-    const name = /^CREATE (?:TABLE|INDEX) IF NOT EXISTS (\w+)/u.exec(
-      statement
-    )?.[1]
-    if (name === undefined) throw new Error('Invalid packed release schema.')
-    return { name, statement }
-  })
 
 type PayloadPointer = { readonly messageTailPayload: string }
 const payloadPointer = (value: unknown): value is PayloadPointer =>
@@ -197,21 +185,9 @@ export class MessageTailStore {
     })
   }
 
-  /** Create one derived object per transaction. Coverage remains absent until published. */
-  initializePackedStep(): string | undefined {
-    const names = packedSchemaSteps.map(step => this.sql(step.name))
-    const present = new Set(
-      this.db
-        .prepare(`
-        SELECT name FROM sqlite_schema WHERE name IN (${names.map(() => '?').join(', ')})
-      `)
-        .all(...names)
-        .map(row => row['name'])
-    )
-    const missing = packedSchemaSteps.find((_, i) => !present.has(names[i]))
-    if (missing === undefined) return undefined
-    this.db.exec(this.sql(missing.statement))
-    return missing.name.replace('message_tail_', '')
+  hasPackedSchema(): boolean {
+    // The progress table is the last object created by the schema worker.
+    return this.exists(prefix(releaseCoverageSlot) + 'release_progress')
   }
 
   head(): MessageTailHead | undefined {
