@@ -98,7 +98,15 @@ export const readRecordFiles = async (input: {
   list: () => Promise<FileListing>
   /** Changes whenever the file's records could. */
   fingerprint: (path: string) => Promise<string>
-  read: (path: string, signal: AbortSignal) => Promise<FileRecords>
+  /**
+   * The reader applies `HistoryCache.matches` itself and says when the
+   * body was not read. The fingerprint cache is not used on this path.
+   */
+  direct?: boolean
+  read: (
+    path: string,
+    signal: AbortSignal
+  ) => Promise<FileRecords & { fromCache?: boolean }>
   since?: number
   signal: AbortSignal
   cache?: HistoryRecordCache
@@ -140,9 +148,12 @@ export const readRecordFiles = async (input: {
     report.unlistedFolders = listing.unlisted
     const seen = new Set<string>()
     // Every file's fingerprint at once, before any file is read.
-    const fingerprints = await parallel(concurrency, listing.files, path =>
-      input.fingerprint(path).catch(() => null)
-    )
+    // A direct reader stats inside `read` and skips this pass.
+    const fingerprints = input.direct
+      ? []
+      : await parallel(concurrency, listing.files, path =>
+          input.fingerprint(path).catch(() => null)
+        )
     // A cached file is checked without a wait, so the loop lets the host's
     // other work run after about 10 ms.
     let sliceStart = performance.now()
@@ -154,33 +165,54 @@ export const readRecordFiles = async (input: {
       HistoryCache.throwIfCancelled(input.signal)
       seen.add(path)
       report.files += 1
-      const fingerprint = fingerprints[index]
-      if (fingerprint === null || fingerprint === undefined) {
-        report.unreadableFiles += 1
-        input.cache?.delete(path)
-        continue
-      }
       let found: FileRecords | undefined
-      const saved = fileRecordsSchema.safeParse(
-        input.cache?.get(path, fingerprint)
-      )
-      if (saved.success) {
-        report.filesFromCache += 1
-        found = saved.data
-      } else {
+      if (input.direct) {
         try {
-          found = await input.read(path, input.signal)
-        } catch {
+          const read = await input.read(path, input.signal)
+          if (read.fromCache) report.filesFromCache += 1
+          found = read
+        } catch (cause) {
           HistoryCache.throwIfCancelled(input.signal)
-          report.failedFiles += 1
+          // A system error carries a code. Anything else is our own.
+          if (
+            typeof cause === 'object' &&
+            cause !== null &&
+            'code' in cause &&
+            typeof cause.code === 'string'
+          )
+            report.unreadableFiles += 1
+          else report.failedFiles += 1
           input.cache?.delete(path)
           continue
         }
-        // A file rewritten during the read is read again next time.
-        const after = await input.fingerprint(path).catch(() => null)
-        if (after === fingerprint)
-          input.cache?.set(path, fingerprint, found as unknown as JsonValue)
-        else input.cache?.delete(path)
+      } else {
+        const fingerprint = fingerprints[index]
+        if (fingerprint === null || fingerprint === undefined) {
+          report.unreadableFiles += 1
+          input.cache?.delete(path)
+          continue
+        }
+        const saved = fileRecordsSchema.safeParse(
+          input.cache?.get(path, fingerprint)
+        )
+        if (saved.success) {
+          report.filesFromCache += 1
+          found = saved.data
+        } else {
+          try {
+            found = await input.read(path, input.signal)
+          } catch {
+            HistoryCache.throwIfCancelled(input.signal)
+            report.failedFiles += 1
+            input.cache?.delete(path)
+            continue
+          }
+          // A file rewritten during the read is read again next time.
+          const after = await input.fingerprint(path).catch(() => null)
+          if (after === fingerprint)
+            input.cache?.set(path, fingerprint, found as unknown as JsonValue)
+          else input.cache?.delete(path)
+        }
       }
       report.malformed += found.malformed
       for (const record of found.records) {

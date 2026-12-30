@@ -1,10 +1,28 @@
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { afterEach, beforeEach, expect, test } from 'vitest'
+import { afterEach, beforeEach, expect, test, vi } from 'vitest'
 import type { JsonValue } from '../../../events/json.js'
-import type { HistoryRecordCache } from '../../../usage/history.js'
+import { dataFolder } from '../../../platform/data-folder.js'
+import {
+  createUsageHistory,
+  type HistoryRecordCache
+} from '../../../usage/history.js'
 import { grokHistory } from '../history.js'
+import { GrokModelId } from '../model-id.js'
+
+const usageReads = vi.hoisted(() => ({ n: 0 }))
+vi.mock('node:fs/promises', async () => {
+  const actual =
+    await vi.importActual<typeof import('node:fs/promises')>('node:fs/promises')
+  return {
+    ...actual,
+    readFile: (path: unknown, options?: unknown) => {
+      if (String(path).endsWith('usage.json')) usageReads.n += 1
+      return actual.readFile(path as never, options as never)
+    }
+  }
+})
 
 let home: string
 beforeEach(async () => {
@@ -149,4 +167,50 @@ test('a missing home reads nothing', async () => {
   const { records, sources } = await read()
   expect(records).toEqual([])
   expect(sources[0]).toMatchObject({ found: false, files: 0 })
+})
+
+test('an unchanged usage file is not read again', async () => {
+  await session('parent', [
+    turn('2026-12-20T10:00:00.000Z', 100, { costUsdTicks: 25_000_000 })
+  ])
+  const readCached = async () => {
+    const reader = createUsageHistory({
+      cacheFile: dataFolder.usageHistoryCache(home),
+      writeEveryMs: 0
+    })
+    try {
+      return await reader.read({
+        timeZone: 'UTC',
+        hyperSessions: [],
+        sources: [
+          {
+            providerId: 'grok-cli',
+            source: grokHistory({ home }),
+            parseModelId: GrokModelId.parse
+          }
+        ]
+      })
+    } finally {
+      await reader.close()
+    }
+  }
+  usageReads.n = 0
+  const first = await readCached()
+  expect(first.sources[0]).toMatchObject({ files: 1, filesFromCache: 0 })
+  expect(first.rows[0]).toMatchObject({ requests: 1, costUsd: 0.0025 })
+  expect(usageReads.n).toBe(1)
+
+  const again = await readCached()
+  expect(again.rows).toEqual(first.rows)
+  expect(again.sources[0]?.filesFromCache).toBe(1)
+  expect(usageReads.n).toBe(1)
+
+  // A summary change still applies, and still does not reread usage.json.
+  await writeFile(
+    join(home, 'sessions', '%2Fwork%2Fdemo', 'parent', 'summary.json'),
+    JSON.stringify({ session_kind: 'subagent' })
+  )
+  const skipped = await readCached()
+  expect(skipped.rows).toEqual([])
+  expect(usageReads.n).toBe(1)
 })

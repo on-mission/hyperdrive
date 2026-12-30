@@ -437,6 +437,18 @@ const readLines = async (
 }
 
 /**
+ * True when `cached` is the same file bytes as `info`: size and mtime,
+ * the check Claude and Codex use before they skip a read.
+ */
+const matches = (
+  cached: { size: number; mtimeMs: number } | undefined,
+  info: { size: number; mtimeMs: number }
+): boolean =>
+  cached !== undefined &&
+  cached.size === info.size &&
+  cached.mtimeMs === info.mtimeMs
+
+/**
  * One file's entry: from the cache, read on from it, or read whole. A
  * read `signal` stops throws, and the kept entry stays as it was.
  */
@@ -447,11 +459,7 @@ const fileRecords = async (
   cached: CachedFile | undefined,
   signal: AbortSignal
 ): Promise<{ file: CachedFile; reused: boolean }> => {
-  if (
-    cached !== undefined &&
-    cached.size === info.size &&
-    cached.mtimeMs === info.mtimeMs
-  ) {
+  if (cached !== undefined && matches(cached, info)) {
     return { file: cached, reused: true }
   }
   const head = await headOf(path, info.size)
@@ -507,6 +515,8 @@ export const HistoryCache = {
   read: readCache,
   text: cacheText,
   file: fileRecords,
+  /** Size and mtime, shared with readers that are not line-oriented. */
+  matches,
   cancelled,
   throwIfCancelled,
   batchYield
