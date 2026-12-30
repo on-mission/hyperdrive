@@ -1,4 +1,12 @@
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import {
+  chmod,
+  mkdir,
+  mkdtemp,
+  rm,
+  stat,
+  symlink,
+  writeFile
+} from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, expect, test, vi } from 'vitest'
@@ -79,6 +87,28 @@ const read = (cache?: HistoryRecordCache) => {
     signal: new AbortController().signal,
     ...(cache === undefined ? {} : { cache })
   })
+}
+
+const readCached = async () => {
+  const reader = createUsageHistory({
+    cacheFile: dataFolder.usageHistoryCache(home),
+    writeEveryMs: 0
+  })
+  try {
+    return await reader.read({
+      timeZone: 'UTC',
+      hyperSessions: [],
+      sources: [
+        {
+          providerId: 'grok-cli',
+          source: grokHistory({ home }),
+          parseModelId: GrokModelId.parse
+        }
+      ]
+    })
+  } finally {
+    await reader.close()
+  }
 }
 
 test('reads a record per turn, keys fork copies alike and skips subagents', async () => {
@@ -173,27 +203,6 @@ test('an unchanged usage file is not read again', async () => {
   await session('parent', [
     turn('2026-12-20T10:00:00.000Z', 100, { costUsdTicks: 25_000_000 })
   ])
-  const readCached = async () => {
-    const reader = createUsageHistory({
-      cacheFile: dataFolder.usageHistoryCache(home),
-      writeEveryMs: 0
-    })
-    try {
-      return await reader.read({
-        timeZone: 'UTC',
-        hyperSessions: [],
-        sources: [
-          {
-            providerId: 'grok-cli',
-            source: grokHistory({ home }),
-            parseModelId: GrokModelId.parse
-          }
-        ]
-      })
-    } finally {
-      await reader.close()
-    }
-  }
   usageReads.n = 0
   const first = await readCached()
   expect(first.sources[0]).toMatchObject({ files: 1, filesFromCache: 0 })
@@ -213,4 +222,48 @@ test('an unchanged usage file is not read again', async () => {
   const skipped = await readCached()
   expect(skipped.rows).toEqual([])
   expect(usageReads.n).toBe(1)
+})
+
+test('a summary stat error still counts a turn that names its model', async () => {
+  const folder = join(home, 'sessions', '%2Fwork%2Fdemo', 'parent')
+  await session('parent', [turn('2026-12-20T10:00:00.000Z', 100)])
+  const summary = join(folder, 'summary.json')
+  await rm(summary)
+  // Points at itself, so stat fails with ELOOP rather than a missing file.
+  await symlink('summary.json', summary)
+  usageReads.n = 0
+  const first = await readCached()
+  expect(first.sources[0]).toMatchObject({
+    files: 1,
+    filesFromCache: 0,
+    unreadableFiles: 0,
+    failedFiles: 0
+  })
+  expect(first.rows[0]).toMatchObject({ requests: 1 })
+  expect(usageReads.n).toBe(1)
+  const again = await readCached()
+  expect(again.rows).toEqual(first.rows)
+  expect(again.sources[0]?.filesFromCache).toBe(1)
+  expect(usageReads.n).toBe(1)
+})
+
+test('a usage file whose ctime changed is read again', async () => {
+  await session('parent', [turn('2026-12-20T10:00:00.000Z', 100)])
+  const path = join(home, 'sessions', '%2Fwork%2Fdemo', 'parent', 'usage.json')
+  usageReads.n = 0
+  const first = await readCached()
+  expect(usageReads.n).toBe(1)
+  const before = await stat(path)
+  await chmod(path, (before.mode & 0o777) ^ 0o020)
+  const after = await stat(path)
+  expect(after.ctimeMs).not.toBe(before.ctimeMs)
+  expect(after.mtimeMs).toBe(before.mtimeMs)
+  expect(after.size).toBe(before.size)
+  const reread = await readCached()
+  expect(reread.rows).toEqual(first.rows)
+  expect(reread.sources[0]?.filesFromCache).toBe(0)
+  expect(usageReads.n).toBe(2)
+  const cached = await readCached()
+  expect(cached.sources[0]?.filesFromCache).toBe(1)
+  expect(usageReads.n).toBe(2)
 })

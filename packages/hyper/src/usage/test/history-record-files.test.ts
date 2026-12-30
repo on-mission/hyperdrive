@@ -1,5 +1,6 @@
 import {
   appendFile,
+  chmod,
   mkdir,
   mkdtemp,
   rm,
@@ -93,6 +94,38 @@ test('a deleted file leaves the cache once the listing completes', async () => {
   const { sources } = await read(cache)
   expect([...kept.keys()]).toEqual([kept1])
   expect(sources[0]).toMatchObject({ files: 1, filesFromCache: 1 })
+})
+
+test('an unreadable workspace keeps only its own cached files', async () => {
+  const stuck = await file(join('stuck', 'session'))
+  const stay = await file(join('healthy', 'stay'))
+  const gone = await file(join('healthy', 'gone'))
+  const { cache, kept } = memoryCache()
+  const listed = () =>
+    readRecordFiles({
+      provider: 'demo',
+      folder: root,
+      list: () => listNested(root, [null, null], 'usage.json'),
+      fingerprint: async path => {
+        const info = await stat(path)
+        return `${info.size}:${info.mtimeMs}`
+      },
+      read: async () => empty,
+      signal: new AbortController().signal,
+      cache
+    })
+  await listed()
+  expect([...kept.keys()].sort()).toEqual([stuck, stay, gone].sort())
+  const stuckDir = join(root, 'stuck')
+  await chmod(stuckDir, 0)
+  try {
+    await rm(gone)
+    const { sources } = await listed()
+    expect(sources[0]?.unlistedFolders).toBeGreaterThan(0)
+    expect([...kept.keys()].sort()).toEqual([stuck, stay].sort())
+  } finally {
+    await chmod(stuckDir, 0o700)
+  }
 })
 
 test('other work runs between cached files, and can cancel the read', async () => {

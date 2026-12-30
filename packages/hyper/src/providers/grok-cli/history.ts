@@ -112,15 +112,36 @@ const summaryStamp = (
   info: { size: number; mtimeMs: number } | null
 ): string => (info === null ? '-' : `${info.size}:${info.mtimeMs}`)
 
-const stampOf = async (path: string) => {
-  try {
-    const info = await stat(path)
-    return { size: info.size, mtimeMs: info.mtimeMs }
-  } catch (cause) {
-    if (missing(cause)) return null
-    throw cause
+/**
+ * Both files' stamps. A `summary.json` that cannot be stated, including a
+ * symlink loop, counts as absent: the fresh read does the same.
+ */
+const stampGrok = async (path: string) => {
+  const usage = await stat(path)
+  const summary = await stat(join(dirname(path), 'summary.json')).catch(
+    () => null
+  )
+  return {
+    size: usage.size,
+    mtimeMs: usage.mtimeMs,
+    ctimeMs: usage.ctimeMs,
+    summary:
+      summary === null ? null : { size: summary.size, mtimeMs: summary.mtimeMs }
   }
 }
+
+const grokStampSchema = z.object({
+  size: z.number(),
+  mtimeMs: z.number(),
+  ctimeMs: z.number(),
+  summary: z.object({ size: z.number(), mtimeMs: z.number() }).nullable()
+})
+
+type GrokStamp = z.infer<typeof grokStampSchema>
+
+/** Size and mtime live on the entry. The head holds ctime and the summary. */
+const cacheHead = (stamp: GrokStamp) =>
+  `${stamp.ctimeMs}/${summaryStamp(stamp.summary)}`
 
 const recordsFrom = (
   sessionId: string,
@@ -233,51 +254,54 @@ const storedRecords = (records: readonly HistoryRecord[]) =>
 const asState = (usage: CachedUsage): JsonValue => usage as unknown as JsonValue
 
 /**
- * `usage.json` is reused when its size and mtime match. `summary.json`
- * is read only when its own size or mtime changed, and the cached turns
- * are applied again, so the usage file stays unread.
+ * `usage.json` is reused when its size, mtime and ctime match. A changed
+ * `summary.json` applies the cached turns again, so the usage file stays
+ * unread. A ctime change reads the body.
  */
 const readGrokCached = async (
   path: string,
   signal: AbortSignal,
-  files: NonNullable<HistoryRecordCache['file']>
+  files: NonNullable<HistoryRecordCache['file']>,
+  stamp: unknown
 ): Promise<FileRecords & { fromCache?: boolean }> => {
   HistoryCache.throwIfCancelled(signal)
-  const usage = await stampOf(path)
-  if (usage === null) {
-    const error = new Error('missing') as NodeJS.ErrnoException
-    error.code = 'ENOENT'
-    throw error
-  }
-  const summaryPath = join(dirname(path), 'summary.json')
-  const summary = summaryStamp(await stampOf(summaryPath))
+  const usage = grokStampSchema.parse(stamp)
+  const head = cacheHead(usage)
+  const summary = summaryStamp(usage.summary)
   const kept = files.get(path)
-  const parsed =
-    kept !== undefined && HistoryCache.matches(kept, usage)
-      ? cachedUsageSchema.safeParse(kept.state)
-      : null
-  const hit = parsed?.success === true ? parsed.data : null
-  if (hit !== null && kept !== undefined && kept.head === summary)
-    return {
-      records: hit.records,
-      malformed: hit.fileMalformed,
-      fromCache: true
+  let hit: CachedUsage | null = null
+  if (
+    kept !== undefined &&
+    HistoryCache.matches(kept, usage) &&
+    kept.head.startsWith(`${usage.ctimeMs}/`)
+  ) {
+    const parsed = cachedUsageSchema.safeParse(kept.state)
+    if (parsed.success) {
+      if (kept.head === head)
+        return {
+          records: parsed.data.records,
+          malformed: parsed.data.fileMalformed,
+          fromCache: true
+        }
+      hit = parsed.data
     }
+  }
   const current = await readSummary(dirname(path))
   // Cache only when both files are still the stamps this result used.
   const unchanged = async () => {
-    const after = await stampOf(path)
+    const after = await stampGrok(path).catch(() => null)
     return (
       after !== null &&
       HistoryCache.matches(usage, after) &&
-      summaryStamp(await stampOf(summaryPath)) === summary
+      after.ctimeMs === usage.ctimeMs &&
+      summaryStamp(after.summary) === summary
     )
   }
   const save = (state: CachedUsage) => {
     files.set(path, {
       size: usage.size,
       mtimeMs: usage.mtimeMs,
-      head: summary,
+      head,
       state: asState({ ...state, summary })
     })
   }
@@ -356,10 +380,11 @@ export const grokHistory = (input: {
       list: () => listNested(folder, [null, null], 'usage.json'),
       fingerprint,
       direct: files !== undefined,
+      stamp: stampGrok,
       read:
         files === undefined
           ? readGrokUsageFile
-          : (path, signal) => readGrokCached(path, signal, files)
+          : (path, signal, stamp) => readGrokCached(path, signal, files, stamp)
     })
   })
 
@@ -399,7 +424,7 @@ export const readGrokScratchHistory = async (
           if (!missing(cause)) unlisted += 1
         }
       }
-      return { files, unlisted }
+      return { files, unlisted, retain: [] }
     },
     fingerprint,
     read: readGrokUsageFile,

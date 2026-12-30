@@ -25,6 +25,11 @@ export type FileListing = {
   files: string[]
   /** Subfolders that exist but could not be listed. */
   unlisted: number
+  /**
+   * A folder whose listing failed, or a file that could not be stated.
+   * Cache entries at or under these paths stay. Other paths are pruned.
+   */
+  retain?: readonly string[]
 } | null
 
 /** Vendor folders listed and files stated at once. */
@@ -51,6 +56,7 @@ export const listNested = async (
   file: string
 ): Promise<FileListing> => {
   let unlisted = 0
+  const retain: string[] = []
   let folders = [root]
   try {
     await readdir(root)
@@ -68,7 +74,10 @@ export const listNested = async (
           .filter(entry => entry.isDirectory())
           .map(entry => join(folder, entry.name))
       } catch (cause) {
-        if (!missing(cause)) unlisted += 1
+        if (!missing(cause)) {
+          unlisted += 1
+          retain.push(folder)
+        }
         return []
       }
     })
@@ -79,12 +88,15 @@ export const listNested = async (
     try {
       return (await stat(path)).isFile() ? [path] : []
     } catch (cause) {
-      if (!missing(cause)) unlisted += 1
+      if (!missing(cause)) {
+        unlisted += 1
+        retain.push(path)
+      }
       return []
     }
   })
   const files = found.flat()
-  return { files, unlisted }
+  return { files, unlisted, retain }
 }
 
 /**
@@ -99,13 +111,17 @@ export const readRecordFiles = async (input: {
   /** Changes whenever the file's records could. */
   fingerprint: (path: string) => Promise<string>
   /**
-   * The reader applies `HistoryCache.matches` itself and says when the
-   * body was not read. The fingerprint cache is not used on this path.
+   * The reader applies the shared size-and-mtime check itself and says
+   * when the body was not read. `stamp` runs in the parallel pass; the
+   * fingerprint cache is not used on this path.
    */
   direct?: boolean
+  /** Both stats for one file. A throw is an unreadable file. */
+  stamp?: (path: string) => Promise<unknown>
   read: (
     path: string,
-    signal: AbortSignal
+    signal: AbortSignal,
+    stamp?: unknown
   ) => Promise<FileRecords & { fromCache?: boolean }>
   since?: number
   signal: AbortSignal
@@ -147,13 +163,12 @@ export const readRecordFiles = async (input: {
     report.found = true
     report.unlistedFolders = listing.unlisted
     const seen = new Set<string>()
-    // Every file's fingerprint at once, before any file is read.
-    // A direct reader stats inside `read` and skips this pass.
-    const fingerprints = input.direct
-      ? []
-      : await parallel(concurrency, listing.files, path =>
-          input.fingerprint(path).catch(() => null)
-        )
+    // Every file's stats at once, before any file is read. One by one,
+    // each waits its own turn of a busy host's event loop.
+    const warm = input.direct ? input.stamp : input.fingerprint
+    const stamps = await parallel(concurrency, listing.files, path =>
+      warm === undefined ? null : warm(path).catch(() => null)
+    )
     // A cached file is checked without a wait, so the loop lets the host's
     // other work run after about 10 ms.
     let sliceStart = performance.now()
@@ -167,8 +182,14 @@ export const readRecordFiles = async (input: {
       report.files += 1
       let found: FileRecords | undefined
       if (input.direct) {
+        const stamp = stamps[index]
+        if (stamp === null || stamp === undefined) {
+          report.unreadableFiles += 1
+          input.cache?.delete(path)
+          continue
+        }
         try {
-          const read = await input.read(path, input.signal)
+          const read = await input.read(path, input.signal, stamp)
           if (read.fromCache) report.filesFromCache += 1
           found = read
         } catch (cause) {
@@ -186,8 +207,8 @@ export const readRecordFiles = async (input: {
           continue
         }
       } else {
-        const fingerprint = fingerprints[index]
-        if (fingerprint === null || fingerprint === undefined) {
+        const fingerprint = stamps[index]
+        if (typeof fingerprint !== 'string') {
           report.unreadableFiles += 1
           input.cache?.delete(path)
           continue
@@ -224,8 +245,15 @@ export const readRecordFiles = async (input: {
           records.push(record)
       }
     }
-    if (listing.unlisted === 0)
-      input.cache?.prune(path => within(input.folder, path) && !seen.has(path))
+    // An unreadable workspace keeps its own entries. Every other deleted
+    // file leaves the cache, including when a sibling workspace failed.
+    const retain = listing.retain ?? []
+    input.cache?.prune(
+      path =>
+        within(input.folder, path) &&
+        !seen.has(path) &&
+        !retain.some(kept => path === kept || within(kept, path))
+    )
   }
   report.records = records.length
   report.durationMs = Math.round(performance.now() - started)
