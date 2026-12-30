@@ -48,8 +48,10 @@ import {
 } from '../host/message-tail-store.js'
 import { encodeSavedValue } from '../host/saved-value.js'
 import type { StoreWork } from '../host/store-work.js'
+import { timeSlice } from '../host/time-slice.js'
 import {
   createHistoryJobScheduler,
+  isParkedHistoryJob,
   retryHistoryJob
 } from './history-job-scheduler.js'
 
@@ -281,15 +283,26 @@ export const createMessageTail = (
     assertReadable()
   }
   const seen = new Set<SessionId>()
-  const releaseRequests = new Map<
-    SessionId,
-    { epoch: string; revision: number }
-  >()
+  type ReleaseDemand = {
+    epoch: string
+    revision: number
+    state: 'queued' | 'running' | 'complete' | 'failed'
+    failures: number
+    retryAt: number
+  }
+  const releaseRequests = new Map<SessionId, ReleaseDemand>()
   const releaseViews = new Map<SessionId, HistorySnapshot>()
   const brokenReleases = new Map<
     SessionId,
     { version: string; pending: boolean }
   >()
+  type LegacySweep = { slot: 0 | 1; after: number | undefined }
+  const sweeps = new Map<SessionId, LegacySweep | null>()
+  const queueSweep = (id: SessionId) => {
+    if (closed || sweeps.has(id)) return
+    sweeps.set(id, { slot: 0, after: undefined })
+    jobs.request(id)
+  }
   const tailRequested = new Map<SessionId, symbol>()
   const jobs = createHistoryJobScheduler({
     assertOpen,
@@ -318,8 +331,12 @@ export const createMessageTail = (
     view: HistorySnapshot,
     from: number,
     through = view.historyRevision,
-    raw: boolean | 'slots' | 'prepare-slots' = false
-  ) => host.messageTailPages(view, from, through, raw)
+    raw: boolean | 'slots' | 'prepare-slots' = false,
+    rowsPerPage?: number
+  ) =>
+    rowsPerPage === undefined
+      ? host.messageTailPages(view, from, through, raw)
+      : host.messageTailPages(view, from, through, raw, rowsPerPage)
 
   const observedSlots = new Map<
     SessionId,
@@ -1022,8 +1039,16 @@ export const createMessageTail = (
     return run
   }
 
+  const failRelease = (demand: ReleaseDemand | undefined) => {
+    if (demand === undefined || demand.state === 'complete') return
+    demand.state = 'failed'
+    demand.retryAt = Date.now() + Math.min(2000, 50 * 2 ** demand.failures)
+    demand.failures++
+  }
+
   async function prepareSession(id: SessionId, priority: boolean) {
     const previous = views.get(id) ?? releaseViews.get(id)
+    const wanted = releaseRequests.get(id)
     const timing = timedStoreWork?.(
       'message-tail-snapshot',
       id,
@@ -1036,43 +1061,112 @@ export const createMessageTail = (
         (previous === undefined
           ? undefined
           : host.extendHistorySnapshot(previous)) ?? host.historySnapshot(id)
+    } catch (error) {
+      if (wanted?.state === 'queued') failRelease(wanted)
+      throw error
     } finally {
       slice?.end('snapshot')
       timing?.finish()
     }
-    const wanted = releaseRequests.get(id)
-    if (wanted?.epoch === view.epoch) {
-      const through = rowEndSequence(wanted.revision)
-      if (through === undefined) throw sequenceCapacity(id)
-      const covered = index(id, store =>
-        store.at(releaseCoverageSlot).releases().through(view.epoch)
-      )
-      const repair = brokenReleases.get(id)?.pending === true
-      if ((covered ?? -1) < through || repair) {
-        await prepare(view, true, true, true)
-        releaseViews.set(id, view)
+
+    const tail = tailRequested.get(id)
+    let ordinary: 'idle' | void = undefined
+    let retryOrdinary = false
+    if (tail !== undefined) {
+      try {
+        if (
+          view.historyRevision > 0 &&
+          (view.version !== views.get(id)?.version || observedSlots.has(id))
+        ) {
+          const pause = async () => jobs.check(id)
+          await cleanRetired(id, pause)
+          if (await prepare(view, true, priority || jobs.isQuiet(id)))
+            ordinary = 'idle'
+          else {
+            views.set(id, view)
+            await cleanRetired(id, pause)
+          }
+        }
+        if (ordinary === undefined && tailRequested.get(id) === tail)
+          tailRequested.delete(id)
+      } catch (error) {
+        if (isParkedHistoryJob(error)) throw error
+        if (error === retryHistoryJob) retryOrdinary = true
+        else {
+          if (tailRequested.get(id) === tail) tailRequested.delete(id)
+          report(`Could not update message tail: ${String(error)}`, id)
+        }
       }
     }
-    const tail = tailRequested.get(id)
-    if (tail === undefined) return undefined
-    if (
-      view.historyRevision > 0 &&
-      (view.version !== views.get(id)?.version || observedSlots.has(id))
-    ) {
-      const pause = async () => jobs.check(id)
-      await cleanRetired(id, pause)
-      const onIdle = priority || jobs.isQuiet(id)
-      if (await prepare(view, true, onIdle)) return 'idle' as const
-      views.set(id, view)
-      await cleanRetired(id, pause)
+
+    if (wanted?.state === 'queued' && wanted.epoch === view.epoch) {
+      wanted.state = 'running'
+      try {
+        const through = rowEndSequence(wanted.revision)
+        if (through === undefined) throw sequenceCapacity(id)
+        const coverage = () =>
+          index(id, store =>
+            store.at(releaseCoverageSlot).releases().through(view.epoch)
+          ) ?? -1
+        if (coverage() < through || brokenReleases.get(id)?.pending === true) {
+          await prepare(view, true, true, true)
+          releaseViews.set(id, view)
+        }
+        wanted.state = coverage() >= through ? 'complete' : 'failed'
+        if (wanted.state === 'failed') failRelease(wanted)
+      } catch (error) {
+        if (isParkedHistoryJob(error)) {
+          wanted.state = 'queued'
+          throw error
+        }
+        failRelease(wanted)
+        if (!closed)
+          report(`Could not update typed entry coverage: ${String(error)}`, id)
+      }
     }
-    if (tailRequested.get(id) === tail) tailRequested.delete(id)
-    return undefined
+    if (retryOrdinary) throw retryHistoryJob
+    if (ordinary !== undefined) return ordinary
+    try {
+      return await sweepLegacy(id)
+    } catch (error) {
+      if (!isParkedHistoryJob(error)) sweeps.delete(id)
+      throw error
+    }
+  }
+
+  async function sweepLegacy(id: SessionId) {
+    const sweep = sweeps.get(id)
+    if (sweep == null) return
+    for (;;) {
+      jobs.check(id)
+      if (tailRequested.has(id) || releaseRequests.get(id)?.state === 'queued')
+        return
+      if (!jobs.isQuiet(id)) return 'idle' as const
+
+      if (sweep.after === undefined) {
+        const more = index(id, store => store.at(sweep.slot).sweepLegacyRows())
+        if (!more) sweep.after = 0
+      } else {
+        const after = sweep.after
+        sweep.after = index(id, store =>
+          store.at(sweep.slot).sweepLegacyPayloads(after)
+        )
+        if (sweep.after === undefined) {
+          if (sweep.slot === 1) {
+            sweeps.set(id, null)
+            return
+          }
+          sweep.slot = 1
+        }
+      }
+      await setImmediate()
+    }
   }
 
   const firstUse = (id: SessionId): void => {
     if (closed || seen.has(id)) return
     seen.add(id)
+    queueSweep(id)
     request(id, true)
   }
 
@@ -1177,14 +1271,25 @@ export const createMessageTail = (
   const requestReleases = (view: HistorySnapshot): void => {
     const id = view.sessionId
     const previous = releaseRequests.get(id)
+    const same = previous?.epoch === view.epoch
+    const broken = brokenReleases.get(id)
     if (
-      previous?.epoch === view.epoch &&
-      previous.revision >= view.historyRevision
+      same &&
+      previous.revision >= view.historyRevision &&
+      (previous.state === 'queued' ||
+        previous.state === 'running' ||
+        (previous.state === 'failed' && Date.now() < previous.retryAt) ||
+        (previous.state === 'complete' &&
+          broken?.version === view.version &&
+          !broken.pending))
     )
       return
     releaseRequests.set(id, {
       epoch: view.epoch,
-      revision: view.historyRevision
+      revision: view.historyRevision,
+      state: 'queued',
+      failures: same ? previous.failures : 0,
+      retryAt: 0
     })
     jobs.request(id, true)
   }
@@ -1209,6 +1314,7 @@ export const createMessageTail = (
   ) => {
     const through = rowEndSequence(view.historyRevision)
     if (through === undefined) throw sequenceCapacity(view.sessionId)
+    queueSweep(view.sessionId)
     const reading = host.withRecentReader(view.sessionId, async active => {
       const typed = active.at(releaseCoverageSlot)
       const store =
@@ -1217,22 +1323,27 @@ export const createMessageTail = (
       if ((index.through(view.epoch) ?? -1) < through) return undefined
 
       const bound = before ?? through + 1
-      const batch = 64
+      const slice = timeSlice()
+      const pause = async () => {
+        await slice()
+        assertOpen()
+      }
+      const batch = 16
+      type ReleaseKey = Omit<TailRelease, 'value'>
       const streams = [...new Set(types)].map(type => ({
         type,
         bound,
-        entries: [] as TailRelease[],
+        entries: [] as ReleaseKey[],
         more: true
       }))
-      const selected: TailRelease[] = []
+      const selected: ReleaseKey[] = []
       for (;;) {
         for (const source of streams) {
           if (source.more && source.entries.length === 0) {
             source.entries = index.before(source.type, raw, source.bound, batch)
             source.more = source.entries.length === batch
             source.bound = source.entries.at(-1)?.seq ?? source.bound
-            await setImmediate()
-            assertOpen()
+            await pause()
           }
         }
         let latest: (typeof streams)[number] | undefined
@@ -1241,6 +1352,7 @@ export const createMessageTail = (
             latest = stream
         if (latest === undefined) break
         selected.push(latest.entries.shift()!)
+        await pause()
         if (selected.length > count) break
       }
       const older = selected.length > count
@@ -1253,9 +1365,15 @@ export const createMessageTail = (
 
       const entries: SharedEntry[] = []
       const replayed = new Map<number, SharedEntry>()
-      const needed = new Set(
-        selected.filter(item => item.mode === 'replay').map(item => item.seq)
-      )
+      const needed = new Set<number>()
+      let lastReplayRow = 0
+      for (const release of selected) {
+        if (release.mode === 'replay') {
+          needed.add(release.seq)
+          lastReplayRow = Math.floor(release.seq / sequenceStride)
+        }
+        await pause()
+      }
       const restoreReplay = async (seq: number) => {
         const row = Math.floor(seq / sequenceStride)
         const point = await store.checkpointAtOrBefore(
@@ -1269,24 +1387,19 @@ export const createMessageTail = (
             'A typed entry has no compatible replay checkpoint.'
           )
         const project = projection(view.sessionId, point)
+        const start = point?.cursor ?? 0
+        const end = Math.min(start + releaseReplayRows, lastReplayRow)
         let work = 0
-        for (const page of pages(
-          view,
-          point?.cursor ?? 0,
-          row,
-          raw ? true : 'slots'
-        )) {
+        for (const page of pages(view, start, end, raw ? true : 'slots', 8)) {
           for (const entry of projectPage(project, view, page)) {
             if (entry.seq !== undefined && needed.has(entry.seq))
               replayed.set(entry.seq, entry)
-            if (++work === entryChunk) {
+            if (++work === 16) {
               work = 0
-              await setImmediate()
-              assertOpen()
+              await pause()
             }
           }
-          await setImmediate()
-          assertOpen()
+          await pause()
         }
       }
       const rawByRow = new Map<
@@ -1294,15 +1407,18 @@ export const createMessageTail = (
         { frame: Extract<SharedEntry, { type: 'raw' }>; offset: number }[]
       >()
       for (const release of selected) {
-        if (release.mode !== 'raw' || release.value === null) continue
+        if (release.mode !== 'raw') continue
+        const value = index.value(release.seq)
+        if (value === undefined) continue
         const { frame, position, offset } = decodeRelease<{
           frame: Extract<SharedEntry, { type: 'raw' }>
           position: number
           offset: number
-        }>(release.value)
+        }>(value)
         const group = rawByRow.get(position)
         if (group === undefined) rawByRow.set(position, [{ frame, offset }])
         else group.push({ frame, offset })
+        await pause()
       }
       const rawEntries = new Map<number, SharedEntry>()
       for (const [position, references] of rawByRow) {
@@ -1333,27 +1449,33 @@ export const createMessageTail = (
             ...(saved.label === undefined ? {} : { label: saved.label }),
             frame: saved.frame
           })
+          await pause()
         }
       }
-      for (const release of selected.reverse()) {
+      for (let i = selected.length - 1; i >= 0; i--) {
+        const release = selected[i]!
         let entry: SharedEntry | undefined
         if (release.mode === 'replay') {
           if (!replayed.has(release.seq)) await restoreReplay(release.seq)
           entry = replayed.get(release.seq)
-        } else if (release.value !== null) {
-          switch (release.mode) {
-            case 'inline':
-              entry = decodeRelease<SharedEntry>(release.value)
-              break
-            case 'raw':
-              entry = rawEntries.get(release.seq)
-              break
-            case 'payload': {
-              const size = decodeRelease<number>(release.value)
-              const bytes = await index.payload(release.seq, size, assertOpen)
-              if (bytes !== undefined) entry = decodeRelease<SharedEntry>(bytes)
-              break
-            }
+        } else if (release.mode === 'raw') {
+          entry = rawEntries.get(release.seq)
+        } else {
+          const value = index.value(release.seq)
+          if (value !== undefined && release.mode === 'inline')
+            entry = decodeRelease<SharedEntry>(value)
+          else if (value !== undefined) {
+            const size = decodeRelease<number>(value)
+            const bytes = await index.payload(
+              release.seq,
+              size,
+              assertOpen,
+              pause
+            )
+            // A single entry is indivisible. Give it a fresh slice after
+            // materializing the chunks and before the final decode.
+            await pause()
+            if (bytes !== undefined) entry = decodeRelease<SharedEntry>(bytes)
           }
           if (
             entry?.type === 'usage' &&
@@ -1371,6 +1493,7 @@ export const createMessageTail = (
             'Could not reconstruct an indexed typed entry.'
           )
         entries.push(entry)
+        await pause()
       }
       return { entries, older, newer }
     })
@@ -1649,6 +1772,7 @@ export const createMessageTail = (
       releaseViews.clear()
       brokenReleases.clear()
       tailRequested.clear()
+      sweeps.clear()
       const finished = jobs.close()
       await activeSaver?.close()
       await finished
@@ -1681,6 +1805,7 @@ export const createMessageTail = (
       releaseViews.delete(id)
       brokenReleases.delete(id)
       tailRequested.delete(id)
+      sweeps.delete(id)
       views.delete(id)
       invalid.delete(id)
     }

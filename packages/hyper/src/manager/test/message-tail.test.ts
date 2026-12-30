@@ -15,13 +15,17 @@ import {
 import { readerCacheVersion } from '../../events/reader-cache.js'
 import { recentPart } from '../../events/recent.js'
 import type { SharedEntry } from '../../events/schema.js'
-import { rowEndSequence } from '../../events/sequence.js'
+import { entrySequence, rowEndSequence } from '../../events/sequence.js'
 import { createSequencedProjection } from '../../events/sequenced-projection.js'
 import { deliversEntry } from '../../events/typed-read.js'
 import type { JsonValue, SessionId } from '../../events/values.js'
 import { createSessionFiles } from '../../host/files/session-files.js'
 import { pageRows } from '../../host/files/session-history.js'
 import * as keeperHost from '../../host/host.js'
+import {
+  MessageTailReleases,
+  releasePayloadChunk
+} from '../../host/message-tail-release.js'
 import {
   MessageTailStore,
   releaseCoverageSlot,
@@ -1349,6 +1353,262 @@ test('a large checkpoint publishes staged chunks and restores open tool output',
     expect(appended).toBe(true)
   } finally {
     concurrentWrite.mockRestore()
+  }
+})
+
+test('a transient typed failure retries on demand and ordinary freshness can publish', async () => {
+  const { append, reader, state, view } = fixture()
+  append('rows', data(Array.from({ length: 128 }, (_, i) => message(i))))
+  const tail = reader()
+  const snapshot = view()
+  const save = MessageTailStore.prototype.save
+  const failed = Promise.withResolvers<void>()
+  let attempts = 0
+  const writes = vi
+    .spyOn(MessageTailStore.prototype, 'save')
+    .mockImplementation(function (this: MessageTailStore, ...args) {
+      if (
+        this.slot === releaseCoverageSlot &&
+        args[0].cursor === 0 &&
+        ++attempts === 1
+      ) {
+        tail.firstUse(sessionId)
+        failed.resolve()
+        throw new Error('transient typed checkpoint failure')
+      }
+      return save.apply(this, args)
+    })
+  try {
+    tail.requestReleases(snapshot)
+    await failed.promise
+    await expect.poll(() => state()?.cursor).toBe(128)
+    expect(attempts).toBe(1)
+    await expect
+      .poll(async () => {
+        const result = await tail.readEntries(
+          snapshot,
+          1,
+          ['message.user'],
+          undefined,
+          false
+        )
+        if (result === undefined) tail.requestReleases(snapshot)
+        return result
+      })
+      .toMatchObject({ entries: [{ id: 'm126' }] })
+    expect(attempts).toBe(2)
+  } finally {
+    writes.mockRestore()
+    await tail.close()
+  }
+})
+
+test('root idle sweep parks and deletes legacy orphans in small yielded batches', async () => {
+  const { append, directory, reader, view, host } = fixture()
+  append('rows', data(Array.from({ length: 64 }, (_, i) => message(i))))
+  const tail = reader()
+  const snapshot = view()
+  await tail.read(snapshot, 1, {})
+  const db = new DatabaseSync(join(directory, 'session.sqlite'))
+  const orphanCount = () =>
+    Number(
+      db
+        .prepare(
+          "SELECT count(*) AS total FROM message_tail_payload WHERE payload = 'abandoned'"
+        )
+        .get()?.['total']
+    )
+  const point = host.withRecent(sessionId, store =>
+    store.messageTailIndex().head()
+  )!
+  host.withRecent(sessionId, root => {
+    const staged = root.messageTailIndex().other()
+    staged.ensure()
+    staged.releases().ensure()
+    staged.save(point, [], undefined, [], {
+      epoch: snapshot.epoch,
+      through: rowEndSequence(point.cursor)!,
+      entries: []
+    })
+  })
+  db.exec('BEGIN')
+  try {
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS message_tail_payload (
+        payload TEXT, part INTEGER, bytes BLOB NOT NULL, PRIMARY KEY (payload, part)
+      );
+      CREATE TABLE IF NOT EXISTS message_tail_payload_ref (
+        cursor INTEGER PRIMARY KEY, payload TEXT NOT NULL
+      );
+    `)
+    const insert = db.prepare(
+      'INSERT INTO message_tail_payload VALUES (?, ?, ?)'
+    )
+    const chunk = Buffer.alloc(128 * 1024)
+    for (let part = 0; part < 128; part++) insert.run('abandoned', part, chunk)
+    insert.run('published', 0, chunk)
+    db.exec("INSERT INTO message_tail_payload_ref VALUES (64, 'published')")
+    db.exec('COMMIT')
+  } catch (error) {
+    db.exec('ROLLBACK')
+    throw error
+  }
+
+  const sweep = MessageTailStore.prototype.sweepLegacyPayloads
+  let passes = 0
+  let previous = 128
+  let longest = 0
+  let tick = 0
+  let latest = 0
+  let active = true
+  const advance = () => {
+    tick++
+    if (active) void setImmediate().then(advance)
+  }
+  void setImmediate().then(advance)
+  const parked = Promise.withResolvers<void>()
+  let unblock: (() => void) | undefined
+  const deletes = vi
+    .spyOn(MessageTailStore.prototype, 'sweepLegacyPayloads')
+    .mockImplementation(function (this: MessageTailStore, after) {
+      if (this.slot !== 0) return sweep.call(this, after)
+      const start = process.threadCpuUsage()
+      const next = sweep.call(this, after)
+      const elapsed = process.threadCpuUsage(start)
+      longest = Math.max(longest, (elapsed.user + elapsed.system) / 1000)
+      expect(tick).toBeGreaterThan(latest)
+      latest = tick
+      const left = orphanCount()
+      expect(previous - left).toBeLessThanOrEqual(2)
+      previous = left
+      if (++passes === 1) {
+        unblock = tail.foreground(sessionId)
+        parked.resolve()
+      }
+      return next
+    })
+  try {
+    tail.firstUse(sessionId)
+    await parked.promise
+    for (let i = 0; i < 4; i++) await setImmediate()
+    expect(passes).toBe(1)
+    unblock?.()
+    unblock = undefined
+    await expect.poll(orphanCount).toBe(0)
+    await expect
+      .poll(() =>
+        host.withRecent(sessionId, store =>
+          store.messageTailIndex().other().hasHead()
+        )
+      )
+      .toBe(false)
+    expect(passes).toBeGreaterThanOrEqual(64)
+    expect(longest).toBeLessThan(35)
+    expect(
+      db
+        .prepare(
+          "SELECT 1 FROM message_tail_payload WHERE payload = 'published'"
+        )
+        .get()
+    ).toBeDefined()
+  } finally {
+    active = false
+    unblock?.()
+    deletes.mockRestore()
+    db.close()
+    await tail.close()
+  }
+})
+
+test('a 256-entry typed page slices release fetches and large payload restores', async () => {
+  const { append, reader, view, host } = fixture()
+  append('row', data([message(0)]))
+  const tail = reader()
+  const snapshot = view()
+  const text = 'x'.repeat(releasePayloadChunk + 1)
+  const expected = Array.from({ length: 256 }, (_, i) => ({
+    ...item(`notice-${i}`, { type: 'notice', message: text }),
+    seq: entrySequence(1, i)!
+  }))
+  host.withRecent(sessionId, root => {
+    const store = root.messageTailIndex().at(releaseCoverageSlot)
+    store.releases().ensure()
+    const releases = store.releases()
+    for (const entry of expected) {
+      const bytes = serialize(entry)
+      for (let offset = 0; offset < bytes.length; offset += releasePayloadChunk)
+        releases.stagePayload(
+          entry.seq,
+          offset,
+          bytes.subarray(offset, offset + releasePayloadChunk)
+        )
+    }
+    releases.publish({
+      epoch: snapshot.epoch,
+      through: rowEndSequence(snapshot.historyRevision)!,
+      entries: expected.map(entry => ({
+        seq: entry.seq,
+        type: 'notice',
+        visible: true,
+        mode: 'payload',
+        value: serialize(serialize(entry).byteLength),
+        provider: null
+      }))
+    })
+  })
+  // Count simulated synchronous work between real turns. This exercises the
+  // time budget without making the assertion sensitive to machine load.
+  let now = performance.now()
+  let work = 0
+  let max = 0
+  let ticks = 0
+  let running = true
+  const charge = () => {
+    now += 8
+    work += 8
+    max = Math.max(max, work)
+  }
+  const tick = () => {
+    ticks++
+    work = 0
+    if (running) void setImmediate().then(tick)
+  }
+  const clock = vi.spyOn(performance, 'now').mockImplementation(() => now)
+  const value = MessageTailReleases.prototype.value
+  const payload = MessageTailReleases.prototype.payload
+  const reads = vi
+    .spyOn(MessageTailReleases.prototype, 'value')
+    .mockImplementation(function (this: MessageTailReleases, seq) {
+      charge()
+      return value.call(this, seq)
+    })
+  const chunks = vi
+    .spyOn(MessageTailReleases.prototype, 'payload')
+    .mockImplementation(function (
+      this: MessageTailReleases,
+      seq,
+      size,
+      check,
+      pause
+    ) {
+      return payload.call(this, seq, size, check, async () => {
+        charge()
+        await pause?.()
+      })
+    })
+  void setImmediate().then(tick)
+  try {
+    expect(
+      await tail.readEntries(snapshot, 256, ['notice'], undefined, false)
+    ).toEqual({ entries: expected, older: false, newer: false })
+    expect(ticks).toBeGreaterThan(100)
+    expect(max).toBeLessThanOrEqual(35)
+  } finally {
+    running = false
+    clock.mockRestore()
+    reads.mockRestore()
+    chunks.mockRestore()
+    await tail.close()
   }
 })
 

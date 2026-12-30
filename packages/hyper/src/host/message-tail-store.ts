@@ -540,7 +540,12 @@ export class MessageTailStore {
         ['payload_ref', 'rowid']
       ] as const) {
         if (!this.exists(prefix(this.slot) + table)) continue
-        const limit = table.endsWith('payload') ? 4 : trimRows
+        const limit =
+          table.endsWith('payload') || table === 'checkpoint'
+            ? 2
+            : table === 'release'
+              ? 32
+              : trimRows
         const result = this.prepare(
           `DELETE FROM message_tail_${table} WHERE ${key} IN
           (SELECT ${key} FROM message_tail_${table} ORDER BY ${key} LIMIT ?)`
@@ -549,6 +554,60 @@ export class MessageTailStore {
       }
     })
     return more
+  }
+
+  /**
+   * An old typed build could leave its replacement slot staged without a
+   * publication. The active slot's visible prefix must remain usable.
+   */
+  sweepLegacyRows(): boolean {
+    if (!this.exists(prefix(this.slot) + 'head')) return false
+    if (!this.isActive()) {
+      if (this.releases().publishedThrough() !== undefined) {
+        this.invalidate()
+        return true
+      }
+      if (!this.hasHead()) return this.clearRows()
+    }
+    if (!this.exists(prefix(this.slot) + 'release_progress')) return false
+    let more = false
+    this.transaction(() => {
+      more = this.releases().trimUnpublished()
+    })
+    return more
+  }
+
+  /** Scan keys only and remove at most two unreferenced 128 KiB chunks. */
+  sweepLegacyPayloads(after: number): number | undefined {
+    if (
+      !this.exists(prefix(this.slot) + 'payload') ||
+      !this.exists(prefix(this.slot) + 'payload_ref')
+    )
+      return undefined
+    let next: number | undefined
+    this.transaction(() => {
+      const candidates = this.prepare(`
+        SELECT part.rowid AS id, NOT EXISTS (
+          SELECT 1 FROM message_tail_payload_ref AS ref
+          WHERE ref.payload = part.payload
+        ) AS orphan
+        FROM message_tail_payload AS part WHERE part.rowid > ?
+        ORDER BY part.rowid LIMIT 128
+      `).all(after)
+      const remove = this.prepare(
+        'DELETE FROM message_tail_payload WHERE rowid = ?'
+      )
+      let removed = 0
+      for (const row of candidates) {
+        next = Number(row['id'])
+        if (row['orphan'] === 1) {
+          remove.run(next)
+          if (++removed === 2) return
+        }
+      }
+      if (candidates.length < 128) next = undefined
+    })
+    return next
   }
 
   finishRetirement(): void {

@@ -73,6 +73,33 @@ export class MessageTailReleases {
     return row === undefined ? undefined : Number(row['through'])
   }
 
+  publishedThrough(): number | undefined {
+    if (!this.exists) return undefined
+    const row = this.prepare(
+      'SELECT through FROM message_tail_release_progress WHERE id = 1'
+    ).get()
+    return row === undefined ? undefined : Number(row['through'])
+  }
+
+  /** Only the prefix covered by the published bound is visible to readers. */
+  trimUnpublished(): boolean {
+    if (!this.exists) return false
+    const through = this.publishedThrough() ?? -1
+    const payloads = this.prepare(`
+      DELETE FROM message_tail_release_payload WHERE rowid IN (
+        SELECT rowid FROM message_tail_release_payload WHERE seq > ?
+        ORDER BY seq, part LIMIT 2
+      )
+    `).run(through)
+    const entries = this.prepare(`
+      DELETE FROM message_tail_release WHERE seq IN (
+        SELECT seq FROM message_tail_release WHERE seq > ?
+        ORDER BY seq LIMIT 32
+      )
+    `).run(through)
+    return payloads.changes === 2 || entries.changes === 32
+  }
+
   invalidate(): void {
     if (this.exists)
       this.prepare('DELETE FROM message_tail_release_progress').run()
@@ -106,9 +133,9 @@ export class MessageTailReleases {
     raw: boolean,
     bound: number,
     count: number
-  ): TailRelease[] {
+  ): Omit<TailRelease, 'value'>[] {
     return this.prepare(`
-      SELECT seq, type, visible, mode, value, provider FROM message_tail_release
+      SELECT seq, type, visible, mode, provider FROM message_tail_release
       WHERE type = ? AND seq < ? ${raw ? '' : 'AND visible = 1'}
       ORDER BY seq DESC LIMIT ?
     `)
@@ -118,9 +145,15 @@ export class MessageTailReleases {
         type: row['type'] as TailRelease['type'],
         visible: row['visible'] === 1,
         mode: row['mode'] as TailRelease['mode'],
-        value: row['value'] as TailRelease['value'],
         provider: row['provider'] as TailRelease['provider']
       }))
+  }
+
+  value(seq: number): Uint8Array | undefined {
+    const value = this.prepare(
+      'SELECT value FROM message_tail_release WHERE seq = ?'
+    ).get(seq)?.['value']
+    return value instanceof Uint8Array ? value : undefined
   }
 
   hasNewer(
@@ -147,7 +180,8 @@ export class MessageTailReleases {
   async payload(
     seq: number,
     size: number,
-    check: () => void
+    check: () => void,
+    pause: () => Promise<void> = () => setImmediate()
   ): Promise<Uint8Array | undefined> {
     if (!Number.isSafeInteger(size) || size <= 0) return undefined
     const bytes = Buffer.allocUnsafe(size)
@@ -163,7 +197,7 @@ export class MessageTailReleases {
       )
         return undefined
       bytes.set(part, offset)
-      if (offset + releasePayloadChunk < size) await setImmediate()
+      if (offset + releasePayloadChunk < size) await pause()
     }
     return bytes
   }
