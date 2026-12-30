@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { randomBytes } from 'node:crypto'
 import { existsSync, readFileSync } from 'node:fs'
-import { mkdir, writeFile } from 'node:fs/promises'
+import { mkdir, rm, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import { crc32, deflateSync } from 'node:zlib'
 import { type CommandList, commandListSchema } from '../events/commands.js'
@@ -284,7 +284,7 @@ const readProjectSkills = () => {
   process.env['HYPER_STANDARD_CLAUDE_SOURCES'] = 'project'
 }
 
-/** Writes a project skill that replies with only `reply`; gives its name. */
+/** Writes a project skill that replies with only `reply`. */
 const writeProjectSkill = async (root: string, id: string, reply: string) => {
   // Each harness's own project folder.
   const home: Readonly<Record<string, string>> = {
@@ -294,13 +294,13 @@ const writeProjectSkill = async (root: string, id: string, reply: string) => {
     antigravity: '.agents'
   }
   const name = `standard-${word().slice(0, 8)}`
-  const skill = join(root, home[id] ?? '.agents', 'skills', name)
-  await mkdir(skill, { recursive: true })
+  const directory = join(root, home[id] ?? '.agents', 'skills', name)
+  await mkdir(directory, { recursive: true })
   await writeFile(
-    join(skill, 'SKILL.md'),
+    join(directory, 'SKILL.md'),
     `---\nname: ${name}\ndescription: A skill for the standard suite.\n---\n\nReply with only ${reply}.\n`
   )
-  return name
+  return { name, directory }
 }
 
 export const cases: Record<string, Case> = {
@@ -575,7 +575,7 @@ export const cases: Record<string, Case> = {
     const support = entry.create(root).support.commands
     const part = (name: string, outcome: string, reason?: string) =>
       process.send?.({ type: 'part', name, outcome, reason })
-    const write = () => writeProjectSkill(root, id, 'MAPLE')
+    const write = async () => (await writeProjectSkill(root, id, 'MAPLE')).name
     const refusal = async (
       call: Promise<unknown>,
       capability: string
@@ -691,28 +691,38 @@ export const cases: Record<string, Case> = {
     if (!commands.withoutSession)
       return notSupported('provider declares no commands without a session')
     const marker = `SKILL${word().slice(0, 10).toUpperCase()}`
-    const name = await writeProjectSkill(root, id, marker)
-    const manager = await open(root, [id], '')
+    const written = await writeProjectSkill(root, id, marker)
     try {
-      const list = await manager.listCommands({ providerId: id, folder: root })
-      const skill = list.commands.find(command => command.name === name)
-      assert.ok(skill, `The project skill ${name} is not listed`)
-      if (!skill.invoke?.startsWith('$'))
-        return notSupported('the harness runs no skill from $name')
-      const { sessionId } = await manager.startSession({
-        provider: id,
-        folder: root,
-        ...(await lowestSelection(manager, id)),
-        commandId: 'skill',
-        text: noTools(`For this reply, use ${skill.invoke} please.`)
-      })
-      await processes(manager, sessionId)
-      const entries = await turns(manager, sessionId, 1)
-      const diagnostic = JSON.stringify(entries, null, 2)
-      assert.ok(replies(entries).includes(marker), diagnostic)
-      assert.equal(count(entries, 'tool.started'), 0, diagnostic)
+      const manager = await open(root, [id], '')
+      try {
+        const list = await manager.listCommands({
+          providerId: id,
+          folder: root
+        })
+        const skill = list.commands.find(
+          command => command.name === written.name
+        )
+        assert.ok(skill, `The project skill ${written.name} is not listed`)
+        if (!skill.invoke?.startsWith('$'))
+          return notSupported('the harness runs no skill from $name')
+        const { sessionId } = await manager.startSession({
+          provider: id,
+          folder: root,
+          ...(await lowestSelection(manager, id)),
+          commandId: 'skill',
+          text: noTools(`For this reply, use ${skill.invoke} please.`)
+        })
+        await processes(manager, sessionId)
+        const entries = await turns(manager, sessionId, 1)
+        const diagnostic = JSON.stringify(entries, null, 2)
+        assert.ok(replies(entries).includes(marker), diagnostic)
+        assert.equal(count(entries, 'tool.started'), 0, diagnostic)
+      } finally {
+        await manager.close()
+      }
     } finally {
-      await manager.close()
+      // A not-supported outcome keeps the case's folder, so the skill goes here.
+      await rm(written.directory, { recursive: true, force: true })
     }
   },
 
