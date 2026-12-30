@@ -25,6 +25,11 @@ export type FileListing = {
   files: string[]
   /** Subfolders that exist but could not be listed. */
   unlisted: number
+  /**
+   * A folder whose listing failed, or a file that could not be stated.
+   * Cache entries at or under these paths stay. Other paths are pruned.
+   */
+  retain?: readonly string[]
 } | null
 
 /** Vendor folders listed and files stated at once. */
@@ -51,6 +56,7 @@ export const listNested = async (
   file: string
 ): Promise<FileListing> => {
   let unlisted = 0
+  const retain: string[] = []
   let folders = [root]
   try {
     await readdir(root)
@@ -68,7 +74,10 @@ export const listNested = async (
           .filter(entry => entry.isDirectory())
           .map(entry => join(folder, entry.name))
       } catch (cause) {
-        if (!missing(cause)) unlisted += 1
+        if (!missing(cause)) {
+          unlisted += 1
+          retain.push(folder)
+        }
         return []
       }
     })
@@ -79,12 +88,15 @@ export const listNested = async (
     try {
       return (await stat(path)).isFile() ? [path] : []
     } catch (cause) {
-      if (!missing(cause)) unlisted += 1
+      if (!missing(cause)) {
+        unlisted += 1
+        retain.push(path)
+      }
       return []
     }
   })
   const files = found.flat()
-  return { files, unlisted }
+  return { files, unlisted, retain }
 }
 
 /**
@@ -98,7 +110,19 @@ export const readRecordFiles = async (input: {
   list: () => Promise<FileListing>
   /** Changes whenever the file's records could. */
   fingerprint: (path: string) => Promise<string>
-  read: (path: string, signal: AbortSignal) => Promise<FileRecords>
+  /**
+   * The reader applies the shared size-and-mtime check itself and says
+   * when the body was not read. `stamp` runs in the parallel pass; the
+   * fingerprint cache is not used on this path.
+   */
+  direct?: boolean
+  /** Both stats for one file. A throw is an unreadable file. */
+  stamp?: (path: string) => Promise<unknown>
+  read: (
+    path: string,
+    signal: AbortSignal,
+    stamp?: unknown
+  ) => Promise<FileRecords & { fromCache?: boolean }>
   since?: number
   signal: AbortSignal
   cache?: HistoryRecordCache
@@ -139,9 +163,11 @@ export const readRecordFiles = async (input: {
     report.found = true
     report.unlistedFolders = listing.unlisted
     const seen = new Set<string>()
-    // Every file's fingerprint at once, before any file is read.
-    const fingerprints = await parallel(concurrency, listing.files, path =>
-      input.fingerprint(path).catch(() => null)
+    // Every file's stats at once, before any file is read. One by one,
+    // each waits its own turn of a busy host's event loop.
+    const warm = input.direct ? input.stamp : input.fingerprint
+    const stamps = await parallel(concurrency, listing.files, async path =>
+      warm === undefined ? null : warm(path).catch(() => null)
     )
     // A cached file is checked without a wait, so the loop lets the host's
     // other work run after about 10 ms.
@@ -154,33 +180,54 @@ export const readRecordFiles = async (input: {
       HistoryCache.throwIfCancelled(input.signal)
       seen.add(path)
       report.files += 1
-      const fingerprint = fingerprints[index]
-      if (fingerprint === null || fingerprint === undefined) {
-        report.unreadableFiles += 1
-        input.cache?.delete(path)
-        continue
-      }
       let found: FileRecords | undefined
-      const saved = fileRecordsSchema.safeParse(
-        input.cache?.get(path, fingerprint)
-      )
-      if (saved.success) {
-        report.filesFromCache += 1
-        found = saved.data
-      } else {
+      if (input.direct) {
+        const stamp = stamps[index]
+        if (stamp === null || stamp === undefined) {
+          report.unreadableFiles += 1
+          input.cache?.delete(path)
+          continue
+        }
         try {
-          found = await input.read(path, input.signal)
+          const read = await input.read(path, input.signal, stamp)
+          if (read.fromCache) report.filesFromCache += 1
+          found = read
         } catch {
           HistoryCache.throwIfCancelled(input.signal)
+          // The stat succeeded. A later read error, including EACCES, is a
+          // failed file, as on the fingerprint path.
           report.failedFiles += 1
           input.cache?.delete(path)
           continue
         }
-        // A file rewritten during the read is read again next time.
-        const after = await input.fingerprint(path).catch(() => null)
-        if (after === fingerprint)
-          input.cache?.set(path, fingerprint, found as unknown as JsonValue)
-        else input.cache?.delete(path)
+      } else {
+        const fingerprint = stamps[index]
+        if (typeof fingerprint !== 'string') {
+          report.unreadableFiles += 1
+          input.cache?.delete(path)
+          continue
+        }
+        const saved = fileRecordsSchema.safeParse(
+          input.cache?.get(path, fingerprint)
+        )
+        if (saved.success) {
+          report.filesFromCache += 1
+          found = saved.data
+        } else {
+          try {
+            found = await input.read(path, input.signal)
+          } catch {
+            HistoryCache.throwIfCancelled(input.signal)
+            report.failedFiles += 1
+            input.cache?.delete(path)
+            continue
+          }
+          // A file rewritten during the read is read again next time.
+          const after = await input.fingerprint(path).catch(() => null)
+          if (after === fingerprint)
+            input.cache?.set(path, fingerprint, found as unknown as JsonValue)
+          else input.cache?.delete(path)
+        }
       }
       report.malformed += found.malformed
       for (const record of found.records) {
@@ -192,8 +239,15 @@ export const readRecordFiles = async (input: {
           records.push(record)
       }
     }
-    if (listing.unlisted === 0)
-      input.cache?.prune(path => within(input.folder, path) && !seen.has(path))
+    // An unreadable workspace keeps its own entries. Every other deleted
+    // file leaves the cache, including when a sibling workspace failed.
+    const retain = listing.retain ?? []
+    input.cache?.prune(
+      path =>
+        within(input.folder, path) &&
+        !seen.has(path) &&
+        !retain.some(kept => path === kept || within(kept, path))
+    )
   }
   report.records = records.length
   report.durationMs = Math.round(performance.now() - started)
