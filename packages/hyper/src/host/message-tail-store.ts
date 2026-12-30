@@ -632,6 +632,7 @@ export class MessageTailStore {
         commitMs: performance.now() - sqlFinished
       }
     }
+    return undefined
   }
 
   trimUnpublishedReleases(): boolean {
