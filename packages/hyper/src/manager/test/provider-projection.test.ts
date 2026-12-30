@@ -240,7 +240,7 @@ const replays: Replay[] = [
         throw new Error('Missing parent turn in Codex helper recording')
       return {
         name,
-        provider: codex(),
+        provider: codex({ clientName: 'Hyper' }),
         frames: [
           incoming({
             method: 'turn/started',
@@ -274,7 +274,7 @@ const replays: Replay[] = [
         throw new Error('Missing resume id in Codex recording')
       return {
         name,
-        provider: codex(),
+        provider: codex({ clientName: 'Hyper' }),
         frames,
         input: {
           ...start,
@@ -286,7 +286,7 @@ const replays: Replay[] = [
     }
     return {
       name,
-      provider: codex(),
+      provider: codex({ clientName: 'Hyper' }),
       frames,
       ...(name.startsWith('06-')
         ? {
@@ -312,7 +312,7 @@ const replays: Replay[] = [
         return [
           {
             name,
-            provider: claude(),
+            provider: claude({ clientName: 'Hyper' }),
             frames: frames.map(
               ({ seq, direction, frame: value }): Frame => ({
                 ...(direction === 'note'
@@ -338,14 +338,14 @@ const replays: Replay[] = [
             {
               name,
               source: fixture.provenance,
-              provider: claude(),
+              provider: claude({ clientName: 'Hyper' }),
               frames: [claudePrompt, ...(fixture.frames ?? []).map(incoming)]
             }
           ]
         : fixture.cases.map(item => ({
             name: `${name}/${item.name}`,
             source: fixture.provenance,
-            provider: claude(),
+            provider: claude({ clientName: 'Hyper' }),
             frames: [
               claudePrompt,
               ...item.frames.map(message =>
@@ -365,11 +365,11 @@ const replays: Replay[] = [
           JSON.parse(item.bytes.toString()).kind === 'prompt'
       )
       return [
-        { name, provider: cursor(), frames },
+        { name, provider: cursor({ clientName: 'Hyper' }), frames },
         {
           name: 'Cursor synthetic compaction',
           source: 'Synthetic suffix on a recorded Cursor turn',
-          provider: cursor(),
+          provider: cursor({ clientName: 'Hyper' }),
           frames: [
             ...frames.slice(0, first + 1),
             ...['summary-started', 'summary-completed'].map(type =>
@@ -385,7 +385,7 @@ const replays: Replay[] = [
     .filter(({ name }) => name === 'session-new.json')
     .map(({ name, url }) => ({
       name,
-      provider: antigravity(),
+      provider: antigravity({ clientName: 'Hyper' }),
       source: 'Recorded session/new result in a synthetic ACP turn',
       frames: acpTurn('session/new', json<object>(url))
     })),
@@ -398,13 +398,13 @@ const replays: Replay[] = [
   {
     name: 'Claude synthetic compaction',
     source: 'Synthetic SDK worker frames',
-    provider: claude(),
+    provider: claude({ clientName: 'Hyper' }),
     frames: claudeCompaction
   },
   {
     name: 'Codex synthetic compaction and limits',
     source: 'Synthetic app-server frames',
-    provider: codex(),
+    provider: codex({ clientName: 'Hyper' }),
     frames: codexCompaction
   }
 ]

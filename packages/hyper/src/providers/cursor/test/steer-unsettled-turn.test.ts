@@ -5,7 +5,7 @@ import { FakeKeeper, incarnation, stdio } from '../../../test/fake-keeper.js'
 import { cursor } from '../index.js'
 
 test('open steers at turn end stay unsettled; steer-result works after reattach replay', () => {
-  const bundle = cursor()
+  const bundle = cursor({ clientName: 'Hyper' })
   const start = {
     nodeBinary: process.execPath,
     mode: 'new' as const,

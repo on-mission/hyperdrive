@@ -18,7 +18,6 @@ const catalogue = catalogueSchema.parse({
       family: null,
       version: null,
       displayName: 'Base',
-      recommended: true,
       contextWindow: { tokens: 1000, source: 'hyper' },
       options: [
         {
@@ -142,7 +141,6 @@ const switchModel = (
   family: null,
   version: null,
   displayName: id,
-  recommended: false,
   contextWindow: { tokens: 1000, source: 'hyper' },
   options: [
     ...options,

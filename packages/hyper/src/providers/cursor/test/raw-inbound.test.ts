@@ -5,7 +5,7 @@ import { FakeKeeper, incarnation, stdio } from '../../../test/fake-keeper.js'
 import { cursor } from '../index.js'
 
 test('each inbound worker frame gets exactly one raw with the same payload', () => {
-  const bundle = cursor()
+  const bundle = cursor({ clientName: 'Hyper' })
   let state = bundle.agent.fold.initial({
     nodeBinary: process.execPath,
     mode: 'new',

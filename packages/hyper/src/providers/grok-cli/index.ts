@@ -1,5 +1,6 @@
 import type { BuiltInProvider, ProviderAgent } from '../contract.js'
-import type { ProviderSupport } from '../index.js'
+import type { ProviderOptions, ProviderSupport } from '../index.js'
+import { providerReport } from '../report.js'
 import { ToolSocket } from '../tool-socket.js'
 import { GrokCatalog } from './catalog.js'
 import { createDriver } from './driver.js'
@@ -49,7 +50,7 @@ const support = {
     text: true
   },
   approvalNotes: true,
-  messageKinds: ['user'],
+  messageRoles: ['user'],
   compaction: { instructions: true, whileTurnRuns: 'joins' },
   goals: {
     setStartsTurn: true,
@@ -104,16 +105,14 @@ const createAgent = (options: {
 })
 
 /** Grok over ACP on stdio: one `grok agent --no-leader stdio` process. */
-export const grok = (options: {
-  clientName: string
-  executable?: string
-  home?: string
-  dataDirectory?: string
-}): BuiltInProvider<State, Body> => {
-  const opened = createGrokServices(options)
+export const grok = (
+  options: ProviderOptions
+): BuiltInProvider<State, Body> => {
+  const reports = providerReport(grokProviderId)
+  const opened = createGrokServices(options, reports.line)
   let services: typeof opened | undefined = opened
   const current = () => {
-    services ??= createGrokServices(options)
+    services ??= createGrokServices(options, reports.line)
     return services
   }
   return {
@@ -124,6 +123,7 @@ export const grok = (options: {
     queuedPromptFormat: 'content-blocks',
     // Grok runs a command from the first text block when it begins with "/".
     startsCommand: text => text.startsWith('/'),
+    configure: ({ report }) => reports.use(report),
     agent: createAgent(options),
     commands: { list: input => current().commands.list(input) },
     get setup() {

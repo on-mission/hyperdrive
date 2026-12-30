@@ -157,7 +157,8 @@ const latestItemPosition = (item: IndexedConversationItem): number =>
   item.reboundAt ?? item.position
 
 const itemTypes = new Set<string>(Object.values(itemSources).flat())
-const summaryNotice = (
+/** A summary of the conversation or a turn, not of a helper's own work. */
+export const summaryNotice = (
   entry: LogEntry
 ): entry is Extract<LogEntry, { type: 'notice' }> =>
   entry.type === 'notice' &&

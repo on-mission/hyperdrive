@@ -26,7 +26,7 @@ const cases: Array<Record<string, string | boolean>> = [
 test.each(
   cases
 )('catalogue selection %j reaches SDK start options and change controls', settings => {
-  const bundle = claude()
+  const bundle = claude({ clientName: 'Hyper' })
   const model = 'claude-haiku-5-5'
   const fields = ClaudeCatalogue.startFields(
     Catalogue.storedSelection({ model, settings })
@@ -111,7 +111,7 @@ test('worker passes mapped start options and all three change controls to the SD
       }
     }
   })
-  const bundle = claude(),
+  const bundle = claude({ clientName: 'Hyper' }),
     model = 'claude-haiku-5-5',
     settings = { permission: 'supervised', effort: 'high', speed: true }
   const initial = bundle.agent.fold.initial({

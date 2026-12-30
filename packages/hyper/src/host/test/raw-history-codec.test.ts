@@ -1,4 +1,4 @@
-import { hash, randomBytes } from 'node:crypto'
+import { createHash, hash, randomBytes } from 'node:crypto'
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -7,7 +7,7 @@ import { serialize } from 'node:v8'
 import { expect, onTestFinished, test } from 'vitest'
 import { restoreTo } from '../../conversation/restore.js'
 import { turns } from '../../conversation/test/history-fixture.js'
-import type { SharedEntry } from '../../events/schema.js'
+import type { PublicEntry } from '../../events/schema.js'
 import { TurnId } from '../../events/turn-id.js'
 import type { JsonValue, SessionId } from '../../events/values.js'
 import type { Incarnation, SourceKey } from '../../keeper/record.js'
@@ -23,6 +23,8 @@ import {
   chunkedRawHistory,
   literalRawHistory,
   RawHistoryCodec,
+  rawHistoryGearHi,
+  rawHistoryGearLo,
   rawHistoryWriteBudget
 } from '../raw-history-codec.js'
 import { encodeSavedValue } from '../saved-value.js'
@@ -32,6 +34,28 @@ import {
   type ReplacementPlan,
   sessionStoreVersion
 } from '../session-store.js'
+
+const md5Available = (() => {
+  try {
+    createHash('md5').update(Buffer.alloc(0)).digest()
+    return true
+  } catch {
+    return false
+  }
+})()
+
+test.skipIf(!md5Available)(
+  'the embedded gear table matches the FastCDC MD5 table',
+  () => {
+    expect(rawHistoryGearHi).toHaveLength(256)
+    expect(rawHistoryGearLo).toHaveLength(256)
+    for (let index = 0; index < 256; index++) {
+      const digest = createHash('md5').update(Buffer.alloc(64, index)).digest()
+      expect(rawHistoryGearHi[index]).toBe(digest.readUInt32BE(0))
+      expect(rawHistoryGearLo[index]).toBe(digest.readUInt32BE(4))
+    }
+  }
+)
 
 const temp = () => {
   const path = mkdtempSync(join(tmpdir(), 'hyper-raw-chunks-'))
@@ -195,7 +219,7 @@ test('growing Grok prefixes share chunks and preserve saved bytes across reads, 
       const rows = rawRows(db)
       expect(rows[0]?.['codec']).toBe(literalRawHistory)
       expect(
-        rows.slice(3).every(row => row['codec'] === chunkedRawHistory)
+        rows.slice(4).every(row => row['codec'] === chunkedRawHistory)
       ).toBe(true)
       const plain = batches.map(item => serialize(item.raw))
       expect(rows).toHaveLength(plain.length)
@@ -493,7 +517,7 @@ test('only a raw read reports chunk damage when the row has valid raw slots', as
   })
   try {
     const read = async (raw: boolean) => {
-      const entries: SharedEntry[] = []
+      const entries: PublicEntry[] = []
       await manager.read({ sessionId, raw }, entry => {
         entries.push(entry)
       })
@@ -615,6 +639,223 @@ test('prior literal scans count toward the shared transaction budget', () => {
     // does not fit the remaining budget.
     expect(budget.remaining).toBe(1024 * kib - scanned - sample - rowSize)
     expect(budget.remaining).toBeGreaterThanOrEqual(0)
+    db.exec('ROLLBACK')
+  })
+})
+
+const logBody = (() => {
+  const lines: string[] = []
+  for (let index = 0; index < 900; index++) {
+    lines.push(
+      `ok packages/core src/host/session.ts (${1000 + index}) mission/core:test ${'x'.repeat(12 + (index % 19))} id=${(index * 97) % 100000}\n`
+    )
+  }
+  return Buffer.from(lines.join(''))
+})()
+
+const snapshot = (generation: number): Buffer => {
+  const header = Buffer.alloc(64)
+  Buffer.from(`stdio#0","in",${10000 + generation * 6}`).copy(header)
+  const inserted = Buffer.alloc(120 + generation * 36)
+  for (let index = 0; index < inserted.length; index++)
+    inserted[index] = (0x40 + generation + index) & 255
+  const tail = Buffer.alloc(240 + generation * 48)
+  for (let index = 0; index < tail.length; index++)
+    tail[index] = (generation * 31 + index * 17) & 255
+  return Buffer.concat([header, inserted, logBody, tail])
+}
+
+const manifestIds = (manifest: Buffer): bigint[] => {
+  const ids: bigint[] = []
+  for (let offset = 36; offset < manifest.length; offset += 8)
+    ids.push(manifest.readBigUInt64LE(offset))
+  return ids
+}
+
+const sharedChunkBytes = (
+  db: DatabaseSync,
+  left: Buffer,
+  right: Buffer
+): number => {
+  const lengths = new Map<bigint, number>()
+  for (const row of db
+    .prepare('SELECT id, length(value) AS bytes FROM raw_history_chunk')
+    .all())
+    lengths.set(BigInt(row['id'] as number), row['bytes'] as number)
+  const count = (ids: readonly bigint[]) => {
+    const seen = new Map<bigint, number>()
+    for (const id of ids) seen.set(id, (seen.get(id) ?? 0) + 1)
+    return seen
+  }
+  const rightCount = count(manifestIds(right))
+  let shared = 0
+  for (const [id, copies] of count(manifestIds(left))) {
+    const length = lengths.get(id)
+    if (length === undefined) throw Error(`missing chunk ${id}`)
+    shared += Math.min(copies, rightCount.get(id) ?? 0) * length
+  }
+  return shared
+}
+
+test('an insertion near the front keeps the unchanged tail on the same cuts', () => {
+  const directory = temp()
+  DurableSessionStore.create(directory, definition).close()
+  sqlite(directory, db => {
+    const codec = new RawHistoryCodec(db)
+    const save = db.prepare(
+      'INSERT INTO history_raw (position, value, codec) VALUES (?, ?, 0)'
+    )
+    db.exec('BEGIN')
+    const snaps = Array.from({ length: 6 }, (_, index) => snapshot(index))
+    const encoded = snaps.map((bytes, index) => {
+      const manifest = codec.encode(bytes, index + 1)
+      if (manifest === undefined) save.run(index + 1, bytes)
+      return manifest
+    })
+    expect(encoded[0]).toBeUndefined()
+    const chunked = encoded.slice(1)
+    expect(chunked.every(manifest => manifest !== undefined)).toBe(true)
+    for (const [index, manifest] of chunked.entries()) {
+      expect(
+        Buffer.from(codec.decode(manifest!, chunkedRawHistory)).equals(
+          snaps[index + 1]!
+        )
+      ).toBe(true)
+      if (index === 0) continue
+      const later = snaps[index + 1]!
+      const shared = sharedChunkBytes(db, chunked[index - 1]!, manifest!)
+      const unchanged = logBody.length / later.length
+      expect(shared / later.length).toBeGreaterThan(unchanged - 0.12)
+      expect(shared).toBeGreaterThan(logBody.length * 0.75)
+    }
+    db.exec('ROLLBACK')
+  })
+})
+
+// The 0b3da74e reader. Decode checks the manifest and concatenates chunks.
+// It does not cut the payload again, so a new cut still has to fit these
+// limits: payload 8 KiB..4 MiB, each chunk 1..16 KiB, count <= ceil(length / 1 KiB).
+const decodeAt0b3da74e = (db: DatabaseSync, bytes: Uint8Array): Buffer => {
+  const manifest = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+  const headerBytes = 36
+  const idBytes = 8
+  if (
+    manifest.length < headerBytes + idBytes ||
+    (manifest.length - headerBytes) % idBytes !== 0
+  )
+    throw new Error('Invalid raw history chunk list.')
+  const length = manifest.readUInt32LE()
+  const count = (manifest.length - headerBytes) / idBytes
+  if (
+    length < 8192 ||
+    length > 4 * 1024 * 1024 ||
+    count > Math.ceil(length / 1024)
+  )
+    throw new Error('Invalid raw history chunk length.')
+  const read = db.prepare(
+    'SELECT value FROM raw_history_chunk WHERE id = ? AND length(value) BETWEEN 1 AND ?'
+  )
+  const value = Buffer.allocUnsafe(length)
+  let written = 0
+  for (let offset = headerBytes; offset < manifest.length; offset += idBytes) {
+    const id = manifest.readBigUInt64LE(offset)
+    if (id === 0n || id > 0x7fffffffffffffffn)
+      throw new Error('Invalid raw history chunk id.')
+    const chunk = read.get(id, 16_384)?.['value']
+    if (
+      !(chunk instanceof Uint8Array) ||
+      chunk.length === 0 ||
+      chunk.length > 16_384 ||
+      written + chunk.length > length
+    )
+      throw new Error('Missing or invalid raw history chunk.')
+    value.set(chunk, written)
+    written += chunk.length
+  }
+  if (
+    written !== length ||
+    !hash('sha256', value, 'buffer').equals(manifest.subarray(4, headerBytes))
+  )
+    throw new Error('Raw history chunk checksum does not match.')
+  return value
+}
+
+const legacyGear = new Uint32Array(256)
+{
+  let seed = 0x12345678
+  for (let index = 0; index < legacyGear.length; index++) {
+    seed ^= seed << 13
+    seed ^= seed >>> 17
+    seed ^= seed << 5
+    legacyGear[index] = seed
+  }
+}
+
+const legacySplit = (bytes: Buffer): Buffer[] => {
+  const parts: Buffer[] = []
+  let start = 0
+  let rolling = 0
+  for (let index = 0; index < bytes.length; index++) {
+    rolling = (rolling << 1) + legacyGear[bytes[index]!]!
+    const length = index + 1 - start
+    if (length >= 1024 && (length === 16_384 || (rolling & 4095) === 0)) {
+      parts.push(bytes.subarray(start, index + 1))
+      start = index + 1
+    }
+  }
+  if (start < bytes.length) parts.push(bytes.subarray(start))
+  return parts
+}
+
+const legacyManifest = (db: DatabaseSync, payload: Buffer): Buffer => {
+  const insert = db.prepare(
+    'INSERT INTO raw_history_chunk (digest, value) VALUES (?, ?)'
+  )
+  const ids = legacySplit(payload).map(part =>
+    BigInt(insert.run(hash('sha256', part, 'buffer'), part).lastInsertRowid)
+  )
+  const manifest = Buffer.alloc(36 + ids.length * 8)
+  manifest.writeUInt32LE(payload.length)
+  hash('sha256', payload, 'buffer').copy(manifest, 4)
+  for (const [index, id] of ids.entries())
+    manifest.writeBigUInt64LE(id, 36 + index * 8)
+  return manifest
+}
+
+test('old-boundary and new-boundary chunks in one store both read exactly, including a 0b3da74e reader', () => {
+  const directory = temp()
+  DurableSessionStore.create(directory, definition).close()
+  sqlite(directory, db => {
+    const payload = snapshot(3)
+    const codec = new RawHistoryCodec(db)
+    db.exec('BEGIN')
+    const oldList = legacyManifest(db, payload)
+    db.prepare(
+      'INSERT INTO history_raw (position, value, codec) VALUES (1, ?, 0)'
+    ).run(payload)
+    expect(codec.encode(payload, 1)).toBeUndefined()
+    const fresh = codec.encode(payload, 2)
+    if (fresh === undefined) throw Error('expected the new cuts to be stored')
+    db.prepare(
+      'INSERT INTO history_raw (position, value, codec) VALUES (2, ?, 1), (3, ?, 1)'
+    ).run(fresh, oldList)
+    const oldCuts = new Set(legacySplit(payload).map(part => part.length))
+    const stored = db
+      .prepare('SELECT length(value) AS bytes FROM raw_history_chunk')
+      .all()
+      .map(row => row['bytes'] as number)
+    expect(stored.every(bytes => bytes >= 1 && bytes <= 16_384)).toBe(true)
+    expect(oldCuts.has(16_384)).toBe(true)
+    expect(stored.some(bytes => bytes !== 16_384)).toBe(true)
+    for (const manifest of [fresh, oldList]) {
+      const length = manifest.readUInt32LE()
+      const count = (manifest.length - 36) / 8
+      expect(count).toBeLessThanOrEqual(Math.ceil(length / 1024))
+      expect(
+        Buffer.from(codec.decode(manifest, chunkedRawHistory)).equals(payload)
+      ).toBe(true)
+      expect(decodeAt0b3da74e(db, manifest).equals(payload)).toBe(true)
+    }
     db.exec('ROLLBACK')
   })
 })

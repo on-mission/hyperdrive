@@ -6,15 +6,15 @@
 
 # Function: antigravity()
 
-> **antigravity**(`options?`): [`BuiltInProvider`](../../referenced-types/type-aliases/BuiltInProvider.md)\<`State`, `Body`\>
+> **antigravity**(`options`): [`BuiltInProvider`](../../referenced-types/type-aliases/BuiltInProvider.md)\<`State`, `Body`\>
 
 Configure the Antigravity harness and its services.
 
 ## Parameters
 
-### options?
+### options
 
-[`ProviderOptions`](../type-aliases/ProviderOptions.md) = `...`
+[`ProviderOptions`](../type-aliases/ProviderOptions.md)
 
 ## Returns
 

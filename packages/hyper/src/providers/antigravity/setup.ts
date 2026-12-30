@@ -3,9 +3,8 @@ import type { HostTarget } from '../../platform/index.js'
 import {
   describeUnavailableLanes,
   type installMethodSchema,
-  neverAcceptsSecret,
-  type ProviderSetup,
-  providerSetupSchema
+  providerSetupSchema,
+  type SetupInfo
 } from '../setup.js'
 import { supportedAntigravityRange } from './version.js'
 
@@ -181,13 +180,13 @@ const antigravityRecipe = {
         ],
         start: {
           startable: false,
-          reason: `${neverAcceptsSecret} ${apiKeyNotUsable}`
+          reason: apiKeyNotUsable
         }
       }
     ]
   }
 } satisfies z.input<typeof providerSetupSchema>
 
-export const antigravitySetup: ProviderSetup = describeUnavailableLanes(
+export const antigravitySetup: SetupInfo = describeUnavailableLanes(
   providerSetupSchema.parse(antigravityRecipe)
 )

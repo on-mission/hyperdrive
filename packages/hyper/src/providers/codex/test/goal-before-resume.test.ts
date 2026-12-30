@@ -58,7 +58,7 @@ test.each([
     { refused: { message: 'no goal to clear', provider: 'codex' } }
   ]
 ])('a goal call the agent starts with: %s resumes the thread and settles the command', (_, answer, result) => {
-  const provider = codex()
+  const provider = codex({ clientName: 'Hyper' })
   const { state } = provider.agent.fold.initial({
     nodeBinary: process.execPath,
     mode: 'resume',

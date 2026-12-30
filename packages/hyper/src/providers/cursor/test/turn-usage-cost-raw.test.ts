@@ -12,7 +12,7 @@ test.each([
   resultModel,
   model
 }) => {
-  const bundle = cursor()
+  const bundle = cursor({ clientName: 'Hyper' })
   let state = bundle.agent.fold.initial({
     nodeBinary: process.execPath,
     mode: 'new',

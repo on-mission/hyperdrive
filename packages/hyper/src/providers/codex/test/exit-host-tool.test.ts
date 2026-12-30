@@ -2,7 +2,7 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { expect, inject, test, vi } from 'vitest'
 import { z } from 'zod'
-import type { SharedEntry } from '../../../events/schema.js'
+import type { PublicEntry } from '../../../events/schema.js'
 import { createSessionManagerForKeeper } from '../../../manager/index.js'
 import {
   testAgentEnvironment,
@@ -60,7 +60,6 @@ test.skipIf(keeperBinary === null)(
                 family: null,
                 version: null,
                 displayName: 'test',
-                recommended: false,
                 contextWindow: null,
                 options: [
                   {
@@ -103,13 +102,13 @@ test.skipIf(keeperBinary === null)(
         settings: { permission: 'supervised' },
         folder: root,
         hostTools: ['wait'],
-        text: 'call tool',
+        prompt: 'call tool',
         commandId: 'first'
       })
       await called.promise
       await writeFile(join(root, 'exit-now'), '')
       const rows = async () => {
-        const out: SharedEntry[] = []
+        const out: PublicEntry[] = []
         await manager.read(session, e => {
           out.push(e)
         })
@@ -124,7 +123,7 @@ test.skipIf(keeperBinary === null)(
       )
       const events = await rows()
       const started = events.filter(
-        (x): x is Extract<SharedEntry, { type: 'tool.started' }> =>
+        (x): x is Extract<PublicEntry, { type: 'tool.started' }> =>
           x.type === 'tool.started' && x.name === 'wait'
       )
       const ended = events.filter(

@@ -7,7 +7,7 @@ test.each([
   'prompt',
   'steer'
 ] as const)('Claude %s goes with the human origin', type => {
-  const bundle = claude()
+  const bundle = claude({ clientName: 'Hyper' })
   const state = bundle.agent.fold.initial({
     nodeBinary: process.execPath,
     mode: 'new',
@@ -47,7 +47,7 @@ test.each([
 })
 
 test('Claude writes one envelope with ordered message blocks and separate handoff context', () => {
-  const { agent } = claude()
+  const { agent } = claude({ clientName: 'Hyper' })
   const { state } = agent.fold.initial({
     nodeBinary: process.execPath,
     mode: 'new',
@@ -100,7 +100,7 @@ test('Claude writes one envelope with ordered message blocks and separate handof
 })
 
 test('Claude sends a pending handoff as a block of its own in front of the message', () => {
-  const { agent } = claude()
+  const { agent } = claude({ clientName: 'Hyper' })
   const { state } = agent.fold.initial({
     nodeBinary: process.execPath,
     mode: 'new',
@@ -137,7 +137,7 @@ test('Claude sends a pending handoff as a block of its own in front of the messa
 })
 
 test('Claude is asked to compact with its own command, sent even while a turn runs', () => {
-  const { agent } = claude()
+  const { agent } = claude({ clientName: 'Hyper' })
   const { state } = agent.fold.initial({
     nodeBinary: process.execPath,
     mode: 'new',

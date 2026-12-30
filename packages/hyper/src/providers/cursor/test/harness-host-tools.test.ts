@@ -11,7 +11,7 @@ const tool = (name: string, permission?: 'allow') => ({
 const start = async () => {
   const { cursor } = await import('../index.js')
   const { incarnation } = await import('../../../test/fake-keeper.js')
-  const bundle = cursor()
+  const bundle = cursor({ clientName: 'Hyper' })
   const started = bundle.agent.fold.initial({
     nodeBinary: process.execPath,
     mode: 'new',
@@ -93,7 +93,7 @@ test.each([
   const { cursor } = await import('../index.js')
   const { incarnation } = await import('../../../test/fake-keeper.js')
   const { ToolSocket } = await import('../../tool-socket.js')
-  const bundle = cursor()
+  const bundle = cursor({ clientName: 'Hyper' })
   const tools = [tool('quick', 'allow'), tool('careful')]
   const { state } = bundle.agent.fold.initial({
     nodeBinary: process.execPath,

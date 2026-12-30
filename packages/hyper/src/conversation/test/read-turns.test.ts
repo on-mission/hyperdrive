@@ -607,12 +607,16 @@ test('the default handoff uses every incoming message and the final answer only'
   )
 })
 
-test('the default handoff preserves summaries, truncates and marks omitted runs', async () => {
+test('a handoff is whole by default, and marks the turns its limits leave out', async () => {
   const { formatHandoff } = await import('../format-handoff.js')
   const parts = await read(
     turns(Array.from({ length: 70 }, (_, i) => `message ${i + 1}`))
   )
-  const result = formatHandoff(parts, { summary: 'one two three' })
+  expect(formatHandoff(parts).included).toHaveLength(70)
+  const result = formatHandoff(parts, {
+    summary: 'one two three',
+    limits: { firstTurns: 5, middleTurns: 15, lastTurns: 40 }
+  })
   expect(result.text).toContain('one two three')
   expect(result.included).toHaveLength(60)
   expect(result.leftOut.reduce((n, gap) => n + gap.count, 0)).toBe(10)
@@ -726,6 +730,7 @@ test('a delta whose first turn was summarized falls back to all visible history'
   )
   let prompt = ''
   const host = Object.assign(hostFor(history) as object, {
+    forksAsItIs: async () => false,
     sessionSnapshot: () => ({
       idle: true,
       agentGone: true,
@@ -770,6 +775,7 @@ test('a custom range prompt replaces the request and fork-only mode never starts
       ...base.readHistory(),
       resume: { vendorSessionId: 'vendor' }
     }),
+    forksAsItIs: async () => running,
     sessionSnapshot: () => ({
       idle: true,
       agentGone: !running,
@@ -807,7 +813,6 @@ test('a custom range prompt replaces the request and fork-only mode never starts
   expect(prompt).toMatch(/^MY REQUEST\n\n/)
   expect(prompt).toContain('one')
   expect(prompt).toContain('two')
-  expect(prompt).not.toContain('Use at most 17 words')
   running = true
   const refused = await summarizeRange(
     host as never,

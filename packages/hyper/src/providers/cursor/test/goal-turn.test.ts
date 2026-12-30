@@ -24,7 +24,7 @@ const run = async (
   const { FakeKeeper, incarnation, stdio } = await import(
     '../../../test/fake-keeper.js'
   )
-  const bundle = cursor()
+  const bundle = cursor({ clientName: 'Hyper' })
   let { state } = bundle.agent.fold.initial({
     nodeBinary: process.execPath,
     mode: 'new',

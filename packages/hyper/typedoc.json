@@ -4,6 +4,7 @@
   "plugin": ["typedoc-plugin-markdown"],
   "entryPoints": [
     "src/index.ts",
+    "src/provider.ts",
     "src/providers/registry.ts",
     "docs/referenced-types.ts"
   ],

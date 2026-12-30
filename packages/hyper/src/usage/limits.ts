@@ -1,11 +1,5 @@
 import type { AccountLimitWindow } from '../events/schema.js'
 
-/** Return the last reported percent; a reset time is not a new reading. */
-export const windowUsedPercent = (
-  window: Pick<AccountLimitWindow, 'usedPercent' | 'resetsAt'>,
-  _now: number
-): number | null => window.usedPercent
-
 /**
  * Merge a partial vendor push into the last full snapshot, by window
  * name. A window the push names is replaced and its `fetchedAt` becomes

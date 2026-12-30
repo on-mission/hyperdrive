@@ -29,6 +29,7 @@ import type {
 } from '../index.js'
 import { signInResult } from '../index.js'
 import { installRecipe } from '../install.js'
+import { type ReportLine, silent } from '../report.js'
 import { resolveLaunchLane } from '../setup.js'
 import type { ModelsAuth } from './account.js'
 import {
@@ -40,7 +41,6 @@ import {
 } from './account.js'
 import { GrokCatalog } from './catalog.js'
 import { grokCommandList, grokCommandsMethod } from './commands.js'
-import { writeGrokDiagnostic } from './diagnostic.js'
 import { grokProcessEnvironment } from './environment.js'
 import { GrokFailure } from './failure.js'
 import { grokHistory, readGrokScratchHistory } from './history.js'
@@ -117,10 +117,6 @@ const outputText = (output: CommandOutput): string =>
 const diagnosticOutput = (output: CommandOutput): string => {
   const text = outputText(output)
   return text.trim().length === 0 ? '' : `\n${text}`
-}
-
-const noteSkip = (detail: string): void => {
-  writeGrokDiagnostic(`skipped a model row: ${detail}`)
 }
 
 const textOfChunk = (chunk: Buffer | string): string =>
@@ -221,6 +217,7 @@ const createGrok = (input: {
   clientName: string
   explicitPath?: string
   home?: string
+  report: ReportLine
 }): Pick<
   Provider,
   | 'id'
@@ -237,8 +234,8 @@ const createGrok = (input: {
     Required<HarnessProvider>,
     'deleteScratch' | 'usageHistory' | 'commands'
   > => {
-  const installs = newInstallRegistry(grokProviderId)
-  const { explicitPath, home } = input
+  const installs = newInstallRegistry(grokProviderId, input.report)
+  const { explicitPath, home, report } = input
   const starts = new Set<Promise<RunningProcess>>()
   const checks = new AbortController()
   const updateChecks = new Set<Promise<unknown>>()
@@ -987,13 +984,14 @@ const createGrok = (input: {
           initialize: probed.initialize,
           plan: probed.kind === 'reported' ? readPlan(probed.billing) : null,
           fetchedAt: Date.now(),
-          onSkip: noteSkip,
+          onSkip: detail =>
+            report(`hyper grok: diagnostic: skipped a model row: ${detail}`),
           onWindowMismatch: (id, vendor, hyper) => {
             const key = `${id}:${vendor}:${hyper}`
             if (reportedWindowMismatches.has(key)) return
             reportedWindowMismatches.add(key)
-            writeGrokDiagnostic(
-              `context window mismatch for ${id}: vendor ${vendor}, Hyper reference ${hyper}`
+            report(
+              `hyper grok: diagnostic: context window mismatch for ${id}: vendor ${vendor}, Hyper reference ${hyper}`
             )
           }
         })
@@ -1134,12 +1132,16 @@ const createGrok = (input: {
 
 export const grokInstallOffer = () => newInstallRegistry(grokProviderId).setup()
 
-export const createGrokServices = (options: ProviderOptions) => {
+export const createGrokServices = (
+  options: ProviderOptions,
+  report: ReportLine = silent
+) => {
   if (options.clientName.length === 0)
     throw grokFailure('invalid-request', 'The client name is not valid.')
   const home =
     options.home === undefined ? undefined : requireDirectory(options.home)
   return createGrok({
+    report,
     clientName: options.clientName,
     ...(options.executable === undefined
       ? {}

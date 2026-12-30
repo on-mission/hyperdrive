@@ -5,7 +5,7 @@ import { FakeKeeper, incarnation } from '../../../test/fake-keeper.js'
 import { claude } from '../index.js'
 
 test('a call admitted before a tool update keeps its original identity on replay', () => {
-  const provider = claude()
+  const provider = claude({ clientName: 'Hyper' })
   const old = {
     name: 'old',
     description: 'Old',

@@ -9,7 +9,7 @@ import { connectSessionManager } from '../../endpoint/client.js'
 import { serveSessionManager } from '../../endpoint/server.js'
 import { createSharedProjection, makeEntry } from '../../events/projection.js'
 import { readerCacheVersion } from '../../events/reader-cache.js'
-import type { SharedEntry } from '../../events/schema.js'
+import type { PublicEntry, SharedEntry } from '../../events/schema.js'
 import {
   entrySequence,
   rowEndSequence,
@@ -74,7 +74,7 @@ const read = async (
     'sessionId'
   > = {}
 ) => {
-  const entries: SharedEntry[] = []
+  const entries: PublicEntry[] = []
   const result = await manager.read({ sessionId, ...input }, entry => {
     entries.push(entry)
   })
@@ -191,7 +191,7 @@ test('position replay reads the checkpoint suffix and resets without loading pag
   }
   const open = vi.spyOn(DurableSessionStore, 'open')
   try {
-    const received: SharedEntry[] = []
+    const received: PublicEntry[] = []
     const stop = await manager.subscribe(
       { sessionId, after: cursor },
       entry => {
@@ -240,6 +240,32 @@ test('idle position reads and session views leave derived stores untouched', asy
   expect(write).not.toHaveBeenCalled()
   expect(repair).not.toHaveBeenCalled()
   expect(slots).not.toHaveBeenCalled()
+})
+
+test('a cancelled question lets go of a session still being repaired', async () => {
+  const original = keeperHost.createKeeperHost
+  const repair = vi.fn(() => new Promise<void>(() => {}))
+  const spy = vi
+    .spyOn(keeperHost, 'createKeeperHost')
+    .mockImplementation(options => ({
+      ...original(options),
+      prepareHistory: repair
+    }))
+  onTestFinished(() => spy.mockRestore())
+  const { manager } = await fixture()
+  for (const calls of [1, 2]) {
+    const controller = new AbortController()
+    const asked = manager.ask({
+      sessionId,
+      prompt: 'ask',
+      signal: controller.signal
+    })
+    const cancelled = expect(asked).rejects.toMatchObject({ kind: 'cancelled' })
+    // The second gets this far only once the first has let go.
+    await vi.waitFor(() => expect(repair).toHaveBeenCalledTimes(calls))
+    controller.abort()
+    await cancelled
+  }
 })
 
 test('detach closes a joined position guard', async () => {
@@ -339,7 +365,7 @@ test('served reads and subscriptions preserve sequence positions and reset', asy
     if (local.epoch === undefined || local.through === undefined)
       throw Error('No sequence metadata')
     const after = { epoch: local.epoch, seq: local.entries[0]?.seq ?? 0 }
-    const observed: SharedEntry[] = []
+    const observed: PublicEntry[] = []
     const stop = await client.subscribe({ sessionId, after }, entry => {
       observed.push(entry)
     })
@@ -377,7 +403,7 @@ const readEntryPage = async (
     'sessionId'
   >
 ) => {
-  const entries: SharedEntry[] = []
+  const entries: PublicEntry[] = []
   const result = await manager.read({ sessionId, ...input }, entry => {
     entries.push(entry)
   })
@@ -732,7 +758,7 @@ test.each([
       server === undefined
         ? manager
         : await connectSessionManager({ dataDirectory: root })
-    const entries: SharedEntry[] = []
+    const entries: PublicEntry[] = []
     const onPosition = vi.fn()
     const stop = await client.subscribe(
       { sessionId, after: 'end', raw: true, onPosition },
@@ -850,7 +876,7 @@ test.each([
     'decodeRawHistory'
   )
   onTestFinished(() => decode.mockRestore())
-  const entries: SharedEntry[] = []
+  const entries: PublicEntry[] = []
   const stop = await manager.subscribe(
     {
       sessionId,
@@ -1131,7 +1157,7 @@ test('getSession retains the last turn sequence when the read snapshot falls beh
         3
       ) as JsonValue
     ])
-    let last: SharedEntry | undefined
+    let last: PublicEntry | undefined
     let anchor: string | undefined
     await manager.read({ sessionId }, entry => {
       anchor = entry.id
@@ -1436,7 +1462,7 @@ test.each([
     createSessionFiles({ sessionsRoot: join(root, 'sessions') })
   )
   const { epoch } = history.snapshot(sessionId)
-  const seen: SharedEntry[] = []
+  const seen: PublicEntry[] = []
   const range = vi.spyOn(DurableSessionStore.prototype, 'historyRange')
   try {
     await expect(
@@ -1508,7 +1534,7 @@ test('a subscription stops before the next delivery when its generation changes'
   const entered = Promise.withResolvers<void>()
   const release = Promise.withResolvers<void>()
   const dropped = Promise.withResolvers<SubscriberDrop>()
-  const received: SharedEntry[] = []
+  const received: PublicEntry[] = []
   const stop = await manager.subscribe(
     { sessionId, after: { epoch, seq: 0 }, onDrop: dropped.resolve },
     async entry => {
@@ -1601,7 +1627,7 @@ test('bounded position reads resume within a row and count only matching entries
     if (canonical.epoch === undefined) throw Error('No epoch')
     const epoch = canonical.epoch
     const query = async (seq: number, entries: number, inputEpoch = epoch) => {
-      const delivered: SharedEntry[] = []
+      const delivered: PublicEntry[] = []
       const result = await remote.read(
         {
           sessionId,
@@ -1716,7 +1742,7 @@ test('a capped position read stops at its first page and cannot publish a partia
   if (epoch === undefined) throw Error('No epoch')
   const readRows = vi.spyOn(DurableSessionStore.prototype, 'historyRange')
   try {
-    const delivered: SharedEntry[] = []
+    const delivered: PublicEntry[] = []
     const page = await manager.read(
       { sessionId, after: { epoch, seq: 0 }, entries: 1 },
       entry => {
@@ -1759,7 +1785,7 @@ test('only the first cold entry page walks the prefix', async () => {
   const readRows = vi.spyOn(DurableSessionStore.prototype, 'historyRange')
   try {
     let through = rowEndSequence(pageRows * 2) ?? 0
-    const delivered: SharedEntry[] = []
+    const delivered: PublicEntry[] = []
     for (let i = 0; i < 3; i++) {
       readRows.mockClear()
       const result = await manager.read(
@@ -2112,7 +2138,7 @@ test('a new epoch subscriber cannot inherit an old live fold', async () => {
     throw Error('Missing rewritten sequence position')
   expect(nextView.epoch).not.toBe(firstView.epoch)
   expect(nextView.entries.at(-1)?.id).toBe('rewrite')
-  const received: SharedEntry[] = []
+  const received: PublicEntry[] = []
   const stopNew = await manager.subscribe(
     {
       sessionId,

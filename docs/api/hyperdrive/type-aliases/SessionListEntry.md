@@ -6,6 +6,6 @@
 
 # Type Alias: SessionListEntry
 
-> **SessionListEntry** = [`SessionView`](../../referenced-types/type-aliases/SessionView.md) \| [`UnreadableSession`](../../referenced-types/type-aliases/UnreadableSession.md)
+> **SessionListEntry** = [`SessionView`](SessionView.md) \| [`UnreadableSession`](UnreadableSession.md)
 
 The saved session's view, or its identity and failure when its store cannot be opened.

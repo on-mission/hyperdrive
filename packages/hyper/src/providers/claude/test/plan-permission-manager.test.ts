@@ -1,7 +1,7 @@
 import { mkdtemp, readFile, rm } from 'node:fs/promises'
 import { join } from 'node:path'
 import { expect, inject, test, vi } from 'vitest'
-import type { SharedEntry } from '../../../events/schema.js'
+import type { PublicEntry } from '../../../events/schema.js'
 import { createTestSessionManager } from '../../../test/session-manager.js'
 import {
   testAgentEnvironment,
@@ -27,7 +27,7 @@ test.skipIf(keeperBinary === null)(
   'leaving plan keeps the stored full permission',
   async () => {
     const root = await mkdtemp(join(testTempRoot(), 'hyper-claude-plan-'))
-    const provider = claude()
+    const provider = claude({ clientName: 'Hyper' })
     provider.agent.launchSpec = () => ({
       command: process.execPath,
       args: ['-e', script],
@@ -55,11 +55,11 @@ test.skipIf(keeperBinary === null)(
         provider: 'claude',
         model: 'model',
         folder: root,
-        text: 'hello',
+        prompt: 'hello',
         settings: { permission: 'full', interaction: 'plan' }
       })
       await vi.waitFor(async () => {
-        const entries: SharedEntry[] = []
+        const entries: PublicEntry[] = []
         await manager.read(session, entry => {
           entries.push(entry)
         })
@@ -95,7 +95,7 @@ test.skipIf(keeperBinary === null)(
   'switching Claude in plan mode to Cursor leaves unsupported interaction behind',
   async () => {
     const root = await mkdtemp(join(testTempRoot(), 'hyper-claude-cursor-'))
-    const source = claude()
+    const source = claude({ clientName: 'Hyper' })
     source.agent.launchSpec = () => ({
       command: process.execPath,
       args: ['-e', script],
@@ -103,7 +103,7 @@ test.skipIf(keeperBinary === null)(
       env: testAgentEnvironment(),
       channels: [{ id: 'stdio', type: 'stdio' }]
     })
-    const target = cursor()
+    const target = cursor({ clientName: 'Hyper' })
     target.agent.launchSpec = () => ({
       command: process.execPath,
       args: [
@@ -144,11 +144,11 @@ test.skipIf(keeperBinary === null)(
         provider: 'claude',
         model: 'model',
         folder: root,
-        text: 'hello',
+        prompt: 'hello',
         settings: { permission: 'full', interaction: 'plan' }
       })
       await vi.waitFor(async () => {
-        const entries: SharedEntry[] = []
+        const entries: PublicEntry[] = []
         await manager.read(session, entry => {
           entries.push(entry)
         })
@@ -172,7 +172,7 @@ test.skipIf(keeperBinary === null)(
         queue: false,
         ...session,
         commandId: 'cursor-prompt',
-        text: 'continue'
+        prompt: 'continue'
       })
     } finally {
       await manager.close()

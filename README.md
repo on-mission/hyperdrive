@@ -29,18 +29,20 @@ const manager = await createSessionManager({
   dataDirectory: './hyper-data',
   providers: [codex({ clientName: 'my-app' })]
 })
-const { status } = await manager.status({ providerId: 'codex' })
+const { status } = await manager.status({ provider: 'codex' })
 if (status === 'not-installed' || status === 'not-signed-in') {
   await manager.close()
   throw new Error(`Codex is ${status}.`)
 }
 
-const { models } = await manager.listCatalogue({ providerId: 'codex' })
+const { models, defaultModelId } = await manager.listCatalogue({
+  provider: 'codex'
+})
 const { sessionId } = await manager.startSession({
   provider: 'codex',
   folder: process.cwd(),
-  model: (models.find(model => model.recommended) ?? models[0]!).id,
-  text: 'What does this project do?'
+  model: defaultModelId ?? models[0]!.id,
+  prompt: 'What does this project do?'
 })
 
 const finished = Promise.withResolvers<void>()
@@ -129,38 +131,38 @@ const all = await createSessionManager({
 
 ```ts
 // Is it installed, signed in and new enough? Asked fresh each time.
-await manager.status({ providerId: 'codex' })
+await manager.status({ provider: 'codex' })
 // → { status: 'ready', email, plan, … } or { status: 'not-installed' }, …
 
 // How it can be installed and signed in to on this machine. Changes nothing.
-await manager.setup({ providerId: 'codex' })
+await manager.setup({ provider: 'codex' })
 // → { offer, signIn, … }
 
 // Run the vendor's installer. For Claude and Cursor, also fetch the SDK.
-await manager.install({ providerId: 'codex' })
+await manager.install({ provider: 'codex' })
 // → { outcome: 'started', run }, 'not-needed' or 'not-offered'
 
 // Stop an install that is running.
-await manager.cancelInstall({ providerId: 'codex', runId })
+await manager.cancelInstall({ provider: 'codex', runId })
 
 // Is there a newer version of the vendor's tool?
-await manager.checkForUpdate({ providerId: 'codex' })
+await manager.checkForUpdate({ provider: 'codex' })
 // → { current, latest, available }, or null when the provider can't say
 
 // Start the vendor's sign-in and get what the person must open.
-await manager.startSignIn({ providerId: 'codex' })
+await manager.startSignIn({ provider: 'codex' })
 // → { url, code?, finished }
 
 // Hand over a code the vendor asks for after the link was opened.
-await manager.submitSignIn({ providerId: 'claude', inputs: { code } })
+await manager.submitSignIn({ provider: 'claude', inputs: { code } })
 
 // The models this account can use, and each model's settings.
-await manager.listCatalogue({ providerId: 'codex', refresh: true })
+await manager.listCatalogue({ provider: 'codex', refresh: true })
 // → { models, defaultModelId?, … }
 
 // The agent's own slash commands and skills, for a session or for a folder.
 await manager.listCommands({ sessionId })
-await manager.listCommands({ providerId: 'codex', folder: process.cwd() })
+await manager.listCommands({ provider: 'codex', folder: process.cwd() })
 // → { commands, raw }
 ```
 
@@ -174,7 +176,7 @@ await manager.startSession({
   provider: 'codex',
   folder: process.cwd(),
   model,
-  text: 'Fix the failing tests.',
+  prompt: 'Fix the failing tests.',
   appendSystemPrompt: 'Keep changes small.', // added to the agent's own prompt
   mcpServers: [{ name: 'docs', command: 'docs-mcp', args: [], env: null }],
   images: [{ path: '/tmp/screenshot.png' }]
@@ -182,11 +184,11 @@ await manager.startSession({
 // → { sessionId }
 
 // Send a message. It starts a turn, or waits for the running one to end.
-await manager.send({ sessionId, text: 'Now update the changelog.' })
+await manager.send({ sessionId, prompt: 'Now update the changelog.' })
 // → 'queued'
 
 // Act now: steer the running turn, answer the open question, or start a turn.
-await manager.send({ sessionId, text: 'Skip the docs folder.', queue: false })
+await manager.send({ sessionId, prompt: 'Skip the docs folder.', queue: false })
 // → 'steered', 'answered', 'handed-over' or 'started'
 
 // Interrupt the running turn. The session stays usable.
@@ -216,7 +218,7 @@ await manager.listSessions()
 await manager.deleteSession({ sessionId })
 ```
 
-`commandId` is an id you pick, for example with `createId()`. Repeating a call with the same one never does the work twice. Most calls accept it.
+`commandId` is an id you pick, for example with `crypto.randomUUID()`. Repeating a call with the same one never does the work twice. Most calls accept it.
 
 ### Streaming and reading
 
@@ -290,8 +292,8 @@ await manager.restoreTo({ sessionId, at: { messageId } })
 // → { restoredMessageText, … }
 
 // Replace the turns before a message with a summary, and carry on.
-// `direction: 'down'` replaces that message's turn and those after it.
-await manager.summarize({ sessionId, direction: 'up', at: { messageId } })
+// `below` instead of `above` replaces that message's turn and those after it.
+await manager.summarize({ sessionId, above: { messageId } })
 // → { summary, … }
 
 // Only write a summary. The conversation doesn't change.
@@ -302,9 +304,9 @@ await manager.summarizeRange({ sessionId, below: { messageId }, words: 200 })
 await manager.compact({ sessionId })
 // → { outcome, … }
 
-// Send a message, and wait for the answer as text.
-await manager.ask({ sessionId, text: 'Which files did you change?' })
-// → the answer
+// Ask a side question. It sees the conversation, and doesn't become part of it.
+await manager.ask({ sessionId, prompt: 'Which files did you change?' })
+// → { text, usage? }
 ```
 
 Moving to another provider takes the text that tells the new agent what happened so far:
@@ -316,7 +318,7 @@ import { formatHandoff } from '@on-mission/hyperdrive'
 await manager.planSwitch({ sessionId, provider: 'claude' })
 // → { mode, fromTurn, toTurn, … }
 
-// Write that text. Long conversations are shortened. Changes nothing.
+// Write that text, with every turn whole. Changes nothing.
 const handoff = await manager.handoff({ sessionId, provider: 'claude' })
 // → { text, throughEventId, … }
 
@@ -393,29 +395,16 @@ storesToMigrate('./hyper-data')
 ### Usage and limits
 
 ```ts
-import { summarizeUsage } from '@on-mission/hyperdrive'
-import { builtInProviders } from '@on-mission/hyperdrive/providers'
-
 // How much of the plan is used, asked now.
-await manager.planLimits({ providerId: 'codex' })
+await manager.planLimits({ provider: 'codex' })
 // → { plan, windows, credits, raw }, or null when there are none to report
 
 // Everything the person used, from the agents' own files, in Hyper or not.
 await manager.usageHistory({ timeZone: 'UTC' })
 // → { rows, hourly, sources, … }
-
-// Totals for the sessions Hyper ran. Reads their whole history.
-const now = Date.now()
-await summarizeUsage({
-  manager,
-  since: now - 7 * 24 * 60 * 60 * 1000,
-  now,
-  providers: builtInProviders
-})
-// → { totals, groups, … }
 ```
 
-`readProviderStatus`, `readProviderLimits` and `checkForUpdate` do the same account checks without a manager. For one conversation's usage, see [Check usage](docs/getting-started.md#check-usage).
+`readProviderStatus`, `readProviderLimits` and `checkForUpdate`, from `@on-mission/hyperdrive/providers`, do the same account checks without a manager. For one conversation's usage, see [Check usage](docs/getting-started.md#check-usage).
 
 ### Errors
 
@@ -423,7 +412,7 @@ await summarizeUsage({
 import { describeFailure, HyperFailure } from '@on-mission/hyperdrive'
 
 try {
-  await manager.send({ sessionId, text: 'Continue.' })
+  await manager.send({ sessionId, prompt: 'Continue.' })
 } catch (error) {
   // Every failed call throws one kind of error.
   if (error instanceof HyperFailure) {

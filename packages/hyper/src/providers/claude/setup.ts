@@ -3,10 +3,9 @@ import { everyHost } from '../../platform/index.js'
 import {
   describeUnavailableLanes,
   type installMethodSchema,
-  neverAcceptsSecret,
   notYet,
-  type ProviderSetup,
   providerSetupSchema,
+  type SetupInfo,
   type signInInputSchema,
   type stepSchema
 } from '../setup.js'
@@ -157,7 +156,7 @@ const claudeRecipe = {
         ],
         start: {
           startable: false,
-          reason: `${neverAcceptsSecret} ${apiKeyNotUsable}`
+          reason: apiKeyNotUsable
         }
       },
       {
@@ -177,6 +176,6 @@ const claudeRecipe = {
   }
 } satisfies z.input<typeof providerSetupSchema>
 
-export const claudeSetup: ProviderSetup = describeUnavailableLanes(
+export const claudeSetup: SetupInfo = describeUnavailableLanes(
   providerSetupSchema.parse(claudeRecipe)
 )

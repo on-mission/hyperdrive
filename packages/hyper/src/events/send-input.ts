@@ -1,17 +1,17 @@
 import type { JsonObject } from './json.js'
 import type { ImageInput } from './outgoing-text.js'
-import type { MessageKind, QuestionAnswer } from './schema.js'
+import type { MessageRole, QuestionAnswer } from './schema.js'
 
 /** What a send takes. */
 export type SendInput = {
   sessionId: string
-  text: string
+  prompt: string
   images?: readonly ImageInput[]
   commandId?: string
   /** Opaque consumer data, recorded and returned with the message. */
   metadata?: JsonObject
   /** The message's role, as models know it. Default 'user'. */
-  kind?: MessageKind
+  role?: MessageRole
   /**
    * Absent or true: the message is queued. It starts a turn at once when none
    * is running, and otherwise waits for the running turn to end; it never
@@ -20,6 +20,22 @@ export type SendInput = {
    */
   queue?: boolean
 }
+
+/** A send under the keys the store and the queue use. */
+export type StoredSend = Omit<SendInput, 'prompt' | 'role'> & {
+  text: string
+  kind?: MessageRole
+}
+
+export const storedSendOf = ({
+  prompt,
+  role,
+  ...rest
+}: SendInput): StoredSend => ({
+  ...rest,
+  text: prompt,
+  ...(role === undefined ? {} : { kind: role })
+})
 
 /** What `answerQuestion()` takes: answers to one open ask. */
 export type AnswerQuestionInput = {

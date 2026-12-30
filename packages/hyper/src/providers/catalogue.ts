@@ -3,6 +3,7 @@ import { z } from 'zod'
 import { instantSchema } from '../events/instant.js'
 import { type NamedModel, namedModelSchema } from '../events/model-name.js'
 import { describeFailure, HyperFailure, unreachable } from '../failure.js'
+import type { ReportLine } from './report.js'
 
 export const roleSchema = z.enum([
   'effort',
@@ -109,6 +110,12 @@ export const selectOptionSchema = z.object({
   ...optionBase,
   kind: z.literal('select'),
   choices: z.array(choiceSchema).min(1),
+  /**
+   * The choice a start uses when none is given. With `unset: 'send-default'`
+   * Hyper sends it, so it can be a starting choice the vendor did not name:
+   * an Antigravity effort is the vendor's own only on the model marked
+   * `vendorDefault`.
+   */
   default: z.string().min(1).optional()
 })
 
@@ -348,22 +355,6 @@ const successorSchema = z.object({
   note: z.string().min(1).optional()
 })
 
-/**
- * A description on one line: line breaks and the whitespace around them
- * become one space, the ends are trimmed, and nothing left is absent.
- */
-const toOneLineOrUndefined = (value: string): string | undefined => {
-  const description = value.replace(/\s*[\r\n\u2028\u2029]+\s*/gu, ' ').trim()
-  return description === '' ? undefined : description
-}
-
-// Typed as a string on the way in, so `z.input` keeps
-// `description?: string | undefined` for callers who write catalogues.
-const oneLineDescriptionSchema = z
-  .string()
-  .transform(toOneLineOrUndefined)
-  .optional()
-
 export const catalogueModelSchema = z
   .object({
     id: z.string().min(1),
@@ -378,12 +369,10 @@ export const catalogueModelSchema = z
     version: z.string().min(1).nullable(),
     displayName: z.string().min(1),
     /**
-     * One line about the model: the vendor's own, or, where the vendor
-     * sends none, a sentence the provider writes from the vendor's
-     * published model docs. Absent when there is neither.
+     * The vendor's own words about the model, as given. Absent when the
+     * vendor sends none.
      */
-    description: oneLineDescriptionSchema,
-    recommended: z.boolean(),
+    description: z.string().optional(),
     vendorDefault: z.literal(true).optional(),
     hidden: z.literal(true).optional(),
     successor: successorSchema.optional(),
@@ -434,6 +423,7 @@ export const catalogueSchema = z
     provider: z.string().min(1),
     plan: z.string().min(1).nullable(),
     fetchedAt: instantSchema,
+    /** The model the vendor starts with. Absent when it names none that it lists. */
     defaultModelId: z.string().min(1).optional(),
     models: z.array(catalogueModelSchema)
   })
@@ -722,12 +712,13 @@ const brokenParsers = new WeakSet<ModelMapping<ModelVariant>['parse']>()
 const reportBrokenParser = (
   parse: ModelMapping<ModelVariant>['parse'],
   vendorId: string,
-  problem: string
+  problem: string,
+  report: ReportLine | undefined
 ): void => {
-  if (brokenParsers.has(parse)) return
+  if (report === undefined || brokenParsers.has(parse)) return
   brokenParsers.add(parse)
-  process.stderr.write(
-    `${`hyper: a provider's model id parser failed on ${JSON.stringify(vendorId)}: ${problem}. Its models are named unread.`}\n`
+  report(
+    `hyper: a provider's model id parser failed on ${JSON.stringify(vendorId)}: ${problem}. Its models are named unread.`
   )
 }
 
@@ -739,7 +730,8 @@ const reportBrokenParser = (
  */
 export const resolveModelName = (
   vendorId: string,
-  parse: ModelMapping<ModelVariant>['parse'] | undefined
+  parse: ModelMapping<ModelVariant>['parse'] | undefined,
+  report?: ReportLine
 ): NamedModel => {
   if (vendorId.length === 0 || parse === undefined)
     return unreadModelName(vendorId)
@@ -748,14 +740,20 @@ export const resolveModelName = (
     reportBrokenParser(
       parse,
       vendorId,
-      describeFailure(error).message || 'it threw without a reason'
+      describeFailure(error).message || 'it threw without a reason',
+      report
     )
     return unreadModelName(vendorId)
   }
   // A plug-in's parser is typed, not trusted: check what it returned.
   const read = parsedNameSchema.safeParse(name)
   if (!read.success) {
-    reportBrokenParser(parse, vendorId, 'it did not return a model name')
+    reportBrokenParser(
+      parse,
+      vendorId,
+      'it did not return a model name',
+      report
+    )
     return unreadModelName(vendorId)
   }
   return { id: vendorId, ...read.data }

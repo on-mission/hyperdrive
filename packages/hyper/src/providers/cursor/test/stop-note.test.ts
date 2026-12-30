@@ -6,7 +6,7 @@ import { FakeKeeper, incarnation, stdio } from '../../../test/fake-keeper.js'
 import { cursor } from '../index.js'
 
 test('interrupt-intent without an active turn does not affect the next completion', async () => {
-  const bundle = cursor()
+  const bundle = cursor({ clientName: 'Hyper' })
   const start = {
     nodeBinary: process.execPath,
     mode: 'new' as const,

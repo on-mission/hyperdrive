@@ -30,7 +30,7 @@ const toolInput = {
 }
 
 test('Claude: one AskUserQuestion is one ask; the answer goes back keyed by question text', () => {
-  const bundle = claude()
+  const bundle = claude({ clientName: 'Hyper' })
   const keeper = new FakeKeeper()
   const state = bundle.agent.fold.initial({
     nodeBinary: process.execPath,
@@ -161,7 +161,7 @@ test('Claude: one AskUserQuestion is one ask; the answer goes back keyed by ques
 })
 
 test('Claude: a question with no text keeps the others at their positions', () => {
-  const bundle = claude()
+  const bundle = claude({ clientName: 'Hyper' })
   const keeper = new FakeKeeper()
   const state = bundle.agent.fold.initial({
     nodeBinary: process.execPath,

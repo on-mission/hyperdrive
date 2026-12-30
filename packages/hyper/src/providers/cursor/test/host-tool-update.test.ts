@@ -5,7 +5,7 @@ import { FakeKeeper, incarnation } from '../../../test/fake-keeper.js'
 import { cursor } from '../index.js'
 
 test('Cursor keeps the current prompt tools and uses the changed set on the next prompt', () => {
-  const provider = cursor()
+  const provider = cursor({ clientName: 'Hyper' })
   const state = provider.agent.fold.initial({
     nodeBinary: process.execPath,
     mode: 'new',
@@ -199,7 +199,7 @@ test('Cursor keeps the current prompt tools and uses the changed set on the next
 })
 
 test('Cursor keeps serving the current MCP tools through goal continuation and compaction', () => {
-  const { fold } = cursor().agent
+  const { fold } = cursor({ clientName: 'Hyper' }).agent
   const tools = (name: string): DeclaredToolSet => ({
     name: 'app',
     hash: name,
@@ -331,7 +331,7 @@ test('Cursor keeps serving the current MCP tools through goal continuation and c
 })
 
 test('a completed Cursor turn saves the next prompt tools in the legacy body', () => {
-  const provider = cursor()
+  const provider = cursor({ clientName: 'Hyper' })
   const state = provider.agent.fold.initial({
     nodeBinary: process.execPath,
     mode: 'new',
@@ -397,7 +397,7 @@ test.skipIf(process.env['HYPER_C955_ARCHIVE'] === undefined)(
         join(archive, 'packages/hyper/dist/providers/cursor/index.js')
       ).href
     )
-    const provider = cursor()
+    const provider = cursor({ clientName: 'Hyper' })
     const start = {
       nodeBinary: process.execPath,
       folder: '/',
