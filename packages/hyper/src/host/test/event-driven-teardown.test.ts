@@ -447,11 +447,13 @@ test('a stop is refused while the rows after an exit are out of reach, and the n
 test("a stop that begins before the ended agent's own stop is sent saves the late row, and the Keeper is stopped once", async () => {
   const { keeper, attach, session, stopKeeper } = await fixture()
   const { host } = await attach(port => ({
-    // Ends cleanly right after the exit row.
+    // Ends cleanly once the exit row is durable, as Keeper does.
     async *watch(from: number) {
+      let exited = false
       for await (const item of port.watch(from)) {
         yield item
-        if (item.type === 'entry' && item.entry.kind === 'exit') return
+        if (exited && item.type === 'durable') return
+        exited ||= item.type === 'entry' && item.entry.kind === 'exit'
       }
     }
   }))
