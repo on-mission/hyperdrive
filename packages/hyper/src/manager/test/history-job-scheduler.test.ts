@@ -1,5 +1,6 @@
 import { setImmediate } from 'node:timers/promises'
 import { expect, test, vi } from 'vitest'
+import type { SessionId } from '../../events/values.js'
 import { sessionId } from '../../test/fake-keeper.js'
 import { createHistoryJobScheduler } from '../history-job-scheduler.js'
 
@@ -63,5 +64,37 @@ test('a job finishing during shutdown cannot arm an idle timer', async () => {
     expect(run).toHaveBeenCalledTimes(1)
   } finally {
     vi.useRealTimers()
+  }
+})
+
+test('continuing work goes behind another session already waiting', async () => {
+  const other = 'other' as SessionId
+  const visits: SessionId[] = []
+  const batch = Promise.withResolvers<void>()
+  const release = Promise.withResolvers<void>()
+  const complete = Promise.withResolvers<void>()
+  const jobs = createHistoryJobScheduler({
+    assertOpen() {},
+    report: vi.fn(),
+    async run(id) {
+      visits.push(id)
+      if (visits.length === 1) {
+        batch.resolve()
+        await release.promise
+        return 'again'
+      }
+      if (visits.length === 3) complete.resolve()
+    }
+  })
+  try {
+    jobs.request(sessionId)
+    await batch.promise
+    jobs.request(other)
+    release.resolve()
+    await complete.promise
+    expect(visits).toEqual([sessionId, other, sessionId])
+  } finally {
+    release.resolve()
+    await jobs.close()
   }
 })

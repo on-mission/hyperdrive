@@ -82,6 +82,7 @@ export const maxEntrySeekRows = 2 * checkpointRows + pageRows
 const entryChunk = 128
 const inlineReleaseBytes = 4 * 1024
 const releaseWriteBytes = 128 * 1024
+const maxReleaseRetryMs = 60_000
 const legacyIndexLogic = `${projectionVersion}:2`
 const indexLogic = `${legacyIndexLogic}:seq:${sequenceProjectionVersion}`
 const maxUnindexedRows = 2048
@@ -285,6 +286,7 @@ export const createMessageTail = (
   const seen = new Set<SessionId>()
   type ReleaseDemand = {
     epoch: string
+    version: string
     revision: number
     state: 'queued' | 'running' | 'complete' | 'failed'
     failures: number
@@ -296,10 +298,10 @@ export const createMessageTail = (
     SessionId,
     { version: string; pending: boolean }
   >()
-  type LegacySweep = { slot: 0 | 1; after: number | undefined }
+  type LegacySweep = { slot: MessageTailSlot; after: number | undefined }
   const sweeps = new Map<SessionId, LegacySweep | null>()
-  const queueSweep = (id: SessionId) => {
-    if (closed || sweeps.has(id)) return
+  const queueSweep = (id: SessionId, abandonedStage = false) => {
+    if (closed || (!abandonedStage && sweeps.has(id))) return
     sweeps.set(id, { slot: 0, after: undefined })
     jobs.request(id)
   }
@@ -524,20 +526,9 @@ export const createMessageTail = (
     let slice: ReturnType<NonNullable<typeof timing>['start']> | undefined
     let saver: ReturnType<typeof createMessageTailSaver> | undefined
     const through = stableThrough(view)
+    let unfinishedPayload = false
     try {
       await pause()
-      if (indexReleases) {
-        const staged = index(id, store =>
-          store.at(releaseCoverageSlot).stagedPayload()
-        )
-        if (staged !== undefined)
-          while (
-            index(id, store =>
-              store.at(releaseCoverageSlot).discardPayload(staged)
-            )
-          )
-            await yieldPage()
-      }
       if (!onIdle && !invalid.has(id)) {
         const metadata = index(id, store => store.seekMetadata(0))
         if (
@@ -601,6 +592,15 @@ export const createMessageTail = (
         check()
         if (background) jobs.check(id)
         return index(id, store => use(store.at(slot)))
+      }
+      const staged = write(store => store.stagedPayload())
+      if (staged !== undefined) {
+        unfinishedPayload = true
+        slice?.end('loadHead')
+        slice = undefined
+        while (write(store => store.discardPayload(staged))) await yieldPage()
+        unfinishedPayload = false
+        slice = timing?.start()
       }
       const published = (point: MessageTailHead) => {
         checkpointPublished?.(id, view.epoch, seq => {
@@ -927,6 +927,7 @@ export const createMessageTail = (
           let value: Uint8Array | { messageTailPayload: string } = bytes
           if (bytes.byteLength > chunk) {
             const payload = randomUUID()
+            unfinishedPayload = true
             for (let offset = 0; offset < bytes.byteLength; offset += chunk) {
               assertOpen()
               const writeSlice = timing?.start()
@@ -953,6 +954,7 @@ export const createMessageTail = (
               publication(saved.cursor)
             )
           )
+          unfinishedPayload = retired !== undefined
           slice?.end('publishCheckpoint')
           slice = undefined
           if (!indexReleases && retire === undefined) published(saved)
@@ -965,6 +967,7 @@ export const createMessageTail = (
               if (!more) break
               await yieldPage()
             }
+            unfinishedPayload = false
           }
           slice = timing?.start()
           head = saved
@@ -1019,6 +1022,7 @@ export const createMessageTail = (
       slice?.end('tailBookkeeping')
       timing?.finish()
       epoch.close()
+      if (unfinishedPayload) queueSweep(id, true)
       await saver?.close()
       if (activeSaver === saver) activeSaver = undefined
     }
@@ -1042,13 +1046,16 @@ export const createMessageTail = (
   const failRelease = (demand: ReleaseDemand | undefined) => {
     if (demand === undefined || demand.state === 'complete') return
     demand.state = 'failed'
-    demand.retryAt = Date.now() + Math.min(2000, 50 * 2 ** demand.failures)
+    demand.retryAt =
+      Date.now() + Math.min(maxReleaseRetryMs, 50 * 2 ** demand.failures)
     demand.failures++
   }
 
   async function prepareSession(id: SessionId, priority: boolean) {
-    const previous = views.get(id) ?? releaseViews.get(id)
     const wanted = releaseRequests.get(id)
+    if (!tailRequested.has(id) && wanted?.state !== 'queued')
+      return runSweep(id)
+    const previous = views.get(id) ?? releaseViews.get(id)
     const timing = timedStoreWork?.(
       'message-tail-snapshot',
       id,
@@ -1100,7 +1107,18 @@ export const createMessageTail = (
       }
     }
 
+    if (
+      wanted?.state === 'queued' &&
+      wanted.epoch !== view.epoch &&
+      releaseRequests.get(id) === wanted
+    )
+      releaseRequests.delete(id)
     if (wanted?.state === 'queued' && wanted.epoch === view.epoch) {
+      if (wanted.version !== view.version) {
+        wanted.version = view.version
+        wanted.revision = view.historyRevision
+        wanted.failures = 0
+      }
       wanted.state = 'running'
       try {
         const through = rowEndSequence(wanted.revision)
@@ -1127,41 +1145,51 @@ export const createMessageTail = (
     }
     if (retryOrdinary) throw retryHistoryJob
     if (ordinary !== undefined) return ordinary
+    return runSweep(id)
+  }
+
+  function runSweep(id: SessionId) {
     try {
-      return await sweepLegacy(id)
+      return sweepLegacy(id)
     } catch (error) {
       if (!isParkedHistoryJob(error)) sweeps.delete(id)
       throw error
     }
   }
 
-  async function sweepLegacy(id: SessionId) {
+  function sweepLegacy(id: SessionId): 'idle' | 'again' | void {
     const sweep = sweeps.get(id)
     if (sweep == null) return
-    for (;;) {
-      jobs.check(id)
-      if (tailRequested.has(id) || releaseRequests.get(id)?.state === 'queued')
-        return
-      if (!jobs.isQuiet(id)) return 'idle' as const
+    jobs.check(id)
+    if (tailRequested.has(id) || releaseRequests.get(id)?.state === 'queued')
+      return
+    if (!jobs.isQuiet(id)) return 'idle'
 
-      if (sweep.after === undefined) {
-        const more = index(id, store => store.at(sweep.slot).sweepLegacyRows())
-        if (!more) sweep.after = 0
-      } else {
-        const after = sweep.after
-        sweep.after = index(id, store =>
-          store.at(sweep.slot).sweepLegacyPayloads(after)
-        )
-        if (sweep.after === undefined) {
-          if (sweep.slot === 1) {
-            sweeps.set(id, null)
-            return
-          }
-          sweep.slot = 1
-        }
-      }
-      await setImmediate()
+    const staged = index(id, store => {
+      const slot = store.at(sweep.slot)
+      const payload = slot.stagedPayload()
+      if (payload === undefined) return false
+      slot.discardPayload(payload)
+      return true
+    })
+    if (staged) return 'again'
+    if (sweep.slot === releaseCoverageSlot) {
+      sweeps.set(id, null)
+      return
     }
+
+    if (sweep.after === undefined) {
+      const more = index(id, store => store.at(sweep.slot).sweepLegacyRows())
+      if (!more) sweep.after = 0
+    } else {
+      const after = sweep.after
+      sweep.after = index(id, store =>
+        store.at(sweep.slot).sweepLegacyPayloads(after)
+      )
+      if (sweep.after === undefined)
+        sweep.slot = sweep.slot === 0 ? 1 : releaseCoverageSlot
+    }
+    return 'again'
   }
 
   const firstUse = (id: SessionId): void => {
@@ -1272,11 +1300,16 @@ export const createMessageTail = (
   const requestReleases = (view: HistorySnapshot): void => {
     const id = view.sessionId
     const previous = releaseRequests.get(id)
-    const same = previous?.epoch === view.epoch
+    if (
+      previous?.epoch === view.epoch &&
+      previous.revision > view.historyRevision
+    )
+      return
+    const same =
+      previous?.version === view.version && previous.epoch === view.epoch
     const broken = brokenReleases.get(id)
     if (
       same &&
-      previous.revision >= view.historyRevision &&
       (previous.state === 'queued' ||
         previous.state === 'running' ||
         (previous.state === 'failed' && Date.now() < previous.retryAt) ||
@@ -1287,6 +1320,7 @@ export const createMessageTail = (
       return
     releaseRequests.set(id, {
       epoch: view.epoch,
+      version: view.version,
       revision: view.historyRevision,
       state: 'queued',
       failures: same ? previous.failures : 0,

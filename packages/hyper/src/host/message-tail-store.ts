@@ -675,11 +675,11 @@ export class MessageTailStore {
         part,
         bytes
       )
-    if (this.slot !== releaseCoverageSlot || part !== 0) {
+    if (part !== 0) {
       write()
       return
     }
-    // Track the unfinished release checkpoint across parking and exit.
+    // Track the unfinished checkpoint across parking and exit.
     this.transaction(() => {
       this.prepare(
         'INSERT OR REPLACE INTO message_tail_payload_ref VALUES (-2, ?)'
@@ -706,7 +706,7 @@ export class MessageTailStore {
         LIMIT 4
       )
     `).run(payload, payload).changes
-    if (removed !== 4 && this.slot === releaseCoverageSlot)
+    if (removed !== 4)
       this.prepare(
         'DELETE FROM message_tail_payload_ref WHERE cursor = -2 AND payload = ?'
       ).run(payload)
@@ -779,16 +779,14 @@ export class MessageTailStore {
         }
         update(-1)
         if (checkpoint) update(head.cursor)
-        if (this.slot === releaseCoverageSlot) {
+        this.prepare(
+          'DELETE FROM message_tail_payload_ref WHERE cursor = -2'
+        ).run()
+        // Retirement may itself park partway through deleting its chunks.
+        if (retired !== undefined)
           this.prepare(
-            'DELETE FROM message_tail_payload_ref WHERE cursor = -2'
-          ).run()
-          // Retirement may itself park partway through deleting its chunks.
-          if (retired !== undefined)
-            this.prepare(
-              'INSERT INTO message_tail_payload_ref VALUES (-2, ?)'
-            ).run(retired)
-        }
+            'INSERT INTO message_tail_payload_ref VALUES (-2, ?)'
+          ).run(retired)
       }
       this.prepare(
         'INSERT OR REPLACE INTO message_tail_head VALUES (1, ?)'

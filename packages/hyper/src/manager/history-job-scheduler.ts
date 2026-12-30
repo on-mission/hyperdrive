@@ -20,7 +20,7 @@ export const createHistoryJobScheduler = ({
   report
 }: {
   assertOpen(): void
-  run(id: SessionId, priority: boolean): Promise<'idle' | void>
+  run(id: SessionId, priority: boolean): Promise<'idle' | 'again' | void>
   report(error: unknown, id: SessionId): void
 }) => {
   let closed = false
@@ -104,10 +104,11 @@ export const createHistoryJobScheduler = ({
       dirty.delete(id)
       const urgent = priority.delete(id)
       void serial(id, async () => {
-        const needsIdle = (await run(id, urgent)) === 'idle'
+        const next = await run(id, urgent)
         if (closed) return
         retryDelay.delete(id)
-        if (needsIdle && !quietTimers.has(id)) {
+        if (next === 'again') request(id)
+        if (next === 'idle' && !quietTimers.has(id)) {
           const timer = setTimeout(
             () => {
               quietTimers.delete(id)
