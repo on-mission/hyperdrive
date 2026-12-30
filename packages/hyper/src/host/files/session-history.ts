@@ -524,10 +524,15 @@ export const createSessionHistory = (
    */
   function* historyPages(
     view: HistorySnapshot,
-    options: { raw?: HistoryRaw; after?: HistoryCursor } = {}
+    options: {
+      raw?: HistoryRaw
+      after?: HistoryCursor
+      rowsPerPage?: number
+    } = {}
   ): Generator<HistoryEntry<JsonValue>[]> {
     const { after } = options
     const raw = options.raw ?? true
+    const rowsPerPage = options.rowsPerPage ?? pageRows
     const limit = view.through ?? Infinity
     const trim = (
       entry: HistoryEntry<JsonValue>
@@ -583,8 +588,11 @@ export const createSessionHistory = (
           }
           // One page: chunks of rows until the page holds enough events.
           let rows = 0
-          while (from < end && rows < pageRows && events < pageEvents) {
-            const to = Math.min(from + chunkRows, end)
+          while (from < end && rows < rowsPerPage && events < pageEvents) {
+            const to = Math.min(
+              from + Math.min(chunkRows, rowsPerPage - rows),
+              end
+            )
             const chunk = store.historyRange(from, to, raw, segment.bindings)
             if (chunk.length === 0 && to < end) {
               const next = store.nextHistoryPosition(to, end)

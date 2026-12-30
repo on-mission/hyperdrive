@@ -41,7 +41,7 @@ Breaking changes to behavior.
 - `ask()` is a side question. It is asked in a temporary copy of the conversation and leaves the conversation unchanged; it used to add an ordinary turn. It returns `{ text, usage? }` (was a string) and takes a `signal`. To add a turn, use `send()`.
 - `ask()` and `summarize()` don't start a stopped agent, and `forkSession()` doesn't on Codex and Antigravity. `summarize()` and `forkSession()` used to start it first.
 - The temporary sessions behind `ask()` and summaries are not in `listSessions()`, their host-tool calls carry the session they work for with `turnId: null`, and one left by a crash is deleted at the next open. A copy the harness fails to delete is reported and tried again at each open.
-- Hyper never prints to your process's stdout or stderr. Problems no call returns go to the `report` function you give `createSessionManager()`, and nowhere without one. `serveSessionManager(manager, { report })` takes one too. A provider gets it through `configure({ nodeBinary, report })`.
+- Hyper never prints to your process's stdout or stderr. Problems no call returns go to the `report` function you give `createSessionManager()`, and nowhere without one. `serveSessionManager(hyper, { report })` takes one too. A provider gets it through `configure({ nodeBinary, report })`.
 
 Other changes.
 
