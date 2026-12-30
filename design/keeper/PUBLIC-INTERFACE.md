@@ -563,6 +563,10 @@ A harness loads the person's own hooks, and Hyper does not manage them. What the
 
 Only Grok sends these (seen in 1.0.116). While a session opens it may say `Hooks loaded with 1 error. See /hooks or grok inspect.` with `vendorKind: 'load_errors'` and no list. The list comes when Grok reports that its hooks changed, such as after the folder is trusted: `errors: ["plugin stripe: skipped unsupported event 'PostToolBatch'"]`, with `vendorKind: 'hooks_changed'`, and `message` those errors, one per line. A clean report is the same notice with `message: 'hooks_changed'`, `vendorKind: 'hooks_changed'`, and `errors: []`, whether Grok omitted `load_errors` or sent an empty list. There is one notice per report, and Grok can report the same list twice. `vendorKind` and `errors` are optional fields, so an older Hyper reading the same log still gives the notice with its `message`.
 
+### What a harness says about its MCP servers
+
+Codex reports MCP startup status in a `notice` with no `kind`. Both `vendorKind` and `message` carry Codex's method name, `mcpServer/startupStatus/updated`. The optional `mcpServers` list gives the latest status report for every server Codex has reported in the current app-server process. Each entry carries the server's `name`, `status` and any other fields Codex supplied, unchanged. Each update gives the full current list, and the newest replaces earlier lists. A new app-server starts with an empty list. Older Hyper readers still give the notice with its `message`.
+
 ### File changes made by a shell command
 
 `tool.completed.changes` lists the files a tool changed, when the harness says so. For a shell command most harnesses say nothing, and Hyper never works the changes out itself.
