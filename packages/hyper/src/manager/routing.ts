@@ -2291,6 +2291,7 @@ export const createRouting = (options: {
     cancelWaitingSends(sessionId: string) {
       sendGeneration.set(sessionId, generationForSend(sessionId) + 1)
       cancelPromptWait.get(sessionId)?.()
+      options.host.recheckWaits(sessionId as SessionId)
     },
     forget(sessionId: string) {
       observed.delete(sessionId)

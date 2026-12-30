@@ -68,6 +68,8 @@ export const createEffects = ({
     },
     openRequest(id, what, approval) {
       live.requests.set(id, what)
+      // A send that fails on an open request waits here for one.
+      notifyStopWaiters()
       if (
         what.kind !== 'tool-call' ||
         (what.available !== false && hooks.runTool === undefined)
@@ -182,13 +184,13 @@ export const createEffects = ({
       }
       if (result.type === 'steer-unknown') {
         live.steers.decided(result.commandId)
-        notifyStopWaiters()
         const command = await store.ledger.getCommand(result.commandId)
         if (command !== null && command.result?.steer === undefined)
           await store.ledger.recordCommandResult(result.commandId, {
             delivery: 'unknown',
             refused: result.failure
           })
+        notifyStopWaiters()
         if (live.visible) hooks.onSteer?.(sessionId)
         return
       }
@@ -197,18 +199,18 @@ export const createEffects = ({
         else if (result.outcome === 'accepted') {
           live.steers.accepted(result.commandId)
         }
-        notifyStopWaiters()
         store.recordSteer(result.commandId, result.outcome)
+        notifyStopWaiters()
         if (live.visible) hooks.onSteer?.(sessionId)
         return
       }
       live.steers.delivered(result.commandId, result.turnId)
-      notifyStopWaiters()
       const batch = store.deliverSteer(
         result.commandId,
         result.images,
         result.turnId
       )
+      notifyStopWaiters()
       if (batch !== undefined) publish(batch)
     },
     settingsResult({ commandId, result }) {
