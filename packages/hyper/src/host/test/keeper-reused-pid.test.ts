@@ -2,7 +2,8 @@ import { randomBytes } from 'node:crypto'
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { expect, inject, test } from 'vitest'
+import { expect, inject, test, vi } from 'vitest'
+import * as keeperClient from '../../keeper/client.js'
 import {
   connectKeeper,
   type KeeperClient,
@@ -95,11 +96,21 @@ test.skipIf(keeperBinary === null)(
           keeper: { ...stale.keeper, pid: current.keeper.pid }
         }
       ]) {
+        const connect = vi
+          .spyOn(keeperClient, 'connectKeeper')
+          .mockResolvedValue({
+            descriptor,
+            identify: async () => ({ maxEpochSeen: 0, protocolVersion: 1 }),
+            acquire: async () => ({ epoch: 1 }),
+            stop: async () => {},
+            close() {}
+          } as never)
         await processes.stopEnded(
           'reused',
-          { descriptor, stop: async () => {} } as never,
-          { epoch: 1 } as never
+          new AbortController().signal,
+          undefined
         )
+        connect.mockRestore()
         await expect(processes.exited('reused')).resolves.toBeUndefined()
       }
     } finally {

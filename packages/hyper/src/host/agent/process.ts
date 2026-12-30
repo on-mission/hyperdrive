@@ -28,6 +28,7 @@ import type {
 } from '../../providers/contract.js'
 import type { ChangeDiagnostic } from '../change/diagnostic.js'
 import type { DurableSessionStore } from '../session-store.js'
+import { settledBefore } from '../settled-before.js'
 
 export const createKeeperProcesses = (options: {
   keeperBinary: string
@@ -35,6 +36,8 @@ export const createKeeperProcesses = (options: {
   socketRoot: string
 }) => {
   const spawning = new Set<Promise<unknown>>()
+  // Stops asked of Keepers whose agents have exited, by folder.
+  const ending = new Map<string, Promise<void>>()
   // Keepers that acknowledged a stop and may still be exiting, by folder.
   const stopped = new Map<string, KeeperDescriptor>()
 
@@ -68,6 +71,12 @@ export const createKeeperProcesses = (options: {
     }
   }
 
+  const releasedEarly = () =>
+    new HyperFailure(
+      'hyper-unavailable',
+      'The session manager was released before a stopped Keeper exited.'
+    )
+
   // A stopped Keeper replies before it exits, and until then a connection to
   // it can open and close unanswered. Its pid can pass to another process, so
   // a pid still in use is checked: another Keeper answers at the address, or
@@ -78,11 +87,7 @@ export const createKeeperProcesses = (options: {
   ): Promise<void> => {
     let silent = false
     for (;;) {
-      if (signal?.aborted)
-        throw new HyperFailure(
-          'hyper-unavailable',
-          'The session manager was released before a stopped Keeper exited.'
-        )
+      if (signal?.aborted) throw releasedEarly()
       if (processPresence(descriptor.keeper.pid) === 'absent') return
       if (silent) {
         // Reading a start time runs a program, so only a Keeper that has left
@@ -103,11 +108,14 @@ export const createKeeperProcesses = (options: {
     }
   }
 
-  /** Waits until a Keeper that acknowledged a stop in this folder has exited. */
+  /** Waits until a Keeper that was stopped in this folder has exited. */
   const exited = async (
     directory: string,
     signal?: AbortSignal
   ): Promise<void> => {
+    const asked = ending.get(directory)
+    if (asked !== undefined && !(await settledBefore(asked, signal)))
+      throw releasedEarly()
     const descriptor = stopped.get(directory)
     if (descriptor === undefined) return
     await exit(descriptor, signal)
@@ -242,16 +250,42 @@ export const createKeeperProcesses = (options: {
   }
 
   /**
-   * Stops a Keeper whose agent has exited. It does not wait for the Keeper to
-   * exit, so a pump can always finish: the next connect to the folder does.
+   * Stops a Keeper whose agent has exited, unless `abort` says that someone
+   * else now ends it. It asks over its own connection: an abort closes the
+   * agent's, and could lose the reply to a stop that was carried out. It does
+   * not wait for the Keeper to exit, and an abort ends its wait for the reply,
+   * so a pump can always finish. The next connect to the folder waits instead.
    */
   const stopEnded = async (
     directory: string,
-    keeper: KeeperClient,
-    lease: Lease
+    abort: AbortSignal,
+    released: AbortSignal | undefined
   ): Promise<void> => {
-    await keeper.stop(lease, 0)
-    stopped.set(directory, keeper.descriptor)
+    if (abort.aborted) return
+    const work = (async () => {
+      const keeper = await connectKeeper(directory, released)
+      if (keeper === null) return
+      const close = () => keeper.close()
+      released?.addEventListener('abort', close, { once: true })
+      try {
+        if (released?.aborted) return
+        const { maxEpochSeen, protocolVersion } = await keeper.identify()
+        const lease = await keeper.acquire(maxEpochSeen + 1, protocolVersion)
+        await keeper.stop(lease, 0)
+        stopped.set(directory, keeper.descriptor)
+      } finally {
+        released?.removeEventListener('abort', close)
+        close()
+      }
+    })()
+    // One that fails leaves its Keeper to the next connect.
+    const over = work
+      .catch(() => undefined)
+      .finally(() => {
+        if (ending.get(directory) === over) ending.delete(directory)
+      })
+    ending.set(directory, over)
+    await settledBefore(over, abort)
   }
 
   const launch = async (input: {

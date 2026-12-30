@@ -3,19 +3,28 @@ import { HyperFailure } from '../../failure.js'
 import type { AnyProvider as Provider } from '../../providers/contract.js'
 import type { Slot } from '../roster.js'
 import { DurableSessionStore } from '../session-store.js'
+import { settledBefore } from '../settled-before.js'
 import type { ChangeContext } from './context.js'
 import type { ChangeDiagnostic } from './diagnostic.js'
 
 /** Ends one agent and its Keeper. A null slot has only a Keeper to end. */
 export const createTakeAway = ({
+  files,
   processes,
   roster,
+  runner,
   providerFor,
   stopSignals,
   lifecycle
 }: Pick<
   ChangeContext,
-  'processes' | 'roster' | 'providerFor' | 'stopSignals' | 'lifecycle'
+  | 'files'
+  | 'processes'
+  | 'roster'
+  | 'runner'
+  | 'providerFor'
+  | 'stopSignals'
+  | 'lifecycle'
 >) => {
   // An agent this host is not driving is known only by its saved session.
   const savedProvider = (directory: string): Provider | undefined => {
@@ -30,33 +39,17 @@ export const createTakeAway = ({
       return undefined
     }
   }
-  const stopKeeper = async (
-    directory: string,
-    sessionId: SessionId,
-    driven: Provider | undefined,
-    diagnostic?: ChangeDiagnostic
-  ) => {
+  const connect = async (directory: string, diagnostic?: ChangeDiagnostic) => {
     const connecting = diagnostic?.('keeper-connect')
-    let keeper: Awaited<ReturnType<typeof processes.connect>>
-    // A release never waits for a Keeper that is not exiting.
-    const released = lifecycle.attachSignal()
     try {
-      await processes.exited(directory, released)
-      keeper = await processes.connect(directory)
+      // A release never waits for a Keeper that is not exiting.
+      await processes.exited(directory, lifecycle.attachSignal())
+      const keeper = await processes.connect(directory)
       connecting?.()
+      return keeper
     } catch (error) {
       connecting?.('error', error)
       throw error
-    }
-    if (keeper === null) return
-    try {
-      // The provider ends what its agent is running before the agent stops.
-      const provider = driven ?? savedProvider(directory)
-      await stopSignals.wait(sessionId, signal =>
-        processes.stop(keeper, diagnostic, provider, signal, released)
-      )
-    } finally {
-      keeper.close()
     }
   }
 
@@ -71,11 +64,18 @@ export const createTakeAway = ({
       live === undefined
         ? undefined
         : providerFor(live.store.definition.providerId)
+    let connection: ReturnType<typeof connect> | undefined
     let failure: { error: unknown } | undefined
     if (live !== undefined && slot !== null) {
       roster.remove(sessionId, slot)
       live.tools.cancelAll()
       const pump = diagnostic?.('pump-abort-settle')
+      // The agent's own connection closes at once, whatever it waits for. The
+      // pump saves the rest over the connection that then stops the Keeper:
+      // if that fails before everything is saved, the stop fails with it.
+      connection = connect(directory, diagnostic)
+      void connection.catch(() => undefined)
+      live.lastKeeper = connection
       live.controller.abort()
       try {
         await live.result
@@ -92,7 +92,34 @@ export const createTakeAway = ({
       }
     }
     try {
-      await stopKeeper(directory, sessionId, driven, diagnostic)
+      const keeper = await (connection ?? connect(directory, diagnostic))
+      if (keeper !== null)
+        try {
+          const provider = driven ?? savedProvider(directory)
+          // No pump did it: there was none, it had failed, or an earlier stop
+          // lost its connection.
+          if (provider !== undefined && live?.recordSaved !== true)
+            await runner.saveRest({
+              sessionId,
+              directory,
+              keeper,
+              provider,
+              visible: () =>
+                live?.visible ?? files.active(sessionId) === directory
+            })
+          // The provider ends what its agent is running before the agent stops.
+          await stopSignals.wait(sessionId, signal =>
+            processes.stop(
+              keeper,
+              diagnostic,
+              provider,
+              signal,
+              lifecycle.attachSignal()
+            )
+          )
+        } finally {
+          keeper.close()
+        }
     } catch (error) {
       if (failure === undefined) throw error
       throw new AggregateError(
@@ -105,27 +132,6 @@ export const createTakeAway = ({
   }
 
   const ending = new Map<string, Promise<unknown>>()
-  // Waits for the earlier stops to end, however they end, or for a release.
-  const turnAfter = async (earlier: Promise<unknown>, sessionId: SessionId) => {
-    const signal = lifecycle.attachSignal()
-    const released = Promise.withResolvers<never>()
-    const abort = () =>
-      released.reject(
-        new HyperFailure(
-          'hyper-unavailable',
-          'The session manager was released before an earlier stop of this agent finished.',
-          { sessionId }
-        )
-      )
-    if (signal?.aborted) abort()
-    else signal?.addEventListener('abort', abort, { once: true })
-    try {
-      await Promise.race([earlier, released.promise])
-    } finally {
-      signal?.removeEventListener('abort', abort)
-    }
-  }
-
   /**
    * Closing the manager can end an agent while an unfinished restart cleans
    * it up. Two stops of one Keeper would take its lease from each other, so
@@ -139,7 +145,15 @@ export const createTakeAway = ({
   ): Promise<void> => {
     const earlier = ending.get(directory)
     const turn = (async () => {
-      if (earlier !== undefined) await turnAfter(earlier, sessionId)
+      if (
+        earlier !== undefined &&
+        !(await settledBefore(earlier, lifecycle.attachSignal()))
+      )
+        throw new HyperFailure(
+          'hyper-unavailable',
+          'The session manager was released before an earlier stop of this agent finished.',
+          { sessionId }
+        )
       await end(directory, sessionId, slot, diagnostic)
     })()
     // A turn given up at a release leaves the earlier stop in the way.
