@@ -377,12 +377,14 @@ export const createKeeperHost = (options: KeeperHostOptions) => {
       view: Parameters<typeof history.pages>[0],
       from: number,
       through: number,
-      raw: boolean | 'slots' | 'prepare-slots' = false
+      raw: boolean | 'slots' | 'prepare-slots' = false,
+      rowsPerPage?: number
     ) {
       return history.pages(
         { ...view, through },
         {
           raw: raw === false ? 'display' : raw,
+          ...(rowsPerPage === undefined ? {} : { rowsPerPage }),
           ...(from === 0 ? {} : { after: { entry: from, eventIndex: null } })
         }
       )

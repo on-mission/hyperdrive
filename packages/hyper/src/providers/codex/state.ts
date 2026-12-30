@@ -1,6 +1,7 @@
 import type { AskEvent } from '../../events/question-answers.js'
 import type {
   Citation,
+  McpServerStatus,
   QuestionAnswers,
   TurnCause
 } from '../../events/schema.js'
@@ -135,6 +136,7 @@ export type State = {
   stoppedTurns: Set<string>
   endedToolIds: Set<string>
   mcpFailures: Set<string>
+  mcpServers: Map<string, McpServerStatus>
   interruptedTurns: Set<string>
   terminalRequests: Record<
     string,
@@ -216,6 +218,7 @@ export type Body = {
   stoppedSteers?: Record<string, string>
   endedToolIds?: string[]
   mcpFailures?: string[]
+  mcpServers?: McpServerStatus[]
   interruptedTurns?: string[]
   terminalRequests?: State['terminalRequests']
   interruptRequests?: State['interruptRequests']

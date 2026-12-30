@@ -5,6 +5,7 @@ import {
   type AskedQuestion,
   type HeldWork,
   isUsageEmpty,
+  type McpServerStatus,
   questionAnswersSchema
 } from '../../events/schema.js'
 import { toolBody, toolCompletedEvent } from '../../events/tool.js'
@@ -431,6 +432,9 @@ const startThread = (state: State, liveTools: boolean): FoldOutput<Body> =>
     threadConfig(state, state.resume, liveTools)
   )
 
+const mcpServerKey = (server: McpServerStatus): string =>
+  JSON.stringify([server.name, server['environmentId'] ?? null])
+
 export const createFold = (
   clientName: string
 ): ProviderAgent<State, Body>['fold'] => ({
@@ -537,6 +541,11 @@ export const createFold = (
       stoppedTurns: new Set(body?.stoppedTurns),
       endedToolIds: new Set(body?.endedToolIds),
       mcpFailures: new Set(body?.mcpFailures),
+      // A checkpoint can reattach to the same app-server. A new process
+      // starts without a checkpoint and learns its servers from Codex.
+      mcpServers: new Map(
+        body?.mcpServers?.map(server => [mcpServerKey(server), server])
+      ),
       interruptedTurns: new Set(body?.interruptedTurns),
       terminalRequests: structuredClone(body?.terminalRequests ?? {}),
       interruptRequests: { ...body?.interruptRequests },
@@ -1490,6 +1499,30 @@ export const createFold = (
                 : null
           }
         continue
+      }
+      // Startup reports cover the process, including servers reported by
+      // other threads. Keep the legacy failure event scoped as before.
+      if (
+        frame.method === 'mcpServer/startupStatus/updated' &&
+        typeof p['name'] === 'string' &&
+        typeof p['status'] === 'string'
+      ) {
+        const server = p as McpServerStatus
+        state.mcpServers.set(mcpServerKey(server), server)
+        out.push({
+          type: 'event',
+          key: sourceKey({
+            anchor,
+            kind: 'mcp-startup-status',
+            vendorId: server.name
+          }),
+          event: {
+            type: 'notice',
+            message: frame.method,
+            vendorKind: frame.method,
+            mcpServers: [...state.mcpServers.values()]
+          }
+        })
       }
       if (
         frame.id === undefined &&
@@ -3092,6 +3125,9 @@ export const createFold = (
               ),
               endedToolIds: [...state.endedToolIds],
               mcpFailures: [...state.mcpFailures],
+              ...(state.mcpServers.size === 0
+                ? {}
+                : { mcpServers: [...state.mcpServers.values()] }),
               stoppedTurns: [...state.stoppedTurns],
               ...(Object.keys(stoppedSteers).length === 0
                 ? {}

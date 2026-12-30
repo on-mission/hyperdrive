@@ -1438,6 +1438,12 @@ const errorEntrySchema = z.object({
 // absent when not given.
 // An older reader refuses a `kind` it does not know but ignores a new field,
 // so new facts go in optional fields.
+const mcpServerStatusSchema = z
+  .object({ name: z.string(), status: z.string() })
+  .catchall(jsonValueSchema)
+
+export type McpServerStatus = z.infer<typeof mcpServerStatusSchema>
+
 const noticeSchema = z.object({
   ...envelope,
   type: z.literal('notice'),
@@ -1446,6 +1452,7 @@ const noticeSchema = z.object({
     .optional(),
   vendorKind: z.string().exactOptional(),
   errors: z.array(z.string()).exactOptional(),
+  mcpServers: z.array(mcpServerStatusSchema).exactOptional(),
   message: z.string().min(1)
 })
 
