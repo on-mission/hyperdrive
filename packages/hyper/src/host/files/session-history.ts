@@ -707,7 +707,8 @@ export const createSessionHistory = (
    * no SQLite statement or transaction stays active between pages. With
    * `parts`, a page of many bytes arrives in several parts, and a store
    * rewritten since the snapshot throws HistoryRewritten: rows of two
-   * versions never meet in one read.
+   * versions never meet in one read. `maxRawBytes` leaves larger raw frames
+   * undecoded in a `parts` read that prepares slots.
    */
   function* historyPages(
     view: HistorySnapshot,
@@ -716,6 +717,7 @@ export const createSessionHistory = (
       after?: HistoryCursor
       rowsPerPage?: number
       parts?: boolean
+      maxRawBytes?: number
     } = {}
   ): Generator<HistoryPage> {
     const { after, parts = false } = options
@@ -783,7 +785,14 @@ export const createSessionHistory = (
               split = false
             }
             const part = parts
-              ? store.historyPart(from, to, raw, partBytes, segment.bindings)
+              ? store.historyPart(
+                  from,
+                  to,
+                  raw,
+                  partBytes,
+                  segment.bindings,
+                  options.maxRawBytes
+                )
               : {
                   entries: store.historyRange(from, to, raw, segment.bindings),
                   more: false

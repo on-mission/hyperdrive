@@ -302,6 +302,8 @@ export const createMessageTail = (
     state: 'queued' | 'running' | 'complete' | 'failed'
     failures: number
     retryAt: number
+    /** Rows without coverage when this was queued. Set by its first run. */
+    tailRows?: number
   }
   const releaseRequests = new Map<SessionId, ReleaseDemand>()
   const releaseViews = new Map<SessionId, HistorySnapshot>()
@@ -1255,6 +1257,7 @@ export const createMessageTail = (
       if (!jobs.isQuiet(id)) return 'idle'
       if (jobs.hasUrgentWork()) return 'again'
       if (packedBuilderRunning) throw retryHistoryJob
+      const queuedRevision = wanted.revision
       if (wanted.version !== view.version) {
         wanted.version = view.version
         wanted.revision = view.historyRevision
@@ -1271,7 +1274,10 @@ export const createMessageTail = (
           index(id, store =>
             store.at(releaseCoverageSlot).releases().through(view.epoch)
           ) ?? -1
-        if (coverage() < through || brokenReleases.get(id)?.pending === true) {
+        const covered = coverage()
+        wanted.tailRows ??=
+          queuedRevision - Math.floor(Math.max(covered, 0) / sequenceStride)
+        if (covered < through || brokenReleases.get(id)?.pending === true) {
           // Ordinary tail work can run while admission is parked. Recheck
           // even if the previous attempt already committed the schema.
           jobs.checkAdmission()
@@ -1316,7 +1322,7 @@ export const createMessageTail = (
         packedBuilderRunning = false
         if (!closed)
           report(
-            `typed-release-coverage build ms=${(performance.now() - started).toFixed(1)} queued=${[...releaseRequests.values()].filter(request => request.state === 'queued').length} state=${wanted.state}${firstWrite}`,
+            `typed-release-coverage build ms=${(performance.now() - started).toFixed(1)} queued=${[...releaseRequests.values()].filter(request => request.state === 'queued').length} state=${wanted.state} tailRows=${wanted.tailRows ?? 'unknown'}${firstWrite}`,
             id
           )
       }
@@ -1535,6 +1541,8 @@ export const createMessageTail = (
     covered: number
     /** Passed by a read's byte limit. Zero when none was. */
     bytes: number
+    /** Holds a legacy row whose raw frames are too large to decode here. */
+    largeRow: boolean
     /** The first raw frame whose source only the builder's worker decodes. */
     largeRaw: number
   }
@@ -1548,7 +1556,14 @@ export const createMessageTail = (
       saved.cursor === cursor &&
       saved.covered === covered
       ? saved
-      : { epoch: view.epoch, cursor, covered, bytes: 0, largeRaw: Infinity }
+      : {
+          epoch: view.epoch,
+          cursor,
+          covered,
+          bytes: 0,
+          largeRow: false,
+          largeRaw: Infinity
+        }
   }
 
   /** The typed coverage and saved head a read can fold a short suffix onto. */
@@ -1571,8 +1586,8 @@ export const createMessageTail = (
    * Typed entries released after the covered position, newest first by type.
    * Folds from the saved head in memory and saves nothing. Raw entries stay
    * references to their source rows, so only a selected one is decoded.
-   * Undefined once the decoded rows pass the byte limit, or at a raw match
-   * whose oversized source would be decoded on this thread.
+   * Undefined once the decoded rows pass the byte limit, or at a row or raw
+   * match that would decode oversized raw frames on this thread.
    */
   const foldReleaseSuffix = async (
     view: HistorySnapshot,
@@ -1603,14 +1618,16 @@ export const createMessageTail = (
       cursor,
       view.historyRevision,
       'prepare-slots',
-      { parts: true }
+      { parts: true, maxRawBytes: Math.min(rawReleaseBytes, maxBytes) }
     )) {
       for (const row of page) {
-        bytes += row.releaseBytes?.decoded ?? 0
-        if (bytes > maxBytes) {
+        const size = row.releaseBytes
+        const largeRow = size?.largeRaw === true
+        bytes += (size?.decoded ?? 0) + (largeRow ? size.raw : 0)
+        if (bytes > maxBytes || largeRow) {
           declinedSuffixes.set(view.sessionId, {
             ...declinedSuffix(view, { covered, cursor }),
-            bytes
+            ...(bytes > maxBytes ? { bytes } : { largeRow })
           })
           return undefined
         }
@@ -1709,8 +1726,9 @@ export const createMessageTail = (
       if (suffixed && partial === undefined) return undefined
       // Rows are only appended, so a suffix declined once stays declined.
       if (partial !== undefined) {
-        const { bytes, largeRaw } = declinedSuffix(view, partial)
+        const { bytes, largeRow, largeRaw } = declinedSuffix(view, partial)
         if (
+          largeRow ||
           bytes > (maxDecodeBytes ?? Infinity) ||
           (raw && types.includes('raw') && largeRaw < (before ?? Infinity))
         )

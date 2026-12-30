@@ -4002,6 +4002,87 @@ test('a typed read decodes uncovered rows within its byte limit and otherwise wa
   expect((await read(1))!.entries.at(-1)?.id).toBe('notice-9')
 })
 
+/** Make keeper rows look copied from before keys were saved, in the same epoch. */
+const dropRawKeys = (directory: string, savedKeys?: null) => {
+  const db = new DatabaseSync(join(directory, 'session.sqlite'))
+  try {
+    const trigger = db
+      .prepare(
+        "SELECT sql FROM sqlite_master WHERE name = 'history_generation_history_update'"
+      )
+      .get()!['sql'] as string
+    db.exec('DROP TRIGGER history_generation_history_update')
+    for (const { position, value } of db
+      .prepare("SELECT position, value FROM history WHERE source = 'keeper'")
+      .all()) {
+      const { rawKeys: _rawKeys, ...legacy } = decodeSavedValue(
+        value as Uint8Array
+      ) as Record<string, unknown>
+      db.prepare('UPDATE history SET value = ? WHERE position = ?').run(
+        encodeSavedValue(legacy),
+        position!
+      )
+      db.prepare('DELETE FROM history_raw_slots WHERE position = ?').run(
+        position!
+      )
+      if (savedKeys === null)
+        db.prepare('INSERT INTO history_raw_slots VALUES (?, NULL)').run(
+          position!
+        )
+    }
+    db.exec(trigger)
+  } finally {
+    db.close()
+  }
+}
+
+test.each([
+  { size: 'small enough', bytes: 100 * 1024, served: true },
+  { size: 'too large', bytes: 1024 * 1024, served: false }
+])('a typed read decodes few legacy raw frames in one step when they are $size', async ({
+  bytes,
+  served
+}) => {
+  const { append, commit, cover, directory, expected, host, tail, view } =
+    typedFixture()
+  const types = ['notice'] as const
+  append('covered', data([item('one', { type: 'notice', message: 'one' })]))
+  await cover()
+  for (let i = 1; i <= 60; i++) await commit(i, [], ['x'.repeat(bytes)])
+  append('new', data([item('two', { type: 'notice', message: 'two' })]))
+  dropRawKeys(directory)
+  const steps: number[] = []
+  const { messageTailPages } = host
+  const pages = vi
+    .spyOn(host, 'messageTailPages')
+    .mockImplementation(function* (...args) {
+      for (const page of messageTailPages(...args)) {
+        steps.push(
+          page.reduce((sum, row) => sum + (row.releaseBytes?.decoded ?? 0), 0)
+        )
+        yield page
+      }
+    })
+  onTestFinished(() => pages.mockRestore())
+  const read = () => tail.readEntries(view(), 5, types, undefined, false)
+  const page = await read()
+  // A step ends at the row that passes 128 KiB.
+  expect(Math.max(...steps)).toBeLessThan(served ? 256 * 1024 : 8 * 1024)
+  if (served) {
+    expect(steps.length).toBeGreaterThanOrEqual(30)
+    expect(page).toEqual(expected(5, types, undefined, false))
+    return
+  }
+  expect(page).toBeUndefined()
+  pages.mockClear()
+  expect(await read()).toBeUndefined()
+  expect(pages).not.toHaveBeenCalled()
+  await cover()
+  append('later', data([item('three', { type: 'notice', message: 'three' })]))
+  // The build saved the keys, so the rows it covered need no raw frames.
+  expect(await read()).toEqual(expected(5, types, undefined, false))
+})
+
 test.each([
   { slots: 'missing', row: undefined },
   { slots: 'empty', row: null }
@@ -4013,43 +4094,14 @@ test.each([
   const types = ['notice'] as const
   append('covered', data([item('one', { type: 'notice', message: 'one' })]))
   await cover()
-  await commit(1, [], ['x'.repeat(1024 * 1024)])
+  await commit(1, [], ['x'.repeat(200 * 1024)])
   append('new', data([item('two', { type: 'notice', message: 'two' })]))
-  const db = new DatabaseSync(join(directory, 'session.sqlite'))
-  try {
-    // A copied row from before keys were saved. The copy keeps its epoch.
-    const trigger = db
-      .prepare(
-        "SELECT sql FROM sqlite_master WHERE name = 'history_generation_history_update'"
-      )
-      .get()!['sql'] as string
-    db.exec('DROP TRIGGER history_generation_history_update')
-    const { position, value } = db
-      .prepare("SELECT position, value FROM history WHERE source = 'keeper'")
-      .get()!
-    const { rawKeys: _rawKeys, ...legacy } = decodeSavedValue(
-      value as Uint8Array
-    ) as Record<string, unknown>
-    db.prepare('UPDATE history SET value = ? WHERE position = ?').run(
-      encodeSavedValue(legacy),
-      position!
-    )
-    db.prepare('DELETE FROM history_raw_slots WHERE position = ?').run(
-      position!
-    )
-    if (savedKeys === null)
-      db.prepare('INSERT INTO history_raw_slots VALUES (?, NULL)').run(
-        position!
-      )
-    db.exec(trigger)
-  } finally {
-    db.close()
-  }
+  dropRawKeys(directory, savedKeys)
   const read = (limit?: number) =>
     tail.readEntries(view(), 5, types, undefined, false, limit)
   const pages = vi.spyOn(host, 'messageTailPages')
   onTestFinished(() => pages.mockRestore())
-  expect(await read(600 * 1024)).toBeUndefined()
+  expect(await read(150 * 1024)).toBeUndefined()
   expect(pages).toHaveBeenCalled()
   const page = expected(5, types, undefined, false)
   expect(page.entries.map(entry => entry.id)).toEqual(['one', 'two'])
@@ -4108,6 +4160,10 @@ test('a typed read builds coverage for a long uncovered tail and declines one pa
   rows('long', 576, 1)
   expect(await read()).toEqual(expected(3, types, undefined, false))
   await expect.poll(() => builds.length).toBe(2)
+  expect(builds.map(note => /tailRows=(\d+)/.exec(note)?.[1])).toEqual([
+    '64',
+    '513'
+  ])
 
   const edge = expected(1, types, undefined, false).entries[0]!.seq!
   rows('over', 577, 2100)

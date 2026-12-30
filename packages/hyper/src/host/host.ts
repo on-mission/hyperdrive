@@ -402,7 +402,11 @@ export const createKeeperHost = (options: KeeperHostOptions) => {
       from: number,
       through: number,
       raw: boolean | 'slots' | 'prepare-slots' = false,
-      options: { rowsPerPage?: number; parts?: boolean } = {}
+      options: {
+        rowsPerPage?: number
+        parts?: boolean
+        maxRawBytes?: number
+      } = {}
     ) {
       return history.pages(
         { ...view, through },

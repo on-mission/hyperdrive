@@ -278,8 +278,17 @@ export type HistoryEntry<Body extends JsonValue> = {
   decodeIssues?: readonly HistoryDecodeIssue[]
   missingRawSlots?: true
   rawSlots?: true
-  /** Saved sizes. `decoded` is what reading this row decoded, raw included. */
-  releaseBytes?: { display: number; raw: number; decoded: number }
+  /**
+   * Saved sizes. `decoded` is what reading this row decoded, raw included.
+   * `largeRaw`: the row needs its raw frames, and they were over the reader's
+   * limit, so they were not decoded and the row must not be projected.
+   */
+  releaseBytes?: {
+    display: number
+    raw: number
+    decoded: number
+    largeRaw?: true
+  }
   incarnation: Incarnation
   definition: SessionDefinition
   resume: ResumeHandle | undefined
@@ -3607,7 +3616,8 @@ export class DurableSessionStore<Body extends JsonValue> {
       DurableSessionStore<Body>['savedBindings']
     > = this.savedBindings(),
     mode: HistoryRaw,
-    onBytes?: (length: number) => void
+    onBytes?: (length: number) => void,
+    maxRawBytes = Infinity
   ): Generator<HistoryEntry<Body>> {
     let readRaw: StatementSync | undefined
     const byBinding = new Map(
@@ -3632,6 +3642,17 @@ export class DurableSessionStore<Body extends JsonValue> {
       let keys: readonly SourceKey[] | undefined
       let missingRawSlots: true | undefined
       let decodedRaw = false
+      let largeRaw = false
+      const header = row['source_length_header']
+      const rawBytes =
+        row['raw_position'] == null || row['source_codec'] === literalRawHistory
+          ? Number(row['raw_length'] ?? 0)
+          : header instanceof Uint8Array && header.byteLength === 4
+            ? new DataView(header.buffer, header.byteOffset, 4).getUint32(
+                0,
+                true
+              )
+            : Number.POSITIVE_INFINITY
       if (row['raw_position'] != null) {
         const isChange = saved.value?.type === 'change'
         const side = row['raw_keys']
@@ -3656,7 +3677,9 @@ export class DurableSessionStore<Body extends JsonValue> {
             isChange ||
             (row['slot_position'] != null && side === null) ||
             saved.issue !== undefined
-          if (mustDecode) {
+          if (mustDecode && mode === 'prepare-slots' && rawBytes > maxRawBytes)
+            largeRaw = true
+          else if (mustDecode) {
             readRaw ??= this.db.prepare(
               'SELECT value AS raw, codec AS raw_codec FROM history_raw WHERE position = ?'
             )
@@ -3677,19 +3700,9 @@ export class DurableSessionStore<Body extends JsonValue> {
         saved.issue,
         raw?.issue
       ].filter(issue => issue !== undefined)
-      const header = row['source_length_header']
       const displayBytes =
         value.byteLength +
         (row['raw_keys'] instanceof Uint8Array ? row['raw_keys'].byteLength : 0)
-      const rawBytes =
-        row['raw_position'] == null || row['source_codec'] === literalRawHistory
-          ? Number(row['raw_length'] ?? 0)
-          : header instanceof Uint8Array && header.byteLength === 4
-            ? new DataView(header.buffer, header.byteOffset, 4).getUint32(
-                0,
-                true
-              )
-            : Number.POSITIVE_INFINITY
       const releaseBytes =
         mode === 'prepare-slots'
           ? {
@@ -3700,7 +3713,8 @@ export class DurableSessionStore<Body extends JsonValue> {
                   ? Number.POSITIVE_INFINITY
                   : 0),
               raw: rawBytes,
-              decoded: displayBytes + (decodedRaw ? rawBytes : 0)
+              decoded: displayBytes + (decodedRaw ? rawBytes : 0),
+              ...(largeRaw ? { largeRaw: true as const } : {})
             }
           : undefined
       const head = {
@@ -3786,7 +3800,8 @@ export class DurableSessionStore<Body extends JsonValue> {
     through: number,
     raw: HistoryRaw,
     maxBytes: number,
-    bindings?: ReturnType<DurableSessionStore<Body>['savedBindings']>
+    bindings?: ReturnType<DurableSessionStore<Body>['savedBindings']>,
+    maxRawBytes?: number
   ): HistoryPart<Body> {
     return this.takeRows(
       this.historyRows(
@@ -3796,7 +3811,8 @@ export class DurableSessionStore<Body extends JsonValue> {
       through,
       raw,
       maxBytes,
-      bindings
+      bindings,
+      maxRawBytes
     )
   }
 
@@ -3826,16 +3842,24 @@ export class DurableSessionStore<Body extends JsonValue> {
     last: number | undefined,
     raw: HistoryRaw,
     maxBytes: number,
-    bindings?: ReturnType<DurableSessionStore<Body>['savedBindings']>
+    bindings?: ReturnType<DurableSessionStore<Body>['savedBindings']>,
+    maxRawBytes?: number
   ): HistoryPart<Body> {
     const entries: HistoryEntry<Body>[] = []
     let bytes = 0
-    for (const entry of this.iterateHistory(rows, bindings, raw, length => {
-      bytes += length
-    })) {
+    const read = this.iterateHistory(
+      rows,
+      bindings,
+      raw,
+      length => {
+        bytes += length
+      },
+      maxRawBytes
+    )
+    for (const entry of read) {
       entries.push(entry)
-      if (bytes >= maxBytes && entry.cursor.entry !== last)
-        return { entries, more: true }
+      const full = bytes >= maxBytes || entry.releaseBytes?.largeRaw === true
+      if (full && entry.cursor.entry !== last) return { entries, more: true }
     }
     return { entries, more: false }
   }
