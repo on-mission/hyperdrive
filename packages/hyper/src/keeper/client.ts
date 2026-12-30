@@ -385,7 +385,7 @@ const bootstrapExchange = async (
     ) {
       const detail = error instanceof Error ? error.message : String(error)
       throw new Error(
-        `${detail} The launch header was ${headerBytes} bytes; Keeper builds before this spawn-header change accept up to ${MAX_HEADER_BYTES.toLocaleString('en-US')} bytes.`,
+        `${detail} The launch header was ${headerBytes} bytes; Keeper builds before this one accept up to ${MAX_HEADER_BYTES.toLocaleString('en-US')} bytes.`,
         { cause: error }
       )
     }

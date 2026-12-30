@@ -107,7 +107,7 @@ test.skipIf(process.platform === 'win32')(
       if (!(error instanceof Error)) throw new Error('Expected an error.')
       expect(error.message).toMatch(
         new RegExp(
-          `The launch header was ${headerBytes} bytes; Keeper builds before this spawn-header change accept up to ${MAX_HEADER_BYTES.toLocaleString('en-US')} bytes\\.`
+          `The launch header was ${headerBytes} bytes; Keeper builds before this one accept up to ${MAX_HEADER_BYTES.toLocaleString('en-US')} bytes\\.`
         )
       )
       expect(error.message).not.toContain(secret)
