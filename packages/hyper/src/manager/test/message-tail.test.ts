@@ -32,6 +32,7 @@ import {
   UnreadableMessageTail
 } from '../../host/message-tail-store.js'
 import * as tailSave from '../../host/message-tail-save.js'
+import * as packedSchema from '../../host/packed-release-schema.js'
 import { decodeSavedValue, encodeSavedValue } from '../../host/saved-value.js'
 import { DurableSessionStore } from '../../host/session-store.js'
 import {
@@ -3712,5 +3713,53 @@ test.each([
     }
   } finally {
     await tail.close()
+  }
+})
+
+test('a pending packed schema write leaves the host responsive and typed polls avoid SQLite', async () => {
+  const { append, host, reader, view } = fixture()
+  append(
+    'schema-job',
+    data([item('schema-job', { type: 'notice', message: 'from the log' })])
+  )
+  const snapshot = view()
+  const entered = Promise.withResolvers<void>()
+  const finish = Promise.withResolvers<void>()
+  const published = Promise.withResolvers<void>()
+  const initialize = packedSchema.initializePackedReleaseSchema
+  const worker = vi
+    .spyOn(packedSchema, 'initializePackedReleaseSchema')
+    .mockImplementation(async file => {
+      entered.resolve()
+      await finish.promise
+      await initialize(file)
+    })
+  const tail = reader(undefined, message => {
+    if (message.includes('state=complete')) published.resolve()
+    if (message.startsWith('Could not')) published.reject(new Error(message))
+  })
+  const opens = vi.spyOn(host, 'withRecentReader')
+  try {
+    tail.requestReleases(snapshot)
+    await entered.promise
+    const pending = tail.schemaWork(sessionId)
+    expect(pending).toBeDefined()
+    await setImmediate()
+    expect(
+      await tail.readEntries(snapshot, 1, ['notice'], undefined, false)
+    ).toBeUndefined()
+    expect(opens).not.toHaveBeenCalled()
+    finish.resolve()
+    await pending
+    expect(tail.schemaWork(sessionId)).toBeUndefined()
+    await published.promise
+    expect(
+      await tail.readEntries(snapshot, 1, ['notice'], undefined, false)
+    ).toMatchObject({ entries: [{ id: 'schema-job' }] })
+  } finally {
+    finish.resolve()
+    await tail.close()
+    opens.mockRestore()
+    worker.mockRestore()
   }
 })
