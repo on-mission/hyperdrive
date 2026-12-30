@@ -270,7 +270,10 @@ const cachedRow = <T>(read: () => T): T | undefined => {
   }
 }
 
-const restoreIndexReady = (head: TurnIndexHead) =>
+type RestoreTurnIndexHead = TurnIndexHead &
+  Required<Pick<TurnIndexHead, 'restoreItems' | 'restoreAmbiguousMessages'>>
+
+const restoreIndexReady = (head: TurnIndexHead): head is RestoreTurnIndexHead =>
   Array.isArray(head.restoreItems) &&
   Array.isArray(head.restoreAmbiguousMessages) &&
   head.cuts.every(cut => cut.explicit)

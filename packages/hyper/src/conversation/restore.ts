@@ -271,7 +271,7 @@ const indexedRestore = async (
   if (head === undefined) return undefined
   if (
     'messageId' in input.at &&
-    head.restoreAmbiguousMessages?.includes(input.at.messageId)
+    head.restoreAmbiguousMessages.includes(input.at.messageId)
   )
     return undefined
   const pivot =
@@ -321,19 +321,11 @@ const indexedRestore = async (
   // Compare the window's visible suffix with the published order. Cuts
   // wholly before the checkpoint contribute IDs without replaying their bodies.
   const prefix: TurnId[] = []
-  const prefixLength =
-    (head.restoreItems?.length ?? head.turns.length) -
-    prepared.visibleTurns.length
+  const prefixLength = head.restoreItems.length - prepared.visibleTurns.length
   if (prefixLength < 0) return undefined
-  for (
-    let index = 0;
-    index < prefixLength + prepared.visibleTurns.length;
-    index++
-  ) {
-    const expected = head.restoreItems?.[index]
-    const ids = expected?.turnIds ?? [head.turns[index]!.id]
+  for (const [index, expected] of head.restoreItems.entries()) {
     if (index < prefixLength) {
-      for (const id of ids) {
+      for (const id of expected.turnIds) {
         prefix.push(id)
         const pause = budget()
         if (pause !== undefined) await pause
@@ -341,11 +333,11 @@ const indexedRestore = async (
     } else {
       const actual = prepared.visibleTurns[index - prefixLength]
       if (actual?.kind === 'turn') {
-        if (expected?.kind === 'compaction' || actual.turn.id !== ids[0])
+        if (expected.kind !== 'turn' || actual.turn.id !== expected.turnIds[0])
           return undefined
       } else if (
         actual?.kind !== 'compaction' ||
-        expected?.kind !== 'compaction' ||
+        expected.kind !== 'compaction' ||
         actual.compaction.id !== expected.id
       )
         return undefined
@@ -394,7 +386,7 @@ const indexedRestore = async (
   if (
     prefixLength > 0 &&
     plan.keptLastItem === undefined &&
-    head.restoreItems?.[prefixLength - 1]?.kind !== 'compaction'
+    head.restoreItems[prefixLength - 1]?.kind !== 'compaction'
   )
     return undefined
   at.check()
