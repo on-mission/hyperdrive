@@ -234,6 +234,11 @@ export class FakeKeeper {
     )
   }
 
+  /** The agent's exit. Keeper can still record rows after it. */
+  exit(): Seq {
+    return this.append({ kind: 'exit', code: 0, signal: null })
+  }
+
   closeWatch(): void {
     this.stoppedWatch = true
     this.notify()

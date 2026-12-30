@@ -86,6 +86,7 @@ const setup = (
       receipts.get(id)?.unsubmitted === true ||
       receipts.get(id)?.result?.delivery === 'not-written' ||
       (receipts.size > 0 && !receipts.has(id)),
+    recheckWaits: () => undefined,
     holdQueue: () => {
       held = true
     },

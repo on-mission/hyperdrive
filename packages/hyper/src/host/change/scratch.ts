@@ -77,12 +77,13 @@ export const createScratch = (
     }
     for (;;) {
       const live = running()
+      const observed = live?.progress ?? 0
       const id = reported()
       if (id !== undefined) return { id }
       if (live === undefined) return { status: 'unidentified' }
       if (!forking) return { status: 'none' }
       lifecycle.hostSignal().throwIfAborted()
-      await endedOrWait(live)
+      await endedOrWait(live, observed, lifecycle.hostSignal())
       // An agent that ended stays listed until it is taken away.
       if (!live.ready) {
         const last = reported()

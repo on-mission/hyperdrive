@@ -99,7 +99,7 @@ const host = (
       controller.abort()
       await result
     },
-    abort: () => controller.abort()
+    abort: (reason?: unknown) => controller.abort(reason)
   }
 }
 
@@ -164,6 +164,50 @@ test('Stop during deferred submission leaves the saved prompt pending until rele
   }
 })
 
+test('a deferred prompt whose write is interrupted stays pending for the next host', async () => {
+  const keeper = new FakeKeeper()
+  const ledger = new MemorySessionLedger()
+  const id = 'deferred'
+  const port = keeper.connect()
+  const writing = Promise.withResolvers<void>()
+  const reply = Promise.withResolvers<never>()
+  let next = true
+  const finish = vi.fn()
+  const session = host(keeper, {
+    ledger,
+    port: {
+      ...port,
+      write: async (...args) => {
+        await port.write(...args)
+        writing.resolve()
+        return reply.promise
+      }
+    },
+    deferredCommands: {
+      next: () => {
+        if (!next) return undefined
+        next = false
+        return {
+          id,
+          command: { type: 'prompt', text: 'deferred prompt' },
+          owningTurnId: null,
+          queued: undefined
+        }
+      },
+      finish
+    }
+  })
+  await writing.promise
+  const reason = new Error('stopped')
+  session.abort(reason)
+  reply.reject(reason)
+  await session.result
+  expect(finish).not.toHaveBeenCalled()
+  const saved = await ledger.getCommand(id)
+  expect(saved?.unsubmitted).toBeUndefined()
+  expect(saved?.result).toBeUndefined()
+})
+
 test('Stop during reattach replay keeps a saved prompt unwritten and retryable', async () => {
   const keeper = new FakeKeeper()
   const ledger = new MemorySessionLedger()
@@ -197,6 +241,10 @@ test('Stop during reattach replay keeps a saved prompt unwritten and retryable',
     await ready.promise
     expect(keeper.calls.filter(call => call.type === 'write')).toEqual([])
     expect((await ledger.getCommand(id))?.result).toEqual({
+      delivery: 'not-written'
+    })
+    // A send waiting for this prompt has to hear that it was not written.
+    expect(session.effects.commandUpdated).toHaveBeenCalledWith(id, {
       delivery: 'not-written'
     })
     held = false

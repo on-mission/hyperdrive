@@ -23,6 +23,7 @@ export const drive = async (
     onCommitActivity,
     onReady,
     canDispatchTool,
+    notifyStopWaiters,
     onHandoffDelivered,
     onExited
   }: {
@@ -35,16 +36,17 @@ export const drive = async (
     onCommitActivity?: ((sessionId: SessionId) => () => void) | undefined
     onReady: NonNullable<PumpInput['onReady']>
     canDispatchTool: () => boolean
+    notifyStopWaiters: () => void
     onHandoffDelivered: (handoff: PendingHandoff) => void
     onExited: NonNullable<PumpInput['onExited']>
   }
 ): Promise<Failed | null> => {
   const { agent } = provider
-  const { store } = live
+  const { store, keeper } = live
   const start = startInput({ provider, store, socketRoot, nodeBinary })
   if ('failure' in start) return start
   // Reattaching within one host tenure still requires a new Keeper lease.
-  const identity = await live.keeper.identify()
+  const identity = await keeper.identify()
   const recoverPromptStarts = (state: unknown) => {
     for (const { commandId, turnId } of agent.recoveredPromptStarts?.(state) ??
       []) {
@@ -54,10 +56,11 @@ export const drive = async (
       )
         continue
       live.prompts.settle(commandId)
+      notifyStopWaiters()
     }
   }
   const result = await pump({
-    keeper: live.keeper,
+    keeper,
     epoch: Math.max(epoch, identity.maxEpochSeen + 1),
     store: store.pumpStore(),
     ledger: store.ledger,
@@ -75,7 +78,11 @@ export const drive = async (
     images: provider.support.images,
     start,
     signal: live.controller.signal,
-    flushOnAbort: true,
+    saveOnAbort: true,
+    lastKeeper: () => live.lastKeeper,
+    onRecordSaved: () => {
+      live.recordSaved = true
+    },
     hasPendingHostOperations: () =>
       live.tools.any() || store.hasPendingDeferredCommands(),
     onReady,
@@ -85,6 +92,7 @@ export const drive = async (
         store.recoverPromptStart(commandId, turnId, seq)
       ) {
         live.prompts.settle(commandId)
+        notifyStopWaiters()
       }
     },
     onState: state => {

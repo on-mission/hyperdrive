@@ -13,10 +13,10 @@ import {
 } from '../index.js'
 import { Catalogue } from '../providers/catalogue.js'
 import {
-  approveOwnTools,
   assertHistory,
   hostServerOf,
   lowestSelection,
+  noTools,
   open,
   permissionChoices,
   processes,
@@ -32,6 +32,7 @@ import { standardKeeper } from './keeper.js'
 import { harnessModel } from './model-evidence.js'
 import { alive, recordOf } from './os.js'
 import { providers } from './providers.js'
+import { watchCaseRequests } from './requests.js'
 
 type Context = { root: string; id: string; mcp: string }
 
@@ -193,7 +194,7 @@ const modelCase = (root: string, id: string) => {
         }
       }
     ]
-  }).then(withTreeReports)
+  }).then(manager => watchCaseRequests(withTreeReports(manager), {}))
   const selection = async (manager: Awaited<typeof opened>) => {
     const listed = await manager.listCatalogue({ provider: id })
     const small = entry.model
@@ -290,7 +291,10 @@ export const cases: Record<string, Case> = {
       return
     }
     await provider.close?.()
-    const manager = await open(root, [id], '')
+    const manager = await open(root, [id], '', undefined, {
+      approve: questionTools,
+      manualQuestions: true
+    })
     try {
       const { sessionId } = await manager.startSession({
         provider: id,
@@ -300,8 +304,6 @@ export const cases: Record<string, Case> = {
         prompt:
           'Use your tool for asking the user a question to ask me exactly one question: "Pick a color: RED or BLUE?", with the options RED and BLUE. Wait for my answer, then reply with only the color I picked.'
       })
-      // At the lowest level the harness may ask before its question tool runs.
-      await approveOwnTools(manager, sessionId, questionTools)
       await processes(manager, sessionId)
       const asked = await until(
         manager,
@@ -386,7 +388,7 @@ export const cases: Record<string, Case> = {
           model,
           settings: { permission: 'full' },
           commandId: 'hello',
-          prompt: 'Reply with only OK.'
+          prompt: noTools('Reply with only OK.')
         })
         const ended = await turns(manager, sessionId, 1)
         const turn = ended.findLast(row => row.type === 'turn.completed')
@@ -482,7 +484,7 @@ export const cases: Record<string, Case> = {
       await manager.send({
         sessionId,
         commandId: 'hello',
-        prompt: 'Reply with only MAPLE.'
+        prompt: noTools('Reply with only MAPLE.')
       })
       await turns(manager, sessionId, 1)
       const after = await manager.getSession({ sessionId })
@@ -629,7 +631,7 @@ export const cases: Record<string, Case> = {
         folder: root,
         ...(await lowestSelection(manager, id)),
         commandId: 'hello',
-        prompt: 'Reply with only MAPLE.'
+        prompt: noTools('Reply with only MAPLE.')
       })
       await processes(manager, sessionId)
       await turns(manager, sessionId, 1)
@@ -675,7 +677,7 @@ export const cases: Record<string, Case> = {
         folder: root,
         ...(await lowestSelection(manager, id)),
         commandId: 'hello',
-        prompt: 'Reply with only OK.'
+        prompt: noTools('Reply with only OK.')
       })
       await processes(manager, sessionId)
       await turns(manager, sessionId, 1)
@@ -724,7 +726,7 @@ export const cases: Record<string, Case> = {
         folder: root,
         ...(await lowestSelection(manager, id)),
         commandId: 'hello',
-        prompt: 'Reply with only OK.'
+        prompt: noTools('Reply with only OK.')
       })
       const { agent } = await processes(manager, sessionId)
       await turns(manager, sessionId, 1)
@@ -736,7 +738,7 @@ export const cases: Record<string, Case> = {
         manager,
         sessionId,
         'after-idle',
-        'Reply with only AWAKE.'
+        noTools('Reply with only AWAKE.')
       )
       assert.match(replies(after), /AWAKE/i)
       assert.equal(
@@ -757,7 +759,9 @@ export const cases: Record<string, Case> = {
         ...(await lowestSelection(manager, id)),
         commandId: 'hello',
         // The reply word is not in the prompt, so an echo of it carries no reply.
-        prompt: 'Reply with only the word MAP followed by LE, as one word.'
+        prompt: noTools(
+          'Reply with only the word MAP followed by LE, as one word.'
+        )
       })
       await processes(manager, sessionId)
       const entries = await turns(manager, sessionId, 1)
@@ -797,7 +801,7 @@ export const cases: Record<string, Case> = {
         provider: id,
         folder: root,
         ...selection,
-        prompt: 'Reply only OK.',
+        prompt: noTools('Reply only OK.'),
         commandId: 'hello'
       })
       await processes(manager, sessionId)
@@ -833,7 +837,7 @@ export const cases: Record<string, Case> = {
           folder: root,
           ...selection,
           model,
-          prompt: 'Reply only OK.',
+          prompt: noTools('Reply only OK.'),
           commandId: 'missing-start'
         })
         return turns(manager, missing.sessionId, 1)
@@ -843,7 +847,7 @@ export const cases: Record<string, Case> = {
         provider: id,
         folder: root,
         ...selection,
-        prompt: 'Reply only OK.',
+        prompt: noTools('Reply only OK.'),
         commandId: 'hello'
       })
       await processes(manager, session.sessionId)
@@ -861,7 +865,7 @@ export const cases: Record<string, Case> = {
           queue: false,
           ...session,
           commandId: 'missing-change',
-          prompt: 'Reply only OK.'
+          prompt: noTools('Reply only OK.')
         })
         return turns(manager, session.sessionId, 2)
       })
@@ -1000,7 +1004,7 @@ export const cases: Record<string, Case> = {
         manager,
         session.sessionId,
         'next',
-        `Reply with only ${nextWord}.`
+        noTools(`Reply with only ${nextWord}.`)
       )
       assert.ok(
         after.some(
@@ -1045,7 +1049,10 @@ export const cases: Record<string, Case> = {
       }
       return firstWord
     }
-    const openManager = () => open(root, [id], firstWord, call)
+    const openManager = () =>
+      open(root, [id], firstWord, call, {
+        approve: new RegExp(`${originalTool}|${replacementTool}`)
+      })
     let manager = await openManager()
     try {
       const selection = await lowestSelection(manager, id)
@@ -1054,11 +1061,9 @@ export const cases: Record<string, Case> = {
         folder: root,
         ...selection,
         hostTools: [originalTool],
-        prompt: 'Say ready.',
+        prompt: noTools('Say ready.'),
         commandId: 'first'
       })
-      const own = new RegExp(`${originalTool}|${replacementTool}`)
-      await approveOwnTools(manager, session.sessionId, own)
       await turns(manager, session.sessionId, 1)
       // The mode is what Hyper reports for this incarnation, not a fixed
       // fact of the provider: an idle change says next-message, or now with
@@ -1135,7 +1140,6 @@ export const cases: Record<string, Case> = {
         )
       await manager.detach()
       manager = await openManager()
-      await approveOwnTools(manager, session.sessionId, own)
       assert.deepEqual((await manager.getSession(session)).hostTools, [
         originalTool
       ])
@@ -1178,7 +1182,9 @@ export const cases: Record<string, Case> = {
       return
     }
     const picture = picturePng()
-    const manager = await open(root, [id], '')
+    const manager = await open(root, [id], '', undefined, {
+      approve: /picturecheck|read_picture/
+    })
     try {
       const session = await manager.startSession({
         provider: id,
@@ -1196,11 +1202,6 @@ export const cases: Record<string, Case> = {
         prompt:
           'Call the picturecheck read_picture tool once, then reply with the word done.'
       })
-      await approveOwnTools(
-        manager,
-        session.sessionId,
-        /picturecheck|read_picture/
-      )
       const entries = await turns(manager, session.sessionId, 1)
       const images = entries.flatMap(entry =>
         entry.type === 'tool.completed' ? (entry.images ?? []) : []
@@ -1247,7 +1248,9 @@ export const cases: Record<string, Case> = {
       return
     }
     const uri = 'ui://pagecheck/card.html'
-    const manager = await open(root, [id], '')
+    const manager = await open(root, [id], '', undefined, {
+      approve: /pagecheck|show_card/
+    })
     try {
       const session = await manager.startSession({
         provider: id,
@@ -1265,7 +1268,6 @@ export const cases: Record<string, Case> = {
         prompt:
           'Call the show_card tool of the pagecheck MCP server once with the title Hello, then reply with the word done. Do not read, list or search any files or folders; if the tool is not available, reply with the word missing.'
       })
-      await approveOwnTools(manager, session.sessionId, /pagecheck|show_card/)
       const entries = await turns(manager, session.sessionId, 1)
       const shown = entries.find(
         entry => entry.type === 'tool.completed' && entry.page !== undefined
@@ -1363,7 +1365,12 @@ export const cases: Record<string, Case> = {
       .split(',')
       .map(item => item.trim())
       .includes(`${id}:mcp`)
-    const startManager = () => open(root, [id], hostWord, hostCall)
+    const startManager = () =>
+      open(root, [id], hostWord, hostCall, {
+        approve: new RegExp(
+          `inputcheck|read_word|${originalTool}|${replacementTool}`
+        )
+      })
     let manager = await startManager()
     try {
       const selection = await lowestSelection(manager, id)
@@ -1404,10 +1411,6 @@ export const cases: Record<string, Case> = {
         ...request,
         commandId: 'first'
       })
-      const own = new RegExp(
-        `inputcheck|read_word|${originalTool}|${replacementTool}`
-      )
-      await approveOwnTools(manager, session.sessionId, own)
       for (const [index, commandId] of ['first', 'second'].entries()) {
         if (index > 0)
           await manager.startSession({ ...request, ...session, commandId })
@@ -1437,7 +1440,6 @@ export const cases: Record<string, Case> = {
         if (index === 0) {
           await manager.close()
           manager = await startManager()
-          await approveOwnTools(manager, session.sessionId, own)
         }
       }
       if (mcpBlocked)
