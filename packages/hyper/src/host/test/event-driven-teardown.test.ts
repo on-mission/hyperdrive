@@ -63,13 +63,7 @@ const fixture = async () => {
       return {
         ...port,
         // No process has this pid, so a stopped Keeper counts as gone.
-        identify: async () => {
-          const identity = await port.identify()
-          return {
-            ...identity,
-            keeper: { ...identity.keeper, pid: 2_147_483_647 }
-          }
-        },
+        descriptor: { keeper: { pid: 2_147_483_647 } },
         stop: stopKeeper,
         ...(attaching
           ? {

@@ -32,6 +32,8 @@ test('deletion reports a waiting pump and continues after it settles', async () 
     sessionId,
     message: expect.stringContaining('phase=pump-abort-settle state=start')
   })
+  // The connection opens while the pump still settles.
+  await vi.waitFor(() => expect(lines).toHaveLength(3))
   pending.resolve(null)
   await done
   expect(
