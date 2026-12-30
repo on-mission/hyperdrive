@@ -3432,3 +3432,130 @@ test.each(
     entries.map(entry => (entry.type === 'message.user' ? entry.text : ''))
   ).toEqual(Array.from({ length: 20 }, (_, i) => text(version, i + 20)))
 })
+
+test('a packed page cuts between checkpoint ranges and resumes at its oldest match', async () => {
+  const { append, reader, view, host } = fixture()
+  const notices = Array.from({ length: 4 }, (_, i) =>
+    item(`sparse-${i}`, { type: 'notice', message: `range ${i}` })
+  )
+  for (const notice of notices) {
+    append(
+      notice.id,
+      data([...Array.from({ length: 320 }, (_, i) => message(i)), notice])
+    )
+  }
+  const snapshot = view()
+  const tail = reader()
+  try {
+    tail.requestReleases(snapshot)
+    const first = await vi.waitFor(async () => {
+      const result = await tail.readEntries(
+        snapshot,
+        20,
+        ['notice'],
+        undefined,
+        false
+      )
+      expect(result).toBeDefined()
+      return result!
+    })
+    expect(first.entries.map(e => e.id)).toEqual(['sparse-2', 'sparse-3'])
+    expect(first.older).toBe(true)
+    const second = await tail.readEntries(
+      snapshot,
+      20,
+      ['notice'],
+      first.entries[0]!.seq,
+      false
+    )
+    expect(second?.entries.map(e => e.id)).toEqual(['sparse-0', 'sparse-1'])
+    expect(second).toMatchObject({ older: false, newer: true })
+    const history = vi.spyOn(host, 'messageTailPages')
+    try {
+      expect(
+        await tail.readEntries(
+          snapshot,
+          20,
+          ['approval.requested'],
+          undefined,
+          false
+        )
+      ).toEqual({ entries: [], older: false, newer: false })
+      expect(history).not.toHaveBeenCalled()
+    } finally {
+      history.mockRestore()
+    }
+  } finally {
+    await tail.close()
+  }
+})
+
+test('a packed page delivers the newest match in a huge release before shortening the page', async () => {
+  const { directory, view, reader, host } = fixture()
+  const store = DurableSessionStore.open(directory)
+  try {
+    await store.commit({
+      savedSeq: 1,
+      activeTurnId: null,
+      resume: undefined,
+      ends: [],
+      raw: [],
+      display: Array.from({ length: 1030 }, (_, i) => ({
+        type: 'event',
+        key: `large-release-${i}` as SourceKey,
+        event: {
+          type: 'notice',
+          at: 2,
+          message: i === 1029 ? 'last'.repeat(36_000) : String(i)
+        }
+      }))
+    })
+  } finally {
+    store.close()
+  }
+
+  const snapshot = view()
+  const canonical = createSequencedProjection(() =>
+    createSharedProjection(sessionId)
+  )
+  const entries = [...host.historyPages(snapshot)]
+    .flatMap(rows => [...canonical.iterate({ ...snapshot, entries: rows })])
+    .filter(entry => entry.type === 'notice')
+  const tail = reader()
+  try {
+    tail.requestReleases(snapshot)
+    const last = await vi.waitFor(
+      async () => {
+        const result = await tail.readEntries(
+          snapshot,
+          1,
+          ['notice'],
+          undefined,
+          false
+        )
+        expect(result).toBeDefined()
+        return result!
+      },
+      { timeout: 10_000 }
+    )
+    expect(last).toEqual({
+      entries: entries.slice(-1),
+      older: true,
+      newer: false
+    })
+    const previous = await tail.readEntries(
+      snapshot,
+      1,
+      ['notice'],
+      last.entries[0]!.seq,
+      false
+    )
+    expect(previous).toEqual({
+      entries: entries.slice(-2, -1),
+      older: true,
+      newer: true
+    })
+  } finally {
+    await tail.close()
+  }
+})

@@ -822,7 +822,12 @@ export const createMessageTail = (
                 rowsPerPage: 8
               }
             ),
-            yieldPage
+            async () => {
+              slice?.end('loadPage')
+              slice = undefined
+              await yieldPage()
+              slice = timing?.start()
+            }
           )
         : pages(view, head.cursor, foldThrough, 'prepare-slots')
       for await (const page of sourcePages) {
@@ -856,8 +861,12 @@ export const createMessageTail = (
         if (indexReleases) {
           for (const row of page) {
             replayBytes += row.releaseBytes?.display ?? 0
-            if (row.type === 'batch')
-              replayWork += row.batch.display.length + row.batch.raw.length
+            if (
+              row.type === 'batch' &&
+              row.batch.display.length + row.batch.raw.length >
+                packedRangeEntries
+            )
+              replayWork = Infinity
           }
         }
         const cursor = page.at(-1)?.cursor.entry
@@ -1682,7 +1691,7 @@ export const createMessageTail = (
           } else if (release.mode === 'raw') {
             entry = rawEntries.get(release.seq)
           } else {
-            const value = index.value(release.seq)
+            const value = packed ? undefined : index.value(release.seq)
             if (value !== undefined && release.mode === 'inline')
               entry = decodeRelease<SharedEntry>(value)
             else if (release.size !== undefined || value !== undefined) {
