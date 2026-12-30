@@ -962,6 +962,7 @@ test('restore restarts a pinned window if a saved row is rewritten', async () =>
   host.guardHistoryEpoch = (_id, pinned) => ({
     check: () => epoch === pinned,
     assertOpen: () => undefined,
+    release: () => undefined,
     close: () => undefined
   })
   await extendTurnIndex(host, sessionId, {
