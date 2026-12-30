@@ -101,7 +101,7 @@ export const createHistoryJobScheduler = ({
     !busy.has(id) &&
     !pending.has(id) &&
     !retryTimers.has(id) &&
-    (!awaitingAdmission.has(id) || allIdle())
+    (!awaitingAdmission.has(id) || allIdle() || prefer?.(id) === true)
   const preferred = (id: SessionId) => available(id) && prefer?.(id) === true
 
   function schedule(): void {

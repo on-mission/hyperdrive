@@ -3748,6 +3748,7 @@ test('first packed writes yield to queued reads, sends and commits between store
   const releaseCommit = Promise.withResolvers<void>()
   const secondWrite = Promise.withResolvers<void>()
   const order: string[] = []
+  const clear = vi.spyOn(MessageTailStore.prototype, 'beginClear')
   const initialize = MessageTailStore.prototype.initializePackedSchema
   const schema = vi
     .spyOn(MessageTailStore.prototype, 'initializePackedSchema')
@@ -3798,6 +3799,7 @@ test('first packed writes yield to queued reads, sends and commits between store
     await setImmediate()
     await setImmediate()
     expect(order).toEqual(['first schema commit', 'read', 'commit'])
+    expect(clear).not.toHaveBeenCalled()
     releaseSend.resolve()
     await secondWrite.promise
     expect(order).toEqual([
@@ -3812,6 +3814,7 @@ test('first packed writes yield to queued reads, sends and commits between store
     releaseSend.resolve()
     releaseCommit.resolve()
     await tail.close()
+    clear.mockRestore()
     schema.mockRestore()
   }
 })
