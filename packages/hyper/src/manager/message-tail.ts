@@ -1120,7 +1120,7 @@ export const createMessageTail = (
     }
 
     const tail = tailRequested.get(id)
-    let ordinary: 'idle' | void
+    let ordinary: 'idle' | void = undefined
     let retryOrdinary = false
     if (tail !== undefined) {
       try {
