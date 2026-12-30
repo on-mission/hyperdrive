@@ -545,9 +545,16 @@ export const createMessageTail = (
       if (!epoch.check())
         throw indexReleases ? staleReleaseCoverage : retryHistoryJob
     }
+    // Work since the last saved point is folded again after giving way. Other
+    // sessions commit more often than one checkpoint takes to encode, so each
+    // run saves one before it gives way to them.
+    let progressed = false
     const pause = async () => {
       await wait()
-      if (indexReleases && (!jobs.isQuiet(id) || jobs.hasUrgentWork()))
+      if (
+        indexReleases &&
+        (!jobs.isQuiet(id) || (progressed && jobs.hasUrgentWork()))
+      )
         throw deprioritizeReleases
       check()
     }
@@ -1061,6 +1068,7 @@ export const createMessageTail = (
               publication(saved.cursor)
             )
           )
+          progressed = true
           unfinishedPayload = retired === undefined ? undefined : slot
           slice?.end('publishCheckpoint')
           slice = undefined
@@ -1508,6 +1516,116 @@ export const createMessageTail = (
     }
   }
 
+  type ReleaseKey = Omit<TailRelease, 'value'>
+
+  /** The typed coverage and saved head a read can fold a short suffix onto. */
+  const partialCoverage = (view: HistorySnapshot, store: MessageTailStore) => {
+    const covered = store.releases().through(view.epoch)
+    const head = store.seekMetadata(0)
+    if (
+      covered === undefined ||
+      head === undefined ||
+      !head.complete ||
+      !validHeadPrefix(view, head) ||
+      covered < (rowEndSequence(head.cursor) ?? Infinity) ||
+      view.historyRevision - head.cursor > maxUnindexedRows
+    )
+      return undefined
+    return { covered, cursor: head.cursor }
+  }
+
+  /**
+   * Typed entries released after the covered position, newest first by type.
+   * Folds from the saved head in memory and saves nothing. Raw entries stay
+   * references to their source rows, so only a selected one is decoded.
+   */
+  const foldReleaseSuffix = async (
+    view: HistorySnapshot,
+    store: MessageTailStore,
+    { covered, cursor }: { covered: number; cursor: number },
+    types: ReadonlySet<SharedEntry['type']>,
+    count: number,
+    before: number | undefined,
+    raw: boolean,
+    { slice, turn }: Pick<ReturnType<typeof foregroundRead>, 'slice' | 'turn'>
+  ) => {
+    const head = await store.readHead(assertOpen, turn)
+    if (!validHead(view, head) || head.cursor !== cursor)
+      throw new UnreadableMessageTail(
+        'The typed entry head does not match its saved position.'
+      )
+    const project = projection(view.sessionId, head)
+    const found = new Map<
+      SharedEntry['type'],
+      { key: ReleaseKey; entry: SharedEntry }[]
+    >()
+    let bytes = 0
+    let newer = false
+    let work = 0
+    for (const page of host.messageTailPages(
+      view,
+      cursor,
+      view.historyRevision,
+      'prepare-slots',
+      { parts: true }
+    )) {
+      for (const row of page) {
+        bytes += row.releaseBytes?.display ?? 0
+        for (const entry of projectPage(project, view, [row])) {
+          if (++work === entryChunk) {
+            work = 0
+            await slice()
+            assertOpen()
+          }
+          const { seq, type } = entry
+          const visible = deliversEntry(entry, {})
+          if (
+            seq === undefined ||
+            seq <= covered ||
+            !types.has(type) ||
+            !(raw || visible)
+          )
+            continue
+          if (before !== undefined && seq >= before) {
+            newer = true
+            continue
+          }
+          const slot = isRawSlot(entry) ? entry[rawSlot] : undefined
+          const key: ReleaseKey = {
+            seq,
+            type,
+            visible,
+            mode: slot === undefined ? 'replay' : 'raw',
+            provider: null,
+            ...(slot === undefined
+              ? {}
+              : {
+                  source: slot.row.position,
+                  offset: slot.offset,
+                  size: slot.bytes
+                })
+          }
+          const latest = found.get(type) ?? []
+          found.set(type, latest)
+          latest.push({ key, entry })
+          // One past the page tells whether an older match exists.
+          if (latest.length > 2 * (count + 1))
+            latest.splice(0, latest.length - (count + 1))
+        }
+        await slice()
+        assertOpen()
+      }
+    }
+    const keys = new Map<SharedEntry['type'], ReleaseKey[]>()
+    const entries = new Map<number, SharedEntry>()
+    for (const [type, latest] of found) {
+      keys.set(type, latest.map(({ key }) => key).reverse())
+      for (const { key, entry } of latest)
+        if (key.mode === 'replay') entries.set(key.seq, entry)
+    }
+    return { keys, entries, newer, bytes }
+  }
+
   const readEntries = (
     view: HistorySnapshot,
     count: number,
@@ -1522,19 +1640,38 @@ export const createMessageTail = (
     queueSweep(view.sessionId)
     const reading = host.withRecentReader(view.sessionId, async active => {
       const typed = active.at(releaseCoverageSlot)
-      const store = [typed, active.at(legacyReleaseCoverageSlot), active].find(
-        candidate => (candidate.releases().through(view.epoch) ?? -1) >= through
-      )
-      if (store === undefined) return undefined
+      const store =
+        [typed, active.at(legacyReleaseCoverageSlot), active].find(
+          candidate =>
+            (candidate.releases().through(view.epoch) ?? -1) >= through
+        ) ?? typed
+      const index = store.releases()
+      const covered = index.through(view.epoch)
+      if (covered === undefined) return undefined
+      // Rows past this can belong to a build that has not published them.
+      const end = Math.min(covered, through)
+      const newerIndexed =
+        before !== undefined &&
+        types.some(type => index.hasNewer(type, raw, before, end))
+      // An older page inside the coverage needs nothing from the suffix.
+      const suffixed = covered < through && !newerIndexed
+      const partial = suffixed ? partialCoverage(view, store) : undefined
+      if (suffixed && partial === undefined) return undefined
       // A miss reads only synchronous metadata. Polling must not repeatedly
       // park the build that will satisfy it. A selected slot is pinned before
       // the first yield and stays pinned through reconstruction.
       done = foreground(view.sessionId)
       const packed = store.slot === releaseCoverageSlot
-      const index = store.releases()
+      if (
+        covered < through &&
+        view.historyRevision - Math.floor(covered / sequenceStride) >
+          freshnessRows
+      )
+        requestReleases(view)
 
-      const bound = before ?? through + 1
-      const { slice, turn, away } = view.reading ?? foregroundRead()
+      const bound = Math.min(before ?? Infinity, end + 1)
+      const reading = view.reading ?? foregroundRead()
+      const { slice, turn, away } = reading
       let steps = 0
       const pause = async () => {
         // A small operation budget also caps repeated SQLite fetches and
@@ -1545,18 +1682,34 @@ export const createMessageTail = (
         } else await slice()
         assertOpen()
       }
+      const suffix =
+        partial === undefined
+          ? undefined
+          : await foldReleaseSuffix(
+              view,
+              store,
+              partial,
+              new Set(types),
+              count,
+              before,
+              raw,
+              reading
+            )
       const batch = 16
-      type ReleaseKey = Omit<TailRelease, 'value'>
       const streams = [...new Set(types)].map(type => ({
         type,
         bound,
-        entries: [] as ReleaseKey[],
+        entries: suffix?.keys.get(type) ?? [],
         more: true
       }))
       const selected: ReleaseKey[] = []
       const plannedRanges = new Set<number>()
       const plannedRaw = new Set<number>()
-      let budget = maxDecodeBytes
+      const replayed = suffix?.entries ?? new Map<number, SharedEntry>()
+      let budget =
+        maxDecodeBytes === undefined
+          ? undefined
+          : maxDecodeBytes - (suffix?.bytes ?? 0)
       let shortened = false
       for (;;) {
         for (const source of streams) {
@@ -1573,7 +1726,8 @@ export const createMessageTail = (
             latest = stream
         if (latest === undefined) break
         const next = latest.entries.shift()!
-        if (budget !== undefined) {
+        // The suffix is already decoded and counted, whatever is delivered.
+        if (budget !== undefined && !replayed.has(next.seq)) {
           const range = next.checkpoint
           const source = next.source
           const newRange = range !== undefined && !plannedRanges.has(range)
@@ -1583,7 +1737,7 @@ export const createMessageTail = (
             bytes = newRange
               ? packedRangeBytes
               : newSource
-                ? rawReleaseBytes
+                ? (next.size ?? rawReleaseBytes)
                 : (next.size ?? 0)
           } else if (next.mode === 'inline') {
             bytes = index.valueBytes(next.seq) ?? Infinity
@@ -1613,19 +1767,14 @@ export const createMessageTail = (
       }
       const older = shortened || selected.length > count
       if (selected.length > count) selected.pop()
-      const newer =
-        before !== undefined &&
-        streams.some(source =>
-          index.hasNewer(source.type, raw, before, through)
-        )
+      const newer = newerIndexed || suffix?.newer === true
 
       const entries: SharedEntry[] = []
-      const replayed = new Map<number, SharedEntry>()
       const needed = new Set<number>()
       let lastReplayRow = 0
       const ends = new Map<number, number>()
       for (const release of selected) {
-        if (release.mode === 'replay') {
+        if (release.mode === 'replay' && !replayed.has(release.seq)) {
           needed.add(release.seq)
           if (release.checkpoint !== undefined)
             ends.set(

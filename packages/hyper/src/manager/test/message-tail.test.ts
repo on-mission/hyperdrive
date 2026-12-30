@@ -3451,6 +3451,17 @@ test('packed pages return all requested ranges by default and resume after a byt
   const tail = reader()
   try {
     tail.requestReleases(snapshot)
+    await expect
+      .poll(() =>
+        host.withRecent(sessionId, store =>
+          store
+            .messageTailIndex()
+            .at(releaseCoverageSlot)
+            .releases()
+            .through(snapshot.epoch)
+        )
+      )
+      .toBe(rowEndSequence(snapshot.historyRevision))
     const uncapped = await vi.waitFor(async () => {
       const result = await tail.readEntries(
         snapshot,
@@ -3712,7 +3723,19 @@ test.each([
       data([item('small-latest', { type: 'notice', message: 'ready' })])
     )
     const updated = view()
-    await ready(updated, 'notice')
+    tail.requestReleases(updated)
+    // The read alone would fold the new row. Wait for the build to cover it.
+    await expect
+      .poll(() =>
+        host.withRecent(sessionId, store =>
+          store
+            .messageTailIndex()
+            .at(releaseCoverageSlot)
+            .releases()
+            .through(updated.epoch)
+        )
+      )
+      .toBe(rowEndSequence(updated.historyRevision))
     const history = vi.spyOn(host, 'messageTailPages')
     try {
       const page = await tail.readEntries(
@@ -3730,6 +3753,350 @@ test.each([
   } finally {
     await tail.close()
   }
+})
+
+const typedFixture = () => {
+  const base = fixture()
+  const builds: string[] = []
+  const waiting: (() => void)[] = []
+  const tail = base.reader(undefined, note => {
+    if (!note.startsWith('typed-release-coverage build ')) return
+    builds.push(note)
+    if (note.includes('state=complete'))
+      for (const resolve of waiting.splice(0)) resolve()
+  })
+  onTestFinished(() => tail.close())
+  const cover = async () => {
+    const done = new Promise<void>(resolve => waiting.push(resolve))
+    tail.requestReleases(base.view())
+    await done
+    return base.host.withRecent(
+      sessionId,
+      store =>
+        store
+          .messageTailIndex()
+          .at(releaseCoverageSlot)
+          .releases()
+          .through(base.view().epoch)!
+    )
+  }
+  const commit = (
+    seq: number,
+    entries: readonly ReturnType<typeof item>[],
+    frames: readonly string[]
+  ) => {
+    const store = DurableSessionStore.open<JsonValue>(base.directory)
+    try {
+      store.appendHistory(`commit-${seq}`, data(entries))
+      return store.commit({
+        savedSeq: seq,
+        activeTurnId: null,
+        resume: undefined,
+        ends: [],
+        display: [],
+        raw: frames.map((text, i) => ({
+          type: 'raw' as const,
+          key: `frame-${seq}-${i}` as SourceKey,
+          at: seq,
+          label: 'vendor',
+          frame: { text }
+        }))
+      })
+    } finally {
+      store.close()
+    }
+  }
+  /** What a read of a fully covered history returns. */
+  const expected = (
+    count: number,
+    types: readonly SharedEntry['type'][],
+    before: number | undefined,
+    raw: boolean
+  ) => {
+    const snapshot = base.view()
+    const project = createSequencedProjection(() =>
+      createSharedProjection(sessionId)
+    )
+    const matches = [...base.host.historyPages(snapshot, { raw: true })]
+      .flatMap(entries => [...project.iterate({ ...snapshot, entries })])
+      .filter(
+        entry =>
+          types.includes(entry.type) && deliversEntry(entry, { raw, types })
+      )
+    const older = matches.filter(entry => entry.seq! < (before ?? Infinity))
+    return {
+      entries: older.slice(-count),
+      older: older.length > count,
+      newer: older.length < matches.length
+    }
+  }
+  return { ...base, tail, builds, cover, commit, expected }
+}
+
+test.each([
+  false,
+  true
+])('a typed read past its coverage equals a fully covered one, page by page (raw: %s)', async raw => {
+  const { cover, commit, expected, tail, view, builds } = typedFixture()
+  const turn = (n: number) => [
+    item(`user-${n}`, { type: 'message.user', text: `${n}`, steer: false }),
+    item(`start-${n}`, { type: 'turn.started', turnId: `turn-${n}` }),
+    item(`text-${n}`, {
+      type: 'text.completed',
+      text: 'answer',
+      turnId: `turn-${n}`
+    }),
+    item(`notice-${n}`, { type: 'notice', message: `${n}` }),
+    item(`end-${n}`, {
+      type: 'turn.completed',
+      turnId: `turn-${n}`,
+      outcome: 'completed'
+    })
+  ]
+  let next = 1
+  const grow = async (turns: number) => {
+    for (let i = 0; i < turns; i++, next++)
+      await commit(next, turn(next), [`a-${next}`, `b-${next}`])
+  }
+  await grow(30)
+  const covered = await cover()
+  await grow(8)
+  const built = builds.length
+  expect(covered).toBeLessThan(rowEndSequence(view().historyRevision)!)
+  for (const types of [
+    ['message.user'],
+    ['text.completed'],
+    ['turn.started', 'turn.completed'],
+    ['notice'],
+    ['session.state', 'message.user'],
+    ['raw'],
+    ['raw', 'notice'],
+    ['approval.requested']
+  ] as const) {
+    let before: number | undefined
+    let pages = 0
+    for (;;) {
+      const page = await tail.readEntries(view(), 5, types, before, raw)
+      expect(page).toEqual(expected(5, types, before, raw))
+      if (!page!.older) break
+      before = page!.entries[0]!.seq
+      // A turn that ends between two pages moves the head, not the pages.
+      if (pages++ === 0) await grow(1)
+    }
+  }
+  expect(builds).toHaveLength(built)
+})
+
+test('a typed read past its coverage releases entries held across the bound in order', async () => {
+  const { append, cover, expected, tail, view } = typedFixture()
+  const types = ['text.completed', 'notice', 'approval.requested'] as const
+  append('before', data(Array.from({ length: 128 }, (_, i) => message(i))))
+  append(
+    'hold',
+    data([
+      item('start', { type: 'turn.started', turnId: 'held' }),
+      item('request', {
+        type: 'approval.requested',
+        turnId: 'held',
+        approvalId: 'approval',
+        subject: { kind: 'command', command: 'pwd' },
+        choices: [
+          { id: 'allow', origin: 'request', effect: 'approve', scope: 'once' },
+          { id: 'cancel', origin: 'hyper', effect: 'cancel', scope: 'once' }
+        ]
+      }),
+      item('end', {
+        type: 'turn.completed',
+        turnId: 'held',
+        outcome: 'completed'
+      }),
+      item('held', { type: 'text.completed', text: 'held', turnId: 'later' })
+    ])
+  )
+  const covered = await cover()
+  append(
+    'release',
+    data([
+      item('resolved', {
+        type: 'approval.resolved',
+        turnId: 'held',
+        approvalId: 'approval',
+        outcome: 'withdrawn'
+      }),
+      item('later', { type: 'notice', message: 'later' })
+    ])
+  )
+  const page = await tail.readEntries(view(), 4, types, undefined, false)
+  expect(page).toEqual(expected(4, types, undefined, false))
+  expect(page!.entries.find(entry => entry.id === 'held')?.seq).toBeGreaterThan(
+    covered
+  )
+})
+
+test('a typed read past its coverage hides entries an unfinished build staged', async () => {
+  const { append, cover, directory, expected, tail, view } = typedFixture()
+  append('covered', data([item('one', { type: 'notice', message: 'one' })]))
+  const covered = await cover()
+  append('new', data([item('two', { type: 'notice', message: 'two' })]))
+  const store = DurableSessionStore.open(directory)
+  try {
+    store
+      .messageTailIndex()
+      .at(releaseCoverageSlot)
+      .stage(
+        [],
+        [0, 1].map(i => ({
+          seq: covered + 1 + i,
+          type: 'notice' as const,
+          visible: true,
+          mode: 'replay' as const,
+          value: null,
+          provider: null,
+          checkpoint: 0
+        }))
+      )
+  } finally {
+    store.close()
+  }
+  for (const before of [undefined, covered + 1, covered])
+    expect(
+      await tail.readEntries(view(), 5, ['notice'], before, false)
+    ).toEqual(expected(5, ['notice'], before, false))
+})
+
+test('a typed read counts the uncovered rows it decodes against its byte limit', async () => {
+  const { append, cover, expected, tail, view } = typedFixture()
+  const types = ['notice'] as const
+  const notices = (from: number) =>
+    data(
+      [from, from + 1].map(i =>
+        item(`notice-${i}`, { type: 'notice', message: 'x'.repeat(1000) })
+      )
+    )
+  append('covered', notices(0))
+  await cover()
+  append('new', notices(2))
+  const read = (limit: number) =>
+    tail.readEntries(view(), 10, types, undefined, false, limit)
+  // One indexed range costs 512 KiB. The uncovered rows leave less than that.
+  expect(await read(512 * 1024)).toEqual(expected(2, types, undefined, false))
+  expect(await read(1024 * 1024)).toEqual(expected(10, types, undefined, false))
+})
+
+test('a typed read builds coverage for a long uncovered tail and declines one past the row limit', async () => {
+  const { append, builds, cover, expected, tail, view } = typedFixture()
+  const types = ['message.user'] as const
+  const rows = (id: string, from: number, length: number) =>
+    append(id, data(Array.from({ length }, (_, i) => message(from + i))))
+  rows('covered', 0, 64)
+  await cover()
+  rows('short', 64, 512)
+  const read = (before?: number) =>
+    tail.readEntries(view(), 3, types, before, false)
+  expect(await read()).toEqual(expected(3, types, undefined, false))
+  await setImmediate()
+  expect(builds).toHaveLength(1)
+
+  rows('long', 576, 1)
+  expect(await read()).toEqual(expected(3, types, undefined, false))
+  await expect.poll(() => builds.length).toBe(2)
+
+  const edge = expected(1, types, undefined, false).entries[0]!.seq!
+  rows('over', 577, 2100)
+  expect(await read()).toBeUndefined()
+  // Older pages inside the coverage do not depend on the tail.
+  expect(await read(edge)).toEqual(expected(3, types, edge, false))
+  await cover()
+  expect(await read()).toEqual(expected(3, types, undefined, false))
+})
+
+test('typed coverage of an idle session advances on every run, with no extra commits, while another streams', async () => {
+  const run = async (streaming: boolean) => {
+    const { append, builds, cover, files, host, tail } = typedFixture()
+    const other = 'streaming-session' as SessionId
+    DurableSessionStore.create<JsonValue>(
+      files.root(other),
+      fixtureDefinition(other, incarnation, {}, { hash: '', tools: [] })
+    ).close()
+    append('idle', data(Array.from({ length: 1000 }, (_, i) => message(i))))
+    append(
+      'streaming',
+      data([
+        makeEntry(other, { type: 'notice', message: 'streaming' }, 'other', 1)
+      ]),
+      files.root(other)
+    )
+    const commits = { save: 0, stage: 0, saveOpen: 0 }
+    const { save, stage, saveOpen } = MessageTailStore.prototype
+    const count = (store: MessageTailStore, kind: keyof typeof commits) => {
+      if (store.slot === releaseCoverageSlot) commits[kind]++
+    }
+    const pages = vi.spyOn(host, 'messageTailPages')
+    const spies = [
+      pages,
+      vi.spyOn(MessageTailStore.prototype, 'save').mockImplementation(function (
+        this: MessageTailStore,
+        ...args
+      ) {
+        count(this, 'save')
+        return save.apply(this, args)
+      }),
+      vi
+        .spyOn(MessageTailStore.prototype, 'stage')
+        .mockImplementation(function (this: MessageTailStore, ...args) {
+          count(this, 'stage')
+          stage.apply(this, args)
+        }),
+      vi
+        .spyOn(MessageTailStore.prototype, 'saveOpen')
+        .mockImplementation(function (this: MessageTailStore, ...args) {
+          count(this, 'saveOpen')
+          saveOpen.apply(this, args)
+        })
+    ]
+    let going = streaming
+    const stream = (async () => {
+      while (going) {
+        tail.committed(other)
+        // Well under the time a checkpoint takes to encode.
+        await new Promise(resolve => setTimeout(resolve, 5))
+      }
+    })()
+    try {
+      await cover()
+      const starts = pages.mock.calls
+        .filter(
+          ([, , , raw, options]) =>
+            raw === 'prepare-slots' && options?.parts === true
+        )
+        .map(([, from]) => from)
+      return { starts, commits, builds: builds.length }
+    } finally {
+      going = false
+      await stream
+      for (const spy of spies) spy.mockRestore()
+    }
+  }
+  const alone = await run(false)
+  const beside = await run(true)
+  expect(alone.builds).toBe(1)
+  expect(beside.builds).toBeGreaterThan(1)
+  expect(new Set(beside.starts).size).toBe(beside.starts.length)
+  expect(beside.commits).toEqual(alone.commits)
+})
+
+test('typed coverage waits while its own session streams', async () => {
+  const { append, builds, cover, tail } = typedFixture()
+  append('rows', data(Array.from({ length: 1000 }, (_, i) => message(i))))
+  tail.committed(sessionId)
+  const covered = cover()
+  for (let i = 0; i < 20; i++) {
+    tail.committed(sessionId)
+    await setImmediate()
+  }
+  expect(builds).toEqual([])
+  await covered
+  expect(builds).toHaveLength(1)
 })
 
 test('first packed writes yield to queued reads, sends and commits between stores', async () => {

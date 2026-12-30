@@ -610,13 +610,12 @@ test('typed coverage coalesces polls and resumes without rebuilding the message 
 
   starts.length = 0
   append('advance', 640, 1)
-  expect(await readEntryPage(manager, input)).toMatchObject({ ready: false })
-  await expect
-    .poll(() => readEntryPage(manager, input))
-    .toMatchObject({
-      ready: true,
-      entries: [{ id: 'coverage-640' }]
-    })
+  expect(await readEntryPage(manager, input)).toMatchObject({
+    ready: true,
+    older: true,
+    entries: [{ id: 'coverage-640' }]
+  })
+  // The read folded the new row from the saved head. No build ran.
   expect(starts).toEqual([ordinary?.cursor])
   expect(snapshot()).toEqual(ordinary)
 })
