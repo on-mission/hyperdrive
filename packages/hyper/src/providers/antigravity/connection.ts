@@ -227,9 +227,10 @@ class AntigravityConnection {
    */
   static async start(
     executable: string,
-    onStderr?: (text: Buffer) => void
+    onStderr?: (text: Buffer) => void,
+    processEnv?: Record<string, string>
   ): Promise<AntigravityConnection> {
-    const env = antigravityProcessEnvironment()
+    const env = { ...(processEnv ?? antigravityProcessEnvironment()) }
     if (onStderr !== undefined) delete env['TERM']
     const running = await startAttached({
       argv: [executable, 'acp', '--dangerously-skip-permissions'],
@@ -525,7 +526,10 @@ export type AntigravityConnections = {
   /** True once `stopAll` was called: no connection opens after it. */
   readonly stopped: boolean
   /** Short-lived catalogue and account probes always use a direct process. */
-  openProbe: (signal: AbortSignal) => Promise<AntigravityConnection>
+  openProbe: (
+    signal: AbortSignal,
+    launch?: { executable: string; env: Record<string, string> }
+  ) => Promise<AntigravityConnection>
   openAuth: (
     signal: AbortSignal,
     onStderr: (text: Buffer) => void
@@ -557,9 +561,14 @@ export const createAntigravityConnections = (input: {
   const openNow = async (
     path: string,
     signal: AbortSignal,
-    onStderr?: (text: Buffer) => void
+    onStderr?: (text: Buffer) => void,
+    processEnv?: Record<string, string>
   ): Promise<AntigravityConnection> => {
-    const connection = await AntigravityConnection.start(path, onStderr)
+    const connection = await AntigravityConnection.start(
+      path,
+      onStderr,
+      processEnv
+    )
     // Tracked before the handshake, so `stopAll` can close it mid-way.
     active.add(connection)
     const cancel = () => {
@@ -583,12 +592,13 @@ export const createAntigravityConnections = (input: {
   }
   const open = async (
     signal: AbortSignal,
-    onStderr?: (text: Buffer) => void
+    onStderr?: (text: Buffer) => void,
+    launch?: { executable: string; env: Record<string, string> }
   ): Promise<AntigravityConnection> => {
     signal.throwIfAborted()
-    const path = executable()
+    const path = launch?.executable ?? executable()
     if (state.stopped) throw shuttingDown()
-    const task = openNow(path, signal, onStderr)
+    const task = openNow(path, signal, onStderr, launch?.env)
     opening.add(task)
     return task.finally(() => opening.delete(task))
   }
@@ -599,8 +609,8 @@ export const createAntigravityConnections = (input: {
     get stopped() {
       return state.stopped
     },
-    openProbe: open,
-    openAuth: open,
+    openProbe: (signal, launch) => open(signal, undefined, launch),
+    openAuth: (signal, onStderr) => open(signal, onStderr),
     release: async connection => {
       active.delete(connection)
       cancels.get(connection)?.()

@@ -51,7 +51,14 @@ if (process.argv[2] === 'conversations' && process.argv[3] === 'clean') {
   }
   if (process.argv.includes('--dry-run')) {
     process.stdout.write(
-      `Matched 1 conversation(s) to delete\n${id} (untitled)\n`
+      [
+        'Matched 1 conversation(s) to delete (416.0 KB on disk):',
+        '  ID                                    SIZE      MODIFIED    ROLE  TITLE',
+        `  ${id}  416.0 KB  2026-12-29  main  (untitled)`,
+        '',
+        'Dry run only; no changes made.',
+        ''
+      ].join('\n')
     )
     process.exit(0)
   }

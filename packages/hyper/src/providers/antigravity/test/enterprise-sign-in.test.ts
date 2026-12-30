@@ -131,7 +131,7 @@ if (args.includes('--version')) { console.log('1.6.2'); process.exit(0); }
 if (args[0] === 'conversations' && args[1] === 'clean') {
   const id = args.at(-1);
   if (args.includes('--help')) { console.log('Usage: conversations clean [id...]'); process.exit(0); }
-  if (args.includes('--dry-run')) { console.log('Matched 1 conversation(s) to delete\\n' + id + ' (untitled)'); process.exit(0); }
+  if (args.includes('--dry-run')) { console.log(['Matched 1 conversation(s) to delete (416.0 KB on disk):','  ID                                    SIZE      MODIFIED    ROLE  TITLE','  ' + id + '  416.0 KB  2026-12-29  main  (untitled)','','Dry run only; no changes made.'].join('\\n')); process.exit(0); }
   if (args.includes('--yes')) process.exit(0);
   process.exit(1);
 }

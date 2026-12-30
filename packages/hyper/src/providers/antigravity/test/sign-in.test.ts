@@ -42,7 +42,7 @@ if (process.argv.includes('--version')) { console.log('1.6.0'); process.exit(0);
 if (process.argv[2] === 'conversations' && process.argv[3] === 'clean') {
  const id = process.argv.at(-1);
  if (process.argv.includes('--help')) { console.log('Usage: conversations clean [id...]'); process.exit(0); }
- if (process.argv.includes('--dry-run')) { console.log('Matched 1 conversation(s) to delete\\n' + id + ' (untitled)'); process.exit(0); }
+ if (process.argv.includes('--dry-run')) { console.log(['Matched 1 conversation(s) to delete (416.0 KB on disk):','  ID                                    SIZE      MODIFIED    ROLE  TITLE','  ' + id + '  416.0 KB  2026-12-29  main  (untitled)','','Dry run only; no changes made.'].join('\\n')); process.exit(0); }
  if (process.argv.includes('--yes')) process.exit(0);
  process.exit(1);
 }

@@ -242,12 +242,20 @@ test('Grok keeps a scratch whose session folder is not found', async () => {
   }
 })
 
+const confirmedPreview = (id: string) =>
+  [
+    'Matched 1 conversation(s) to delete (416.0 KB on disk):',
+    '  ID                                    SIZE      MODIFIED    ROLE  TITLE',
+    `  ${id}  416.0 KB  2026-12-29  main  (untitled)`,
+    '',
+    'Dry run only; no changes made.',
+    ''
+  ].join('\n')
+
 const prepareAntigravity = (id: string, preview?: string) => {
   mocks.run
     .mockResolvedValueOnce(output('Usage: conversations clean [id...]'))
-    .mockResolvedValueOnce(
-      output(preview ?? `Matched 1 conversation(s) to delete\n${id} label\n`)
-    )
+    .mockResolvedValueOnce(output(preview ?? confirmedPreview(id)))
   return createAntigravityServices({ clientName: 'Test' })
 }
 
