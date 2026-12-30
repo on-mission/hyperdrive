@@ -572,10 +572,10 @@ const openStoreFile = (file: string): SessionDatabase => {
     const mode = db.prepare('PRAGMA journal_mode').get()?.['journal_mode']
     db.journalMode = mode
     if (mode === 'delete') {
-      db.journalMode = db.prepare('PRAGMA journal_mode = PERSIST').get()?.[
-        'journal_mode'
-      ]
-      db.exec('PRAGMA journal_size_limit = 1048576')
+      db.exec(
+        'PRAGMA journal_mode = PERSIST; PRAGMA journal_size_limit = 1048576'
+      )
+      db.journalMode = 'persist'
     }
   } catch (error) {
     db.close()
@@ -1932,17 +1932,13 @@ export class DurableSessionStore<Body extends JsonValue> {
     return `connectionId=${this.db.connectionId} storeDevice=${this.db.device ?? 'unknown'} storeInode=${this.db.inode ?? 'unknown'} journalMode=${this.db.journalMode} openMs=${this.db.openMs.toFixed(1)} pragmaMs=${this.db.pragmaMs.toFixed(1)} beginSqlMs=${this.beginMs.toFixed(1)} rawInsertMs=${this.rawInsertMs.toFixed(1)} mainInsertMs=${this.mainInsertMs.toFixed(1)} lookupInsertMs=${this.lookupInsertMs.toFixed(1)} commitSqlMs=${this.commitMs.toFixed(1)}${code}`
   }
 
-  private beginTransaction(): void {
+  private transaction(work: () => void | boolean): void {
     const started = this.writeSample ? performance.now() : 0
     try {
       this.db.exec('BEGIN IMMEDIATE')
     } finally {
       if (this.writeSample) this.beginMs += performance.now() - started
     }
-  }
-
-  private transaction(work: () => void | boolean): void {
-    this.beginTransaction()
     try {
       const result = work() === false ? 'ROLLBACK' : 'COMMIT'
       this.finishTransaction(result)
@@ -3778,8 +3774,13 @@ export class DurableSessionStore<Body extends JsonValue> {
     this.sampleWrite(timing !== undefined)
     let began = false
     try {
-      this.beginTransaction()
-      began = true
+      const started = this.writeSample ? performance.now() : 0
+      try {
+        this.db.exec('BEGIN IMMEDIATE')
+        began = true
+      } finally {
+        if (this.writeSample) this.beginMs += performance.now() - started
+      }
       slice?.phase('begin')
       const current = this.state()
       if (current.savedSeq !== null && batch.savedSeq <= current.savedSeq)
