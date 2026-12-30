@@ -423,18 +423,11 @@ export const createSessionManagerForKeeper = async (
   const commandLog = (
     sessionId: string,
     commandId: string,
-    countStores = false
-  ) => {
+    countStores?: (count: number) => void
+  ): LogEntry[] => {
     const id = asId(sessionId)
     if (!hasSession(id)) history(sessionId)
-    const saved = host.commandEvents(id, commandId, countStores)
-    const entries: LogEntry[] & { storesOpened?: number } = indexedEntries(
-      id,
-      saved
-    )
-    if (saved.storesOpened !== undefined)
-      entries.storesOpened = saved.storesOpened
-    return entries
+    return indexedEntries(id, host.commandEvents(id, commandId, countStores))
   }
   const nameModel = (provider: string, model: string): NamedModel =>
     options.nameModel?.(provider, model) ??

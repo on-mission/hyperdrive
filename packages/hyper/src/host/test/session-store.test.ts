@@ -32,14 +32,18 @@ const testSession = 'session' as SessionId
 
 test('slow appends report store spans and extended SQLite errors without saved payloads', () => {
   const directory = mkdtempSync(join(testTempRoot(), 'hyper-write-spans-'))
-  const store = DurableSessionStore.create(directory, {
-    sessionId: testSession,
-    providerId: 'fake',
-    bodyVersion: 1,
-    settings: {},
-    incarnation,
-    declaredTools: { tools: [], hash: 'empty' }
-  })
+  const store = DurableSessionStore.create(
+    directory,
+    {
+      sessionId: testSession,
+      providerId: 'fake',
+      bodyVersion: 1,
+      settings: {},
+      incarnation,
+      declaredTools: { tools: [], hash: 'empty' }
+    },
+    true
+  )
   const report = vi.fn()
   const clock = vi.spyOn(performance, 'now')
   try {

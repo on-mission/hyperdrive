@@ -50,6 +50,7 @@ export const createCarryOutReplacement = ({
   context: Pick<
     ChangeContext,
     | 'files'
+    | 'hooks'
     | 'lifecycle'
     | 'nodeBinary'
     | 'providerFor'
@@ -63,7 +64,8 @@ export const createCarryOutReplacement = ({
   forkConversation: Fork
   abandonment: AbandonReplacement
 }) => {
-  const { files, roster, lifecycle, providerFor, runner } = context
+  const { files, hooks, roster, lifecycle, providerFor, runner } = context
+  const openOptions = hooks.report === undefined ? undefined : { measure: true }
   const { run } = runner
   const { open } = attach
   const { abandonReplacement } = abandonment
@@ -86,8 +88,12 @@ export const createCarryOutReplacement = ({
       await stat(join(directory, 'session.sqlite')).catch(() => null)
     )?.isFile()
     const store = exists
-      ? DurableSessionStore.open<JsonValue>(directory)
-      : DurableSessionStore.create<JsonValue>(directory, plan.definition)
+      ? DurableSessionStore.open<JsonValue>(directory, openOptions)
+      : DurableSessionStore.create<JsonValue>(
+          directory,
+          plan.definition,
+          hooks.report !== undefined
+        )
     let keeper: KeeperClient | undefined
     try {
       if (plan.resume !== undefined && store.state().resumeBase === undefined)

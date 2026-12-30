@@ -33,6 +33,7 @@ test('a failed candidate-spawned write closes the unregistered candidate', async
     }
     const { trackReplacement } = createCarryOutReplacement({
       context: {
+        hooks: {},
         lifecycle: {
           signal: () => signal,
           phase: () => 'releasing',

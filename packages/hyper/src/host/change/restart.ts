@@ -54,6 +54,7 @@ export const createRestart = ({
   launchAgent: LaunchAgent
 }) => {
   const { files, hooks, lifecycle, roster, providerFor, runner } = context
+  const openOptions = hooks.report === undefined ? undefined : { measure: true }
   const { run } = runner
   function restartAgent(input: RestartInput): Promise<AgentResult> {
     return change(input.sessionId, async root => {
@@ -61,11 +62,11 @@ export const createRestart = ({
         await slowWork(hooks.report, 'prepareHistory', input.sessionId, () =>
           files.prepareHistory(input.sessionId, lifecycle.hostSignal())
         )
-      const index = DurableSessionStore.open<JsonValue>(root)
+      const index = DurableSessionStore.open<JsonValue>(root, openOptions)
       const promotion = index.promotion()
       const directory = files.active(input.sessionId)
       index.close()
-      const store = DurableSessionStore.open<JsonValue>(directory)
+      const store = DurableSessionStore.open<JsonValue>(directory, openOptions)
       let running = false
       let restarted = false
       try {

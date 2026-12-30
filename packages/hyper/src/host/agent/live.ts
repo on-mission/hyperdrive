@@ -187,6 +187,7 @@ export const createAgentRunner = ({
   nodeBinary: string
   goalReplies: GoalReplies
 }) => {
+  const openOptions = hooks.report === undefined ? undefined : { measure: true }
   const createLive = ({
     store,
     keeper,
@@ -558,14 +559,14 @@ export const createAgentRunner = ({
     await keeper.acquire(maxEpochSeen + 1, protocolVersion)
     const { durableSeq } = await keeper.identify()
     const save = async (): Promise<Failed | null> => {
-      let store = DurableSessionStore.open<JsonValue>(directory)
+      let store = DurableSessionStore.open<JsonValue>(directory, openOptions)
       try {
         const { savedSeq } = store.state()
         if (durableSeq === null || durableSeq <= (savedSeq ?? -1)) return null
         if (store.pendingHistoryRepairs().includes('grok-finished-tools')) {
           store.close()
           await files.prepareHistory(sessionId, lifecycle.hostSignal())
-          store = DurableSessionStore.open<JsonValue>(directory)
+          store = DurableSessionStore.open<JsonValue>(directory, openOptions)
         }
         const live = createLive({
           store,

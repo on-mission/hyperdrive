@@ -562,26 +562,28 @@ class SessionDatabase extends DatabaseSync {
   device?: number
   inode?: number
 }
-const openStoreFile = (file: string): SessionDatabase => {
-  const started = performance.now()
-  const db = new SessionDatabase(file, { timeout: storeBusyTimeoutMs })
-  const opened = performance.now()
-  db.openMs = opened - started
+const openStoreFile = (file: string, measure: boolean): DatabaseSync => {
+  const started = measure ? performance.now() : 0
+  const db = measure
+    ? new SessionDatabase(file, { timeout: storeBusyTimeoutMs })
+    : new DatabaseSync(file, { timeout: storeBusyTimeoutMs })
+  const opened = measure ? performance.now() : 0
+  if (db instanceof SessionDatabase) db.openMs = opened - started
   try {
     // Only the default mode changes; a store someone put in WAL stays there.
     const mode = db.prepare('PRAGMA journal_mode').get()?.['journal_mode']
-    db.journalMode = mode
+    if (db instanceof SessionDatabase) db.journalMode = mode
     if (mode === 'delete') {
       db.exec(
         'PRAGMA journal_mode = PERSIST; PRAGMA journal_size_limit = 1048576'
       )
-      db.journalMode = 'persist'
+      if (db instanceof SessionDatabase) db.journalMode = 'persist'
     }
   } catch (error) {
     db.close()
     throw error
   } finally {
-    db.pragmaMs = performance.now() - opened
+    if (db instanceof SessionDatabase) db.pragmaMs = performance.now() - opened
   }
   return db
 }
@@ -612,7 +614,7 @@ export class DurableSessionStore<Body extends JsonValue> {
   readonly ledger: SessionLedger
   readonly directory: string
 
-  private readonly db: SessionDatabase
+  private readonly db: DatabaseSync
   private insertLookup?: StatementSync
   private insertHistory?: StatementSync
   private rawHistoryCodec?: RawHistoryCodec
@@ -625,7 +627,7 @@ export class DurableSessionStore<Body extends JsonValue> {
 
   private constructor(
     directory: string,
-    db: SessionDatabase,
+    db: DatabaseSync,
     definition: SessionDefinition
   ) {
     this.db = db
@@ -689,10 +691,11 @@ export class DurableSessionStore<Body extends JsonValue> {
 
   static create<Body extends JsonValue>(
     directory: string,
-    definition: SessionDefinition
+    definition: SessionDefinition,
+    measure = false
   ): DurableSessionStore<Body> {
     mkdirSync(directory, { recursive: true, mode: 0o700 })
-    const db = openStoreFile(join(directory, 'session.sqlite'))
+    const db = openStoreFile(join(directory, 'session.sqlite'), measure)
     try {
       db.exec(`
         BEGIN;
@@ -769,14 +772,17 @@ export class DurableSessionStore<Body extends JsonValue> {
    */
   static open<Body extends JsonValue>(
     directory: string,
-    options: { migrate?: boolean } = {}
+    options: { migrate?: boolean; measure?: boolean } = {}
   ): DurableSessionStore<Body> {
     const file = join(directory, 'session.sqlite')
-    const started = performance.now()
+    const measured = options.measure === true
+    const started = measured ? performance.now() : 0
     const info = statSync(file)
-    const db = openStoreFile(file)
-    db.device = info.dev
-    db.inode = info.ino
+    const db = openStoreFile(file, measured)
+    if (db instanceof SessionDatabase) {
+      db.device = info.dev
+      db.inode = info.ino
+    }
     try {
       const found = Number(
         db.prepare('PRAGMA user_version').get()?.['user_version']
@@ -831,7 +837,8 @@ export class DurableSessionStore<Body extends JsonValue> {
       db.close()
       throw error
     } finally {
-      db.openMs = performance.now() - started - db.pragmaMs
+      if (db instanceof SessionDatabase)
+        db.openMs = performance.now() - started - db.pragmaMs
     }
   }
 
@@ -1906,16 +1913,16 @@ export class DurableSessionStore<Body extends JsonValue> {
     if (finished) this.updateDeferredView(id, null)
   }
 
-  private writeSample = false
-  private rawInsertMs = 0
-  private mainInsertMs = 0
-  private lookupInsertMs = 0
-  private beginMs = 0
-  private commitMs = 0
-  private writeError: unknown
+  private declare writeSample: boolean | undefined
+  private declare rawInsertMs: number
+  private declare mainInsertMs: number
+  private declare lookupInsertMs: number
+  private declare beginMs: number
+  private declare commitMs: number
+  private declare writeError: unknown
 
-  private sampleWrite(enabled: boolean): void {
-    this.writeSample = enabled
+  private sampleWrite(): void {
+    this.writeSample = true
     this.rawInsertMs = this.mainInsertMs = this.lookupInsertMs = 0
     this.beginMs = this.commitMs = 0
     this.writeError = undefined
@@ -1923,13 +1930,14 @@ export class DurableSessionStore<Body extends JsonValue> {
 
   writeDiagnostics(): string {
     const error = this.writeError
+    const db = this.db instanceof SessionDatabase ? this.db : undefined
     const code =
       error instanceof Error &&
       'errcode' in error &&
       typeof error.errcode === 'number'
         ? ` sqliteExtendedCode=${error.errcode}`
         : ''
-    return `connectionId=${this.db.connectionId} storeDevice=${this.db.device ?? 'unknown'} storeInode=${this.db.inode ?? 'unknown'} journalMode=${this.db.journalMode} openMs=${this.db.openMs.toFixed(1)} pragmaMs=${this.db.pragmaMs.toFixed(1)} beginSqlMs=${this.beginMs.toFixed(1)} rawInsertMs=${this.rawInsertMs.toFixed(1)} mainInsertMs=${this.mainInsertMs.toFixed(1)} lookupInsertMs=${this.lookupInsertMs.toFixed(1)} commitSqlMs=${this.commitMs.toFixed(1)}${code}`
+    return `connectionId=${db?.connectionId ?? 'unknown'} storeDevice=${db?.device ?? 'unknown'} storeInode=${db?.inode ?? 'unknown'} journalMode=${db?.journalMode ?? 'unknown'} openMs=${db?.openMs.toFixed(1) ?? 'unknown'} pragmaMs=${db?.pragmaMs.toFixed(1) ?? 'unknown'} beginSqlMs=${this.beginMs.toFixed(1)} rawInsertMs=${this.rawInsertMs.toFixed(1)} mainInsertMs=${this.mainInsertMs.toFixed(1)} lookupInsertMs=${this.lookupInsertMs.toFixed(1)} commitSqlMs=${this.commitMs.toFixed(1)}${code}`
   }
 
   private transaction(work: () => void | boolean): void {
@@ -3111,7 +3119,7 @@ export class DurableSessionStore<Body extends JsonValue> {
     report?: (diagnostic: Diagnostic) => void
   ): void {
     const start = report === undefined ? 0 : performance.now()
-    this.sampleWrite(report !== undefined)
+    if (report !== undefined) this.sampleWrite()
     try {
       this.transaction(() => {
         const binding = this.definition.incarnation
@@ -3161,13 +3169,14 @@ export class DurableSessionStore<Body extends JsonValue> {
         this.advanceHistory(added.length, added)
       })
     } catch (error) {
-      this.writeError = error
+      if (this.writeSample) this.writeError = error
       throw error
     } finally {
-      this.writeSample = false
       if (report !== undefined) {
+        this.writeSample = false
+        const db = this.db instanceof SessionDatabase ? this.db : undefined
         const syncMs =
-          performance.now() - start + this.db.openMs + this.db.pragmaMs
+          performance.now() - start + (db?.openMs ?? 0) + (db?.pragmaMs ?? 0)
         if (syncMs >= 500) {
           const { sessionId, incarnation } = this.definition
           const endedAt = Date.now()
@@ -3771,7 +3780,7 @@ export class DurableSessionStore<Body extends JsonValue> {
   ): Promise<void> {
     const { unconfirmedSteers = [], ...batch } = input
     const slice = timing?.start()
-    this.sampleWrite(timing !== undefined)
+    if (timing !== undefined) this.sampleWrite()
     let began = false
     try {
       const started = this.writeSample ? performance.now() : 0
@@ -3979,11 +3988,11 @@ export class DurableSessionStore<Body extends JsonValue> {
         latestTools === undefined ? undefined : definition
       )
     } catch (error) {
-      this.writeError = error
+      if (this.writeSample) this.writeError = error
       if (began) this.finishTransaction('ROLLBACK')
       throw error
     } finally {
-      this.writeSample = false
+      if (timing !== undefined) this.writeSample = false
       slice?.end('finishTransaction')
     }
   }

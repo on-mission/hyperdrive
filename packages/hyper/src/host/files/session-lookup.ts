@@ -91,7 +91,7 @@ export const createSessionLookup = (files: SessionFiles) => {
   const commandEvents = (
     sessionId: SessionId,
     commandId: string,
-    countStores = false
+    countStores?: (count: number) => void
   ) =>
     files.withEach(
       sessionId,
