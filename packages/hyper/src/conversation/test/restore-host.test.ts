@@ -1193,14 +1193,14 @@ test.skipIf(process.env['HYPER_RESTORE_MEASURE'] !== '1')(
 )
 
 test('a helper answer sharing a retained answer ID cannot discard the retained answer', async () => {
-  const log = turns(Array.from({ length: 80 }, (_, i) => `message ${i}`))
+  const log = turns(Array.from({ length: 160 }, (_, i) => `message ${i}`))
   const shared = log[2]!.id
   log.splice(
     -1,
     0,
     entry(shared, {
       type: 'text.completed',
-      turnId: 'vendor-80',
+      turnId: 'vendor-160',
       helperId: 'helper',
       text: 'a helper answer inside the discarded turn'
     })
@@ -1213,7 +1213,7 @@ test('a helper answer sharing a retained answer ID cannot discard the retained a
   try {
     const { cut, beforeRows, afterRows } = await compareRestore({
       log,
-      pivot: 80,
+      pivot: 160,
       spacing: 32,
       restoreIndex
     })
