@@ -816,26 +816,20 @@ export const createMessageTail = (
         : Infinity
       let replayWork = 0
       const sourcePages = indexReleases
-        ? wholePages(
-            host.messageTailPages(
-              view,
-              head.cursor,
-              foldThrough,
-              'prepare-slots',
-              {
-                parts: true,
-                rowsPerPage: 8
-              }
-            ),
-            async () => {
-              slice?.end('loadPage')
-              slice = undefined
-              await yieldPage()
-              slice = timing?.start()
+        ? host.messageTailPages(
+            view,
+            head.cursor,
+            foldThrough,
+            'prepare-slots',
+            {
+              parts: true,
+              rowsPerPage: 8
             }
           )
         : pages(view, head.cursor, foldThrough, 'prepare-slots')
-      for await (const page of sourcePages) {
+      // Sequence assignment folds one saved row at a time, so a materialized
+      // page part can be folded and yielded without collecting the next part.
+      for (const page of sourcePages) {
         slice?.phase('loadPage')
         for (const row of page) {
           const layout = rawLayout(view, row)
