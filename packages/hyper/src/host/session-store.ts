@@ -2183,11 +2183,18 @@ export class DurableSessionStore<Body extends JsonValue> {
   }
 
   /** A bounded batch of earliest projected positions for the restore index. */
-  stageRestoreIds(epoch: string, ids: ReadonlyMap<string, number>): void {
+  stageRestoreIds(
+    epoch: string,
+    ids: ReadonlyMap<string, number>,
+    progress: unknown
+  ): void {
     if (this.db.isTransaction)
       throw new Error('The restore index cannot join a history transaction.')
     this.db.exec(`CREATE TABLE IF NOT EXISTS turn_restore_ids (
       key INTEGER PRIMARY KEY, epoch INTEGER NOT NULL, position INTEGER NOT NULL
+    )`)
+    this.db.exec(`CREATE TABLE IF NOT EXISTS turn_restore_progress (
+      id INTEGER PRIMARY KEY CHECK (id = 0), value BLOB NOT NULL
     )`)
     const write = this.db.prepare(`
       INSERT INTO turn_restore_ids VALUES (?, ?, ?)
@@ -2200,10 +2207,35 @@ export class DurableSessionStore<Body extends JsonValue> {
     try {
       for (const [id, position] of ids)
         write.run(restoreKey(id), generation, position)
+      this.db
+        .prepare('INSERT OR REPLACE INTO turn_restore_progress VALUES (0, ?)')
+        .run(serialize(progress))
       this.db.exec('COMMIT')
     } catch (error) {
       this.db.exec('ROLLBACK')
       throw error
+    }
+  }
+
+  restoreIdsProgress(): unknown {
+    try {
+      for (const name of ['turn_restore_ids', 'turn_restore_progress'])
+        if (
+          !this.db
+            .prepare(
+              "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?"
+            )
+            .get(name)
+        )
+          return undefined
+      const row = this.db
+        .prepare('SELECT value FROM turn_restore_progress WHERE id = 0')
+        .get()
+      return row?.['value'] == null
+        ? undefined
+        : deserialize(row['value'] as Uint8Array)
+    } catch {
+      return undefined
     }
   }
 

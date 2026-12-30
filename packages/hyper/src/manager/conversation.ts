@@ -73,6 +73,10 @@ export const conversationMethods = (options: {
   reportRejectedEvent(message: string, entryId: string): void
 }): ConversationMethods => {
   const { host } = options
+  const readHost = {
+    ...host,
+    requestTurnIndex: (id: SessionId) => options.requestTurnIndex?.(id)
+  }
   const operations = {
     catalogue: options.catalogue,
     nameModel: options.nameModel,
@@ -304,7 +308,7 @@ export const conversationMethods = (options: {
             input.sessionId as SessionId
           )
           yield* readTurns(
-            host,
+            readHost,
             input,
             options.nameModel,
             options.reportRejectedEvent,
@@ -327,7 +331,7 @@ export const conversationMethods = (options: {
           )
           return {
             ...(await readConversation(
-              host,
+              readHost,
               input,
               options.nameModel,
               options.reportRejectedEvent,
@@ -384,7 +388,7 @@ export const conversationMethods = (options: {
     summarizeRange: input =>
       mutating(
         input.sessionId,
-        signal => summarizeRange(host, input, summaryOptions(signal)),
+        signal => summarizeRange(readHost, input, summaryOptions(signal)),
         input.signal
       ),
     switchSession: ({ signal, ...input }) =>

@@ -27,6 +27,7 @@ import {
 } from './turn-index.js'
 import {
   extendTurnIndex,
+  foregroundTurnIndex,
   readTurnWindow,
   type TurnIndexDiagnostic,
   type TurnReadWindow,
@@ -143,7 +144,8 @@ type Host = Pick<
       ReturnType<typeof createKeeperHost>,
       'readTurnIndexRow' | 'saveTurnIndex'
     >
-  >
+  > & { requestTurnIndex?(sessionId: SessionId): void }
+
 type Names = (provider: string, model: string) => NamedModel
 
 type Positioned = {
@@ -261,7 +263,11 @@ export async function* readTurns(
     readTurnIndexRow !== undefined &&
     saveTurnIndex !== undefined
   ) {
-    const indexing = { ...host, readTurnIndexRow, saveTurnIndex }
+    const indexing = foregroundTurnIndex({
+      ...host,
+      readTurnIndexRow,
+      saveTurnIndex
+    })
     const options = {
       name,
       ...(input.signal === undefined ? {} : { signal: input.signal })
@@ -284,7 +290,7 @@ export async function* readTurns(
                 input.below === undefined
                   ? { toTurn: turn }
                   : { fromTurn: turn },
-                { ...options, at }
+                { ...options, at, head }
               )
         }
       )

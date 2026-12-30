@@ -443,11 +443,17 @@ export const createKeeperHost = (options: KeeperHostOptions) => {
       rows: readonly { id: number; position: number; value: unknown }[],
       fresh: boolean
     ) => files.withIndex(sessionId, store => store.saveTurnIndex(rows, fresh)),
+    readRestoreIdsProgress: (sessionId: SessionId) =>
+      files.withIndex(sessionId, store => store.restoreIdsProgress()),
     stageRestoreIds: (
       sessionId: SessionId,
       epoch: string,
-      ids: ReadonlyMap<string, number>
-    ) => files.withIndex(sessionId, store => store.stageRestoreIds(epoch, ids)),
+      ids: ReadonlyMap<string, number>,
+      progress: unknown
+    ) =>
+      files.withIndex(sessionId, store =>
+        store.stageRestoreIds(epoch, ids, progress)
+      ),
     async hasRestorePrefixIds(
       sessionId: SessionId,
       epoch: string,

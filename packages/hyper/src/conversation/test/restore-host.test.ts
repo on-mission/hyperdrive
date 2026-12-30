@@ -23,6 +23,7 @@ import { summarize } from '../summarize.js'
 import { handoff, switchSession } from '../switch.js'
 import { TurnIndex } from '../turn-index.js'
 import { extendTurnIndex } from '../turn-index-cache.js'
+import { readTurns } from '../turns.js'
 import { entry, reassignedLateSteer, turns } from './history-fixture.js'
 
 const sessionId = 'session-1' as SessionId
@@ -68,6 +69,7 @@ const fakeHost = (
     }
   }))
   const restoreIds = new Map<string, { epoch: string; position: number }>()
+  let restoreIdsProgress: unknown
   const saved = new Map<string, ReplacementPlan>()
   const state = {
     forks: 0,
@@ -96,6 +98,7 @@ const fakeHost = (
       | 'readTurnIndexRow'
       | 'saveTurnIndex'
       | 'stageRestoreIds'
+      | 'readRestoreIdsProgress'
       | 'hasRestorePrefixIds'
     > => ({
     historySnapshot: () => ({
@@ -140,7 +143,9 @@ const fakeHost = (
       if (fresh) table.clear()
       for (const row of rows) table.set(row.id, structuredClone(row.value))
     },
-    stageRestoreIds: (_id, epoch, ids) => {
+    readRestoreIdsProgress: () => structuredClone(restoreIdsProgress),
+    stageRestoreIds: (_id, epoch, ids, progress) => {
+      restoreIdsProgress = structuredClone(progress)
       for (const [key, position] of ids) {
         const previous = restoreIds.get(key)
         restoreIds.set(key, {
@@ -1055,8 +1060,9 @@ const compareRestore = async ({
     )
     const host = fake.open()
     if (restoreIndex !== undefined) {
-      host.stageRestoreIds = (_id, epoch, ids) =>
-        restoreIndex.stageRestoreIds(epoch, ids)
+      host.stageRestoreIds = (_id, epoch, ids, progress) =>
+        restoreIndex.stageRestoreIds(epoch, ids, progress)
+      host.readRestoreIdsProgress = () => restoreIndex.restoreIdsProgress()
       host.hasRestorePrefixIds = async (_id, epoch, before, ids) =>
         restoreIndex.hasRestorePrefixIds(epoch, before, ids)
     }
@@ -1223,6 +1229,89 @@ test('a helper answer sharing a retained answer ID cannot discard the retained a
     expect(afterRows).toBeGreaterThan(beforeRows)
   } finally {
     restoreIndex.close()
+    await rm(directory, { recursive: true })
+  }
+})
+
+test('a foreground range read after 10000 appends does not write either turn index', async () => {
+  const log = turns(Array.from({ length: 80 }, (_, i) => `message ${i}`))
+  const fake = fakeHost(
+    true,
+    log.map(event => [event])
+  )
+  const host = fake.open()
+  const name = (_provider: string, model: string) => unreadModelName(model)
+  const head = await extendTurnIndex(host, sessionId, {
+    repairRestoreIndex: true,
+    every: 32,
+    name
+  })
+  expect(head.restoreIdPositions).toBe(true)
+  fake.appendHistory({
+    entries: Array.from({ length: 10_000 }, (_, i) =>
+      entry(`appended-${i}`, { type: 'notice', message: 'appended' })
+    ) as JsonValue[]
+  })
+  const writeIds = vi.spyOn(host, 'stageRestoreIds')
+  const writeTurnIndex = vi.spyOn(host, 'saveTurnIndex')
+  const requestTurnIndex = vi.fn()
+  const parts = []
+  for await (const part of readTurns(
+    { ...host, requestTurnIndex },
+    { sessionId, fromTurn: TurnId.nth(78), toTurn: TurnId.nth(78) },
+    name
+  ))
+    parts.push(part)
+  expect(parts.some(part => part.kind === 'turn')).toBe(true)
+  expect(writeIds).not.toHaveBeenCalled()
+  expect(writeTurnIndex).not.toHaveBeenCalled()
+  expect(requestTurnIndex).toHaveBeenCalledExactlyOnceWith(sessionId)
+})
+
+test('a parked cold restore build resumes from its durably staged batch', async () => {
+  const log = turns(Array.from({ length: 320 }, (_, i) => `message ${i}`))
+  const fake = fakeHost(
+    true,
+    log.map(event => [event])
+  )
+  const host = fake.open()
+  const directory = await mkdtemp(join(tmpdir(), 'hyper-restore-progress-'))
+  let store = DurableSessionStore.create<JsonValue>(directory, definition)
+  const parked = new Error('Parked the restore index')
+  const name = (_provider: string, model: string) => unreadModelName(model)
+  const options = { repairRestoreIndex: true, every: 64, name }
+  let savedCursor = 0
+  host.readRestoreIdsProgress = () => store.restoreIdsProgress()
+  host.stageRestoreIds = (_id, epoch, ids, progress) => {
+    store.stageRestoreIds(epoch, ids, progress)
+    savedCursor = (progress as { cursor: number | null }).cursor ?? 0
+  }
+  try {
+    await expect(
+      extendTurnIndex(host, sessionId, {
+        ...options,
+        checkBackground: () => {
+          if (savedCursor > 0) throw parked
+        }
+      })
+    ).rejects.toBe(parked)
+    expect(savedCursor).toBe(512)
+    expect(store.restoreIdsProgress()).toMatchObject({
+      cursor: savedCursor,
+      position: savedCursor
+    })
+    store.close()
+    store = DurableSessionStore.open<JsonValue>(directory)
+    const pages = vi.spyOn(host, 'historyPages')
+    const resumed = await extendTurnIndex(host, sessionId, options)
+    expect(pages.mock.calls.map(([, range]) => range?.after?.entry)).toEqual([
+      512
+    ])
+    expect(resumed.restoreIdPositions).toBe(true)
+    expect(resumed.position).toBe(log.length)
+    expect(store.restoreIdsProgress()).toMatchObject({ cursor: log.length })
+  } finally {
+    store.close()
     await rm(directory, { recursive: true })
   }
 })

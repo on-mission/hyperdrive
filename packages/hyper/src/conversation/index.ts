@@ -22,7 +22,7 @@ type ConversationHost = Pick<
       ReturnType<typeof createKeeperHost>,
       'readTurnIndexRow' | 'saveTurnIndex'
     >
-  >
+  > & { requestTurnIndex?(sessionId: SessionId): void }
 
 export const readConversation = async (
   host: ConversationHost,

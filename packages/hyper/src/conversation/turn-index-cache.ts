@@ -77,7 +77,37 @@ type Host = Pick<
   | 'readTurnIndexRow'
   | 'saveTurnIndex'
 > &
-  Partial<Pick<ReturnType<typeof createKeeperHost>, 'stageRestoreIds'>>
+  Partial<
+    Pick<
+      ReturnType<typeof createKeeperHost>,
+      'stageRestoreIds' | 'readRestoreIdsProgress'
+    >
+  > & { requestTurnIndex?(sessionId: SessionId): void }
+/** Foreground range preparation can consult the published cache and fold
+ * an appended suffix, while keeping any new rows local to the request. */
+export const foregroundTurnIndex = (host: Host): Host => {
+  const {
+    stageRestoreIds: _stage,
+    readRestoreIdsProgress: _readProgress,
+    ...reads
+  } = host
+  const rows = new Map<number, unknown>()
+  let fresh = false
+  return {
+    ...reads,
+    readTurnIndexRow: (id, row) =>
+      rows.has(row) || fresh ? rows.get(row) : host.readTurnIndexRow(id, row),
+    saveTurnIndex: (id, saved, replace) => {
+      if (replace) {
+        rows.clear()
+        fresh = true
+      }
+      for (const row of saved) rows.set(row.id, row.value)
+      host.requestTurnIndex?.(id)
+    }
+  }
+}
+
 type Names = (provider: string, model: string) => NamedModel
 
 type Segment = { incarnation: string | null; base: number; last: number }
@@ -276,12 +306,14 @@ const cachedRow = <T>(read: () => T): T | undefined => {
 type RestoreTurnIndexHead = TurnIndexHead &
   Required<Pick<TurnIndexHead, 'restoreItems' | 'restoreAmbiguousMessages'>>
 
-const restoreIndexReady = (head: TurnIndexHead): head is RestoreTurnIndexHead =>
+const hasRestoreMetadata = (head: TurnIndexHead) =>
   Array.isArray(head.restoreItems) &&
   Array.isArray(head.restoreAmbiguousMessages) &&
-  head.restoreIdPositions === true &&
   head.cuts.every(cut => cut.explicit) &&
   head.turns.every(turn => typeof turn.startId === 'string')
+
+const restoreIndexReady = (head: TurnIndexHead): head is RestoreTurnIndexHead =>
+  head.restoreIdPositions === true && hasRestoreMetadata(head)
 
 /** Read an exact published head without extending or rebuilding it. */
 export const currentTurnIndex = (host: Host, { view }: SnapshotRead) =>
@@ -326,16 +358,26 @@ export const extendTurnIndex = async (
   const { view, check } = at
   const current = segmentsOf(view)
   const stored = asHead(host.readTurnIndexRow(id, 0))
+  // A forced repair invalidates an already-published proof. An unfinished
+  // background scan leaves its prepared turn head available for the retry.
+  const rebuild =
+    options.rebuild &&
+    (options.repairRestoreIndex !== true || stored?.restoreIdPositions === true)
   const usable =
     stored !== undefined &&
-    !options.rebuild &&
+    !rebuild &&
     stored.epoch === view.epoch &&
     stored.model === modelOf(view) &&
-    (!options.repairRestoreIndex || restoreIndexReady(stored)) &&
+    (!options.repairRestoreIndex || hasRestoreMetadata(stored)) &&
     prefixOf(stored.segments, current)
       ? stored
       : undefined
-  if (usable !== undefined && same(usable.segments, current)) return usable
+  const withRestoreIds = (head: TurnIndexHead) =>
+    options.repairRestoreIndex === true && head.restoreIdPositions !== true
+      ? prepareRestoreIds(host, at, head, options, rebuild === true)
+      : head
+  if (usable !== undefined && same(usable.segments, current))
+    return withRestoreIds(usable)
   const tail = asCheckpoint(host.readTurnIndexRow(id, TAIL_ROW))
   // The tail is the head's own end. Anything else (a gap, a torn write)
   // falls back to the last real checkpoint.
@@ -388,7 +430,7 @@ export const extendTurnIndex = async (
     ],
     resumed === undefined || run === 'from-start'
   )
-  return result.head
+  return withRestoreIds(result.head)
 }
 
 const feed = async (
@@ -401,7 +443,6 @@ const feed = async (
     name: Names
     signal?: AbortSignal
     checkBackground?: () => void
-    repairRestoreIndex?: boolean
   }
 ): Promise<
   | 'from-start'
@@ -485,16 +526,6 @@ const feed = async (
   )
     snapshotSettings = resumed.head.settings
   /** Where each entry fed in this pass lies, and which ended a turn. */
-  // Only the restore preparation job starts this side index. Once present,
-  // incremental turn-index extensions keep it current alongside their head.
-  const stageIds =
-    host.stageRestoreIds !== undefined &&
-    (resumed === undefined
-      ? options.repairRestoreIndex === true
-      : resumed.head.restoreIdPositions === true)
-      ? host.stageRestoreIds
-      : undefined
-  const restoreIds = new Map<string, number>()
   const fed = new Map<string, number>()
   const completed = new Set<string>()
   const startedAt: [TurnId, number, string][] = []
@@ -511,13 +542,6 @@ const feed = async (
     checkpoint => checkpoint.position <= position
   )
   const slice = timeSlice()
-  const flushRestoreIds = () => {
-    if (stageIds === undefined || restoreIds.size === 0) return
-    check()
-    options.checkBackground?.()
-    stageIds(sessionId, view.epoch, restoreIds)
-    restoreIds.clear()
-  }
   const pages = host.historyPages(view, {
     raw: false,
     ...(cursor === null ? {} : { after: { entry: cursor, eventIndex: null } })
@@ -580,13 +604,6 @@ const feed = async (
               seenMessageKeys.add(key)
             }
           }
-          if (stageIds !== undefined && !restoreIds.has(entry.id)) {
-            restoreIds.set(entry.id, position)
-            if (restoreIds.size === 512) {
-              flushRestoreIds()
-              await slice()
-            }
-          }
           fed.set(entry.id, position)
           if (entry.type === 'turn.completed') completed.add(entry.id)
           turnIndex.push(entry)
@@ -630,7 +647,6 @@ const feed = async (
   } finally {
     pages.return(undefined)
   }
-  flushRestoreIds()
   const settled = openIndex(view.definition.incarnation)
   const spans = new Map<TurnId, TurnSpan>(
     (resumed?.head.turns ?? []).map(span => [span.id, { ...span }])
@@ -776,7 +792,6 @@ const feed = async (
           restoreItems,
           restoreAmbiguousMessages: [...restoreAmbiguousMessages].sort()
         }),
-    ...(stageIds === undefined ? {} : { restoreIdPositions: true }),
     checkpoints,
     messages: [...bound].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)),
     tail: { row: TAIL_ROW, position, cursor },
@@ -788,6 +803,99 @@ const feed = async (
       : {})
   }
   return { head, rows, tail: { position, value: tailValue } }
+}
+
+type RestoreIdProgress = {
+  logic: typeof TURN_INDEX_LOGIC
+  epoch: string
+  segments: Segment[]
+  cursor: number | null
+  position: number
+  projection: ReturnType<typeof createHistoryProjection>
+}
+
+/** Build the ID proof separately from the published turn head. The proof
+ * needs only projected IDs, so its durable cursor carries no turn bodies
+ * or accumulated index metadata. Each batch and cursor commit together. */
+const prepareRestoreIds = async (
+  host: Host,
+  { view, check }: SnapshotRead,
+  head: TurnIndexHead,
+  options: { checkBackground?: () => void; signal?: AbortSignal },
+  rebuild: boolean
+): Promise<TurnIndexHead> => {
+  const { stageRestoreIds, readRestoreIdsProgress } = host
+  if (stageRestoreIds === undefined || readRestoreIdsProgress === undefined)
+    return head
+  const id = view.sessionId
+  const saved = rebuild ? undefined : readRestoreIdsProgress(id)
+  const progress =
+    isObject(saved) &&
+    saved['logic'] === TURN_INDEX_LOGIC &&
+    saved['epoch'] === view.epoch &&
+    Array.isArray(saved['segments']) &&
+    prefixOf(saved['segments'] as Segment[], head.segments) &&
+    typeof saved['position'] === 'number' &&
+    saved['position'] <= head.position &&
+    (saved['cursor'] === null ||
+      (typeof saved['cursor'] === 'number' &&
+        head.cursor !== null &&
+        saved['cursor'] <= head.cursor)) &&
+    isObject(saved['projection'])
+      ? (saved as RestoreIdProgress)
+      : undefined
+  let cursor = progress?.cursor ?? null
+  let position = progress?.position ?? 0
+  const projection = progress?.projection ?? createHistoryProjection()
+  const slice = timeSlice()
+  const fence = () => {
+    options.signal?.throwIfAborted()
+    check()
+    options.checkBackground?.()
+  }
+  const commitBatch = (ids: ReadonlyMap<string, number>) => {
+    fence()
+    stageRestoreIds(id, view.epoch, ids, {
+      logic: TURN_INDEX_LOGIC,
+      epoch: view.epoch,
+      segments: head.segments,
+      cursor,
+      position,
+      projection
+    } satisfies RestoreIdProgress)
+  }
+  // Clear an obsolete proof before starting a repair of an existing index.
+  // Once seeded, a park can simply use the last committed batch.
+  if (progress === undefined) commitBatch(new Map())
+  const ids = new Map<string, number>()
+  let stagedThrough = cursor
+  for (const page of host.historyPages(view, {
+    raw: false,
+    ...(cursor === null ? {} : { after: { entry: cursor, eventIndex: null } })
+  })) {
+    fence()
+    for (const entry of projectHistory(
+      id,
+      { ...view, entries: page },
+      projection
+    ).entries) {
+      if (!ids.has(entry.id)) ids.set(entry.id, position)
+      position++
+    }
+    cursor = page.at(-1)?.cursor.entry ?? cursor
+    if (ids.size >= 512 || (cursor ?? 0) - (stagedThrough ?? 0) >= 512) {
+      commitBatch(ids)
+      ids.clear()
+      stagedThrough = cursor
+    }
+    await slice()
+  }
+  if (cursor !== stagedThrough) commitBatch(ids)
+  if (position !== head.position || cursor !== head.cursor) return head
+  fence()
+  const published = { ...head, restoreIdPositions: true as const }
+  host.saveTurnIndex(id, [{ id: 0, position, value: published }], false)
+  return published
 }
 
 /** A part of the log a bounded turn read needs, read from a checkpoint. */
@@ -1106,7 +1214,7 @@ export const tryTurnWindow = async (
   }
 ): Promise<TurnReadWindow | undefined> => {
   try {
-    return await readTurnWindow(host, sessionId, range, {
+    return await readTurnWindow(foregroundTurnIndex(host), sessionId, range, {
       name: options.name,
       ...(options.signal === undefined ? {} : { signal: options.signal })
     })
