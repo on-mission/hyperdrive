@@ -1,12 +1,4 @@
-import {
-  chmod,
-  mkdir,
-  mkdtemp,
-  rm,
-  stat,
-  symlink,
-  writeFile
-} from 'node:fs/promises'
+import { mkdir, mkdtemp, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, expect, test, vi } from 'vitest'
@@ -20,12 +12,37 @@ import { grokHistory } from '../history.js'
 import { GrokModelId } from '../model-id.js'
 
 const usageReads = vi.hoisted(() => ({ n: 0 }))
+/** Per-path filesystem replies that do not depend on the host. */
+const fsScript = vi.hoisted(() => ({
+  statCode: new Map<string, string>(),
+  readCode: new Map<string, string>(),
+  ctimeMs: new Map<string, number>()
+}))
 vi.mock('node:fs/promises', async () => {
   const actual =
     await vi.importActual<typeof import('node:fs/promises')>('node:fs/promises')
+  const errno = (code: string) => {
+    const error = new Error(code) as NodeJS.ErrnoException
+    error.code = code
+    return error
+  }
   return {
     ...actual,
+    stat: async (path: unknown, options?: unknown) => {
+      const code = fsScript.statCode.get(String(path))
+      if (code !== undefined) throw errno(code)
+      const info = await actual.stat(path as never, options as never)
+      const ctimeMs = fsScript.ctimeMs.get(String(path))
+      if (ctimeMs === undefined) return info
+      return Object.create(Object.getPrototypeOf(info), {
+        ...Object.getOwnPropertyDescriptors(info),
+        ctimeMs: { value: ctimeMs, enumerable: true },
+        ctime: { value: new Date(ctimeMs), enumerable: true }
+      })
+    },
     readFile: (path: unknown, options?: unknown) => {
+      const code = fsScript.readCode.get(String(path))
+      if (code !== undefined) return Promise.reject(errno(code))
       if (String(path).endsWith('usage.json')) usageReads.n += 1
       return actual.readFile(path as never, options as never)
     }
@@ -37,6 +54,9 @@ beforeEach(async () => {
   home = await mkdtemp(join(tmpdir(), 'grok-history-'))
 })
 afterEach(async () => {
+  fsScript.statCode.clear()
+  fsScript.readCode.clear()
+  fsScript.ctimeMs.clear()
   await rm(home, { recursive: true, force: true })
 })
 
@@ -228,9 +248,9 @@ test('a summary stat error still counts a turn that names its model', async () =
   const folder = join(home, 'sessions', '%2Fwork%2Fdemo', 'parent')
   await session('parent', [turn('2026-12-20T10:00:00.000Z', 100)])
   const summary = join(folder, 'summary.json')
-  await rm(summary)
-  // Points at itself, so stat fails with ELOOP rather than a missing file.
-  await symlink('summary.json', summary)
+  // A symlink loop fails stat with ELOOP. The mock stands in for that.
+  fsScript.statCode.set(summary, 'ELOOP')
+  fsScript.readCode.set(summary, 'ELOOP')
   usageReads.n = 0
   const first = await readCached()
   expect(first.sources[0]).toMatchObject({
@@ -254,9 +274,10 @@ test('a usage file whose ctime changed is read again', async () => {
   const first = await readCached()
   expect(usageReads.n).toBe(1)
   const before = await stat(path)
-  await chmod(path, (before.mode & 0o777) ^ 0o020)
+  // ctime moves. Size and mtime stay, which a mode change does not promise.
+  fsScript.ctimeMs.set(path, before.ctimeMs + 5)
   const after = await stat(path)
-  expect(after.ctimeMs).not.toBe(before.ctimeMs)
+  expect(after.ctimeMs).toBe(before.ctimeMs + 5)
   expect(after.mtimeMs).toBe(before.mtimeMs)
   expect(after.size).toBe(before.size)
   const reread = await readCached()

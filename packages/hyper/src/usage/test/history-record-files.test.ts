@@ -1,6 +1,5 @@
 import {
   appendFile,
-  chmod,
   mkdir,
   mkdtemp,
   rm,
@@ -9,7 +8,7 @@ import {
 } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { afterEach, beforeEach, expect, test } from 'vitest'
+import { afterEach, beforeEach, expect, test, vi } from 'vitest'
 import type { JsonValue } from '../../events/json.js'
 import type { HistoryRecordCache } from '../history.js'
 import {
@@ -18,11 +17,31 @@ import {
   readRecordFiles
 } from '../history-record-files.js'
 
+/** Directories whose `readdir` fails with EACCES, on every platform. */
+const blockedDirs = vi.hoisted(() => new Set<string>())
+
+vi.mock('node:fs/promises', async () => {
+  const actual =
+    await vi.importActual<typeof import('node:fs/promises')>('node:fs/promises')
+  return {
+    ...actual,
+    readdir: (path: unknown, options?: unknown) => {
+      if (blockedDirs.has(String(path))) {
+        const error = new Error('EACCES') as NodeJS.ErrnoException
+        error.code = 'EACCES'
+        return Promise.reject(error)
+      }
+      return actual.readdir(path as never, options as never)
+    }
+  }
+})
+
 let root: string
 beforeEach(async () => {
   root = await mkdtemp(join(tmpdir(), 'record-files-'))
 })
 afterEach(async () => {
+  blockedDirs.clear()
   await rm(root, { recursive: true, force: true })
 })
 
@@ -116,16 +135,36 @@ test('an unreadable workspace keeps only its own cached files', async () => {
     })
   await listed()
   expect([...kept.keys()].sort()).toEqual([stuck, stay, gone].sort())
-  const stuckDir = join(root, 'stuck')
-  await chmod(stuckDir, 0)
-  try {
-    await rm(gone)
-    const { sources } = await listed()
-    expect(sources[0]?.unlistedFolders).toBeGreaterThan(0)
-    expect([...kept.keys()].sort()).toEqual([stuck, stay].sort())
-  } finally {
-    await chmod(stuckDir, 0o700)
-  }
+  blockedDirs.add(join(root, 'stuck'))
+  await rm(gone)
+  const { sources } = await listed()
+  expect(sources[0]?.unlistedFolders).toBeGreaterThan(0)
+  expect([...kept.keys()].sort()).toEqual([stuck, stay].sort())
+})
+
+test('a read error after a successful stat is a failed file', async () => {
+  const path = await file('a')
+  const { cache } = memoryCache()
+  const error = new Error('EACCES') as NodeJS.ErrnoException
+  error.code = 'EACCES'
+  const { sources } = await readRecordFiles({
+    provider: 'demo',
+    folder: root,
+    list: async () => ({ files: [path], unlisted: 0, retain: [] }),
+    fingerprint: async () => 'unused',
+    direct: true,
+    stamp: async () => ({ size: 1, mtimeMs: 1 }),
+    read: async () => {
+      throw error
+    },
+    signal: new AbortController().signal,
+    cache
+  })
+  expect(sources[0]).toMatchObject({
+    files: 1,
+    unreadableFiles: 0,
+    failedFiles: 1
+  })
 })
 
 test('other work runs between cached files, and can cancel the read', async () => {

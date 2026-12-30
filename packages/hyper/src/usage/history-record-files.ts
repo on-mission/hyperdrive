@@ -192,17 +192,11 @@ export const readRecordFiles = async (input: {
           const read = await input.read(path, input.signal, stamp)
           if (read.fromCache) report.filesFromCache += 1
           found = read
-        } catch (cause) {
+        } catch {
           HistoryCache.throwIfCancelled(input.signal)
-          // A system error carries a code. Anything else is our own.
-          if (
-            typeof cause === 'object' &&
-            cause !== null &&
-            'code' in cause &&
-            typeof cause.code === 'string'
-          )
-            report.unreadableFiles += 1
-          else report.failedFiles += 1
+          // The stat succeeded. A later read error, including EACCES, is a
+          // failed file, as on the fingerprint path.
+          report.failedFiles += 1
           input.cache?.delete(path)
           continue
         }
