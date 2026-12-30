@@ -1467,11 +1467,16 @@ test('root idle sweep parks and deletes legacy orphans in small yielded batches'
   }
   void setImmediate().then(advance)
   const parked = Promise.withResolvers<void>()
+  const swept = Promise.withResolvers<void>()
   let unblock: (() => void) | undefined
   const deletes = vi
     .spyOn(MessageTailStore.prototype, 'sweepLegacyPayloads')
     .mockImplementation(function (this: MessageTailStore, after) {
-      if (this.slot !== 0) return sweep.call(this, after)
+      if (this.slot !== 0) {
+        const next = sweep.call(this, after)
+        if (next === undefined) swept.resolve()
+        return next
+      }
       const start = process.threadCpuUsage()
       const next = sweep.call(this, after)
       const elapsed = process.threadCpuUsage(start)
@@ -1494,14 +1499,13 @@ test('root idle sweep parks and deletes legacy orphans in small yielded batches'
     expect(passes).toBe(1)
     unblock?.()
     unblock = undefined
-    await expect.poll(orphanCount).toBe(0)
-    await expect
-      .poll(() =>
-        host.withRecent(sessionId, store =>
-          store.messageTailIndex().other().hasHead()
-        )
+    await swept.promise
+    expect(orphanCount()).toBe(0)
+    expect(
+      host.withRecent(sessionId, store =>
+        store.messageTailIndex().other().hasHead()
       )
-      .toBe(false)
+    ).toBe(false)
     expect(passes).toBeGreaterThanOrEqual(64)
     expect(longest).toBeLessThan(35)
     expect(
