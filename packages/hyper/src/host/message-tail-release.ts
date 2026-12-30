@@ -2,6 +2,8 @@ import type { DatabaseSync } from 'node:sqlite'
 import { setImmediate } from 'node:timers/promises'
 import type { SharedEntry } from '../events/schema.js'
 
+export class UnreadableMessageTail extends Error {}
+
 export const releaseReplayRows = 512
 export const releasePayloadChunk = 128 * 1024
 
@@ -12,6 +14,10 @@ export type TailRelease = {
   mode: 'inline' | 'raw' | 'replay' | 'payload'
   value: Uint8Array | null
   provider: string | null
+  checkpoint?: number
+  source?: number
+  offset?: number
+  size?: number
 }
 
 export type ReleasePublication = {
@@ -22,7 +28,7 @@ export type ReleasePublication = {
 
 /** Entries in the active slot are visible only up to its published row end. */
 export class MessageTailReleases {
-  private readonly db: DatabaseSync
+  protected readonly db: DatabaseSync
   private readonly prefix: string
 
   constructor(db: DatabaseSync, prefix: string) {
@@ -30,11 +36,15 @@ export class MessageTailReleases {
     this.prefix = prefix
   }
 
-  private prepare(statement: string) {
-    return this.db.prepare(statement.replaceAll('message_tail_', this.prefix))
+  protected sql(statement: string): string {
+    return statement.replaceAll('message_tail_', this.prefix)
   }
 
-  private get exists(): boolean {
+  protected prepare(statement: string) {
+    return this.db.prepare(this.sql(statement))
+  }
+
+  protected get exists(): boolean {
     return (
       this.db
         .prepare(
@@ -73,12 +83,18 @@ export class MessageTailReleases {
     return row === undefined ? undefined : Number(row['through'])
   }
 
-  publishedThrough(): number | undefined {
+  published(): { epoch: string; through: number } | undefined {
     if (!this.exists) return undefined
     const row = this.prepare(
-      'SELECT through FROM message_tail_release_progress WHERE id = 1'
+      'SELECT epoch, through FROM message_tail_release_progress WHERE id = 1'
     ).get()
-    return row === undefined ? undefined : Number(row['through'])
+    return row === undefined
+      ? undefined
+      : { epoch: String(row['epoch']), through: Number(row['through']) }
+  }
+
+  publishedThrough(): number | undefined {
+    return this.published()?.through
   }
 
   /** Only the prefix covered by the published bound is visible to readers. */

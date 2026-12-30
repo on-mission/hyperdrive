@@ -8,8 +8,10 @@ import type { SequencedProjectionCheckpoint } from '../events/sequenced-projecti
 import {
   MessageTailReleases,
   type ReleasePublication,
-  type TailRelease
+  type TailRelease,
+  UnreadableMessageTail
 } from './message-tail-release.js'
+import { PackedReleases } from './packed-releases.js'
 import { messageTailSchema } from './store-migrations/12-message-tail.js'
 
 export type TailRawSlot = {
@@ -54,7 +56,7 @@ export type TailMessage = TailPosition & {
 
 type MessageType = TailMessage['type']
 
-export class UnreadableMessageTail extends Error {}
+export { UnreadableMessageTail }
 
 const positions = (value: MessageTailPositions | undefined): boolean =>
   value != null &&
@@ -80,12 +82,18 @@ const checkpoint = (value: MessageTailPoint | undefined): boolean =>
           value.sequence.lastSeq <= value.sequence.through)) &&
       typeof value.sequence.overflow === 'boolean'))
 
-export const releaseCoverageSlot = 2
-export type MessageTailSlot = 0 | 1 | typeof releaseCoverageSlot
+export const legacyReleaseCoverageSlot = 2
+export const releaseCoverageSlot = 3
+export type MessageTailSlot =
+  | 0
+  | 1
+  | typeof legacyReleaseCoverageSlot
+  | typeof releaseCoverageSlot
 const prefixes = {
   0: 'message_tail_',
   1: 'message_tail_next_',
-  [releaseCoverageSlot]: 'message_tail_typed_'
+  [legacyReleaseCoverageSlot]: 'message_tail_typed_',
+  [releaseCoverageSlot]: 'message_tail_packed_v1_'
 } as const
 const prefix = (slot: MessageTailSlot) => prefixes[slot]
 const trimRows = 128
@@ -150,7 +158,9 @@ export class MessageTailStore {
   }
 
   releases(): MessageTailReleases {
-    return new MessageTailReleases(this.db, prefix(this.slot))
+    return this.slot === releaseCoverageSlot
+      ? new PackedReleases(this.db, prefix(this.slot))
+      : new MessageTailReleases(this.db, prefix(this.slot))
   }
 
   retired(): MessageTailSlot | undefined {
@@ -545,7 +555,51 @@ export class MessageTailStore {
   invalidateForRepair(): void {
     this.invalidateHead()
     this.other().invalidateHead()
+    this.at(legacyReleaseCoverageSlot).invalidateHead()
     this.at(releaseCoverageSlot).invalidateHead()
+  }
+
+  /** Keep the ordinary tail and its checkpoints while retiring its release cache. */
+  retireLegacyReleases(): boolean {
+    const coverage = this.at(releaseCoverageSlot).releases().published()
+    if (coverage === undefined) return false
+    for (const slot of [0, 1, legacyReleaseCoverageSlot] as const) {
+      const legacy = this.at(slot).releases()
+      const published = legacy.published()
+      const table = 'message_tail_packed_v1_retirement'
+      const pending =
+        this.exists(table) &&
+        this.db.prepare(`SELECT 1 FROM ${table} WHERE slot = ?`).get(slot) !==
+          undefined
+      if (published === undefined && !pending) continue
+      if (
+        published !== undefined &&
+        (published.epoch !== coverage.epoch ||
+          published.through > coverage.through)
+      )
+        continue
+      this.transaction(() => {
+        if (!pending) {
+          this.db.exec(
+            `CREATE TABLE IF NOT EXISTS ${table} (slot INTEGER PRIMARY KEY)`
+          )
+          this.db.prepare(`INSERT INTO ${table} VALUES (?)`).run(slot)
+        }
+        legacy.invalidate()
+        if (!legacy.trimUnpublished())
+          this.db.prepare(`DELETE FROM ${table} WHERE slot = ?`).run(slot)
+      })
+      return true
+    }
+    return false
+  }
+
+  trimUnpublishedReleases(): boolean {
+    let more = false
+    this.transaction(() => {
+      more = this.releases().trimUnpublished()
+    })
+    return more
   }
 
   /** Remove at most one batch from each retired or abandoned table. */
