@@ -1845,21 +1845,27 @@ test.each([
   )
   const tail = reader()
   const snapshot = view()
-  const parked = Promise.withResolvers<void>()
+  const swept = Promise.withResolvers<void>()
+  const sweep = MessageTailStore.prototype.sweepLegacyPayloads
+  const legacy = vi
+    .spyOn(MessageTailStore.prototype, 'sweepLegacyPayloads')
+    .mockImplementation(function (this: MessageTailStore, after) {
+      const next = sweep.call(this, after)
+      if (this.slot === 1 && next === undefined) swept.resolve()
+      return next
+    })
+  const parks = Array.from({ length: 3 }, () => Promise.withResolvers<string>())
   const published = Promise.withResolvers<void>()
   let unblock: (() => void) | undefined
-  let paused = false
-  let abandoned: string | undefined
+  let pauses = 0
   const save = MessageTailStore.prototype.stagePayload
   const stage = vi
     .spyOn(MessageTailStore.prototype, 'stagePayload')
     .mockImplementation(function (this: MessageTailStore, ...args) {
       save.apply(this, args)
-      if (this.slot !== slot || paused) return
-      paused = true
-      abandoned = args[0]
+      if (this.slot !== slot || pauses === parks.length) return
       unblock = tail.foreground(sessionId)
-      parked.resolve()
+      parks[pauses++]?.resolve(args[0])
     })
   const saveOpen = MessageTailStore.prototype.saveOpen
   const publish = vi
@@ -1874,36 +1880,48 @@ test.each([
       ? tail.readEntries(snapshot, 1, ['message.user'], undefined, false)
       : tail.readPrepared(snapshot, 1, { types: ['message.user'] })
   try {
+    await tail.readEntries(snapshot, 1, ['message.user'], undefined, false)
+    await swept.promise
+    legacy.mockClear()
     if (mode === 'typed') tail.requestReleases(snapshot)
     else tail.firstUse(sessionId)
-    await parked.promise
-    await setImmediate()
-    const parkedStore = new DatabaseSync(join(directory, 'session.sqlite'), {
-      readOnly: true
-    })
-    try {
-      expect(
-        parkedStore
-          .prepare(`SELECT payload FROM ${prefix}payload_ref WHERE cursor = -2`)
-          .get()
-      ).toEqual({ payload: abandoned })
-    } finally {
-      parkedStore.close()
+    const abandoned: string[] = []
+    for (const park of parks) {
+      const key = await park.promise
+      abandoned.push(key)
+      await setImmediate()
+      const parkedStore = new DatabaseSync(join(directory, 'session.sqlite'), {
+        readOnly: true
+      })
+      try {
+        expect(
+          parkedStore
+            .prepare(
+              `SELECT payload FROM ${prefix}payload_ref WHERE cursor = -2`
+            )
+            .get()
+        ).toEqual({ payload: key })
+      } finally {
+        parkedStore.close()
+        unblock?.()
+        unblock = undefined
+      }
     }
-    unblock?.()
-    unblock = undefined
     await published.promise
     await expect.poll(ready).toMatchObject({ entries: [{ id: 'm126' }] })
+    for (let turn = 0; turn < 10; turn++) await setImmediate()
+    expect(legacy).not.toHaveBeenCalled()
 
     const db = new DatabaseSync(join(directory, 'session.sqlite'), {
       readOnly: true
     })
     try {
-      expect(
-        db
-          .prepare(`SELECT 1 FROM ${prefix}payload WHERE payload = ?`)
-          .get(abandoned ?? '')
-      ).toBeUndefined()
+      for (const key of abandoned)
+        expect(
+          db
+            .prepare(`SELECT 1 FROM ${prefix}payload WHERE payload = ?`)
+            .get(key)
+        ).toBeUndefined()
       expect(
         db
           .prepare(`
@@ -1922,7 +1940,93 @@ test.each([
     unblock?.()
     stage.mockRestore()
     publish.mockRestore()
+    legacy.mockRestore()
     await tail.close()
+  }
+})
+
+test('a reopened tail resumes clearing an invalid typed slot without a typed rebuild', async () => {
+  const { append, reader, view, host, directory } = fixture()
+  append('rows', data(Array.from({ length: 64 }, (_, i) => message(i))))
+  const snapshot = view()
+  const first = reader()
+  const point = await first.read(snapshot, 1, {})
+  expect(point).toBeDefined()
+  const withTyped = <T>(use: (store: MessageTailStore) => T) =>
+    host.withRecent(sessionId, root =>
+      use(root.messageTailIndex().at(releaseCoverageSlot))
+    )
+  const chunks = () => {
+    const db = new DatabaseSync(join(directory, 'session.sqlite'), {
+      readOnly: true
+    })
+    try {
+      return db
+        .prepare('SELECT count(*) AS total FROM message_tail_typed_payload')
+        .get()?.['total']
+    } finally {
+      db.close()
+    }
+  }
+  const head = host.withRecent(sessionId, root =>
+    root.messageTailIndex().head()
+  )!
+  withTyped(typed => {
+    typed.ensure()
+    typed.releases().ensure()
+    for (let part = 0; part < 8; part++)
+      typed.stagePayload('old-typed-point', part, Buffer.alloc(1024))
+    typed.save({ ...head, logic: 'outdated' }, [], {
+      messageTailPayload: 'old-typed-point'
+    })
+  })
+  const clear = MessageTailStore.prototype.clearRows
+  const interrupted = Promise.withResolvers<void>()
+  const cleared = Promise.withResolvers<void>()
+  let unblock: (() => void) | undefined
+  let firstBatch = true
+  const batches = vi
+    .spyOn(MessageTailStore.prototype, 'clearRows')
+    .mockImplementation(function (this: MessageTailStore) {
+      const more = clear.call(this)
+      if (this.slot === releaseCoverageSlot) {
+        if (firstBatch) {
+          firstBatch = false
+          unblock = first.foreground(sessionId)
+          interrupted.resolve()
+        } else if (!more) cleared.resolve()
+      }
+      return more
+    })
+  try {
+    first.requestReleases(snapshot)
+    await interrupted.promise
+    expect(withTyped(typed => typed.hasPendingClear())).toBe(true)
+    expect(withTyped(typed => typed.stagedPayload())).toBeUndefined()
+    expect(chunks()).toBe(6)
+  } finally {
+    const closed = first.close()
+    unblock?.()
+    await closed
+  }
+
+  const reopened = reader()
+  try {
+    expect(
+      await reopened.readEntries(
+        snapshot,
+        1,
+        ['message.user'],
+        undefined,
+        false
+      )
+    ).toBeUndefined()
+    await cleared.promise
+    expect(chunks()).toBe(0)
+    expect(withTyped(typed => typed.hasPendingClear())).toBe(false)
+  } finally {
+    batches.mockRestore()
+    await reopened.close()
   }
 })
 

@@ -298,12 +298,20 @@ export const createMessageTail = (
     SessionId,
     { version: string; pending: boolean }
   >()
-  type LegacySweep = { slot: MessageTailSlot; after: number | undefined }
+  type LegacySweep = { slot: 0 | 1; after: number | undefined }
   const sweeps = new Map<SessionId, LegacySweep | null>()
-  const queueSweep = (id: SessionId, abandonedStage = false) => {
-    if (closed || (!abandonedStage && sweeps.has(id))) return
-    sweeps.set(id, { slot: 0, after: undefined })
+  const cleanups = new Map<SessionId, Set<MessageTailSlot>>()
+  const queueCleanup = (id: SessionId, ...slots: MessageTailSlot[]) => {
+    if (closed) return
+    const pending = cleanups.get(id) ?? new Set<MessageTailSlot>()
+    for (const slot of slots) pending.add(slot)
+    cleanups.set(id, pending)
     jobs.request(id)
+  }
+  const queueSweep = (id: SessionId) => {
+    if (closed || sweeps.has(id)) return
+    sweeps.set(id, { slot: 0, after: undefined })
+    queueCleanup(id, 0, 1, releaseCoverageSlot)
   }
   const tailRequested = new Map<SessionId, symbol>()
   const jobs = createHistoryJobScheduler({
@@ -526,7 +534,8 @@ export const createMessageTail = (
     let slice: ReturnType<NonNullable<typeof timing>['start']> | undefined
     let saver: ReturnType<typeof createMessageTailSaver> | undefined
     const through = stableThrough(view)
-    let unfinishedPayload = false
+    let unfinishedPayload: MessageTailSlot | undefined
+    let clearingReleases = false
     try {
       await pause()
       if (!onIdle && !invalid.has(id)) {
@@ -545,7 +554,8 @@ export const createMessageTail = (
           typed.releases().ensure()
           const broken = brokenReleases.get(id)
           if (broken?.pending === true) {
-            typed.invalidate()
+            typed.beginClear()
+            clearingReleases = true
             broken.pending = false
           }
           return
@@ -595,11 +605,11 @@ export const createMessageTail = (
       }
       const staged = write(store => store.stagedPayload())
       if (staged !== undefined) {
-        unfinishedPayload = true
+        unfinishedPayload = slot
         slice?.end('loadHead')
         slice = undefined
         while (write(store => store.discardPayload(staged))) await yieldPage()
-        unfinishedPayload = false
+        unfinishedPayload = undefined
         slice = timing?.start()
       }
       const published = (point: MessageTailHead) => {
@@ -719,10 +729,16 @@ export const createMessageTail = (
           }
         }
       } else {
-        write(store => store.invalidate())
+        if (indexReleases) {
+          if (!clearingReleases) write(store => store.beginClear())
+          clearingReleases = true
+        } else {
+          write(store => store.invalidate())
+        }
         slice?.end('resetIndex')
         slice = undefined
         await clearRows(id, slot, pause)
+        clearingReleases = false
         await pause()
         slice = timing?.start()
         const initial: MessageTailHead = {
@@ -927,7 +943,7 @@ export const createMessageTail = (
           let value: Uint8Array | { messageTailPayload: string } = bytes
           if (bytes.byteLength > chunk) {
             const payload = randomUUID()
-            unfinishedPayload = true
+            unfinishedPayload = slot
             for (let offset = 0; offset < bytes.byteLength; offset += chunk) {
               assertOpen()
               const writeSlice = timing?.start()
@@ -954,7 +970,7 @@ export const createMessageTail = (
               publication(saved.cursor)
             )
           )
-          unfinishedPayload = retired !== undefined
+          unfinishedPayload = retired === undefined ? undefined : slot
           slice?.end('publishCheckpoint')
           slice = undefined
           if (!indexReleases && retire === undefined) published(saved)
@@ -967,7 +983,7 @@ export const createMessageTail = (
               if (!more) break
               await yieldPage()
             }
-            unfinishedPayload = false
+            unfinishedPayload = undefined
           }
           slice = timing?.start()
           head = saved
@@ -1022,7 +1038,8 @@ export const createMessageTail = (
       slice?.end('tailBookkeeping')
       timing?.finish()
       epoch.close()
-      if (unfinishedPayload) queueSweep(id, true)
+      if (unfinishedPayload !== undefined) queueCleanup(id, unfinishedPayload)
+      if (clearingReleases) queueCleanup(id, releaseCoverageSlot)
       await saver?.close()
       if (activeSaver === saver) activeSaver = undefined
     }
@@ -1148,36 +1165,32 @@ export const createMessageTail = (
     return runSweep(id)
   }
 
-  function runSweep(id: SessionId) {
-    try {
-      return sweepLegacy(id)
-    } catch (error) {
-      if (!isParkedHistoryJob(error)) sweeps.delete(id)
-      throw error
-    }
-  }
-
-  function sweepLegacy(id: SessionId): 'idle' | 'again' | void {
+  function runSweep(id: SessionId): 'idle' | 'again' | void {
     const sweep = sweeps.get(id)
-    if (sweep == null) return
+    const cleanup = cleanups.get(id)
+    if (sweep == null && cleanup === undefined) return
     jobs.check(id)
     if (tailRequested.has(id) || releaseRequests.get(id)?.state === 'queued')
       return
     if (!jobs.isQuiet(id)) return 'idle'
 
-    const staged = index(id, store => {
-      const slot = store.at(sweep.slot)
-      const payload = slot.stagedPayload()
-      if (payload === undefined) return false
-      slot.discardPayload(payload)
-      return true
-    })
-    if (staged) return 'again'
-    if (sweep.slot === releaseCoverageSlot) {
-      sweeps.set(id, null)
+    const pending = cleanup?.values().next().value
+    if (pending !== undefined) {
+      const more = index(id, store => {
+        const slot = store.at(pending)
+        if (slot.hasPendingClear()) return slot.clearRows()
+        const payload = slot.stagedPayload()
+        return payload !== undefined && slot.discardPayload(payload)
+      })
+      if (!more) {
+        cleanup?.delete(pending)
+        if (cleanup?.size === 0) cleanups.delete(id)
+      }
+      if (more || cleanups.has(id) || sweep != null) return 'again'
       return
     }
 
+    if (sweep == null) return
     if (sweep.after === undefined) {
       const more = index(id, store => store.at(sweep.slot).sweepLegacyRows())
       if (!more) sweep.after = 0
@@ -1186,8 +1199,10 @@ export const createMessageTail = (
       sweep.after = index(id, store =>
         store.at(sweep.slot).sweepLegacyPayloads(after)
       )
-      if (sweep.after === undefined)
-        sweep.slot = sweep.slot === 0 ? 1 : releaseCoverageSlot
+      if (sweep.after === undefined) {
+        if (sweep.slot === 1) sweeps.set(id, null)
+        else sweep.slot = 1
+      }
     }
     return 'again'
   }
@@ -1825,6 +1840,7 @@ export const createMessageTail = (
       brokenReleases.clear()
       tailRequested.clear()
       sweeps.clear()
+      cleanups.clear()
       const finished = jobs.close()
       await activeSaver?.close()
       await finished
@@ -1858,6 +1874,7 @@ export const createMessageTail = (
       brokenReleases.delete(id)
       tailRequested.delete(id)
       sweeps.delete(id)
+      cleanups.delete(id)
       views.delete(id)
       invalid.delete(id)
     }

@@ -509,6 +509,28 @@ export class MessageTailStore {
     this.transaction(() => this.invalidateHead())
   }
 
+  beginClear(): void {
+    this.transaction(() => {
+      this.invalidateHead()
+      this.db.exec(
+        this.sql(`
+          CREATE TABLE IF NOT EXISTS message_tail_clear (
+            id INTEGER PRIMARY KEY
+          );
+          INSERT OR IGNORE INTO message_tail_clear VALUES (1);
+        `)
+      )
+    })
+  }
+
+  hasPendingClear(): boolean {
+    return (
+      this.exists(prefix(this.slot) + 'clear') &&
+      this.prepare('SELECT 1 FROM message_tail_clear WHERE id = 1').get() !==
+        undefined
+    )
+  }
+
   invalidatePublished(version: string): void {
     this.transaction(() => {
       const active = this.slots()?.['active'] ?? 0
@@ -552,6 +574,8 @@ export class MessageTailStore {
         ).run(limit)
         more ||= result.changes === limit
       }
+      if (!more && this.hasPendingClear())
+        this.prepare('DELETE FROM message_tail_clear WHERE id = 1').run()
     })
     return more
   }
