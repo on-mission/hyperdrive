@@ -1084,7 +1084,7 @@ test('step 6 drops a turn index built before it, so a ranged read sees the compl
     }
   }
   // Brought to the current version first, then given a call as the old fold saved it.
-  ;(await manager()).close()
+  await (await manager()).close()
   const db = new DatabaseSync(file)
   try {
     const bindingId = asAntigravity(db)
