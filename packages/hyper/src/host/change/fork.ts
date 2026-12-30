@@ -16,7 +16,10 @@ export const createFork = (
 ) => {
   const { roster, lifecycle, gates, files, history } = context
   const forkConversation = async (
-    input: {
+    {
+      expected: { epoch, ...expected },
+      ...request
+    }: {
       sessionId: SessionId
       operationId: string
       expected: ConversationExpectation
@@ -25,6 +28,7 @@ export const createFork = (
     },
     insideReplacement = false
   ): Promise<ForkOutcome> => {
+    const input = { ...request, expected }
     const live = roster.get(input.sessionId)
     if (live === undefined || lifecycle.phase() !== 'live')
       return {
@@ -64,6 +68,7 @@ export const createFork = (
       (!insideReplacement && gates.isChanging(input.sessionId)) ||
       requestHoldsSession(live.requests.values()) ||
       live.store.state().activeTurnId !== null ||
+      (epoch !== undefined && history.epoch(input.sessionId) !== epoch) ||
       (!insideReplacement &&
         !unchangedSince({
           history,

@@ -17,6 +17,8 @@ export const unchangedSince = ({
   expected: ConversationExpectation
 }) =>
   incarnation === expected.incarnation &&
+  (expected.epoch === undefined ||
+    history.epoch(sessionId) === expected.epoch) &&
   !conversationChangedSince(
     history.read({
       sessionId,

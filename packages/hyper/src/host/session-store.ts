@@ -142,7 +142,7 @@ export type ConversationExpectation = {
   /** Journal position at planning. Later bookkeeping rows can follow it. */
   historyRevision: number
   /** The history epoch planned from. Checked at admission and never saved. */
-  epoch?: string
+  epoch?: string | undefined
 }
 export type ConversationTarget = Pick<
   SessionDefinition,

@@ -543,7 +543,8 @@ const generateSummary = async (
   // Its admission allows for bookkeeping saved since.
   const expected: ConversationExpectation = {
     incarnation: source.definition.incarnation,
-    historyRevision: source.historyRevision
+    historyRevision: source.historyRevision,
+    epoch: source.epoch
   }
   const prompt = (sliceText?: string) =>
     buildSummarizerPrompt({

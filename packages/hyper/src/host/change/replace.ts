@@ -233,12 +233,11 @@ export const createReplace = ({
         live?.commands.hasInteractiveWork ||
         requestHoldsSession(live?.requests.values()) ||
         (activeTurnId !== null && !rejectedActivePrompt) ||
-        (epoch !== undefined && history.epoch(input.sessionId) !== epoch) ||
         !unchangedSince({
           history,
           sessionId: input.sessionId,
           incarnation: activeStore.definition.incarnation,
-          expected: input.expected
+          expected: { ...input.expected, epoch }
         })
       )
         return {
