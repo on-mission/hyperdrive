@@ -10,6 +10,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, expect, test, vi } from 'vitest'
 import type { JsonValue } from '../../events/json.js'
+import { foregroundRead } from '../../host/time-slice.js'
 import type { HistoryRecordCache } from '../history.js'
 import {
   type FileRecords,
@@ -188,4 +189,35 @@ test('other work runs between cached files, and can cancel the read', async () =
     kind: 'cancelled'
   })
   expect(checked).toHaveLength(1)
+})
+
+test('a message read goes ahead of the check of cached files', async () => {
+  for (const name of ['a', 'b', 'c', 'd', 'e', 'f']) await file(name)
+  const { cache } = memoryCache()
+  await read(cache)
+  const work = (ms: number) => {
+    const from = performance.now()
+    while (performance.now() - from < ms);
+  }
+  let checked = 0
+  const started = Promise.withResolvers<void>()
+  const scan = read({
+    ...cache,
+    get: (path, fingerprint) => {
+      checked++
+      started.resolve()
+      work(12)
+      return cache.get(path, fingerprint)
+    }
+  })
+  await started.promise
+  const { turn } = foregroundRead()
+  for (let step = 0; step < 30; step++) {
+    work(1)
+    await turn()
+  }
+  // At most the file that was already due when the read began.
+  expect(checked).toBeLessThanOrEqual(2)
+  await scan
+  expect(checked).toBe(6)
 })

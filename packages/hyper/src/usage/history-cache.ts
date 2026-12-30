@@ -1,14 +1,11 @@
 import { createHash } from 'node:crypto'
 import { createReadStream } from 'node:fs'
 import { open, readFile } from 'node:fs/promises'
-import {
-  setImmediate as nextTurn,
-  setImmediate as yieldToHost
-} from 'node:timers/promises'
 import { objectify, tryit } from 'radash'
 import { z } from 'zod'
 import { type JsonValue, jsonValueSchema } from '../events/json.js'
 import { HyperFailure } from '../failure.js'
+import { backgroundTurn } from '../host/time-slice.js'
 import type {
   HistoryFileReader,
   HistoryRecord,
@@ -320,7 +317,7 @@ const readCache = async (
     const file = entryOf(value)
     if (file !== null) files[filePath] = file
     if (performance.now() - sliceStart >= 10) {
-      await nextTurn()
+      await backgroundTurn()
       sliceStart = performance.now()
     }
   }
@@ -341,7 +338,7 @@ const cacheText = async (cache: CachedFiles): Promise<string> => {
   let sliceStart = performance.now()
   for (const [filePath, file] of Object.entries(cache.files)) {
     if (performance.now() - sliceStart >= 10) {
-      await nextTurn()
+      await backgroundTurn()
       sliceStart = performance.now()
     }
     parts.push(`${JSON.stringify(filePath)}:${JSON.stringify(storedOf(file))}`)
@@ -506,7 +503,7 @@ const batchYield = (
   let count = 0
   return () => {
     count += 1
-    if (count % 1024 === 0) return yieldToHost().then(checkCancelled)
+    if (count % 1024 === 0) return backgroundTurn().then(checkCancelled)
     return undefined
   }
 }

@@ -2,8 +2,8 @@ import { stat } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
-import { setImmediate as nextTurn } from 'node:timers/promises'
 import { z } from 'zod'
+import { backgroundTurn } from '../../host/time-slice.js'
 import {
   type HistoryFileReader,
   type HistoryRecord,
@@ -154,7 +154,7 @@ export const readCursorStore = async (
       if (rows.length < rowBatch || typeof last !== 'number') break
       after = last
       // No statement is open here, so the SDK's writer is never held up.
-      await nextTurn()
+      await backgroundTurn()
       HistoryCache.throwIfCancelled(signal)
     }
     return { records, malformed }

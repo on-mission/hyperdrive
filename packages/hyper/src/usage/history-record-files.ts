@@ -1,9 +1,9 @@
 import { readdir, stat } from 'node:fs/promises'
 import { isAbsolute, join, relative, sep } from 'node:path'
-import { setImmediate as nextTurn } from 'node:timers/promises'
 import { parallel } from 'radash'
 import { z } from 'zod'
 import type { JsonValue } from '../events/json.js'
+import { backgroundTurn } from '../host/time-slice.js'
 import {
   type HistoryRecord,
   type HistoryRecordCache,
@@ -174,7 +174,7 @@ export const readRecordFiles = async (input: {
     let sliceStart = performance.now()
     for (const [index, path] of listing.files.entries()) {
       if (performance.now() - sliceStart >= 10) {
-        await nextTurn()
+        await backgroundTurn()
         sliceStart = performance.now()
       }
       HistoryCache.throwIfCancelled(input.signal)

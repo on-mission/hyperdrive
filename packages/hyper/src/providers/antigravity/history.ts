@@ -2,10 +2,10 @@ import { lstat, readdir, realpath, stat } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { basename, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
-import { setImmediate as yieldTurn } from 'node:timers/promises'
 import { parallel } from 'radash'
 import { z } from 'zod'
 import type { JsonValue } from '../../events/json.js'
+import { backgroundTurn } from '../../host/time-slice.js'
 import {
   type HistoryRecord,
   type HistoryRecordCache,
@@ -248,7 +248,7 @@ const readDatabase = async (
         const rowId = last['row_id']
         if (typeof rowId !== 'number') throw new Error('Invalid row ID')
         if (stale()) return null
-        await yieldTurn()
+        await backgroundTurn()
         stopIfCancelled()
         if (stale()) return null
         return rowId

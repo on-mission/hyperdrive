@@ -11,11 +11,12 @@ const scanTrace = vi.hoisted(() => ({
   release: [] as Array<() => void>
 }))
 
-vi.mock('node:timers/promises', async importOriginal => {
-  const actual = await importOriginal<typeof import('node:timers/promises')>()
+vi.mock('../../../host/time-slice.js', async importOriginal => {
+  const actual =
+    await importOriginal<typeof import('../../../host/time-slice.js')>()
   return {
     ...actual,
-    setImmediate: (...args: unknown[]) => {
+    backgroundTurn: () => {
       if (scanTrace.holdOnce && scanTrace.armHold) {
         scanTrace.armHold = false
         scanTrace.holdOnce = false
@@ -23,7 +24,7 @@ vi.mock('node:timers/promises', async importOriginal => {
           scanTrace.release.push(resolve)
         })
       }
-      return actual.setImmediate(...(args as []))
+      return actual.backgroundTurn()
     }
   }
 })
