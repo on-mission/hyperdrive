@@ -190,9 +190,12 @@ test.each(
 })
 
 test.each([
-  'saveTurnIndex',
-  'readTurnIndexRow'
-] as const)('when the turn index fails (%s), the read is the whole read and the failure is reported', async failing => {
+  { failing: 'saveTurnIndex', reports: 0 },
+  { failing: 'readTurnIndexRow', reports: 2 }
+] as const)('a foreground range stays exact when $failing fails, with $reports diagnostics', async ({
+  failing,
+  reports
+}) => {
   const log = generated(4, 400)
   const { host } = fakeHost(log)
   const ids = visibleIds(await wholeRead(host, {}))
@@ -234,7 +237,7 @@ test.each([
       name
     )
   )
-  expect(diagnostics).toHaveLength(2)
+  expect(diagnostics).toHaveLength(reports)
   for (const diagnostic of diagnostics) {
     expect(diagnostic.sessionId).toBe(sessionId)
     expect(diagnostic.message).toContain('SQLITE_BUSY: database is locked')
