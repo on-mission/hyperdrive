@@ -565,7 +565,13 @@ Only Grok sends these (seen in 1.0.116). While a session opens it may say `Hooks
 
 ### What a harness says about its MCP servers
 
-Codex reports MCP startup status in a `notice` with no `kind`. Both `vendorKind` and `message` carry Codex's method name, `mcpServer/startupStatus/updated`. The optional `mcpServers` list gives the latest status report for every server Codex has reported in the current app-server process. Each entry carries the server's `name`, `status` and any other fields Codex supplied, unchanged. Each update gives the full current list, and the newest replaces earlier lists. A new app-server starts with an empty list. Older Hyper readers still give the notice with its `message`.
+When the harness reports the status of its MCP servers, Hyper writes one `notice` with no `kind`. It is never a failure and changes no state. A server that failed to start, or that needs a sign-in, is still also an `error`, as before.
+
+- **`message`** is the harness's own name for the report. The harness gives no sentence for it, so `message` is that name and nothing Hyper wrote.
+- **`vendorKind`** is that same name, verbatim. Claude's is its system init message's type and subtype as given, `system/init`. Codex's is its method name, `mcpServer/startupStatus/updated`.
+- **`mcpServers`** is the full current list, and the newest notice replaces the earlier one. Claude's list is its system init array, in that order, unchanged: each entry is Claude's own object, including when `name` or `status` is missing or null, and any other field it gave. An empty list means Claude reported no servers. A list that contains an incomplete server is a different report. Codex's list is every server it has reported in the current app-server process. Each entry carries that server's `name`, `status` and any other fields Codex supplied, unchanged. A new app-server starts with an empty list.
+
+Claude sends these (seen in 2.1.352) on its system init message, at each process start, and again when a later init carries the list. Codex sends these on `mcpServer/startupStatus/updated`. `vendorKind` and `mcpServers` are optional fields, so an older Hyper reading the same log still gives the notice with its `message`.
 
 ### File changes made by a shell command
 
