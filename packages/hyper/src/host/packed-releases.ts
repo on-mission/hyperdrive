@@ -98,12 +98,7 @@ function unpack(row: Record<string, unknown>): Posting[] {
   return entries
 }
 
-/** Slot 3 uses its own versioned prefix. Older builds own slots 0–2. */
-export class PackedReleases extends MessageTailReleases {
-  override ensure(): void {
-    if (this.exists) return
-    this.db.exec(
-      this.sql(`
+export const packedReleaseSchema = `
       CREATE TABLE IF NOT EXISTS message_tail_release (
         seq INTEGER PRIMARY KEY, type TEXT NOT NULL, last INTEGER NOT NULL,
         first_visible INTEGER, positions BLOB NOT NULL
@@ -121,8 +116,13 @@ export class PackedReleases extends MessageTailReleases {
       CREATE TABLE IF NOT EXISTS message_tail_release_progress (
         id INTEGER PRIMARY KEY, epoch TEXT NOT NULL, through INTEGER NOT NULL
       );
-    `)
-    )
+    `
+
+/** Slot 3 uses its own versioned prefix. Older builds own slots 0–2. */
+export class PackedReleases extends MessageTailReleases {
+  override ensure(): void {
+    if (this.exists) return
+    this.db.exec(this.sql(packedReleaseSchema))
   }
 
   private save(entries: readonly Posting[]): void {

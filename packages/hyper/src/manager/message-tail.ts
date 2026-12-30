@@ -566,12 +566,25 @@ export const createMessageTail = (
         )
           return true
       }
+      if (indexReleases) {
+        for (;;) {
+          const ddl = timing?.start()
+          const created = index(id, store =>
+            store.at(releaseCoverageSlot).initializePackedStep()
+          )
+          ddl?.end(
+            created === undefined
+              ? 'checkPackedSchema'
+              : `createPackedSchema-${created}`
+          )
+          if (created === undefined) break
+          await yieldPage()
+        }
+      }
       slice = timing?.start()
       index(id, store => {
         if (indexReleases) {
           const typed = store.at(releaseCoverageSlot)
-          typed.ensure()
-          typed.releases().ensure()
           const broken = brokenReleases.get(id)
           if (broken?.pending === true) {
             typed.beginClear()
