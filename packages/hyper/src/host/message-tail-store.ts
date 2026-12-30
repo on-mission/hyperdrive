@@ -562,7 +562,6 @@ export class MessageTailStore {
   /** Keep the ordinary tail and its checkpoints while retiring its release cache. */
   retireLegacyReleases(): boolean {
     const coverage = this.at(releaseCoverageSlot).releases().published()
-    if (coverage === undefined) return false
     for (const slot of [0, 1, legacyReleaseCoverageSlot] as const) {
       const legacy = this.at(slot).releases()
       const published = legacy.published()
@@ -574,7 +573,8 @@ export class MessageTailStore {
       if (published === undefined && !pending) continue
       if (
         published !== undefined &&
-        (published.epoch !== coverage.epoch ||
+        (coverage === undefined ||
+          published.epoch !== coverage.epoch ||
           published.through > coverage.through)
       )
         continue

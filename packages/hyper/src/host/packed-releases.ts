@@ -13,6 +13,8 @@ type Posting = Omit<TailRelease, 'value' | 'stagedPayload'>
 function pack(entries: readonly Posting[]): Uint8Array {
   const bytes: number[] = []
   const number = (input: number) => {
+    if (!Number.isSafeInteger(input) || input < 0)
+      throw new UnreadableMessageTail('Invalid packed release position.')
     let remaining = input
     while (remaining >= 128) {
       bytes.push((remaining % 128) + 128)
