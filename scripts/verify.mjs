@@ -77,7 +77,9 @@ const scratch = mkdtempSync(join(tmpdir(), 'hyper-verify-'))
 const hyper = join(root, 'packages', 'hyper')
 
 const testProject = (name, cwd, output, { file, localEnv = env } = {}) => {
-  const vitest = createRequire(join(cwd, 'package.json')).resolve('vitest/vitest.mjs')
+  const require = createRequire(join(cwd, 'package.json'))
+  const vitestManifest = require.resolve('vitest/package.json')
+  const vitest = join(dirname(vitestManifest), require(vitestManifest).bin.vitest)
   let failure
   try {
     command(process.execPath, [

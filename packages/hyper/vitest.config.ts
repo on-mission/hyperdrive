@@ -1,4 +1,4 @@
-import { defineConfig } from 'vitest/config'
+import { configDefaults, defineConfig } from 'vitest/config'
 
 const slowRunner =
   process.platform === 'win32' ||
@@ -6,6 +6,7 @@ const slowRunner =
 
 export default defineConfig({
   test: {
+    exclude: [...configDefaults.exclude, '**/dist/**'],
     // GitHub's Windows and Intel Mac runners were far slower than an arm64
     // Mac on the 0.2.0 release runs (file syncs, process starts and plain
     // CPU), so their default budgets are larger. Explicit budgets are unchanged.

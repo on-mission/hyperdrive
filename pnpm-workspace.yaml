@@ -4,3 +4,5 @@ packages:
 ignoredOptionalDependencies:
   - "@anthropic-ai/claude-agent-sdk-*"
   - "@on-mission/hyperdrive-keeper-*"
+overrides:
+  "typedoc>minimatch": "11.0.31"
