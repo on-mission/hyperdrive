@@ -9,11 +9,11 @@ import { createSaveTimes } from '../save-times.js'
 test('save times add up every save and keep the split of the longest', () => {
   let now = 0
   const times = createSaveTimes(() => now)
-  for (const [lock, write, commit] of [
-    [1, 2, 900],
-    [400, 3, 4]
+  for (const [lock, write, commit, slots] of [
+    [1, 2, 900, 5],
+    [400, 3, 4, 7]
   ] as const) {
-    const save = times.start()
+    const save = times.start(slots)
     now += lock
     save.phase('lock')
     now += write
@@ -23,7 +23,7 @@ test('save times add up every save and keep the split of the longest', () => {
     save.end()
   }
   expect(times.writeDiagnostics()).toBe(
-    'indexSaves=2 indexSaveMs=lock:401.0,write:5.0,commit:904.0 longestIndexSaveMs=lock:1.0,write:2.0,commit:900.0'
+    'indexSaves=2 indexSaveMs=lock:401.0,write:5.0,commit:904.0 longestIndexSaveMs=lock:1.0,write:2.0,commit:900.0 indexSaveRawSlots=12 longestIndexSaveRawSlots=5'
   )
 })
 
@@ -43,8 +43,23 @@ test('an index save counts a failed wait for the lock as lock time', () => {
   holder.exec('BEGIN IMMEDIATE')
   expect(() => store.invalidate()).toThrow('database is locked')
   holder.exec('ROLLBACK')
-  const lock = /longestIndexSaveMs=lock:([\d.]+),write:0\.0,commit:0\.0$/.exec(
+  const lock = /longestIndexSaveMs=lock:([\d.]+),write:0\.0,commit:0\.0 /.exec(
     store.saveTimes.writeDiagnostics()
   )
   expect(Number(lock?.[1])).toBeGreaterThanOrEqual(50)
+})
+
+test('an index save counts the raw slots it writes', () => {
+  const db = new DatabaseSync(':memory:')
+  onTestFinished(() => db.close())
+  db.exec('CREATE TABLE history_raw_slots (position INTEGER PRIMARY KEY, keys)')
+  const store = new MessageTailStore(db)
+  store.saveTimes = createSaveTimes()
+  store.ensure()
+  store.stageRawSlots([
+    { position: 1, keys: null },
+    { position: 2, keys: null }
+  ])
+  expect(store.saveTimes.writeDiagnostics()).toContain('indexSaves=2 ')
+  expect(store.saveTimes.writeDiagnostics()).toContain(' indexSaveRawSlots=2 ')
 })

@@ -984,7 +984,7 @@ export class MessageTailStore {
         // The checkpoint cursor is the durable layout progress. When a large
         // batch stages layouts early, it still resumes at the previous point.
         write()
-      })
+      }, slots.length)
     } finally {
       for (const schema of attached) this.db.exec(`DETACH DATABASE ${schema}`)
     }
@@ -1002,8 +1002,8 @@ export class MessageTailStore {
       save.run(row.number, row.id, row.type, row.page, row.entry)
   }
 
-  private transaction(work: () => void): void {
-    const save = this.saveTimes?.start()
+  private transaction(work: () => void, rawSlots = 0): void {
+    const save = this.saveTimes?.start(rawSlots)
     let phase: 'lock' | 'write' | 'commit' = 'lock'
     try {
       this.db.exec('BEGIN IMMEDIATE')
