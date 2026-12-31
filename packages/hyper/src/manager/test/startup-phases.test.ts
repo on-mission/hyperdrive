@@ -138,19 +138,24 @@ test('a catch-up reports the longest it held the event loop in one go', async ()
     while (performance.now() - from < ms);
     end()
   }
+  const firstFrom = performance.now()
   // Awaiting a settled promise does not hand the loop back.
   work('fold', 20)
   await Promise.resolve()
   work('commit', 20)
+  const first = performance.now() - firstFrom
   await setTimeout(60)
+  const lastFrom = performance.now()
   work('fold', 5)
   catchUp.end()
+  const last = performance.now() - lastFrom
   await setTimeout(1)
   const [, slices, longest] =
     phases.format(1).match(/ slices=(\d+) longestSliceMs=([\d.]+)$/) ?? []
   expect(slices).toBe('2')
   expect(Number(longest)).toBeGreaterThanOrEqual(39)
-  expect(Number(longest)).toBeLessThan(60)
+  // The wait between the two is not part of either. The report rounds to 0.1.
+  expect(Number(longest)).toBeLessThanOrEqual(Math.max(first, last) + 0.1)
   expect(beginStartupCatchUp('unreported')).toBeUndefined()
 })
 

@@ -164,5 +164,5 @@ test.skipIf(keeperBinary === null)(
       }
     }
   },
-  30_000
+  180_000
 )

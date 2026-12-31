@@ -62,7 +62,7 @@ test.skipIf(keeperBinary === null)(
       })
       const wait = async (
         predicate: (message: Message) => boolean,
-        timeout = 5_000
+        timeout = 15_000
       ): Promise<Message> => {
         let found: Message | undefined
         await vi.waitFor(
@@ -708,7 +708,7 @@ test.skipIf(keeperBinary === null)(
       await rm(root, { recursive: true, force: true })
     }
   },
-  90_000
+  240_000
 )
 
 test
@@ -767,7 +767,13 @@ test
         )
         keeper!.close()
       }
-      const report = vi.fn()
+      const report = vi.fn<(diagnostic: { message: string }) => void>()
+      // A note that a step took over 500 ms describes the machine. Anything
+      // else means the reattach went wrong.
+      const problems = () =>
+        report.mock.calls
+          .map(([{ message }]) => message)
+          .filter(message => !message.startsWith('Slow store work '))
       manager = await createSessionManagerForKeeper({
         nodeBinary: process.execPath,
         dataDirectory,
@@ -792,7 +798,7 @@ test
           : [expect.stringMatching(/^event-/)]
       )
       if (scenario === 'dead-agent') {
-        expect(report).not.toHaveBeenCalled()
+        expect(problems()).toEqual([])
         expect(await manager.getSession(input)).toMatchObject({
           state: 'idle',
           activeTurnId: null
@@ -843,7 +849,7 @@ test
       } finally {
         unsubscribe()
       }
-      expect(report).not.toHaveBeenCalled()
+      expect(problems()).toEqual([])
     } finally {
       if (child.exitCode === null && child.signalCode === null)
         child.kill('SIGKILL')

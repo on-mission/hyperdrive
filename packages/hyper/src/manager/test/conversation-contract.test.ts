@@ -2,7 +2,7 @@ import { cp, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { deserialize, serialize } from 'node:v8'
-import { expect, inject, test, vi } from 'vitest'
+import { expect, inject, onTestFinished, test, vi } from 'vitest'
 import { z } from 'zod'
 import { connectSessionManager } from '../../endpoint/client.js'
 import { serveSessionManager } from '../../endpoint/server.js'
@@ -100,7 +100,7 @@ const metadata = (id: string, deliver = true) =>
   }) satisfies ServiceFixture
 
 const agent = String.raw`
-  const { appendFileSync, existsSync, readFileSync, unwatchFile, watchFile, writeFileSync } = require('node:fs');
+  const { appendFileSync, existsSync, readFileSync, writeFileSync } = require('node:fs');
   const { createInterface } = require('node:readline');
   const [audit, malformed, startup] = process.argv.slice(1);
   let handle = 'vendor-' + process.pid;
@@ -110,12 +110,19 @@ const agent = String.raw`
   const say = frame => process.stdout.write(JSON.stringify(frame) + '\n');
   const end = () => say({ type: 'end', turn, settled: true });
   const releaseHelper = 'release-helper-' + process.pid;
-  watchFile(releaseHelper, { interval: 10, persistent: false }, () => {
-    if (!existsSync(releaseHelper)) return;
-    unwatchFile(releaseHelper);
+  // watchFile reports nothing for a file created just before its first look.
+  const whenExists = (file, run) => {
+    const timer = setInterval(() => {
+      if (!existsSync(file)) return;
+      clearInterval(timer);
+      run();
+    }, 5);
+    return timer;
+  };
+  whenExists(releaseHelper, () => {
     if (helperTurn) say({type:'event', item:'helper-end', event:{type:'helper.completed',helperId:'helper-1',turnId:helperTurn,outcome:'completed'}});
     else say({ type: 'raw', text: 'late-bookkeeping' });
-  });
+  }).unref();
   process.on('SIGUSR2', end);
   if (startup === 'gated-id') {
     if (existsSync('fork-has-helper')) {
@@ -124,13 +131,7 @@ const agent = String.raw`
       while (!existsSync('helper-ready')) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5);
     }
     writeFileSync('fresh-agent-awaiting-id', '');
-    const report = () => {
-      if (!existsSync('release-vendor-id')) return;
-      unwatchFile('release-vendor-id');
-      say({type:'vendor-session', handle});
-    };
-    watchFile('release-vendor-id', {interval:10}, report);
-    report();
+    whenExists('release-vendor-id', () => say({type:'vendor-session', handle}));
   }
   else if (startup === 'fork-refused') say({type:'problem'});
   else if (startup !== 'no-id') say({type:'vendor-session', handle});
@@ -151,7 +152,7 @@ const agent = String.raw`
     if (command.type === 'fork') {
       const child = malformed === 'parent' ? handle : malformed === 'empty' ? '' : 'fork-' + id;
       if (child && context.length) writeFileSync(audit + '.context-' + Buffer.from(child).toString('base64url'), JSON.stringify(context));
-      if (existsSync('hold-fork')) { const done=()=>{if(!existsSync('release-fork'))return;unwatchFile('release-fork');say({type:'fork-result',id,handle:child,ephemeral:command.ephemeral})};watchFile('release-fork',{interval:10},done);return; }
+      if (existsSync('hold-fork')) { whenExists('release-fork', () => say({type:'fork-result',id,handle:child,ephemeral:command.ephemeral})); return; }
       say({type:'fork-result', id, handle: child, ephemeral: command.ephemeral});
     }
     if (command.type === 'prompt') {
@@ -175,7 +176,7 @@ const agent = String.raw`
       if (is('hold this turn')) return;
       if (is('request permission') && handle.startsWith('fork-')) { say({type:'approval',id:61,subject:{subject:{kind:'other',title:'Permission'},choices:[]}}); return; }
       if (is('ask a question') && handle.startsWith('fork-')) { say({type:'raw',text:'question-after-turn'}); return; }
-      if (is('late gate turn')) { const done=()=>{if(!existsSync('end-held'))return;unwatchFile('end-held');end();writeFileSync('held-ended','')};watchFile('end-held',{interval:2},done);done();return; }
+      if (is('late gate turn')) { whenExists('end-held', () => { end(); writeFileSync('held-ended',''); }); return; }
       if (is('approval sequence')) { context.push('delete the build'); say({type:'approval',id:62,subject:{subject:{kind:'other',title:'delete the build'},choices:[{id:'yes',origin:'request',effect:'approve',scope:'once'}]}}); return; }
       if (is('hold host tool')) {say({type:'request',id:88,turn}); return;}
       if (is('hold background tool')) {say({type:'request',id:88,turn:'background'}); end(); return;}
@@ -980,16 +981,19 @@ contractTest(
         waiting.resolve(live)
         return release.promise
       })
-    try {
-      await fixture(
-        async ({ manager, turn, root }) => {
+    // Also after a timeout, or every later test would wait here too.
+    onTestFinished(() => wait.mockRestore())
+    await fixture(
+      async ({ manager, turn, root }) => {
+        try {
           await turn('first')
           const pending = manager.forkSession(parent)
           const rejection = expect(pending).rejects.toBeDefined()
           const live = await waiting.promise
           await writeFile(join(root, 'release-vendor-id'), '')
-          await vi.waitFor(() =>
-            expect(live.store.state().resume).toBeDefined()
+          await vi.waitFor(
+            () => expect(live.store.state().resume).toBeDefined(),
+            { timeout: 10_000 }
           )
           const saved = live.store.state()
           await manager.stopEverything()
@@ -999,13 +1003,13 @@ contractTest(
           await vi.waitFor(() => expect(wait).toHaveReturned())
           await new Promise<void>(resolve => setImmediate(resolve))
           expect(live.visible).toBe(false)
-        },
-        { forkRunsIn: 'candidate', gateCandidate: true }
-      )
-    } finally {
-      release.resolve('waiting')
-      wait.mockRestore()
-    }
+        } finally {
+          // The fixture closes the manager next, which waits for the fork.
+          release.resolve('waiting')
+        }
+      },
+      { forkRunsIn: 'candidate', gateCandidate: true }
+    )
   }
 )
 const T1 = TurnId.nth(1)

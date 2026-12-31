@@ -105,7 +105,7 @@ export type State = {
     waiting: Record<string, string>
   } | null
   sessionId: string
-  /** Set once agy has answered session/new or session/load. */
+  /** Set once agy has answered the request that opened its session. */
   vendorSessionId: string | null
   ready: boolean
   folder: string

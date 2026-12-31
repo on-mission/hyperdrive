@@ -2,6 +2,7 @@ import { randomBytes } from 'node:crypto'
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { setTimeout } from 'node:timers/promises'
 import { expect, inject, test, vi } from 'vitest'
 import * as keeperClient from '../../keeper/client.js'
 import {
@@ -49,6 +50,9 @@ test.skipIf(keeperBinary === null)(
     try {
       await prepareSocketRoot(socketRoot)
       await stopTestKeeper(await spawnIn('ended'), 0)
+      // Linux counts process starts in ticks of 10 ms, and a pid cannot come
+      // around again within one. Two Keepers started here can share a tick.
+      await setTimeout(20)
       newer = await spawnIn('newer')
       // What pid reuse leaves behind: the ended Keeper's descriptor, naming
       // the pid and so the address that the newer Keeper now holds.

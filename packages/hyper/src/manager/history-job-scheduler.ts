@@ -4,6 +4,8 @@ import { backgroundTurn } from '../host/time-slice.js'
 const idlePublishMs = 250
 const retryStartMs = 50
 const retryMaxMs = 2000
+// Preferred jobs that can run in a row while another job waits.
+const preferredRuns = 8
 const parked = Symbol('foreground history work')
 const parkedForAdmission = Symbol('foreground store admission')
 export const isParkedHistoryJob = (error: unknown) =>
@@ -15,7 +17,9 @@ export const retryHistoryJob = Symbol('history job awaiting repair')
  * Producers resume from the progress they published before parking. They
  * call check between bounded slices, with all statements and transactions
  * closed. Foreground work never waits on the scheduler, and a job starts
- * only when no read is waiting for its turn.
+ * only when no read is waiting for its turn. Preferred jobs go first, but a
+ * session that is always ready again cannot keep the others from running:
+ * run is told when a job was given a turn ahead of them.
  */
 export const createHistoryJobScheduler = ({
   assertOpen: assertProducerOpen,
@@ -24,7 +28,11 @@ export const createHistoryJobScheduler = ({
   report
 }: {
   assertOpen(): void
-  run(id: SessionId, priority: boolean): Promise<'idle' | 'again' | void>
+  run(
+    id: SessionId,
+    priority: boolean,
+    ownTurn: boolean
+  ): Promise<'idle' | 'again' | void>
   prefer?(id: SessionId): boolean
   report(error: unknown, id: SessionId): void
 }) => {
@@ -32,6 +40,7 @@ export const createHistoryJobScheduler = ({
   let scheduled = false
   let running = false
   let admissions = 0
+  let preferredInRow = 0
   const pending = new Map<SessionId, Promise<void>>()
   const busy = new Map<string, number>()
   const idle = new Map<string, ReturnType<typeof Promise.withResolvers<void>>>()
@@ -113,17 +122,24 @@ export const createHistoryJobScheduler = ({
     void backgroundTurn().then(() => {
       scheduled = false
       if (closed) return
+      const waiting = [...dirty].find(id => available(id) && !preferred(id))
+      const urgentId = [...priority].find(available)
+      const ownTurn =
+        urgentId === undefined &&
+        waiting !== undefined &&
+        preferredInRow >= preferredRuns
       const id =
-        [...priority].find(available) ??
-        [...dirty].find(preferred) ??
-        [...dirty].find(available)
+        urgentId ??
+        (ownTurn ? waiting : ([...dirty].find(preferred) ?? waiting))
       if (id === undefined) return
+      preferredInRow =
+        waiting !== undefined && preferred(id) ? preferredInRow + 1 : 0
       running = true
       dirty.delete(id)
       awaitingAdmission.delete(id)
       const urgent = priority.delete(id)
       void serial(id, async () => {
-        const next = await run(id, urgent)
+        const next = await run(id, urgent, ownTurn)
         if (closed) return
         // A job that only gave way keeps its delay for the next retry.
         if (next !== 'again') retryDelay.delete(id)

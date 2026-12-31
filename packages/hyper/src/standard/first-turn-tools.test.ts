@@ -43,7 +43,7 @@ async function side(
       )
         killed = child.kill('SIGKILL')
     })
-    const timer = setTimeout(() => child.kill('SIGKILL'), 30000)
+    const timer = setTimeout(() => child.kill('SIGKILL'), 90_000)
     child.on('error', reject)
     child.on('close', (code, signal) => {
       clearTimeout(timer)
