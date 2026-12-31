@@ -123,7 +123,7 @@ Built-in providers get nothing that a stranger's provider can't have.
 
 **Hyper stores everything and changes nothing.** Work that needs what the agent knows uses the active conversation: what the harness still has in context since its last confirmed compaction. Reads start at the newest end and can always go back through everything, with the same calls. Hyper always says where the active conversation starts, never guesses it, and never hides or drops what came before.
 
-- **The boundary is a fact, not a guess.** It is the latest compaction the harness confirmed on the main conversation, or a switch, restore or summarize that started a new harness conversation. A harness that gives no signal has no boundary: the whole conversation is active.
+- **The boundary is a fact, not a guess.** It is the latest compaction the harness confirmed on the main conversation, starting at the turn it happened in. A switch, restore or summarize doesn't set a boundary, because the new conversation was handed the earlier turns; it recalculates which compaction still applies. A harness that gives no signal has no boundary: the whole conversation is active.
 - **A handoff carries the active conversation.** It is the one place Hyper shortens by default: the active turns, with long messages and answers trimmed and the middle turns left out, plus the harness's own summary when it gave one. A consumer can pass its own limits or ask for all of it. A new model needs what the agent was working with, not everything that ever happened.
 
 ## What else Hyper will never do
