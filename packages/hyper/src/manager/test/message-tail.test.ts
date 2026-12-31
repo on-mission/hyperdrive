@@ -2139,19 +2139,18 @@ test('a 256-entry typed page slices release fetches and large payload restores',
 
   // Give each fetch a small CPU cost so the real time slice has to yield
   // repeatedly. CPU time excludes the host being scheduled off the thread.
-  let longest = 0
-  let total = 0
+  // Fetches per turn of the loop. A turn ends once its slice's budget is
+  // spent, so this counts the work of each turn, not the time it took.
+  let fetchesThisTurn = 0
+  let longestTurn = 0
   let ticks = 0
   let running = true
-  let from = process.threadCpuUsage()
   const measureTurn = () => {
-    const elapsed = process.threadCpuUsage(from)
-    const ms = (elapsed.user + elapsed.system) / 1000
-    longest = Math.max(longest, ms)
-    total += ms
-    from = process.threadCpuUsage()
+    longestTurn = Math.max(longestTurn, fetchesThisTurn)
+    fetchesThisTurn = 0
   }
   const charge = () => {
+    fetchesThisTurn++
     const until = performance.now() + 0.5
     while (performance.now() < until) {}
   }
@@ -2182,7 +2181,6 @@ test('a 256-entry typed page slices release fetches and large payload restores',
         await pause?.()
       })
     })
-  from = process.threadCpuUsage()
   void setImmediate().then(tick)
   try {
     const result = await tail.readEntries(
@@ -2196,9 +2194,9 @@ test('a 256-entry typed page slices release fetches and large payload restores',
     running = false
     expect(result).toEqual({ entries: expected, older: false, newer: false })
     expect(ticks).toBeGreaterThan(10)
-    // A ratio, not milliseconds: CI machines vary in speed, but a read that
-    // holds the thread for most of its work in one turn still fails this.
-    expect(longest / total).toBeLessThanOrEqual(0.5)
+    // A slice's budget is about 10 ms, and each fetch here spends 0.5 ms, so a
+    // turn holds about 20 fetches. A read that stops yielding holds hundreds.
+    expect(longestTurn).toBeLessThanOrEqual(40)
   } finally {
     running = false
     reads.mockRestore()

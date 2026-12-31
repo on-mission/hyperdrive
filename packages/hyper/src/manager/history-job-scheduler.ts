@@ -230,6 +230,8 @@ export const createHistoryJobScheduler = ({
      * slot is still held: the caller keeps its state and resumes after this.
      */
     rest(ms: number): Promise<void> {
+      // After close nothing rests: a timer armed now would outlive the job.
+      if (closed) return Promise.resolve()
       return new Promise<void>(resolve => {
         const done = () => {
           clearTimeout(timer)
