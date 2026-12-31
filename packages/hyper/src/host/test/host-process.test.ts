@@ -68,13 +68,24 @@ test.skipIf(keeperBinary === null)(
         timeout = waitMs
       ): Promise<Message> => {
         let found: Message | undefined
-        await vi.waitFor(
-          () => {
-            found = messages.find(predicate)
-            expect(found, error).toBeDefined()
-          },
-          { timeout }
-        )
+        try {
+          await vi.waitFor(
+            () => {
+              found = messages.find(predicate)
+              expect(found, error).toBeDefined()
+            },
+            { timeout }
+          )
+        } catch (cause) {
+          throw new Error(
+            [
+              `Timed out waiting for host message predicate: ${predicate.toString()}`,
+              `Messages received so far: ${JSON.stringify(messages, null, 2)}`,
+              `Child stderr:\n${error}`
+            ].join('\n\n'),
+            { cause }
+          )
+        }
         return found!
       }
       return { child, exited, messages, wait }
