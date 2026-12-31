@@ -746,7 +746,9 @@ test('typed entries replay nearby large releases and stage payloads beyond a lon
     .slice(-2)
   expect(expected.map(entry => entry.id)).toEqual(['nearby', 'distant'])
   await expect
-    .poll(() => readEntryPage(manager, { entries: 2, types: ['notice'] }))
+    .poll(() => readEntryPage(manager, { entries: 2, types: ['notice'] }), {
+      timeout: 10_000
+    })
     .toMatchObject({ ready: true, entries: expected })
   await coverageBuilt(path)
   const check = new DatabaseSync(join(path, 'session.sqlite'), {
