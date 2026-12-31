@@ -1,7 +1,7 @@
 import type { JsonValue, SessionId } from '../../events/values.js'
 import { type Failed, failure } from '../failed.js'
 import { DurableSessionStore, type RestartPlan } from '../session-store.js'
-import { timeStartup } from '../startup-phases.js'
+import { describeCatchUp, timeStartup } from '../startup-phases.js'
 import { storeOpenFailure } from '../store-migrations/stores.js'
 import { slowWork } from '../store-work.js'
 import type { AbandonReplacement } from './abandon-replacement.js'
@@ -82,7 +82,9 @@ export const createAttach = (
         hooks.report,
         'run-ready',
         definition.sessionId,
-        () => run(store, keeper, provider, true, signal)
+        () => run(store, keeper, provider, true, signal),
+        undefined,
+        (began, ended) => describeCatchUp(definition.sessionId, began, ended)
       )
       return result === null ? null : { ...result, provider: provider.id }
     } catch (error) {

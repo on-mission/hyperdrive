@@ -13,6 +13,7 @@ import {
 import { requestHoldsSession } from '../commands.js'
 import { type AgentResult, failure } from '../failed.js'
 import { DurableSessionStore, type RestartPlan } from '../session-store.js'
+import { describeCatchUp } from '../startup-phases.js'
 import { slowWork } from '../store-work.js'
 import type { ChangeContext } from './context.js'
 import type { Exclusive } from './exclusively.js'
@@ -221,7 +222,9 @@ export const createRestart = ({
           hooks.report,
           'run-ready',
           input.sessionId,
-          () => run(store, keeper, provider)
+          () => run(store, keeper, provider),
+          undefined,
+          (began, ended) => describeCatchUp(input.sessionId, began, ended)
         )
         if (result !== null) return { refused: result.failure }
         const newLive = roster.get(input.sessionId)!

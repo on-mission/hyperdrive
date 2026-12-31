@@ -251,7 +251,6 @@ export const beginStartupAttach = (): (() => void) | undefined =>
  */
 export const beginStartupCatchUp = (sessionId: string) => {
   const phases = currentStartup()
-  if (phases === undefined) return undefined
   const started = performance.now()
   const totals = {
     rows: 0,
@@ -261,7 +260,10 @@ export const beginStartupCatchUp = (sessionId: string) => {
     slices: 0,
     longestSliceMs: 0
   }
-  /** Runs from the first work in one turn of the event loop to the last. */
+  /**
+   * Runs from the first work in one turn of the event loop to the last. Only
+   * startup counts turns: outside it no timer is scheduled.
+   */
   let slice: { from: number; to: number } | undefined
   const endSlice = () => {
     if (slice === undefined) return
@@ -274,7 +276,7 @@ export const beginStartupCatchUp = (sessionId: string) => {
   }
   const timed = (part: 'foldMs' | 'commitMs') => () => {
     const from = performance.now()
-    if (slice === undefined) {
+    if (phases !== undefined && slice === undefined) {
       slice = { from, to: from }
       setImmediate(endSlice)
     }
@@ -297,10 +299,56 @@ export const beginStartupCatchUp = (sessionId: string) => {
       // Making the session ready follows its last commit in the same turn.
       if (slice !== undefined) slice.to = now
       endSlice()
+      lastCatchUps.set(sessionId, {
+        ...totals,
+        sessionId,
+        startedAt: started,
+        endedAt: now,
+        ms
+      })
+      if (phases === undefined) return
       recordStartup('keeper-catch-up', sessionId, ms)
       phases.addCatchUp({ sessionId, ms, ...totals })
     }
   }
+}
+
+type CatchUpSpan = {
+  sessionId: string
+  startedAt: number
+  endedAt: number
+  ms: number
+  rows: number
+  bytes: number
+  foldMs: number
+  commitMs: number
+  slices: number
+  longestSliceMs: number
+}
+/** The latest catch-up of each session, taken once by the run that reports it. */
+const lastCatchUps = new Map<string, CatchUpSpan>()
+
+/**
+ * Describes the catch-up that ran inside a run which began at `began` and
+ * ended at `ended`, with the time before and after it. Empty when none ran.
+ */
+export const describeCatchUp = (
+  sessionId: string,
+  began: number,
+  ended: number
+): string => {
+  const span = lastCatchUps.get(sessionId)
+  lastCatchUps.delete(sessionId)
+  if (span === undefined || span.startedAt < began) return ' catchUp=none'
+  const f = (ms: number) => ms.toFixed(1)
+  return (
+    ` beforeCatchUpMs=${f(span.startedAt - began)} catchUpMs=${f(span.ms)}` +
+    ` foldMs=${f(span.foldMs)} commitMs=${f(span.commitMs)}` +
+    ` otherCatchUpMs=${f(span.ms - span.foldMs - span.commitMs)}` +
+    ` afterCatchUpMs=${f(ended - span.endedAt)}` +
+    ` catchUpRows=${span.rows} catchUpBytes=${span.bytes}` +
+    ` catchUpSlices=${span.slices} longestCatchUpSliceMs=${f(span.longestSliceMs)}`
+  )
 }
 
 /** The session that owns `path`, when `path` is inside the sessions root. */
