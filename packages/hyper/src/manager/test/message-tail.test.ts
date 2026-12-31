@@ -23,6 +23,7 @@ import { createSequencedProjection } from '../../events/sequenced-projection.js'
 import { deliversEntry } from '../../events/typed-read.js'
 import type { JsonValue, SessionId } from '../../events/values.js'
 import {
+  DerivedFilePending,
   derivedFileName,
   openDerivedFile,
   savedCopyName
@@ -114,8 +115,16 @@ const fixture = () => {
     assertOpen = () => {},
     report: (message: string) => void = () => {}
   ) => createMessageTail(host, undefined, undefined, assertOpen, report)
-  const state = () =>
-    host.withRecent(sessionId, store => store.messageTailIndex().head())
+  const state = () => {
+    try {
+      return host.withRecent(sessionId, store =>
+        store.messageTailIndex().head()
+      )
+    } catch (error) {
+      if (error instanceof DerivedFilePending) return undefined
+      throw error
+    }
+  }
   const view = () => host.historySnapshot(sessionId)
   const full = () => {
     const snapshot = view()
@@ -1133,7 +1142,7 @@ test('a checkpoint is saved only after its root and incarnation raw layouts', as
   const file = join(source, 'session.sqlite')
   const db = new DatabaseSync(join(directory, 'session.sqlite'))
   const sibling = new DatabaseSync(file)
-  const derived = openDerivedFile(directory, 1_000)
+  const derived = openDerivedFile(directory, 1_000)!
   try {
     const index = new MessageTailStore(db, undefined, derived.db)
     index.invalidate()
@@ -1258,6 +1267,8 @@ test('after a restart only the rows since the saved copy are folded', async () =
     data(Array.from({ length: 70 }, (_, i) => message(2_000 + i)))
   )
   restart(directory)
+  expect(state()).toBeUndefined()
+  await host.prepareIndex(sessionId)
   expect(state()).toEqual(saved)
   const pages = vi.spyOn(host, 'messageTailPages')
   const page = await reader().read(view(), 5, {})
@@ -1341,8 +1352,66 @@ test('a build starts from the tables of an older Hyper', async () => {
   await expect(reader().read(view(), 5, {})).resolves.toEqual(page)
 })
 
+test('a page read waits only a moment for the saved copy', async () => {
+  const { append, directory, host, reader, view } = fixture()
+  append('seed', data(Array.from({ length: 1_100 }, (_, i) => message(i))))
+  const tail = reader()
+  const page = await tail.read(view(), 5, {})
+  tail.committed(sessionId)
+  await expect
+    .poll(() => existsSync(join(directory, savedCopyName)), { timeout: 10_000 })
+    .toBe(true)
+  await tail.close()
+
+  // Ready in time: the first read already uses the copy.
+  restart(directory)
+  await expect(reader().readPrepared(view(), 5, {})).resolves.toEqual(page)
+
+  // A slow disk: the read goes on without it, and the next does not wait.
+  restart(directory)
+  const disk = Promise.withResolvers<void>()
+  const real = host.prepareIndex
+  const slow = vi
+    .spyOn(host, 'prepareIndex')
+    .mockImplementation(id => disk.promise.then(() => real(id)))
+  const next = reader()
+  await expect(next.readPrepared(view(), 5, {})).resolves.toBeNull()
+  await expect(next.readPrepared(view(), 5, {})).resolves.toBeNull()
+  expect(slow).toHaveBeenCalledTimes(1)
+  disk.resolve()
+  await next.close()
+  slow.mockRestore()
+  await expect(reader().readPrepared(view(), 5, {})).resolves.toEqual(page)
+})
+
+test('a typed read never opens the derived file', async () => {
+  const { append, directory, host, reader, view } = fixture()
+  append('seed', data(Array.from({ length: 80 }, (_, i) => message(i))))
+  const tail = reader()
+  const snapshot = view()
+  const read = () =>
+    tail.readEntries(snapshot, 5, ['message.user'], undefined, false)
+  tail.requestReleases(snapshot)
+  await expect.poll(read, { timeout: 10_000 }).toBeDefined()
+  await tail.close()
+  rmSync(join(directory, derivedFileName), { force: true })
+  // Holds back the background job, which does make the file.
+  const job = Promise.withResolvers<void>()
+  const prepare = vi
+    .spyOn(host, 'prepareIndex')
+    .mockImplementation(() => job.promise)
+  const typed = reader()
+  await expect(
+    typed.readEntries(snapshot, 5, ['message.user'], undefined, false)
+  ).resolves.toBeDefined()
+  expect(existsSync(join(directory, derivedFileName))).toBe(false)
+  job.resolve()
+  await typed.close()
+  prepare.mockRestore()
+})
+
 test('a copy cut off by SIGKILL never changes what is read', async () => {
-  const { append, directory, reader, state, view } = fixture()
+  const { append, directory, host, reader, state, view } = fixture()
   append('seed', data(Array.from({ length: 1_100 }, (_, i) => message(i))))
   const page = await reader().read(view(), 5, {})
   const head = state()!
@@ -1362,6 +1431,7 @@ test('a copy cut off by SIGKILL never changes what is read', async () => {
     }
     if (existsSync(join(directory, `${savedCopyName}.tmp`))) cutOff++
     restart(directory)
+    await host.prepareIndex(sessionId)
     expect(state()).toEqual(head)
     await expect(reader().read(view(), 5, {})).resolves.toEqual(page)
   }

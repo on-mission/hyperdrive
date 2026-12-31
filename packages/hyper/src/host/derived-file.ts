@@ -1,7 +1,8 @@
-import { constants, copyFileSync, rmSync, statSync } from 'node:fs'
-import { open, rename, rm } from 'node:fs/promises'
+import { constants, rmSync, statSync } from 'node:fs'
+import { copyFile, open, rename, rm } from 'node:fs/promises'
 import { join } from 'node:path'
 import { backup, DatabaseSync } from 'node:sqlite'
+import { Worker } from 'node:worker_threads'
 import { bootId } from '../platform/boot-id.js'
 import { UnreadableMessageTail } from './message-tail-release.js'
 import { messageTailSchema } from './store-migrations/12-message-tail.js'
@@ -17,8 +18,13 @@ import { messageTailSchema } from './store-migrations/12-message-tail.js'
 //
 // Building everything again is slow for a long session, so a saved copy lies
 // beside the file. It is synced before it gets its name and never changed
-// after, so it is whole or absent. A dropped file starts again from it, and
-// what it holds is checked against the history like any other index.
+// after. A power loss can still leave the copy before it, or none where a
+// folder cannot be synced. A dropped file starts again from what is there, and
+// that is checked against the history like any other index.
+//
+// Opening never does work that grows with the file. A file to drop, to start
+// from its copy or to check for damage stays closed to every use until
+// prepareDerivedFile is done with it, off the host thread.
 
 export const derivedFileName = 'derived.sqlite'
 export const savedCopyName = 'derived.saved.sqlite'
@@ -40,6 +46,9 @@ const identity = (path: string): string => {
   return `${dev}:${ino}`
 }
 
+const exists = (path: string): boolean =>
+  statSync(path, { throwIfNoEntry: false }) !== undefined
+
 const sqliteCode = (error: unknown): number | undefined => {
   const code = (error as { errcode?: unknown } | null)?.errcode
   // The low byte is the kind of error; the rest says more about it.
@@ -51,7 +60,13 @@ const corrupt = 11
 const notDatabase = 26
 
 const handles = new Map<string, number>()
+/** Files that gave an error of damage, not yet checked. */
+const suspect = new Set<string>()
 const damaged = new Set<string>()
+const preparing = new Map<string, Promise<void>>()
+
+/** The derived file cannot be used until it has been prepared. */
+export class DerivedFilePending extends UnreadableMessageTail {}
 
 const readMark = (db: DatabaseSync): Mark | undefined => {
   try {
@@ -62,16 +77,10 @@ const readMark = (db: DatabaseSync): Mark | undefined => {
   }
 }
 
-const discard = (path: string): void => {
-  try {
-    // SQLite ignores a journal without its database, so the file goes first.
-    rmSync(path, { force: true })
-    rmSync(`${path}-journal`, { force: true })
-  } catch (cause) {
-    throw new UnreadableMessageTail('Could not remove an old derived file.', {
-      cause
-    })
-  }
+const discard = async (path: string): Promise<void> => {
+  // SQLite ignores a journal without its database, so the file goes first.
+  await rm(path, { force: true })
+  await rm(`${path}-journal`, { force: true })
 }
 
 const connect = (path: string, timeout: number): DatabaseSync => {
@@ -92,7 +101,7 @@ const reopen = (
   source: string,
   timeout: number
 ): DatabaseSync | undefined => {
-  if (statSync(path, { throwIfNoEntry: false }) === undefined) return undefined
+  if (!exists(path)) return undefined
   let db: DatabaseSync | undefined
   try {
     db = connect(path, timeout)
@@ -146,39 +155,150 @@ const create = (
   }
 }
 
-/** Starts the file from its saved copy, or says that there is none to use. */
-const promote = (
+/** Starts the file from its saved copy, if there is one to use. */
+const promote = async (
   directory: string,
   path: string,
   source: string,
   timeout: number
-): DatabaseSync | undefined => {
-  const saved = join(directory, savedCopyName)
-  let db: DatabaseSync | undefined
+): Promise<void> => {
+  const next = `${path}.tmp`
+  await discard(next)
   try {
-    if (statSync(saved, { throwIfNoEntry: false }) === undefined)
-      return undefined
-    copyFileSync(saved, path, constants.COPYFILE_FICLONE)
-    db = connect(path, timeout)
-    const mark = readMark(db)
-    if (
-      mark?.format === format &&
-      mark.boot === savedCopy &&
-      mark.source === source
-    ) {
-      // Until this lands the file names no boot, and a crash drops it again.
+    await copyFile(
+      join(directory, savedCopyName),
+      next,
+      constants.COPYFILE_FICLONE
+    )
+    const db = connect(next, timeout)
+    try {
+      db.exec('PRAGMA journal_mode = MEMORY')
+      const mark = readMark(db)
+      if (
+        mark?.format !== format ||
+        mark.boot !== savedCopy ||
+        mark.source !== source
+      )
+        return
       db.prepare('UPDATE derived_mark SET boot = ?, file = ?').run(
         bootId(),
-        identity(path)
+        identity(next)
       )
-      return db
+    } finally {
+      db.close()
     }
+    await rename(next, path)
   } catch {
     // An unreadable copy only means building the index again.
+  } finally {
+    await discard(next)
   }
-  db?.close()
-  discard(path)
-  return undefined
+}
+
+const checkScript = `
+  const { parentPort, workerData } = require('node:worker_threads')
+  const { DatabaseSync } = require('node:sqlite')
+  let whole = false
+  try {
+    const db = new DatabaseSync(workerData.path, { timeout: workerData.timeout })
+    try {
+      whole = db.prepare('PRAGMA quick_check(1)').get()?.quick_check === 'ok'
+    } finally {
+      db.close()
+    }
+  } catch (error) {
+    if (workerData.passing.includes((error.errcode ?? 0) & 0xff)) throw error
+  }
+  parentPort.postMessage(whole)
+`
+
+/** Reads the whole file in a worker. */
+const isWhole = (path: string, timeout: number): Promise<boolean> =>
+  new Promise((resolve, reject) => {
+    const worker = new Worker(checkScript, {
+      eval: true,
+      // Hyper prints nothing, and SQLite in a worker warns that it is new.
+      stderr: true,
+      workerData: { path, timeout, passing: [...passing] }
+    })
+    worker.once('message', resolve)
+    worker.once('error', cause =>
+      reject(new DerivedFilePending('The file is in use.', { cause }))
+    )
+    worker.once('exit', () =>
+      reject(new DerivedFilePending('The file was not checked.'))
+    )
+  })
+
+const prepare = async (
+  directory: string,
+  path: string,
+  timeout: number
+): Promise<void> => {
+  if (suspect.has(path)) {
+    // The session store was open too, and the damage may be there.
+    const whole = await isWhole(path, timeout)
+    suspect.delete(path)
+    if (whole) return
+    damaged.add(path)
+  }
+  // Windows cannot remove an open file, and elsewhere its readers would keep
+  // the old one. The last of them to close clears the way.
+  if ((handles.get(path) ?? 0) > 0)
+    throw new DerivedFilePending('The derived file is being replaced.')
+  try {
+    // The damage may have come from the copy.
+    if (damaged.has(path))
+      await rm(join(directory, savedCopyName), { force: true })
+    await discard(path)
+  } catch (cause) {
+    throw new UnreadableMessageTail('Could not remove an old derived file.', {
+      cause
+    })
+  }
+  damaged.delete(path)
+  const source = identity(join(directory, 'session.sqlite'))
+  if (exists(join(directory, savedCopyName)))
+    await promote(directory, path, source, timeout)
+  // An unusable copy would keep the file from being made.
+  if (!exists(path)) create(path, source, timeout).close()
+}
+
+/**
+ * Makes the file ready to open, or returns undefined when it is. Fails with
+ * DerivedFilePending when that has to wait for a reader of the old file.
+ */
+export const prepareDerivedFile = (
+  directory: string,
+  timeout: number
+): Promise<void> | undefined => {
+  const path = join(directory, derivedFileName)
+  const running = preparing.get(path)
+  if (running !== undefined) return running
+  const file = openDerivedFile(directory, timeout)
+  if (file !== undefined) {
+    file.close()
+    return undefined
+  }
+  const work = prepare(directory, path, timeout).finally(() =>
+    preparing.delete(path)
+  )
+  preparing.set(path, work)
+  return work
+}
+
+/** Makes a rename last through a power loss, where the system can. */
+const syncFolder = async (directory: string): Promise<void> => {
+  try {
+    const folder = await open(directory, 'r')
+    try {
+      await folder.sync()
+    } finally {
+      await folder.close()
+    }
+  } catch {
+    // Windows has no such sync. Without it the copy may be missing after.
+  }
 }
 
 /** Whether the saved copy is old enough to replace. */
@@ -192,32 +312,31 @@ export type DerivedFile = {
    */
   saveCopy(index: string, through: number): Promise<void> | undefined
   /**
-   * What to throw for an error met while this file was open. Damage in this
-   * file drops it, so the next use builds it again.
+   * What to throw for an error met while this file was open. After an error
+   * of damage the file is closed to new uses until it has been checked.
    */
   failure(error: unknown): unknown
   close(): void
 }
 
-/** Opens a session's derived file, or makes a new one in place of any it cannot trust. */
+/**
+ * Opens a session's derived file, and makes a first one. Returns undefined for
+ * a file that has to be prepared before it can be used.
+ */
 export const openDerivedFile = (
   directory: string,
   timeout: number
-): DerivedFile => {
+): DerivedFile | undefined => {
   const path = join(directory, derivedFileName)
+  if (preparing.has(path) || suspect.has(path) || damaged.has(path))
+    return undefined
   const source = identity(join(directory, 'session.sqlite'))
-  let db = damaged.has(path) ? undefined : reopen(path, source, timeout)
+  let db = reopen(path, source, timeout)
   if (db === undefined) {
-    // Windows cannot remove an open file, and elsewhere its readers would
-    // keep the old one. The last of them to close clears the way.
-    if ((handles.get(path) ?? 0) > 0)
-      throw new UnreadableMessageTail('The derived file is being replaced.')
-    // The damage may have come from the copy.
-    if (damaged.has(path)) discard(join(directory, savedCopyName))
-    discard(path)
-    damaged.delete(path)
-    db =
-      promote(directory, path, source, timeout) ?? create(path, source, timeout)
+    if (exists(path) || exists(join(directory, savedCopyName))) return undefined
+    // A crash while removing a file can leave its journal.
+    rmSync(`${path}-journal`, { force: true })
+    db = create(path, source, timeout)
   }
   const opened = db
   handles.set(path, (handles.get(path) ?? 0) + 1)
@@ -260,6 +379,7 @@ export const openDerivedFile = (
             await file.close()
           }
           await rename(temporary, saved)
+          await syncFolder(directory)
           opened
             .prepare('UPDATE derived_mark SET index_id = ?, copied = ?')
             .run(index, through)
@@ -271,17 +391,11 @@ export const openDerivedFile = (
     failure(error) {
       const code = sqliteCode(error)
       if (code !== corrupt && code !== notDatabase) return error
-      try {
-        // The session store was open too, and its damage is not ours to hide.
-        const result = opened.prepare('PRAGMA quick_check(1)').get()
-        if (result?.['quick_check'] === 'ok') return error
-      } catch {
-        // It cannot even be checked.
-      }
-      damaged.add(path)
-      return new UnreadableMessageTail('The derived file is damaged.', {
-        cause: error
-      })
+      suspect.add(path)
+      return new UnreadableMessageTail(
+        `The derived file may be damaged: ${String(error)}`,
+        { cause: error }
+      )
     },
     close() {
       if (closed) return

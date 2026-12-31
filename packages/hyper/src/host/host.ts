@@ -43,6 +43,7 @@ import { createRestart } from './change/restart.js'
 import { createScratch } from './change/scratch.js'
 import { createTakeAway, type TakeAway } from './change/take-away.js'
 import { blocksDelivery, requestHoldsSession } from './commands.js'
+import { prepareDerivedFile } from './derived-file.js'
 import { createSessionFiles } from './files/session-files.js'
 import { createSessionHistory } from './files/session-history.js'
 import { createSessionList } from './files/session-list.js'
@@ -60,7 +61,10 @@ import { createReceipts } from './send/receipt.js'
 import { createSend } from './send/send.js'
 import { createSteers } from './send/steer.js'
 import { createWaits } from './send/waits.js'
-import type { DurableSessionStore } from './session-store.js'
+import {
+  type DurableSessionStore,
+  storeBusyTimeoutMs
+} from './session-store.js'
 import { createStopSignals } from './stop-signals.js'
 import type { StoreSlice } from './store-work.js'
 import { versionsInUse } from './versions-in-use.js'
@@ -462,6 +466,16 @@ export const createKeeperHost = (options: KeeperHostOptions) => {
       } finally {
         reader.close()
       }
+    },
+    /**
+     * Makes the derived file ready to use, or returns undefined when it is.
+     * The caller keeps the session's folder in place until this settles.
+     */
+    prepareIndex(sessionId: SessionId): Promise<void> | undefined {
+      const start = () =>
+        prepareDerivedFile(files.root(sessionId), storeBusyTimeoutMs)
+      const boot = prepareBootId()
+      return boot === undefined ? start() : boot.then(start)
     },
     /** The caller keeps the session's folder in place until this settles. */
     async saveIndexCopy(sessionId: SessionId): Promise<void> {

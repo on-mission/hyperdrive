@@ -11,10 +11,13 @@ registerHooks({
     return nextResolve(specifier, context)
   }
 })
-const { openDerivedFile } = await import('../../host/derived-file.js')
+const { openDerivedFile, prepareDerivedFile } = await import(
+  '../../host/derived-file.js'
+)
 
 // Saves copies without a pause until the parent kills this process.
-const file = openDerivedFile(process.argv[2]!, 5_000)
+await prepareDerivedFile(process.argv[2]!, 5_000)
+const file = openDerivedFile(process.argv[2]!, 5_000)!
 for (let copy = 0; ; copy++) {
   await file.saveCopy(`${process.pid} ${copy}`, 1_000_000)
   if (copy === 0) process.send?.('saved')

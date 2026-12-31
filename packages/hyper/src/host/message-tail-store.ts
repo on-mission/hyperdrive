@@ -4,6 +4,7 @@ import { deserialize, serialize } from 'node:v8'
 import type { SharedProjectionCheckpoint } from '../events/projection.js'
 import { rowEndSequence } from '../events/sequence.js'
 import type { SequencedProjectionCheckpoint } from '../events/sequenced-projection.js'
+import { DerivedFilePending } from './derived-file.js'
 import {
   MessageTailReleases,
   type ReleasePublication,
@@ -120,18 +121,39 @@ const payloadPointer = (value: unknown): value is PayloadPointer =>
  */
 export class MessageTailStore {
   private readonly main: DatabaseSync
-  private readonly tail: DatabaseSync
-  /** The file of this slot. */
-  private readonly db: DatabaseSync
-  readonly slot: MessageTailSlot
+  /** The derived file, opened only when a message slot is used. */
+  private readonly source: DatabaseSync | (() => DatabaseSync)
+  private chosen: MessageTailSlot | undefined
   /** Set by a build that is timed. */
   saveTimes: SaveTimes | undefined
 
-  constructor(main: DatabaseSync, slot?: MessageTailSlot, tail = main) {
+  constructor(
+    main: DatabaseSync,
+    slot?: MessageTailSlot,
+    tail: DatabaseSync | (() => DatabaseSync) = main
+  ) {
     this.main = main
-    this.tail = tail
-    this.slot = slot ?? (this.slots()?.['active'] === 1 ? 1 : 0)
-    this.db = this.slot === 0 || this.slot === 1 ? tail : main
+    this.source = tail
+    this.chosen = slot
+  }
+
+  get slot(): MessageTailSlot {
+    this.chosen ??= this.slots()?.['active'] === 1 ? 1 : 0
+    return this.chosen
+  }
+
+  private get tail(): DatabaseSync {
+    return typeof this.source === 'function' ? this.source() : this.source
+  }
+
+  /** The file of this slot. */
+  private get db(): DatabaseSync {
+    return this.slot === 0 || this.slot === 1 ? this.tail : this.main
+  }
+
+  /** Whether the message slots are those of an older Hyper. */
+  get old(): boolean {
+    return this.source === this.main
   }
 
   private slots(): Record<string, unknown> | undefined {
@@ -154,20 +176,25 @@ export class MessageTailStore {
   }
 
   at(slot: MessageTailSlot): MessageTailStore {
-    if (this.slot === slot) return this
-    const store = new MessageTailStore(this.main, slot, this.tail)
+    if (this.chosen === slot) return this
+    const store = new MessageTailStore(this.main, slot, this.source)
     store.saveTimes = this.saveTimes
     return store
   }
 
   /**
    * The slot to read message pages from. The tables of an older Hyper answer
-   * until the derived file has an index.
+   * until the derived file has an index, or while it is being prepared.
    */
   readable(): MessageTailStore {
-    if (this.tail === this.main || this.hasHead()) return this
+    if (this.old) return this
     const old = this.inMain()
-    return old.hasHead() ? old : this
+    try {
+      return this.hasHead() || !old.hasHead() ? this : old
+    } catch (error) {
+      if (error instanceof DerivedFilePending) return old
+      throw error
+    }
   }
 
   /**

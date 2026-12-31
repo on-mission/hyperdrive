@@ -14,8 +14,11 @@ import { DatabaseSync } from 'node:sqlite'
 import { expect, onTestFinished, test } from 'vitest'
 import { bootId, prepareBootId } from '../../platform/boot-id.js'
 import {
+  type DerivedFile,
+  DerivedFilePending,
   derivedFileName,
-  openDerivedFile,
+  openDerivedFile as openReady,
+  prepareDerivedFile,
   savedCopyName
 } from '../derived-file.js'
 import { UnreadableMessageTail } from '../message-tail-release.js'
@@ -26,8 +29,15 @@ const folder = () => {
   writeFileSync(join(directory, 'session.sqlite'), '')
   return { directory, path: join(directory, derivedFileName) }
 }
-const use = <T>(directory: string, work: (db: DatabaseSync) => T): T => {
-  const file = openDerivedFile(directory, 1_000)
+const open = async (directory: string): Promise<DerivedFile> => {
+  await prepareDerivedFile(directory, 1_000)
+  return openReady(directory, 1_000)!
+}
+const use = async <T>(
+  directory: string,
+  work: (db: DatabaseSync) => T
+): Promise<T> => {
+  const file = await open(directory)
   try {
     return work(file.db)
   } finally {
@@ -38,11 +48,20 @@ const mark = (directory: string) =>
   use(directory, db =>
     db.exec("INSERT INTO message_tail_open VALUES (1, 'kept', x'00')")
   )
-const kept = (directory: string): boolean =>
+const kept = (directory: string): Promise<boolean> =>
   use(
     directory,
     db => db.prepare('SELECT 1 FROM message_tail_open').get() !== undefined
   )
+
+const damageMetBy = (db: DatabaseSync): unknown => {
+  try {
+    db.prepare('SELECT sum(length(value)) FROM message_tail_checkpoint').get()
+  } catch (error) {
+    return error
+  }
+  throw new Error('No damage was met.')
+}
 
 test('the boot ID stays the same however it is read', async () => {
   await prepareBootId()
@@ -50,12 +69,12 @@ test('the boot ID stays the same however it is read', async () => {
   expect(bootId()).toBe(bootId())
 })
 
-test('a derived file is kept between opens and never synced', () => {
+test('a derived file is kept between opens and never synced', async () => {
   const { directory } = folder()
-  mark(directory)
-  expect(kept(directory)).toBe(true)
+  await mark(directory)
+  expect(await kept(directory)).toBe(true)
   expect(
-    use(
+    await use(
       directory,
       db => db.prepare('PRAGMA synchronous').get()?.['synchronous']
     )
@@ -103,18 +122,18 @@ test.each([
     apply: ({ path }: ReturnType<typeof folder>) =>
       writeFileSync(path, 'x'.repeat(8_192))
   }
-])('$change starts a new derived file', ({ apply }) => {
+])('$change starts a new derived file', async ({ apply }) => {
   const target = folder()
-  mark(target.directory)
+  await mark(target.directory)
   apply(target)
-  expect(kept(target.directory)).toBe(false)
-  mark(target.directory)
-  expect(kept(target.directory)).toBe(true)
+  expect(await kept(target.directory)).toBe(false)
+  await mark(target.directory)
+  expect(await kept(target.directory)).toBe(true)
 })
 
-test('a journal left by the discarded file cannot reach the new one', () => {
+test('a journal left by the discarded file cannot reach the new one', async () => {
   const { directory, path } = folder()
-  use(directory, db => {
+  await use(directory, db => {
     db.exec('CREATE TABLE filler (id INTEGER PRIMARY KEY, value BLOB)')
     db.exec('PRAGMA cache_size = 5; BEGIN')
     for (let id = 0; id < 200; id++)
@@ -126,27 +145,27 @@ test('a journal left by the discarded file cannot reach the new one', () => {
   // A crash between the two removals leaves the journal alone.
   rmSync(path)
   renameSync(`${path}-hot`, `${path}-journal`)
-  mark(directory)
-  expect(kept(directory)).toBe(true)
+  await mark(directory)
+  expect(await kept(directory)).toBe(true)
   expect(
-    use(directory, db => db.prepare('PRAGMA integrity_check').get())
+    await use(directory, db => db.prepare('PRAGMA integrity_check').get())
   ).toEqual({ integrity_check: 'ok' })
 })
 
-test('a file another connection has locked is kept', () => {
+test('a file another connection has locked is kept', async () => {
   const { directory, path } = folder()
-  mark(directory)
+  await mark(directory)
   const holder = new DatabaseSync(path)
   holder.exec('BEGIN EXCLUSIVE')
-  expect(() => openDerivedFile(directory, 20)).toThrow('locked')
+  expect(() => openReady(directory, 20)).toThrow('locked')
   holder.exec('ROLLBACK')
   holder.close()
-  expect(kept(directory)).toBe(true)
+  expect(await kept(directory)).toBe(true)
 })
 
-test('damage met while reading drops the file once its last reader closes', () => {
+test('damage met while reading drops the file once its last reader closes', async () => {
   const { directory, path } = folder()
-  use(directory, db => {
+  await use(directory, db => {
     db.exec('BEGIN')
     for (let cursor = 1; cursor < 200; cursor++)
       db.prepare(
@@ -157,43 +176,60 @@ test('damage met while reading drops the file once its last reader closes', () =
   const bytes = readFileSync(path)
   bytes.fill(0xff, 40_960, 400_000)
   writeFileSync(path, bytes)
-  const reader = openDerivedFile(directory, 1_000)
-  const other = openDerivedFile(directory, 1_000)
-  let met: unknown
-  try {
-    reader.db
-      .prepare('SELECT sum(length(value)) FROM message_tail_checkpoint')
-      .get()
-  } catch (error) {
-    met = error
-  }
-  expect(met).toBeDefined()
-  expect(reader.failure(met)).toBeInstanceOf(UnreadableMessageTail)
+  const reader = await open(directory)
+  const other = await open(directory)
+  const failed = reader.failure(damageMetBy(reader.db))
+  expect(failed).toBeInstanceOf(UnreadableMessageTail)
+  // Nothing opens the file until it has been checked and replaced.
+  expect(openReady(directory, 1_000)).toBeUndefined()
   reader.close()
-  expect(() => openDerivedFile(directory, 1_000)).toThrow(UnreadableMessageTail)
+  await expect(prepareDerivedFile(directory, 1_000)).rejects.toThrow(
+    DerivedFilePending
+  )
   other.close()
   expect(
-    use(directory, db =>
+    await use(directory, db =>
       db.prepare('SELECT count(*) AS total FROM message_tail_checkpoint').get()
     )
   ).toEqual({ total: 0 })
   expect(existsSync(path)).toBe(true)
 })
 
-test("an error that is not this file's damage is passed on", () => {
+test('damage that lies elsewhere leaves the file as it is', async () => {
   const { directory } = folder()
-  const file = openDerivedFile(directory, 1_000)
+  await mark(directory)
+  const file = await open(directory)
   onTestFinished(() => file.close())
   const damage = Object.assign(new Error('database disk image is malformed'), {
     errcode: 11
   })
-  expect(file.failure(damage)).toBe(damage)
+  expect(file.failure(damage)).toBeInstanceOf(UnreadableMessageTail)
+  expect(openReady(directory, 1_000)).toBeUndefined()
+  // The check needs no reader to close.
+  await prepareDerivedFile(directory, 1_000)
+  expect(await kept(directory)).toBe(true)
   const other = new Error('no')
   expect(file.failure(other)).toBe(other)
 })
 
+test('opening never copies or removes: a file to replace stays closed', async () => {
+  const { directory, path } = folder()
+  await mark(directory)
+  await save(directory, 'a', 5_000)
+  restart(path)
+  const before = readFileSync(path)
+  expect(openReady(directory, 1_000)).toBeUndefined()
+  const work = prepareDerivedFile(directory, 1_000)
+  expect(prepareDerivedFile(directory, 1_000)).toBe(work)
+  expect(openReady(directory, 1_000)).toBeUndefined()
+  expect(readFileSync(path)).toEqual(before)
+  await work
+  expect(prepareDerivedFile(directory, 1_000)).toBeUndefined()
+  expect(await kept(directory)).toBe(true)
+})
+
 const save = async (directory: string, index: string, through: number) => {
-  const file = openDerivedFile(directory, 1_000)
+  const file = await open(directory)
   try {
     const saving = file.saveCopy(index, through)
     await saving
@@ -222,12 +258,12 @@ test('a copy is saved only for a new index or after more than 1,024 rows', async
 
 test('after another boot the file starts from its saved copy, every time', async () => {
   const { directory, path } = folder()
-  mark(directory)
+  await mark(directory)
   await save(directory, 'a', 5_000)
   for (let boot = 0; boot < 2; boot++) {
-    use(directory, db => db.exec('DELETE FROM message_tail_open'))
+    await use(directory, db => db.exec('DELETE FROM message_tail_open'))
     restart(path)
-    expect(kept(directory)).toBe(true)
+    expect(await kept(directory)).toBe(true)
   }
   // The new file knows what its copy holds.
   expect(await save(directory, 'a', 5_000)).toBe(false)
@@ -260,19 +296,19 @@ test.each([
   }
 ])('a saved copy $copy is not used', async ({ apply }) => {
   const { directory, path } = folder()
-  mark(directory)
+  await mark(directory)
   await save(directory, 'a', 5_000)
   apply(directory, join(directory, savedCopyName))
   restart(path)
-  expect(kept(directory)).toBe(false)
-  mark(directory)
-  expect(kept(directory)).toBe(true)
+  expect(await kept(directory)).toBe(false)
+  await mark(directory)
+  expect(await kept(directory)).toBe(true)
   expect(await save(directory, 'a', 5_000)).toBe(true)
 })
 
 test('damage that came from the saved copy drops the copy too', async () => {
   const { directory, path } = folder()
-  use(directory, db => {
+  await use(directory, db => {
     db.exec('BEGIN')
     for (let cursor = 1; cursor < 200; cursor++)
       db.prepare(
@@ -287,15 +323,13 @@ test('damage that came from the saved copy drops the copy too', async () => {
   writeFileSync(saved, bytes)
   restart(path)
   const sum = 'SELECT sum(length(value)) AS bytes FROM message_tail_checkpoint'
-  const file = openDerivedFile(directory, 1_000)
-  let met: unknown
-  try {
-    file.db.prepare(sum).get()
-  } catch (error) {
-    met = error
-  }
-  expect(file.failure(met)).toBeInstanceOf(UnreadableMessageTail)
+  const file = await open(directory)
+  expect(file.failure(damageMetBy(file.db))).toBeInstanceOf(
+    UnreadableMessageTail
+  )
   file.close()
-  expect(use(directory, db => db.prepare(sum).get())).toEqual({ bytes: null })
+  expect(await use(directory, db => db.prepare(sum).get())).toEqual({
+    bytes: null
+  })
   expect(existsSync(saved)).toBe(false)
 })

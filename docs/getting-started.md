@@ -405,7 +405,7 @@ Hyper finds the files it needs next to its own code in `node_modules`. If your a
 
 ### Files Hyper keeps
 
-Each session has a folder in the data folder. `session.sqlite` holds its history and settings. `derived.sqlite` holds an index built from them. Long conversations also have `derived.saved.sqlite`, a copy of the index that Hyper starts from after the computer restarts. If the copy is missing or damaged, Hyper builds the index again in the background, and reading a very long conversation is slower until it finishes.
+Each session has a folder in the data folder. `session.sqlite` holds its history and settings. `derived.sqlite` holds an index built from them. Long conversations also have `derived.saved.sqlite`, a copy of the index that Hyper starts from after the computer restarts. The first read of a session then waits up to 250 ms for the index, without holding up anything else, and goes on without it after that. If the copy is missing or damaged, Hyper builds the index again in the background, and reading a very long conversation is slower until it finishes.
 
 - **Backing up or restoring:** leave `derived.sqlite` and `derived.saved.sqlite` out. If you put an older `session.sqlite` back, delete both of them beside it.
 - **On Windows:** Hyper keeps a random ID in the registry key `HKCU\Software\HyperdriveBoot`, to tell whether the computer restarted. The key is held in memory only and is gone after a restart.

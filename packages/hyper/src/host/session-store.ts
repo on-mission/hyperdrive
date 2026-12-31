@@ -66,6 +66,7 @@ import type { DeferredCommand } from './commands.js'
 import { carriesMessage, isHeldQueueCommand, isPrompt } from './commands.js'
 import {
   type DerivedFile,
+  DerivedFilePending,
   derivedFileName,
   openDerivedFile
 } from './derived-file.js'
@@ -573,7 +574,7 @@ const table = <Entry>(
 
 // Serialize brief contention with readers in other processes. There is one
 // host writer, and store transactions never span an await.
-const storeBusyTimeoutMs = 1_000
+export const storeBusyTimeoutMs = 1_000
 // Keep the rollback journal between commits instead of creating and
 // deleting it each time: the same durability, without a file create and
 // unlink per commit, which file indexers on macOS watch and can stall.
@@ -2130,14 +2131,27 @@ export class DurableSessionStore<Body extends JsonValue> {
     }
   }
 
+  private derivedFile(): DerivedFile | undefined {
+    if (this.derived !== undefined) return this.derived
+    const file = openDerivedFile(this.directory, storeBusyTimeoutMs)
+    if (file !== undefined) this.derived = file
+    return file
+  }
+
+  /** The derived file is opened by the first use of a message slot. */
   messageTailIndex(): MessageTailStore {
-    this.derived ??= openDerivedFile(this.directory, storeBusyTimeoutMs)
-    return new MessageTailStore(this.db, undefined, this.derived.db)
+    return new MessageTailStore(this.db, undefined, () => {
+      const file = this.derivedFile()
+      if (file === undefined)
+        throw new DerivedFilePending('The derived file is being prepared.')
+      return file.db
+    })
   }
 
   /** Saves a copy of the derived file when its last one has fallen behind. */
   saveIndexCopy(): Promise<void> | undefined {
     if (!existsSync(join(this.directory, derivedFileName))) return undefined
+    if (this.derivedFile() === undefined) return undefined
     const head = this.messageTailIndex().seekMetadata(0)
     return head === undefined
       ? undefined
@@ -2177,9 +2191,12 @@ export class DurableSessionStore<Body extends JsonValue> {
       if (grok && exists(this.db, 'turn_index_v1'))
         this.db.exec('DELETE FROM turn_index_v1')
       // A replaced store has no derived file, and none is made for it here.
-      const tail = existsSync(join(this.directory, derivedFileName))
-        ? this.messageTailIndex()
-        : new MessageTailStore(this.db)
+      // The repair's new epoch refuses what a file still to be prepared holds.
+      const tail =
+        existsSync(join(this.directory, derivedFileName)) &&
+        this.derivedFile() !== undefined
+          ? this.messageTailIndex()
+          : new MessageTailStore(this.db)
       tail.invalidateForRepair()
     })
   }
