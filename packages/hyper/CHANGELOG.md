@@ -2,6 +2,10 @@
 
 All notable changes to `@on-mission/hyperdrive` and its Keeper packages. The project follows [Semantic Versioning](https://semver.org); while on 0.x, a breaking change raises the minor version.
 
+## 0.2.1
+
+- The description of Grok's Mode option says a plan approval arrives as an approval. It used to say Hyper declines it, which it doesn't.
+
 ## Unreleased
 
 Breaking changes to names. Saved sessions are unchanged and need no migration.
