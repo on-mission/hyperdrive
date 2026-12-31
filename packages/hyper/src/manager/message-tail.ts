@@ -1454,7 +1454,7 @@ export const createMessageTail = (
     }
 
     const tail = tailRequested.get(id)
-    let ordinary: 'idle' | void
+    let ordinaryNeedsIdle = false
     let retryOrdinary = false
     if (tail !== undefined) {
       try {
@@ -1466,13 +1466,13 @@ export const createMessageTail = (
           needFile(id)
           await cleanRetired(id, pause)
           if (await prepare(view, true, priority || jobs.isQuiet(id)))
-            ordinary = 'idle'
+            ordinaryNeedsIdle = true
           else {
             views.set(id, view)
             await cleanRetired(id, pause)
           }
         }
-        if (ordinary === undefined && tailRequested.get(id) === tail)
+        if (!ordinaryNeedsIdle && tailRequested.get(id) === tail)
           tailRequested.delete(id)
       } catch (error) {
         if (isParkedHistoryJob(error)) throw error
@@ -1569,7 +1569,7 @@ export const createMessageTail = (
       }
     }
     if (retryOrdinary) throw retryHistoryJob
-    if (ordinary !== undefined) return ordinary
+    if (ordinaryNeedsIdle) return 'idle'
     return tidy(id)
   }
 

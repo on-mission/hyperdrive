@@ -1113,9 +1113,9 @@ contractTest.each(['latest', 'through'] as const)(
         const parts = []
         for await (const part of remote.readTurns(child)) parts.push(part)
         expect(parts.some(part => part.kind === 'turn')).toBe(false)
-        expect((await remote.handoff(child)).text).not.toContain(
-          'parent-only text'
-        )
+        expect(
+          (await remote.handoff({ ...child, provider: 'other' })).text
+        ).not.toContain('parent-only text')
         expect((await remote.getSession(child)).forkedFrom).toMatchObject(
           mode === 'through'
             ? { sessionId: parent.sessionId, throughTurn: T1 }
