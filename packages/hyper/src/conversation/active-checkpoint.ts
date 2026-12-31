@@ -1,3 +1,4 @@
+import { serialize } from 'node:v8'
 import type { SessionSettings } from '../events/values.js'
 import type { TurnIndexCheckpointRow } from './turn-index-cache.js'
 
@@ -9,6 +10,19 @@ import type { TurnIndexCheckpointRow } from './turn-index-cache.js'
 
 /** Turns, messages and compactions kept, newest last. */
 const kept = { turns: 8, messages: 32, compactions: 32 }
+
+/**
+ * The most bytes one takes as saved, a few times what the newest of each
+ * need. One turn can still name any number of messages: past this, the row
+ * says only that, and the read uses the whole log.
+ */
+export const maxActiveCheckpointBytes = 64 * 1024
+
+/** Saved in place of a checkpoint past the limit, so nothing tries to repair it. */
+export type OversizedCheckpointRow = Pick<
+  TurnIndexCheckpointRow,
+  'position' | 'cursor'
+> & { oversized: true }
 
 export type ActiveCheckpointRow = TurnIndexCheckpointRow & {
   /** The settings the log had set by then for the agent that ran. */
@@ -23,7 +37,7 @@ const newest = <T>(items: Iterable<T>, count: number): T[] =>
 export const activeCheckpoint = (
   row: TurnIndexCheckpointRow,
   settings: ActiveCheckpointRow['settings']
-): ActiveCheckpointRow => {
+): ActiveCheckpointRow | OversizedCheckpointRow => {
   const { projection, turnIndex, facts } = row
   const { active, latest } = turnIndex
   const recent = new Set(
@@ -43,7 +57,7 @@ export const activeCheckpoint = (
     ...messages.map(([, { turn }]) => turn)
   ])
   const finished = newest(projection.finishedCompactions, kept.compactions)
-  return {
+  const small: ActiveCheckpointRow = {
     ...row,
     settings,
     compactionsTrimmed: finished.length < projection.finishedCompactions.size,
@@ -78,4 +92,7 @@ export const activeCheckpoint = (
       openTools: []
     }
   }
+  return serialize(small).byteLength > maxActiveCheckpointBytes
+    ? { position: row.position, cursor: row.cursor, oversized: true }
+    : small
 }

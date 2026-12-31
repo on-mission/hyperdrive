@@ -1,9 +1,11 @@
+import { serialize } from 'node:v8'
 import { expect, test } from 'vitest'
 import type { LogEntry } from '../../events/schema.js'
 import { TurnId } from '../../events/turn-id.js'
 import { advancePointers, emptyPointers } from '../../host/active-pointers.js'
 import type { ResumeHandle } from '../../providers/contract.js'
 import { activeHandoff, activeStartInSteps } from '../active.js'
+import { maxActiveCheckpointBytes } from '../active-checkpoint.js'
 import { eventId, projectHistoryInPages } from '../history.js'
 import { prepareTurns } from '../prepared-turns.js'
 import { planRestore } from '../restore.js'
@@ -492,28 +494,46 @@ test('a read to the end looks up one checkpoint, and folds nothing when the inde
   expect([covered, more]).toEqual([-2, []])
   // The row that says so names no checkpoint: it is the same size for any log.
   expect(fake.table.get(-2)).not.toHaveProperty('checkpoints')
-  // An index from before the turn began: its last checkpoint is further back.
-  fake.table.delete(nearest!)
-  read.rows = 0
-  expect(await activeHandoff(watched, at, { name })).toBeUndefined()
-  expect(read.rows).toBe(0)
-  expect(requested).toEqual([sessionId])
+  // Its row is gone, or can't be read: the repair it asks for writes it again.
+  for (const damage of [
+    () => fake.table.delete(nearest!),
+    () => fake.table.set(nearest!, 'damaged')
+  ]) {
+    damage()
+    requested.length = 0
+    read.rows = 0
+    expect(await activeHandoff(watched, at, { name })).toBeUndefined()
+    expect(read.rows).toBe(0)
+    expect(requested).toEqual([sessionId])
+    await extendTurnIndex(fake.host, sessionId, {
+      name,
+      repairRestoreIndex: true
+    })
+    read.rows = 0
+    expect(await activeHandoff(watched, at, { name })).toBe(text)
+    expect(read.rows).toBeLessThan(40)
+    expect(requested).toHaveLength(1)
+  }
 })
 
 /** `count` finished turns of batched prompts that used tools and asked, then two more, the harness having compacted in the first. */
-const longPrefix = (count: number, late?: LogEntry) => {
+const longPrefix = (
+  count: number,
+  { late, batched = 2 }: { late?: LogEntry; batched?: number } = {}
+) => {
   let next = 0
   const id = () => `e${next++}`
   const turn = (n: number, ...during: LogEntry[]) => {
     const at = { turnId: `vendor-${n}` }
+    const parts = n === count - 2 ? batched : 2
     return [
       entry(id(), { type: 'turn.started', ...at }),
-      ...['a', 'b'].map(part =>
+      ...Array.from({ length: parts }, (_, part) =>
         entry(id(), {
           type: 'message.user',
-          messageId: `m${n}${part}`,
+          messageId: `m${n}-${part}`,
           batchId: `batch-${n}`,
-          text: `message ${n}${part}`,
+          text: `message ${n}-${part}`,
           steer: false,
           ...at
         })
@@ -557,14 +577,48 @@ test('what a read of the active turns starts from is the same size after any num
   expect(many.small).toBeLessThan(1.1 * few.small)
 })
 
+test('one long turn of many messages before the active ones: past the limit nothing of it is loaded', async () => {
+  const read = async (batched: number) => {
+    const log = longPrefix(20, { batched })
+    const { host, fake, read } = await session(log)
+    const requested: string[] = []
+    const requesting = {
+      ...host,
+      requestTurnIndex: (id: string) => {
+        requested.push(id)
+      }
+    }
+    const view = host.historySnapshot(sessionId)
+    const text = await activeHandoff(
+      requesting,
+      { view, check: () => undefined },
+      { name }
+    )
+    const rows = read.rows
+    await handedOver(log)
+    const nearest = Math.floor((view.compactions.at(-1)!.row - 1) / 16)
+    const bytes = serialize(fake.table.get(-2 - nearest)).byteLength
+    return { text, bytes, requested, rows }
+  }
+  const under = await read(100)
+  expect(under.text).toBeDefined()
+  expect(under.bytes).toBeLessThan(maxActiveCheckpointBytes)
+  const over = await read(5000)
+  expect(over.text).toBeUndefined()
+  expect(over.bytes).toBeLessThan(200)
+  // Nothing to repair, and nothing folded to find out.
+  expect(over.requested).toEqual([])
+  expect(over.rows).toBe(0)
+})
+
 test.each([
   [
     'message',
-    { type: 'message.resolved', messageId: 'm3a', outcome: 'delivered' }
+    { type: 'message.resolved', messageId: 'm3-0', outcome: 'delivered' }
   ],
   ['turn', { type: 'text.completed', turnId: 'vendor-3', text: 'late' }]
 ])('something late about a %s the small checkpoint left out sends the read to the whole log', async (_what, body) => {
-  const log = longPrefix(60, entry('late', body))
+  const log = longPrefix(60, { late: entry('late', body) })
   const { host } = await session(log)
   const at = { view: host.historySnapshot(sessionId), check: () => undefined }
   expect(await activeHandoff(host, at, { name })).toBeUndefined()

@@ -7,7 +7,8 @@ import type { createKeeperHost } from '../host/host.js'
 import { timeSlice } from '../host/time-slice.js'
 import {
   type ActiveCheckpointRow,
-  activeCheckpoint
+  activeCheckpoint,
+  type OversizedCheckpointRow
 } from './active-checkpoint.js'
 import {
   createHistoryProjection,
@@ -247,6 +248,8 @@ export type TurnIndexCheckpointRow = {
   facts: TurnFactsCheckpoint
 }
 
+type SavedCheckpointRow = TurnIndexCheckpointRow | OversizedCheckpointRow
+
 const isObject = (value: unknown): value is Record<string, unknown> =>
   typeof value === 'object' && value !== null && !Array.isArray(value)
 
@@ -300,11 +303,13 @@ const asCheckpoint = (value: unknown): TurnIndexCheckpointRow | undefined =>
     ? (value as TurnIndexCheckpointRow)
     : undefined
 
-const asActiveCheckpoint = (value: unknown): ActiveCheckpointRow | undefined =>
+const asActiveCheckpoint = (
+  value: unknown
+): ActiveCheckpointRow | OversizedCheckpointRow | undefined =>
   isObject(value) &&
-  isObject(value['settings']) &&
-  asCheckpoint(value) !== undefined
-    ? (value as ActiveCheckpointRow)
+  (value['oversized'] === true ||
+    (isObject(value['settings']) && asCheckpoint(value) !== undefined))
+    ? (value as ActiveCheckpointRow | OversizedCheckpointRow)
     : undefined
 
 const segmentsOf = (view: ReturnType<Host['historySnapshot']>): Segment[] =>
@@ -424,7 +429,18 @@ export const extendTurnIndex = async (
     options.rebuild &&
     (options.repairRestoreIndex !== true ||
       stored?.restoreIdPositions === 'history-rows')
-  const told = asLog(host.readTurnIndexRow(id, LOG_ROW))?.every === every
+  // A repair also looks for the small checkpoints themselves: a read asks for
+  // one when the row it needs is missing or unreadable.
+  const told =
+    asLog(host.readTurnIndexRow(id, LOG_ROW))?.every === every &&
+    (options.repairRestoreIndex !== true ||
+      stored === undefined ||
+      stored.checkpoints.every(
+        ({ row, cursor }) =>
+          cachedRow(() =>
+            asActiveCheckpoint(host.readTurnIndexRow(id, activeRow(row)))
+          )?.cursor === cursor
+      ))
   const usable =
     stored !== undefined &&
     !rebuild &&
@@ -522,7 +538,7 @@ const feed = async (
   | 'from-start'
   | {
       head: TurnIndexHead
-      rows: { id: number; position: number; value: TurnIndexCheckpointRow }[]
+      rows: { id: number; position: number; value: SavedCheckpointRow }[]
       tail: { position: number; value: TurnIndexCheckpointRow }
     }
 > => {
@@ -610,7 +626,7 @@ const feed = async (
   const rows: {
     id: number
     position: number
-    value: TurnIndexCheckpointRow
+    value: SavedCheckpointRow
   }[] = []
   const checkpoints = [...(resumed?.head.checkpoints ?? [])].filter(
     checkpoint => checkpoint.position <= position
@@ -1133,7 +1149,8 @@ const foldWindow = async (
  * behind the log is used when it has that checkpoint: what was saved since is
  * folded here anyway. Undefined before anything is folded, and an index asked
  * for in the background, when it doesn't. Also undefined when something after
- * the checkpoint may name what the small checkpoint left out.
+ * the checkpoint may name what the small checkpoint left out, or when that one
+ * would have been too large to save.
  */
 export const readTailWindow = async (
   given: Partial<Host> & Omit<Host, 'readTurnIndexRow' | 'saveTurnIndex'>,
@@ -1170,6 +1187,7 @@ export const readTailWindow = async (
         )
   at.check()
   if (nearest > 0 && row?.cursor !== nearest * log.every) return miss()
+  if (row !== undefined && 'oversized' in row) return undefined
   const { definition } = view
   // Settings belong to one agent: another's were left with it.
   const saved = row?.settings
