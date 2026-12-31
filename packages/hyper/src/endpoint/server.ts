@@ -830,7 +830,8 @@ const dispatch = async (
             ? { response: body.response ?? null }
             : {
                 choiceId: body.choiceId,
-                ...(body.note === undefined ? {} : { note: body.note })
+                ...(body.note === undefined ? {} : { note: body.note }),
+                ...(body.content === undefined ? {} : { content: body.content })
               }),
           ...(body.commandId === undefined ? {} : { commandId: body.commandId })
         })

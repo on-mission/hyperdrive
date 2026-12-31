@@ -16,7 +16,7 @@ import {
 import { cleanupScratch } from '../conversation/scratch.js'
 import { extendTurnIndex } from '../conversation/turn-index-cache.js'
 import { assertIdentifier, createId, identifierSchema } from '../events/id.js'
-import { jsonValueSchema } from '../events/json.js'
+import { type JsonObject, jsonValueSchema } from '../events/json.js'
 import type { NamedModel } from '../events/model-name.js'
 import { resolveModelName } from '../events/model-name.js'
 import type {
@@ -183,6 +183,7 @@ type ApprovalAttempt = {
   sessionId: string
   choice?: ApprovalRequested['choices'][number]
   note?: string
+  content?: JsonObject
   response: boolean
   failure?: HyperFailure
   result: ReturnType<typeof Promise.withResolvers<ApprovalResolved['outcome']>>
@@ -1913,6 +1914,13 @@ const openSessionManager = async (
       intent.state === 'intent'
         ? intent.note
         : undefined)
+    const content =
+      attempt?.content ??
+      (intent?.type === 'command' &&
+      intent.command === 'approve' &&
+      intent.state === 'intent'
+        ? intent.content
+        : undefined)
     const response =
       attempt?.response ??
       (intent?.type === 'command' &&
@@ -1938,7 +1946,11 @@ const openSessionManager = async (
                   choiceId: choice.id,
                   ...(note === undefined ? {} : { note })
                 }
-              : { outcome: 'approved', choiceId: choice.id }
+              : {
+                  outcome: 'approved',
+                  choiceId: choice.id,
+                  ...(content === undefined ? {} : { content })
+                }
           : how === 'turn-ended' || how === 'stop'
             ? { outcome: 'cancelled', by: how === 'stop' ? 'stop' : 'turn-end' }
             : how === 'not-delivered'
@@ -4815,6 +4827,12 @@ const openSessionManager = async (
             : 'A note cannot be empty.',
           { sessionId }
         )
+      if (input.content !== undefined && response)
+        throw new HyperFailure(
+          'invalid-request',
+          'Content goes with a choice, not with a JSON response.',
+          { sessionId }
+        )
       const attaching = host.reattachDeferred(sessionId)
       if (attaching !== undefined) await attaching
       const id = input.approvalId as RequestId
@@ -4840,6 +4858,7 @@ const openSessionManager = async (
         (intent.approvalId !== input.approvalId ||
           intent.choiceId !== input.choiceId ||
           intent.note !== input.note ||
+          !isDeepStrictEqual(intent.content, input.content) ||
           !isDeepStrictEqual(intent.response, input.response))
       )
         throw new HyperFailure(
@@ -4915,11 +4934,21 @@ const openSessionManager = async (
           'That choice does not take a note.',
           { sessionId }
         )
+      if (
+        input.content !== undefined &&
+        !(choice?.effect === 'approve' && choice.contentSchema !== undefined)
+      )
+        throw new HyperFailure(
+          'invalid-request',
+          'That choice does not take content.',
+          { sessionId }
+        )
       const attempt: ApprovalAttempt = {
         commandId,
         sessionId,
         ...(choice === undefined ? {} : { choice }),
         ...(input.note === undefined ? {} : { note: input.note }),
+        ...(input.content === undefined ? {} : { content: input.content }),
         response,
         result: Promise.withResolvers()
       }
@@ -4940,7 +4969,10 @@ const openSessionManager = async (
                 ...(input.response === undefined
                   ? {
                       choiceId: input.choiceId,
-                      ...(input.note === undefined ? {} : { note: input.note })
+                      ...(input.note === undefined ? {} : { note: input.note }),
+                      ...(input.content === undefined
+                        ? {}
+                        : { content: input.content })
                     }
                   : { response: input.response })
               },
@@ -4956,9 +4988,11 @@ const openSessionManager = async (
             answer:
               input.response !== undefined
                 ? { response: input.response }
-                : input.note === undefined
-                  ? input.choiceId
-                  : { choiceId: input.choiceId, note: input.note }
+                : input.note !== undefined
+                  ? { choiceId: input.choiceId, note: input.note }
+                  : input.content !== undefined
+                    ? { choiceId: input.choiceId, content: input.content }
+                    : input.choiceId
           }
         })
         if (

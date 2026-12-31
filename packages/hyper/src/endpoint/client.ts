@@ -1283,7 +1283,10 @@ export const connectSessionManager = async (options: {
             ? { response: input.response }
             : {
                 choiceId: input.choiceId,
-                ...(input.note === undefined ? {} : { note: input.note })
+                ...(input.note === undefined ? {} : { note: input.note }),
+                ...(input.content === undefined
+                  ? {}
+                  : { content: input.content })
               }),
           ...(input.commandId === undefined
             ? {}

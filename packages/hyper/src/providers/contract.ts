@@ -37,6 +37,7 @@ import type { ResourceRead, ToolCallResult } from '../events/tool-ui.js'
 // so the record is complete. An SDK version change is a new agent
 // process, like a CLI version change.
 
+import type { JsonObject } from '../events/json.js'
 import type { AskEvent, QuestionReply } from '../events/question-answers.js'
 import type {
   DeclaredToolSet,
@@ -732,22 +733,30 @@ export type FoldOutput<Body extends JsonValue> =
 
 /**
  * An approval's answer: the id of one of the request's choices; that id with
- * a note for the model, only for a choice that `takesNote`, to be put
- * unchanged into the harness's own field for it; or the consumer's own JSON
- * as `{ response }`, sent as the harness's reply. A note never comes with a
- * response.
+ * a note for the model, only for a choice that `takesNote`, or with content,
+ * only for a choice with a `contentSchema`, each to be put unchanged into the
+ * harness's own field for it; or the consumer's own JSON as `{ response }`,
+ * sent as the harness's reply. Neither comes with a response.
  */
 export type ApprovalAnswer =
   | string
   | {
       readonly choiceId: string
       readonly note: string
+      readonly content?: never
+      readonly response?: never
+    }
+  | {
+      readonly choiceId: string
+      readonly content: JsonObject
+      readonly note?: never
       readonly response?: never
     }
   | {
       readonly response: JsonValue
       readonly choiceId?: never
       readonly note?: never
+      readonly content?: never
     }
 
 export type ReplyDisposition = 'accepted' | 'rejected' | 'cancelled' | 'late'

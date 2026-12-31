@@ -384,7 +384,8 @@ const fixture = async () => {
               id: 'allow',
               origin: 'request',
               effect: 'approve',
-              scope: 'once'
+              scope: 'once',
+              contentSchema: { type: 'object' }
             },
             {
               id: 'deny',
@@ -410,7 +411,8 @@ const fixture = async () => {
                 id: 'allow',
                 origin: 'request',
                 effect: 'approve',
-                scope: 'once'
+                scope: 'once',
+                contentSchema: { type: 'object' }
               },
               {
                 id: 'deny',
@@ -5007,6 +5009,66 @@ test.skipIf(keeperBinary === null)(
       })
       expect(resolved).toMatchObject([
         { outcome: 'declined', choiceId: 'deny', note }
+      ])
+    } finally {
+      await manager.stopEverything()
+      await manager.close()
+    }
+  }
+)
+
+test.skipIf(keeperBinary === null)(
+  'content goes only with a choice that takes it, unchecked, and is recorded with the approval',
+  async () => {
+    const { base, options, bundle } = await fixture()
+    const manager = await createSessionManager(options)
+    try {
+      const session = await manager.startSession({
+        provider: bundle.id,
+        model: 'fake-model',
+        folder: base,
+        prompt: ''
+      })
+      const asked = Promise.withResolvers<string>()
+      await manager.subscribe({ ...session, after: null }, entry => {
+        if (entry.type === 'approval.requested') asked.resolve(entry.approvalId)
+      })
+      await manager.send({
+        ...session,
+        prompt: 'approve in turn',
+        queue: false
+      })
+      const approvalId = await asked.promise
+      // Not what the form asks for: that is the harness's to judge.
+      const content = { count: 'many', nested: { deep: 1 } }
+      await expect(
+        manager.answerApproval({
+          ...session,
+          approvalId,
+          commandId: 'content-on-deny',
+          choiceId: 'deny',
+          content
+        })
+      ).rejects.toMatchObject({ kind: 'invalid-request' })
+      const answer = {
+        ...session,
+        approvalId,
+        commandId: 'allow-with-content',
+        choiceId: 'allow',
+        content
+      }
+      await expect(manager.answerApproval(answer)).resolves.toEqual({
+        outcome: 'approved'
+      })
+      await expect(
+        manager.answerApproval({ ...answer, content: { count: 1 } })
+      ).rejects.toMatchObject({ refusal: 'command-id-conflict' })
+      const resolved: unknown[] = []
+      await manager.read({ ...session, after: null }, entry => {
+        if (entry.type === 'approval.resolved') resolved.push(entry)
+      })
+      expect(resolved).toMatchObject([
+        { outcome: 'approved', choiceId: 'allow', content }
       ])
     } finally {
       await manager.stopEverything()

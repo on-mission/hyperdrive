@@ -1230,23 +1230,26 @@ const approvalDeclineBase = {
   takesNote: z.literal(true).optional()
 }
 
+const approvalApproveBase = {
+  ...approvalChoiceBase,
+  effect: z.literal('approve'),
+  /**
+   * This choice can carry `content`: the values of the form the harness asks
+   * to have filled in, whose JSON Schema this is, as given. Absent: content
+   * with this choice is refused.
+   */
+  contentSchema: jsonObjectSchema.optional()
+}
+
 const approvalRememberedScope = {
   scope: z.enum(['session', 'saved', 'vendor']),
   remembers: nonEmptyText
 }
 
 const approvalChoiceShape = z.union([
-  z.object({
-    ...approvalChoiceBase,
-    effect: z.literal('approve'),
-    scope: z.literal('once')
-  }),
+  z.object({ ...approvalApproveBase, scope: z.literal('once') }),
   z.object({ ...approvalDeclineBase, scope: z.literal('once') }),
-  z.object({
-    ...approvalChoiceBase,
-    effect: z.literal('approve'),
-    ...approvalRememberedScope
-  }),
+  z.object({ ...approvalApproveBase, ...approvalRememberedScope }),
   z.object({ ...approvalDeclineBase, ...approvalRememberedScope }),
   z.object({
     ...approvalChoiceBase,
@@ -1258,13 +1261,18 @@ const approvalChoiceShape = z.union([
 type NoNote<Choice> = Choice extends { effect: 'decline' }
   ? Choice
   : Choice & { takesNote?: never }
+type NoContent<Choice> = Choice extends { effect: 'approve' }
+  ? Choice
+  : Choice & { contentSchema?: never }
 
 /**
- * An approve or cancel choice cannot be written with `takesNote`, also when
- * built by spread. Reading is lenient: a stray `takesNote` on one is dropped,
- * so a request never fails to parse over it.
+ * Only a decline can be written with `takesNote`, and only an approve with
+ * `contentSchema`, also when built by spread. Reading is lenient: a stray one
+ * is dropped, so a request never fails to parse over it.
  */
-export type ApprovalChoice = NoNote<z.infer<typeof approvalChoiceShape>>
+export type ApprovalChoice = NoContent<
+  NoNote<z.infer<typeof approvalChoiceShape>>
+>
 
 const approvalChoiceSchema: z.ZodType<ApprovalChoice> = approvalChoiceShape
 
@@ -1327,7 +1335,9 @@ const approvalResolvedFields = {
 const approvalApprovedSchema = z.object({
   ...approvalResolvedFields,
   outcome: z.literal(approvalOutcomeSchema.enum.approved),
-  choiceId: nonEmptyText
+  choiceId: nonEmptyText,
+  /** The content sent with the choice, as given. */
+  content: jsonObjectSchema.optional()
 })
 
 const approvalDeclinedSchema = z.object({
@@ -2262,6 +2272,7 @@ const commandEntrySchema = z.discriminatedUnion('state', [
         approvalId: z.string().min(1),
         choiceId: z.string().min(1).optional(),
         note: z.string().min(1).optional(),
+        content: jsonObjectSchema.optional(),
         response: jsonValueSchema.optional()
       })
       .refine(
@@ -2275,6 +2286,12 @@ const commandEntrySchema = z.discriminatedUnion('state', [
         event => event.note === undefined || event.choiceId !== undefined,
         {
           message: 'A note goes with a choice.'
+        }
+      )
+      .refine(
+        event => event.content === undefined || event.choiceId !== undefined,
+        {
+          message: 'Content goes with a choice.'
         }
       ),
     z.object({

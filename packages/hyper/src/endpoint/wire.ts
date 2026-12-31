@@ -379,12 +379,16 @@ export const serveRequestSchema = z.discriminatedUnion('operation', [
       commandId: identifierSchema.optional(),
       choiceId: z.string().min(1).optional(),
       note: z.string().optional(),
+      content: jsonObjectSchema.optional(),
       response: jsonValueSchema.optional()
     })
     .refine(
       input => (input.choiceId === undefined) !== (input.response === undefined)
     )
-    .refine(input => input.note === undefined || input.choiceId !== undefined),
+    .refine(input => input.note === undefined || input.choiceId !== undefined)
+    .refine(
+      input => input.content === undefined || input.choiceId !== undefined
+    ),
   z.object({
     operation: z.literal('declineQuestion'),
     sessionId: identifierSchema,

@@ -15,7 +15,11 @@ import { TurnId } from '../events/turn-id.js'
 const submissionSchema = z.union([
   /** A question's answers, and the text Hyper derived from them. */
   z.object({ answers: questionAnswersSchema, text: z.string() }),
-  z.object({ choiceId: z.string(), note: z.string().optional() }),
+  z.object({
+    choiceId: z.string(),
+    note: z.string().optional(),
+    content: jsonObjectSchema.optional()
+  }),
   z.object({ response: jsonValueSchema })
 ])
 const fields = { id: identifierSchema, turnId: TurnId.schema.nullable() }
@@ -162,7 +166,10 @@ export const itemOf = (
       let submitted: Submission | undefined
       switch (entry.outcome) {
         case 'approved':
-          submitted = { choiceId: entry.choiceId }
+          submitted = {
+            choiceId: entry.choiceId,
+            ...(entry.content === undefined ? {} : { content: entry.content })
+          }
           break
         case 'declined':
           submitted = {
