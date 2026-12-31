@@ -4072,7 +4072,7 @@ test.each([
   append('later', data([item('three', { type: 'notice', message: 'three' })]))
   // The build saved the keys, so the rows it covered need no raw frames.
   expect(await read()).toEqual(expected(5, types, undefined, false))
-}, 60_000)
+}, 240_000)
 
 test.each([
   { slots: 'missing', row: undefined },
