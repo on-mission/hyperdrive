@@ -11,6 +11,9 @@ export default defineConfig({
     // CPU), so their default budgets are larger. Explicit budgets are unchanged.
     testTimeout: slowRunner ? 120_000 : 30_000,
     hookTimeout: slowRunner ? 30_000 : 10_000,
+    // A poll waits for background index work, which is paced and runs much
+    // slower on those runners; a poll that names its own timeout keeps it.
+    expect: { poll: { timeout: slowRunner ? 10_000 : 1_000 } },
     // Helper programs start through tsx. Its store is shared by the whole
     // machine and listed in full at every start, which can take many seconds.
     env: { TSX_DISABLE_CACHE: '1' },
