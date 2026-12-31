@@ -206,6 +206,9 @@ export type TurnIndexBuilder = {
 export type TurnIndexObserver = {
   /** A compaction or restore at `at` removed items at these positions. */
   cut?: (at: number, positions: readonly number[]) => void
+  forkTurn?: (
+    turn: Pick<IndexedTurn, 'id' | 'vendorTurnId' | 'bindingId' | 'completed'>
+  ) => void
 }
 
 const positionsOf = (item: {
@@ -518,6 +521,7 @@ const builder = (
       if (entry.turnId !== undefined) vendorTurns.set(entry.turnId, startedTurn)
       state.active = startedTurn
       turns.push(startedTurn)
+      observe?.forkTurn?.(startedTurn)
       byId.set(id, [entry.id])
       if (start.you !== null) byId.set(TurnId.you(id), [start.you])
       tools.clear()
@@ -540,6 +544,7 @@ const builder = (
     ) {
       active.completed = entry.id
       active.completedPosition = at
+      observe?.forkTurn?.(active)
       byId.get(active.id)?.push(entry.id)
       state.active = null
       return

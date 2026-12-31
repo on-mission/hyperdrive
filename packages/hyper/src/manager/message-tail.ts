@@ -296,7 +296,8 @@ export const createMessageTail = (
     id: SessionId,
     rebuild: boolean,
     check: () => void,
-    checkpoint: number | undefined
+    checkpoint: number | undefined,
+    forkCuts: boolean
   ) => Promise<void>
 ) => {
   let closed = false
@@ -356,7 +357,7 @@ export const createMessageTail = (
   }
   const turnIndexRequested = new Map<
     SessionId,
-    { rebuild: boolean; checkpoint: number | undefined }
+    { rebuild: boolean; checkpoint: number | undefined; forkCuts: boolean }
   >()
   const tailRequested = new Map<SessionId, symbol>()
   const jobs = createHistoryJobScheduler({
@@ -1419,7 +1420,8 @@ export const createMessageTail = (
           id,
           turnIndex.rebuild,
           () => jobs.check(id),
-          turnIndex.checkpoint
+          turnIndex.checkpoint,
+          turnIndex.forkCuts
         )
       } catch (error) {
         if (isParkedHistoryJob(error)) throw error
@@ -1452,7 +1454,7 @@ export const createMessageTail = (
     }
 
     const tail = tailRequested.get(id)
-    let ordinary: 'idle' | void = undefined
+    let ordinary: 'idle' | void
     let retryOrdinary = false
     if (tail !== undefined) {
       try {
@@ -2577,12 +2579,18 @@ export const createMessageTail = (
     read,
     readEntries,
     requestReleases,
-    requestTurnIndex(id: SessionId, rebuild = false, checkpoint?: number) {
+    requestTurnIndex(
+      id: SessionId,
+      rebuild = false,
+      checkpoint?: number,
+      forkCuts = false
+    ) {
       if (closed || prepareTurnIndex === undefined) return
       const pending = turnIndexRequested.get(id)
       turnIndexRequested.set(id, {
         rebuild: rebuild || pending?.rebuild === true,
-        checkpoint: checkpoint ?? pending?.checkpoint
+        checkpoint: checkpoint ?? pending?.checkpoint,
+        forkCuts: forkCuts || pending?.forkCuts === true
       })
       jobs.request(id)
     },

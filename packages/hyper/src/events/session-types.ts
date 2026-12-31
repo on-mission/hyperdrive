@@ -183,7 +183,8 @@ export type ChangeSelectionInput = z.infer<typeof changeSelectionInputSchema>
 export const forkSessionInputSchema = z.object({
   sessionId: identifierSchema,
   throughTurn: TurnId.schema.optional(),
-  ephemeral: z.boolean().optional()
+  ephemeral: z.boolean().optional(),
+  copyHistory: z.boolean().optional()
 })
 
 /**

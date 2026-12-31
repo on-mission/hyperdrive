@@ -9,10 +9,15 @@ import type {
   SessionDefinition
 } from '../../host/session-store.js'
 import type { Incarnation, SourceKey } from '../../keeper/record.js'
-import { projectHistory } from '../history.js'
+import { eventId, projectHistory } from '../history.js'
 import { TurnIndex } from '../turn-index.js'
-import { extendTurnIndex, type TurnIndexHead } from '../turn-index-cache.js'
+import {
+  extendTurnIndex,
+  indexedForkTurn,
+  type TurnIndexHead
+} from '../turn-index-cache.js'
 import { turnFacts } from '../turns.js'
+import { turns } from './history-fixture.js'
 import {
   definition,
   fakeHost,
@@ -102,6 +107,40 @@ const expectHolds = (
     expect(span?.last).toBeGreaterThanOrEqual(turn.last)
   }
 }
+
+test('fork cuts are keyed to the exact source version and survive an incremental completion', async () => {
+  const events = turns(['first', 'second'])
+  const { host, state } = fakeHost(events)
+  const snapshot = host.historySnapshot
+  host.historySnapshot = () => ({
+    ...snapshot(sessionId),
+    epoch: 'fork-epoch',
+    version: String(state.through) as ReturnType<typeof snapshot>['version']
+  })
+  const id = TurnId.nth(2)
+  state.through = events.length - 1
+  await extendTurnIndex(host, sessionId, { name, every: 2 })
+  expect(
+    indexedForkTurn(host, host.historySnapshot(sessionId), id)
+  ).toBeUndefined()
+  const work = { name, every: 2, forkCuts: true, checkBackground: () => {} }
+  await extendTurnIndex(host, sessionId, work)
+  expect(
+    indexedForkTurn(host, host.historySnapshot(sessionId), id)
+  ).toMatchObject({ completed: null })
+  state.through = events.length
+  expect(
+    indexedForkTurn(host, host.historySnapshot(sessionId), id)
+  ).toBeUndefined()
+  await extendTurnIndex(host, sessionId, work)
+  expect(
+    indexedForkTurn(host, host.historySnapshot(sessionId), id)
+  ).toMatchObject({
+    completed: eventId(definition.incarnation, events.at(-1)!.id),
+    vendorTurnId: 'vendor-2',
+    cursor: { entry: events.length, eventIndex: 0 }
+  })
+})
 
 const seeds = Array.from(
   { length: Number(process.env['SEEDS'] ?? 12) },

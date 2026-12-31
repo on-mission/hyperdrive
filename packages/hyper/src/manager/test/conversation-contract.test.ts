@@ -1059,6 +1059,94 @@ contractTest('4.1 forkSession results', () =>
   })
 )
 
+contractTest.each(['latest', 'through'] as const)(
+  'a %s fork can keep only its own log through the served API',
+  mode =>
+    fixture(async ({ manager, turn, audit, entries, reopen, root }) => {
+      await turn('parent-only text')
+      const starts = await entries()
+      const started = starts.find(entry => entry.type === 'turn.started')
+      const served = await serveSessionManager(manager)
+      let child: { sessionId: string }
+      try {
+        const remote = await connectSessionManager({
+          dataDirectory: manager.dataDirectory
+        })
+        child = await remote.forkSession({
+          ...parent,
+          copyHistory: false,
+          ...(mode === 'through' ? { throughTurn: T1 } : { ephemeral: true })
+        })
+        if (mode === 'latest') expect(child).toMatchObject({ ephemeral: true })
+        expect(
+          (await audit()).find(row => row.command.type === 'fork')?.command
+            .point
+        ).toEqual(
+          mode === 'through'
+            ? { kind: 'through-turn', turnId: started?.turnId }
+            : { kind: 'latest' }
+        )
+        const db = new DatabaseSync(
+          join(root, 'data', 'sessions', child.sessionId, 'session.sqlite'),
+          { readOnly: true }
+        )
+        try {
+          expect(
+            db
+              .prepare(
+                "SELECT count(*) AS rows FROM history WHERE source = 'seed'"
+              )
+              .get()?.['rows']
+          ).toBe(1)
+        } finally {
+          db.close()
+        }
+        const raw: PublicEntry[] = []
+        await remote.read({ ...child, raw: true }, entry => {
+          raw.push(entry)
+        })
+        expect(raw[0]).toMatchObject({
+          type: 'session.forked',
+          sessionId: child.sessionId
+        })
+        expect(raw.some(entry => entry.type === 'message.user')).toBe(false)
+        const parts = []
+        for await (const part of remote.readTurns(child)) parts.push(part)
+        expect(parts.some(part => part.kind === 'turn')).toBe(false)
+        expect((await remote.handoff(child)).text).not.toContain(
+          'parent-only text'
+        )
+        expect((await remote.getSession(child)).forkedFrom).toMatchObject(
+          mode === 'through'
+            ? { sessionId: parent.sessionId, throughTurn: T1 }
+            : {
+                sessionId: parent.sessionId,
+                throughTurn: null,
+                epoch: expect.any(String),
+                through: expect.any(Number)
+              }
+        )
+        // An ephemeral candidate cannot survive restart. Exercise deletion and
+        // reopening with the durable through-turn child.
+        if (mode === 'through') await remote.deleteSession(parent)
+      } finally {
+        await served.close()
+      }
+      if (mode === 'through') {
+        const next = await reopen()
+        const rows: PublicEntry[] = []
+        await next.read(child, entry => {
+          rows.push(entry)
+        })
+        expect(rows[0]).toMatchObject({ type: 'session.forked' })
+        expect((await next.getSession(child)).forkedFrom).toMatchObject({
+          sessionId: parent.sessionId,
+          throughTurn: T1
+        })
+      }
+    })
+)
+
 contractTest('4.4 Fork after a restart, and an ephemeral fork', () =>
   fixture(async ({ turn, reopen, audit, entries }) => {
     await turn('hello')

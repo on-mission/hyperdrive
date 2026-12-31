@@ -157,6 +157,8 @@ export type ConversationExpectation = {
   historyRevision: number
   /** The history epoch planned from. Checked at admission and never saved. */
   epoch?: string | undefined
+  /** Fence a fork without history without walking a long concurrent suffix. */
+  bounded?: true
 }
 export type ConversationTarget = Pick<
   SessionDefinition,
@@ -218,6 +220,8 @@ export type CreateSessionInput = ConversationTarget & {
   scratch?: { sourceSessionId: SessionId; operationId: string }
   /** Text that goes with the first prompt. */
   handoff?: string
+  /** A fork marker without a translated prefix. */
+  forkMarker?: JsonValue
   seedHistory?: {
     sourceSessionId: SessionId
     through: HistoryCursor | 'latest'
@@ -2864,6 +2868,16 @@ export class DurableSessionStore<Body extends JsonValue> {
       }
       await backgroundTurn()
     }
+  }
+
+  /** Display bytes of a small saved range before fetching its values. */
+  displayHistoryBytes(after: number, through: number): number {
+    const row = this.db
+      .prepare(
+        'SELECT coalesce(sum(length(value)), 0) AS bytes FROM history WHERE position > ? AND position <= ?'
+      )
+      .get(after, through)
+    return Number(row?.['bytes'] ?? 0)
   }
 
   /** Positions in `(after, through]` that carry one of `types`, in log order. */

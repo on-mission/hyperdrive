@@ -402,6 +402,12 @@ export const createKeeperHost = (options: KeeperHostOptions) => {
     forgetHistoryEpoch: history.forgetEpoch,
     clearHistoryEpochs: history.clearEpochs,
     historyPages: history.pages,
+    unseededForkResume: (sessionId: SessionId) =>
+      files.withIndex(
+        sessionId,
+        store => store.historyRange(0, 1, false)[0]?.resume
+      ),
+    boundedForkHistory: history.boundedForkHistory,
     messageTailPages(
       view: Parameters<typeof history.pages>[0],
       from: number,

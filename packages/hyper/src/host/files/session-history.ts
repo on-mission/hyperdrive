@@ -3,7 +3,10 @@ import { existsSync } from 'node:fs'
 import { join } from 'node:path'
 import { tryit } from 'radash'
 import { TURN_INDEX_LOGIC } from '../../conversation/turn-index-cache.js'
-import { projectionVersion } from '../../events/projection.js'
+import {
+  fitsProjectionBytes,
+  projectionVersion
+} from '../../events/projection.js'
 import {
   type ActiveFrom,
   rowEndSequence,
@@ -757,6 +760,49 @@ export const createSessionHistory = (
    * versions never meet in one read. `maxRawBytes` leaves larger raw frames
    * undecoded in a `parts` read that prepares slots.
    */
+  /** Bounded display-only proof for fork admission and small cold cuts. */
+  const boundedForkHistory = (view: HistorySnapshot, after: number) => {
+    if (after < 0 || view.historyRevision - after > 64) return undefined
+    const entries: HistoryEntry<JsonValue>[] = []
+    let remaining = 256 * 1024
+    for (const segment of view.segments) {
+      if (segment.base > after && segment.change !== undefined) {
+        if (!fitsProjectionBytes(segment.change, remaining)) return undefined
+        // Reserve the whole remaining payload budget for a replacement row.
+        remaining = 0
+        entries.push(segment.change)
+      }
+      const from = Math.max(0, after - segment.base)
+      if (from >= segment.last) continue
+      const store = files.open(view.sessionId, segment.incarnation)
+      try {
+        const bytes = store.displayHistoryBytes(from, segment.last)
+        if (bytes > remaining) return undefined
+        remaining -= bytes
+        const rows = store.historyRange(
+          from,
+          segment.last,
+          false,
+          segment.bindings
+        )
+        assertUnchanged(view.sessionId, segment, store)
+        for (const row of rows) {
+          const position = row.cursor.entry
+          entries.push({
+            ...row,
+            ...(segment.seeds.has(position)
+              ? { resume: segment.seeds.get(position) }
+              : {}),
+            cursor: { entry: segment.base + position, eventIndex: null }
+          })
+        }
+      } finally {
+        store.close()
+      }
+    }
+    return entries
+  }
+
   function* historyPages(
     view: HistorySnapshot,
     options: {
@@ -1184,6 +1230,7 @@ export const createSessionHistory = (
     clearEpochs,
     extendSnapshot,
     pages,
+    boundedForkHistory,
     typedPages,
     append,
     confirmedMessage

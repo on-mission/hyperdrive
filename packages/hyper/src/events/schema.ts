@@ -392,6 +392,14 @@ export const forkOriginSchema = z.object({
   sessionId: identifierSchema,
   bindingId: identifierSchema,
   throughTurn: TurnId.schema.nullable(),
+  /** The source head at a latest fork without copied history. */
+  epoch: z.string().optional(),
+  through: z
+    .number()
+    .int()
+    .nonnegative()
+    .max(Number.MAX_SAFE_INTEGER)
+    .optional(),
   /**
    * Whether the vendor keeps the forked session only while its process
    * runs. Such a session does not outlive the manager that made it.

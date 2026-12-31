@@ -202,12 +202,14 @@ export const createForkSource = ({
   }
   const seedEntries = ({
     seedHistory,
+    forkMarker,
     sourceHistory,
     definition,
     incarnation,
     resume
   }: {
     seedHistory: CreateSessionInput['seedHistory']
+    forkMarker?: CreateSessionInput['forkMarker']
     sourceHistory: ReturnType<SessionHistory['read']> | undefined
     definition: SessionDefinition
     incarnation: Incarnation
@@ -215,7 +217,7 @@ export const createForkSource = ({
   }): HistoryEntry<JsonValue>[] => {
     let seed: HistoryEntry<JsonValue>[] = []
     if (seedHistory !== undefined) {
-      const { sourceSessionId, through, marker } = seedHistory
+      const { sourceSessionId, through } = seedHistory
       const source =
         sourceHistory ?? history.read({ sessionId: sourceSessionId, raw: true })
       seed = source.entries.flatMap(entry => {
@@ -231,6 +233,9 @@ export const createForkSource = ({
           ]
         return [entry]
       })
+    }
+    const marker = seedHistory?.marker ?? forkMarker
+    if (marker !== undefined)
       seed.push({
         type: 'change',
         cursor: { entry: seed.length + 1, eventIndex: null },
@@ -239,7 +244,6 @@ export const createForkSource = ({
         resume,
         change: marker
       })
-    }
 
     return seed
   }

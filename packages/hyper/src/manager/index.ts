@@ -2214,12 +2214,13 @@ const openSessionManager = async (
       if (pending?.epoch === epoch && canResume(pending.through))
         positionContinuations.delete(id)
     },
-    async (id, rebuild, checkBackground, checkpoint) => {
+    async (id, rebuild, checkBackground, checkpoint, forkCuts) => {
       await extendTurnIndex(host, id, {
         name: nameModel,
         rebuild,
         checkBackground,
         repairRestoreIndex: true,
+        forkCuts,
         checkpoint
       })
     }

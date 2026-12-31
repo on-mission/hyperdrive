@@ -1,4 +1,5 @@
 import { join } from 'node:path'
+import { forkWithoutHistory } from '../conversation/fork.js'
 import { rejectRetiredTemplate } from '../conversation/handoff.js'
 import {
   ask,
@@ -69,7 +70,8 @@ export const conversationMethods = (options: {
   requestTurnIndex?(
     sessionId: SessionId,
     rebuild?: boolean,
-    checkpoint?: number
+    checkpoint?: number,
+    forkCuts?: boolean
   ): void
   historyReadActivity?(sessionId: string): () => void
   serialize<T>(sessionId: string, action: () => Promise<T>): Promise<T>
@@ -80,6 +82,8 @@ export const conversationMethods = (options: {
   const { host } = options
   const readHost = {
     ...host,
+    requestForkIndex: (id: SessionId) =>
+      options.requestTurnIndex?.(id, false, undefined, true),
     requestTurnIndex: (id: SessionId, rebuild?: boolean, checkpoint?: number) =>
       options.requestTurnIndex?.(id, rebuild, checkpoint)
   }
@@ -279,9 +283,15 @@ export const conversationMethods = (options: {
       }),
     forkSession: input =>
       mutating(input.sessionId, async () => {
-        if (!(await host.forksAsItIs(input.sessionId as SessionId)))
+        if (
+          input.copyHistory !== false &&
+          !(await host.forksAsItIs(input.sessionId as SessionId))
+        )
           await ensureAgent(input.sessionId)
-        const child = await forkSession(host, input)
+        const child =
+          input.copyHistory === false
+            ? await forkWithoutHistory(readHost, input)
+            : await forkSession(host, input)
         options.changed(child.sessionId)
         return child
       }),
