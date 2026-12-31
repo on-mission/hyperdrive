@@ -137,7 +137,8 @@ jobs:
             runner: windows-2022
             triple: x86_64-pc-windows-msvc
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 45
+    # Windows runs the full Hyper suite far slower than the others.
+    timeout-minutes: ${{ matrix.platform == 'win32-x64' && 60 || 45 }}
     permissions:
       contents: read
     defaults:
