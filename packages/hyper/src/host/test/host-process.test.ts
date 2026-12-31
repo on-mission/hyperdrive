@@ -60,9 +60,12 @@ test.skipIf(keeperBinary === null)(
       child.stderr?.setEncoding('utf8').on('data', chunk => {
         error += chunk
       })
+      // Slow-runner budget: on Windows CI a host can take well over 15 s to
+      // start and answer, so its waits get more time there. Elsewhere 15 s.
+      const waitMs = process.platform === 'win32' ? 60_000 : 15_000
       const wait = async (
         predicate: (message: Message) => boolean,
-        timeout = 15_000
+        timeout = waitMs
       ): Promise<Message> => {
         let found: Message | undefined
         await vi.waitFor(

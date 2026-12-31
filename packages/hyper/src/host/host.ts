@@ -478,7 +478,9 @@ export const createKeeperHost = (options: KeeperHostOptions) => {
      */
     prepareIndex(sessionId: SessionId): Promise<void> | undefined {
       const start = () =>
-        prepareDerivedFile(files.root(sessionId), storeBusyTimeoutMs)
+        prepareDerivedFile(files.root(sessionId), storeBusyTimeoutMs, message =>
+          options.report?.({ message })
+        )
       const boot = prepareBootId()
       return boot === undefined ? start() : boot.then(start)
     },
