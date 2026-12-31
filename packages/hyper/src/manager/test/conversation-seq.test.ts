@@ -625,14 +625,15 @@ test('typed coverage coalesces polls and resumes without rebuilding the message 
     )
   )
   expect(starts).toEqual([])
-  await expect
-    .poll(() => readEntryPage(manager, input))
-    .toMatchObject({
-      ready: true,
-      entries: [{ id: 'coverage-639' }]
-    })
+  // Read again only once the build is done. A read during it can be answered by
+  // folding the tail, and the build then gives way and resumes from its last
+  // save, which starts it a second time.
   await coverageBuilt(path)
   expect(starts).toEqual([0])
+  expect(await readEntryPage(manager, input)).toMatchObject({
+    ready: true,
+    entries: [{ id: 'coverage-639' }]
+  })
   expect(snapshot()).toEqual(ordinary)
 
   starts.length = 0
