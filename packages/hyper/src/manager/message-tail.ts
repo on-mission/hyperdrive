@@ -47,6 +47,7 @@ import {
   releaseCoverageSlot,
   UnreadableMessageTail
 } from '../host/message-tail-store.js'
+import { createSaveTimes } from '../host/save-times.js'
 import { encodeSavedValue } from '../host/saved-value.js'
 import type { StoreWork } from '../host/store-work.js'
 import { backgroundTurn, foregroundRead } from '../host/time-slice.js'
@@ -537,6 +538,12 @@ export const createMessageTail = (
       id,
       view.tail.incarnation
     )
+    const saveTimes = timing === undefined ? undefined : createSaveTimes()
+    const timedIndex = <T>(use: (store: MessageTailStore) => T) =>
+      index(id, store => {
+        store.saveTimes = saveTimes
+        return use(store)
+      })
     const publishOpen = () =>
       indexReleases || (onIdle && (!background || jobs.isQuiet(id)))
     const wait = async () =>
@@ -586,7 +593,7 @@ export const createMessageTail = (
           return true
       }
       slice = timing?.start()
-      index(id, store => {
+      timedIndex(store => {
         if (indexReleases) {
           const typed = store.at(releaseCoverageSlot)
           const broken = brokenReleases.get(id)
@@ -638,7 +645,7 @@ export const createMessageTail = (
       const write = <T>(use: (store: MessageTailStore) => T) => {
         check()
         if (background) jobs.check(id)
-        return index(id, store => use(store.at(slot)))
+        return timedIndex(store => use(store.at(slot)))
       }
       const staged = write(store => store.stagedPayload())
       if (staged !== undefined) {
@@ -1148,7 +1155,7 @@ export const createMessageTail = (
       return false
     } finally {
       slice?.end('tailBookkeeping')
-      timing?.finish()
+      timing?.finish(undefined, undefined, saveTimes)
       epoch.close()
       if (unfinishedPayload !== undefined) queueCleanup(id, unfinishedPayload)
       if (clearingReleases) queueCleanup(id, releaseCoverageSlot)

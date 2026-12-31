@@ -3742,6 +3742,39 @@ test.each([
   }
 })
 
+test('a timed build reports how its index saves split', async () => {
+  const { append, host, view } = fixture()
+  append('messages', data(Array.from({ length: 300 }, (_, i) => message(i))))
+  const splits: string[] = []
+  const covered = Promise.withResolvers<void>()
+  const tail = createMessageTail(
+    host,
+    undefined,
+    undefined,
+    () => {},
+    note => {
+      if (note.includes('state=complete')) covered.resolve()
+    },
+    step => ({
+      start: () => ({ phase() {}, end() {} }),
+      finish(_details, _wall, writer) {
+        if (step === 'typed-release-coverage' && writer !== undefined)
+          splits.push(writer.writeDiagnostics())
+      }
+    })
+  )
+  try {
+    tail.requestReleases(view())
+    await covered.promise
+    expect(splits).toHaveLength(1)
+    expect(splits[0]).toMatch(
+      /^indexSaves=[1-9]\d* indexSaveMs=lock:[\d.]+,write:[\d.]+,commit:[\d.]+ longestIndexSaveMs=lock:/
+    )
+  } finally {
+    await tail.close()
+  }
+})
+
 const typedFixture = () => {
   const base = fixture()
   const builds: string[] = []

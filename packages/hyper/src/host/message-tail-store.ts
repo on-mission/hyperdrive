@@ -11,6 +11,7 @@ import {
   UnreadableMessageTail
 } from './message-tail-release.js'
 import { PackedReleases, packedReleaseSchema } from './packed-releases.js'
+import type { SaveTimes } from './save-times.js'
 import { messageTailSchema } from './store-migrations/12-message-tail.js'
 
 export type TailRawSlot = {
@@ -108,6 +109,8 @@ const payloadPointer = (value: unknown): value is PayloadPointer =>
 export class MessageTailStore {
   private readonly db: DatabaseSync
   readonly slot: MessageTailSlot
+  /** Set by a build that is timed. */
+  saveTimes: SaveTimes | undefined
 
   constructor(db: DatabaseSync, slot?: MessageTailSlot) {
     this.db = db
@@ -138,7 +141,10 @@ export class MessageTailStore {
   }
 
   at(slot: MessageTailSlot): MessageTailStore {
-    return this.slot === slot ? this : new MessageTailStore(this.db, slot)
+    if (this.slot === slot) return this
+    const store = new MessageTailStore(this.db, slot)
+    store.saveTimes = this.saveTimes
+    return store
   }
 
   other(): MessageTailStore {
@@ -997,13 +1003,24 @@ export class MessageTailStore {
   }
 
   private transaction(work: () => void): void {
-    this.db.exec('BEGIN IMMEDIATE')
+    const save = this.saveTimes?.start()
+    let phase: 'lock' | 'write' | 'commit' = 'lock'
     try {
-      work()
-      this.db.exec('COMMIT')
-    } catch (error) {
-      this.db.exec('ROLLBACK')
-      throw error
+      this.db.exec('BEGIN IMMEDIATE')
+      save?.phase(phase)
+      phase = 'write'
+      try {
+        work()
+        save?.phase(phase)
+        phase = 'commit'
+        this.db.exec('COMMIT')
+      } catch (error) {
+        this.db.exec('ROLLBACK')
+        throw error
+      }
+    } finally {
+      save?.phase(phase)
+      save?.end()
     }
   }
 }
