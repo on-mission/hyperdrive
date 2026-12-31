@@ -243,7 +243,9 @@ export const forkWithoutHistory = async (
     )
     if (
       target === undefined ||
-      (target !== null && target.completed !== null && target.cursor === null)
+      (target !== null &&
+        (target.ambiguous ||
+          (target.completed !== null && target.cursor === null)))
     ) {
       const view =
         historyRevision <= 64 ? host.historySnapshot(sessionId) : undefined
@@ -252,6 +254,12 @@ export const forkWithoutHistory = async (
           ? host.boundedForkHistory(view, 0)
           : undefined
       if (view === undefined || entries === undefined) {
+        if (target?.ambiguous)
+          throw new HyperFailure(
+            'invalid-request',
+            'The turn has no confirmed vendor id in the fork index.',
+            { sessionId }
+          )
         host.requestForkIndex?.(sessionId)
         throw new HyperFailure(
           'other',

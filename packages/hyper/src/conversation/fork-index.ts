@@ -63,8 +63,7 @@ export const indexedForkTurn = (
     return undefined
   if (numberOf(id) > head.turns) return null
   const row = host.readForkIndexRow(view.sessionId, numberOf(id))
-  if (!object(row) || row['id'] !== id || row['ambiguous'] === true)
-    return undefined
+  if (!object(row) || row['id'] !== id) return undefined
   return row as ForkTurn
 }
 
@@ -146,80 +145,95 @@ export const prepareForkIndex = (
   sessionId: SessionId,
   checkBackground: () => void
 ): Promise<void> =>
-  readOneEpoch(host, sessionId, async ({ view, check }) => {
-    const saved = progressOf(host.readForkIndexRow(sessionId, 0))
-    if (saved?.epoch === view.epoch && saved.version === view.version) return
-    const state: Progress =
-      saved !== undefined &&
-      saved.epoch === view.epoch &&
-      saved.row <= view.historyRevision
-        ? { ...saved }
-        : {
-            epoch: view.epoch,
-            row: 0,
-            offset: 0,
-            turns: 0,
-            bindingId: null,
-            active: null
-          }
+  readOneEpoch(
+    {
+      historySnapshot: id => host.historySnapshot(id, undefined, true),
+      guardHistoryEpoch: host.guardHistoryEpoch,
+      prepareHistory: host.prepareHistory
+    },
+    sessionId,
+    async ({ view, check }) => {
+      const saved = progressOf(host.readForkIndexRow(sessionId, 0))
+      if (saved?.epoch === view.epoch && saved.version === view.version) return
+      const state: Progress =
+        saved !== undefined &&
+        saved.epoch === view.epoch &&
+        saved.row <= view.historyRevision
+          ? { ...saved }
+          : {
+              epoch: view.epoch,
+              row: 0,
+              offset: 0,
+              turns: 0,
+              bindingId: null,
+              active: null
+            }
 
-    delete state.version
-    let rows: SavedRow[] = []
-    let pagesSinceWrite = 0
-    const write = async (publish = false) => {
-      check()
-      checkBackground()
-      host.saveForkIndexRows(sessionId, [
-        ...rows,
-        { id: 0, value: publish ? { ...state, version: view.version } : state }
-      ])
-      rows = []
-      pagesSinceWrite = 0
-      if (!publish) await backgroundTurn()
-    }
-
-    // A crash or a park after a release burst resumes in that same row.
-    const afterRow = state.offset === 0 ? state.row : state.row - 1
-    const pages = host.historyPages(view, {
-      raw: false,
-      rowsPerPage: 8,
-      parts: true,
-      after: { entry: afterRow, eventIndex: null }
-    })
-    try {
-      for (const page of pages) {
+      delete state.version
+      let rows: SavedRow[] = []
+      let pagesSinceWrite = 0
+      const write = async (publish = false) => {
         check()
         checkBackground()
-        for (const row of page) {
-          const position = row.cursor.entry
-          const part = projectHistory(sessionId, { ...view, entries: [row] })
-          state.bindingId ??= part.initialBindingId
-          const consumed = position === state.row ? state.offset : 0
-          for (let offset = consumed; offset < part.entries.length; offset++) {
-            const entry = part.entries[offset]!
-            const turn = accept(
-              state,
-              entry,
-              part.cursors.get(entry.id) ?? null
-            )
-            if (turn !== undefined)
-              rows.push({ id: numberOf(turn.id), value: turn })
-            state.row = position
-            state.offset = offset + 1
-            if (rows.length === 128) {
-              await write()
-              checkBackground()
-            }
+        host.saveForkIndexRows(sessionId, [
+          ...rows,
+          {
+            id: 0,
+            value: publish ? { ...state, version: view.version } : state
           }
-          state.row = position
-          state.offset = 0
-        }
-        if (++pagesSinceWrite >= 16) await write()
-        else await backgroundTurn()
+        ])
+        rows = []
+        pagesSinceWrite = 0
+        if (!publish) await backgroundTurn()
       }
-    } finally {
-      pages.return(undefined)
+
+      // A crash or a park after a release burst resumes in that same row.
+      const afterRow = state.offset === 0 ? state.row : state.row - 1
+      const pages = host.historyPages(view, {
+        raw: false,
+        rowsPerPage: 8,
+        parts: true,
+        after: { entry: afterRow, eventIndex: null }
+      })
+      try {
+        for (const page of pages) {
+          check()
+          checkBackground()
+          for (const row of page) {
+            const position = row.cursor.entry
+            const part = projectHistory(sessionId, { ...view, entries: [row] })
+            state.bindingId ??= part.initialBindingId
+            const consumed = position === state.row ? state.offset : 0
+            for (
+              let offset = consumed;
+              offset < part.entries.length;
+              offset++
+            ) {
+              const entry = part.entries[offset]!
+              const turn = accept(
+                state,
+                entry,
+                part.cursors.get(entry.id) ?? null
+              )
+              if (turn !== undefined)
+                rows.push({ id: numberOf(turn.id), value: turn })
+              state.row = position
+              state.offset = offset + 1
+              if (rows.length === 128) {
+                await write()
+                checkBackground()
+              }
+            }
+            state.row = position
+            state.offset = 0
+          }
+          if (++pagesSinceWrite >= 16) await write()
+          else await backgroundTurn()
+        }
+      } finally {
+        pages.return(undefined)
+      }
+      state.row = view.historyRevision
+      await write(true)
     }
-    state.row = view.historyRevision
-    await write(true)
-  })
+  )

@@ -349,7 +349,8 @@ export const createSessionHistory = (
   /** A fixed view of the bounded history stores and the active tail. */
   const snapshot = (
     sessionId: SessionId,
-    through?: number
+    through?: number,
+    forkFacts = false
   ): HistorySnapshot => {
     const { index, store, promotion, close } = files.openActive(sessionId)
     try {
@@ -369,7 +370,7 @@ export const createSessionHistory = (
             last,
             rewrite: segment.historyGeneration().rewrite,
             bindings: segment.savedBindings(),
-            seeds: segment.seedResumes(),
+            seeds: forkFacts ? new Map() : segment.seedResumes(),
             ...(plan === undefined
               ? {}
               : {
@@ -406,7 +407,8 @@ export const createSessionHistory = (
         epoch,
         activeRewrite: store.historyGeneration().rewrite,
         version: historyVersion(counters, revision, tail.incarnation),
-        compactions: through === undefined ? marksOf(store, base) : []
+        compactions:
+          through === undefined && !forkFacts ? marksOf(store, base) : []
       }
     } finally {
       close()
