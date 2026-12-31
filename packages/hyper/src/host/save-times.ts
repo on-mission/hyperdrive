@@ -14,7 +14,7 @@ export const createSaveTimes = (now = () => performance.now()) => {
   const format = (times: typeof total) =>
     `lock:${times.lock.toFixed(1)},write:${times.write.toFixed(1)},commit:${times.commit.toFixed(1)}`
   return {
-    start(slots = 0) {
+    start() {
       const times = { lock: 0, write: 0, commit: 0 }
       let last = now()
       return {
@@ -24,7 +24,8 @@ export const createSaveTimes = (now = () => performance.now()) => {
           times[name] = at - last
           last = at
         },
-        end() {
+        /** `slots` is what the save committed: none if it failed. */
+        end(slots = 0) {
           saves++
           total.lock += times.lock
           total.write += times.write

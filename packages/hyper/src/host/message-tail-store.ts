@@ -1003,7 +1003,8 @@ export class MessageTailStore {
   }
 
   private transaction(work: () => void, rawSlots = 0): void {
-    const save = this.saveTimes?.start(rawSlots)
+    const save = this.saveTimes?.start()
+    let committedSlots = 0
     let phase: 'lock' | 'write' | 'commit' = 'lock'
     try {
       this.db.exec('BEGIN IMMEDIATE')
@@ -1014,13 +1015,14 @@ export class MessageTailStore {
         save?.phase(phase)
         phase = 'commit'
         this.db.exec('COMMIT')
+        committedSlots = rawSlots
       } catch (error) {
         this.db.exec('ROLLBACK')
         throw error
       }
     } finally {
       save?.phase(phase)
-      save?.end()
+      save?.end(committedSlots)
     }
   }
 }
