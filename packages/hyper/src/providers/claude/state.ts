@@ -103,6 +103,7 @@ export type Body = {
   compactionSummary?: string | null
   compactCommands?: Record<string, true>
   recentTurns?: string[]
+  recentMessages?: State['recentMessages']
   limits?: JsonValue[]
   reportedErrorResult?: boolean
   reportedMcp?: Record<string, true>
@@ -204,6 +205,8 @@ export type State = {
   compactCommands: Record<string, true>
   /** The newest turns begun, oldest first. */
   recentTurns: string[]
+  /** The newest messages of the conversation itself, each with its turn. */
+  recentMessages: [uuid: string, turn: string][]
   limits: AccountLimitWindow[]
   /** What the last `rate_limit_event` said blocks this turn, if anything. */
   lastLimit: LimitEvidence | null

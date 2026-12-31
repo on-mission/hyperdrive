@@ -2,24 +2,23 @@ import type { NamedModel } from '../events/model-name.js'
 import type { LogEntry } from '../events/schema.js'
 import type { TurnId } from '../events/turn-id.js'
 import { HyperFailure } from '../failure.js'
+import {
+  advancePointers,
+  type CompactionMark,
+  emptyPointers
+} from '../host/active-pointers.js'
 import type { createKeeperHost } from '../host/host.js'
 import { formatHandoffInSteps, type HandoffPart } from './format-handoff.js'
 import type { SnapshotRead } from './history.js'
 import { handoffParts, prepareTurns } from './prepared-turns.js'
-import {
-  compactedTurn,
-  completedCompaction,
-  publishedTurnIndex,
-  readTurnWindow
-} from './turn-index-cache.js'
+import { readTailWindow, type TurnReadWindow } from './turn-index-cache.js'
 import type { PreparedTurns } from './turns.js'
 import { finishWorkInSlices, sliceWork } from './work.js'
 
 // The active conversation: what the agent still had in context, as the log
-// tells it. It begins with the turn the harness last compacted in, as long as
-// that turn is still shown: a restore that discards it brings the compaction
-// before it back, and a Hyper summary that replaces it stands for it. With no
-// such turn, the whole conversation is active.
+// tells it. It begins where `host/active-pointers.ts` says the harness's last
+// confirmed compaction left it. With no such compaction, the whole
+// conversation is active.
 
 /** Where the active conversation begins. */
 export type ActiveStart = {
@@ -35,49 +34,57 @@ export type ActiveStart = {
 /** Turns before `above`, or from `below` on. */
 export type TurnRange = { above: TurnId } | { below: TurnId }
 
+const numberOf = (turn: TurnId): number => Number(turn.slice(1))
+
+/**
+ * The compaction the turns of `range` begin at. One that came after turns
+ * outside the range began says nothing about the ones before.
+ */
+export const lastMark = (
+  marks: readonly CompactionMark[],
+  range?: TurnRange
+): (CompactionMark & { turn: TurnId }) | undefined => {
+  for (let at = marks.length - 1; at >= 0; at--) {
+    const mark = marks[at]!
+    const { turn, through } = mark
+    if (turn === undefined || through.turn === undefined) continue
+    if (range === undefined) return { ...mark, turn }
+    if ('above' in range) {
+      if (numberOf(through.turn) < numberOf(range.above))
+        return { ...mark, turn }
+    } else if (numberOf(turn) >= numberOf(range.below))
+      return { ...mark, turn, earlier: turn !== range.below }
+  }
+  return undefined
+}
+
 /** Where the shown turns of `range` begin to be active. Null: at their start. */
 export function* activeStartInSteps(
   entries: readonly LogEntry[],
-  { index, visibleTurns }: Pick<PreparedTurns, 'index' | 'visibleTurns'>,
-  range?: TurnRange,
-  offset = 0
+  { index, positions }: Pick<PreparedTurns, 'index' | 'positions'>,
+  range?: TurnRange
 ): Generator<void, ActiveStart | null> {
-  let shown = visibleTurns
-  if (range !== undefined) {
-    const pivot = 'above' in range ? range.above : range.below
-    const at = shown.findIndex(
-      item => item.kind === 'turn' && item.turn.id === pivot
-    )
-    if (at >= 0) shown = 'above' in range ? shown.slice(0, at) : shown.slice(at)
-  }
-  const turns = new Set<TurnId>()
-  for (const item of shown) {
-    if (item.kind === 'turn') turns.add(item.turn.id)
+  const first = entries.find(entry => entry.type === 'turn.started')
+  const begun = index.turns.find(turn => turn.started === first?.id)
+  if (begun === undefined) return null
+  let pointers = emptyPointers(numberOf(begun.id) - 1)
+  for (const [row, entry] of entries.entries()) {
+    pointers = advancePointers(pointers, entry, row)
     yield
   }
-  // Turns are in the order they began. A window's first can have begun
-  // before it.
-  let begun = index.turns.length
-  for (const entry of entries) {
-    if (entry.type === 'turn.started') begun--
-    yield
+  const mark = lastMark(pointers.compacted, range)
+  const at = mark === undefined ? undefined : positions.get(mark.by)
+  if (mark === undefined || at === undefined) return null
+  const finished = entries.findLast(
+    entry => entry.id === mark.by && entry.type === 'compaction.finished'
+  )
+  return {
+    turn: mark.turn,
+    at,
+    earlier: mark.earlier,
+    summary:
+      finished?.type === 'compaction.finished' ? finished.summary : undefined
   }
-  let start: ActiveStart | null = null
-  for (const [position, entry] of entries.entries()) {
-    yield
-    if (entry.type === 'turn.started') begun++
-    if (!completedCompaction(entry)) continue
-    const turn = index.turns[(compactedTurn(entry, begun) ?? 0) - 1]?.id
-    if (turn === undefined || !turns.has(turn)) continue
-    const first = shown[0]
-    start = {
-      turn,
-      at: offset + position,
-      earlier: first?.kind !== 'turn' || first.turn.id !== turn,
-      summary: entry.summary
-    }
-  }
-  return start
 }
 
 /**
@@ -86,7 +93,7 @@ export function* activeStartInSteps(
  */
 export const activeParts = (
   parts: readonly HandoffPart[],
-  start: ActiveStart | null,
+  start: Omit<ActiveStart, 'at'> | null,
   anchored = false
 ): readonly HandoffPart[] => {
   if (start === null) return parts
@@ -95,10 +102,16 @@ export const activeParts = (
     part => part.kind === 'turn' && part.id === start.turn
   )
   if (at < 0) return parts
+  // Hyper's summary of turns before the start stands before it.
+  const before = (part: HandoffPart) =>
+    part.kind === 'summary' &&
+    part.replaces.every(id => numberOf(id) < numberOf(start.turn))
   const earlier = anchored
-    ? parts
-        .slice(0, at)
-        .some(part => part.kind === 'turn' || part.kind === 'summary')
+    ? parts.some(
+        (part, position) =>
+          before(part) ||
+          (position < at && (part.kind === 'turn' || part.kind === 'summary'))
+      )
     : start.earlier
   return [
     {
@@ -108,7 +121,9 @@ export const activeParts = (
     },
     ...parts
       .slice(at)
-      .filter(part => part.kind !== 'harness-summary' || part.text !== summary)
+      .filter(part =>
+        part.kind === 'harness-summary' ? part.text !== summary : !before(part)
+      )
   ]
 }
 
@@ -130,60 +145,31 @@ type ActiveOptions = {
 }
 
 /**
- * The part of the log the active conversation lies in, from the turn index.
- * Undefined when only a read of the whole log can answer: there is no index
- * yet, the harness never compacted, or the part doesn't show what the index
- * says it should.
+ * The part of the log the active conversation lies in: from the index
+ * checkpoint before the start the saved summary names, to the log's end.
+ * Undefined when only a read of the whole log can answer: the harness never
+ * compacted, there is no usable checkpoint list, or the part doesn't prove
+ * the start by itself.
  */
 export const readActive = async (
   host: ActiveHost,
   at: SnapshotRead,
   options: ActiveOptions
-) => {
-  const { readTurnIndexRow, saveTurnIndex } = host
-  if (readTurnIndexRow === undefined || saveTurnIndex === undefined)
-    return undefined
+): Promise<
+  | {
+      window: TurnReadWindow
+      prepared: PreparedTurns
+      start: ActiveStart
+    }
+  | undefined
+> => {
   const { above, signal } = options
-  const given = {
-    name: options.name,
-    ...(signal === undefined ? {} : { signal })
-  }
+  const range = above === undefined ? undefined : { above }
+  const mark = lastMark(at.view.compactions, range)
+  if (mark === undefined) return undefined
   try {
-    const published = await publishedTurnIndex(
-      { ...host, readTurnIndexRow, saveTurnIndex },
-      at,
-      given
-    )
-    if (published === undefined) return undefined
-    const { head } = published
-    // Turns saved under one start id are told apart only by the whole read.
-    const starts = new Set(head.turns.map(turn => turn.startId))
-    if (starts.size !== head.turns.length) return undefined
-    const shown = new Map<TurnId, number>()
-    for (const [position, item] of head.restoreItems.entries())
-      if (item.kind === 'turn' && item.turnIds[0] !== undefined)
-        shown.set(item.turnIds[0], position)
-    const end =
-      above === undefined ? head.restoreItems.length : shown.get(above)
-    if (end === undefined) return undefined
-    const mark = head.compactions.findLast(
-      ({ turn }) => (shown.get(turn) ?? end) < end
-    )
-    if (mark === undefined) return undefined
-    const window = await readTurnWindow(
-      published.host,
-      at.view.sessionId,
-      {
-        fromTurn: mark.turn,
-        ...(above === undefined ? {} : { toTurn: above })
-      },
-      { ...given, at, head, restore: true }
-    )
-    if (window === undefined || (above === undefined && !window.coversEnd))
-      return undefined
-    const finished = window.entries[mark.at - window.offset]
-    if (finished === undefined || !completedCompaction(finished))
-      return undefined
+    const window = await readTailWindow(host, at, mark.row, options)
+    if (window === undefined) return undefined
     const budget = sliceWork(signal)
     const prepared = await prepareTurns(
       window.entries,
@@ -191,31 +177,57 @@ export const readActive = async (
       budget,
       window
     )
-    const first = shown.get(mark.turn) ?? 0
-    const from = prepared.visibleTurns.findIndex(
-      item => item.kind === 'turn' && item.turn.id === mark.turn
+    const { offset, index, entries } = window
+    const { byId, positions, visibleTurns } = prepared
+    const start = await finishWorkInSlices(
+      activeStartInSteps(entries, prepared, range),
+      budget
     )
-    if (from < 0) return undefined
-    const through = above === undefined ? end : end + 1
-    const ids = prepared.visibleTurns
-      .slice(from, above === undefined ? undefined : from + through - first)
-      .map(item =>
-        item.kind === 'turn' ? item.turn.started : item.compaction.id
+    if (start?.turn !== mark.turn || positions.get(mark.by) !== start.at)
+      return undefined
+    // The same turn started twice can be told apart only by the whole read.
+    const starts = new Set(index.turns.map(turn => turn.started))
+    if (starts.size !== index.turns.length) return undefined
+    const active = (turn: TurnId) => numberOf(turn) >= numberOf(mark.turn)
+    for (const { id, you, batchMessages = [] } of index.turns)
+      if (
+        active(id) &&
+        (window.answersEarlier.has(id) ||
+          [you, ...batchMessages].some(
+            message => message !== null && !byId.has(message)
+          ))
       )
-    const expected = head.restoreItems.slice(first, through)
+        // It answers a message from before the part.
+        return undefined
+    // Hyper's summary of turns on both sides of the start stands where the
+    // first thing it replaced stood, which the part doesn't have.
+    for (const entry of entries)
+      if (
+        entry.type === 'session.compacted' &&
+        entry.collapsedTurnIds.some(active) &&
+        !(
+          entry.collapsedTurnIds.every(active) &&
+          entry.collapsedEventIds.every(id => byId.has(id))
+        )
+      )
+        return undefined
     if (
-      ids.length !== expected.length ||
-      expected.some((item, position) => item.id !== ids[position])
+      !visibleTurns.some(
+        item => item.kind === 'turn' && item.turn.id === mark.turn
+      )
+    )
+      return undefined
+    // A late item of a turn from before the part: whether that turn is still
+    // shown can't be told.
+    if (
+      index.items.some(
+        ({ position, turn }) =>
+          turn !== null && position >= offset && !byId.has(turn.started)
+      )
     )
       return undefined
     at.check()
-    const start: ActiveStart = {
-      turn: mark.turn,
-      at: mark.at,
-      earlier: first > 0,
-      summary: finished.summary
-    }
-    return { window, prepared, start }
+    return { window, prepared, start: { ...start, earlier: mark.earlier } }
   } catch (error) {
     at.check()
     signal?.throwIfAborted()

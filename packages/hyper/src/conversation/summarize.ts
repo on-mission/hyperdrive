@@ -530,7 +530,7 @@ const activeRange = async (
       prepared
     ),
     await finishWorkInSlices(
-      activeStartInSteps(entries, prepared, range, window?.offset),
+      activeStartInSteps(entries, prepared, range),
       budget
     )
   )

@@ -111,8 +111,7 @@ test.each([
   ],
   ['codex', { tokensAfter: 3 }, undefined],
   ['grok', { tokensBefore: 9, tokensAfter: 3 }, undefined],
-  ['cursor', { trigger: 'manual', summary: 'So far.' }, 'So far.'],
-  ['cursor fallback', { fallback: true }, undefined]
+  ['cursor', { trigger: 'manual', summary: 'So far.' }, 'So far.']
 ])('a handoff begins at the turn of the latest compaction (%s)', async (_provider, facts, summary) => {
   const log = inTurn(
     inTurn(turns(messages(9)), 3, finish('early', 3, { summary: 'Older.' })),
@@ -146,12 +145,64 @@ test('a conversation that never compacted is handed over within the limits', asy
 })
 
 test.each([
-  'failed',
-  'cancelled',
-  'interrupted'
-])('a compaction that ended %s is no boundary', async outcome => {
-  const log = inTurn(turns(messages(5)), 4, finish('c', 4, { outcome }))
-  expect((await handedOver(log)).turns.first).toBe('T1')
+  ['that failed', 5, { outcome: 'failed' }],
+  ['that was cancelled', 5, { outcome: 'cancelled' }],
+  ['cut off', 5, { outcome: 'interrupted' }],
+  ['the harness never reported', 5, { unreported: true }],
+  ['that kept a trimmed copy instead', 5, { fallback: true }],
+  ['with a kept turn it cannot name', 5, { keptTurns: null }],
+  ['of a turn the log does not have', 99, {}],
+  ['of no turn while one runs', null, {}],
+  ['of a helper', 5, { helperId: 'h' }]
+])('a compaction %s leaves the one before', async (_what, turn, facts) => {
+  const log = inTurn(
+    inTurn(turns(messages(6)), 2, finish('early', 2)),
+    5,
+    finish('late', turn, facts)
+  )
+  expect((await handedOver(log)).turns.first).toBe('T2')
+})
+
+test('a compaction said to have ended after the next turn began belongs to its own turn', async () => {
+  const log = inTurn(turns(messages(6)), 5, finish('late', 4))
+  expect((await handedOver(log)).turns.first).toBe('T4')
+  // The turn it was said in is gone, and with it what was said.
+  expect((await handedOver([...log, restored(5, 2)])).turns.first).toBe('T1')
+})
+
+test('a turn the harness kept is a boundary only while the compaction is shown', async () => {
+  const log = inTurn(
+    inTurn(turns(messages(8)), 2, finish('early', 2)),
+    6,
+    finish('late', 6, { keptTurns: 2 })
+  )
+  const first = async (...added: LogEntry[]) =>
+    (await handedOver([...log, ...added])).turns.first
+  expect(await first()).toBe('T4')
+  // Between the turn it kept and the one it happened in.
+  expect(await first(restored(6, 3))).toBe('T2')
+  expect(await first(restored(5, 4))).toBe('T2')
+  expect(await first(restored(7, 2))).toBe('T4')
+  const text = planRestore(
+    { sessionId, at: { turnId: TurnId.nth(6) } },
+    log,
+    null
+  ).handoff
+  expect(text).toBe(
+    ['[Turns]', note, ...[2, 3, 4, 5].map(turnText), end].join('\n')
+  )
+})
+
+test('no turn from before a switch is one the harness there compacted in', async () => {
+  const moved = [
+    ...turns(messages(4)),
+    switched('s', 'fake', 'next', 'e43'),
+    finish('c', 4)
+  ]
+  expect((await handedOver(moved)).turns.first).toBe('T1')
+  expect((await handedOver([...moved, finish('d', null)])).turns.first).toBe(
+    'T1'
+  )
 })
 
 test('the active turns have the limits, and all of history is there when asked', async () => {
@@ -201,7 +252,7 @@ const restored = (first: number, count: number) => {
     type: 'session.restored',
     restorationId: 'restored',
     pivotTurn: ids[0],
-    keptTurnIds: [],
+    keptTurnIds: Array.from({ length: first - 1 }, (_, i) => TurnId.nth(i + 1)),
     discardedTurns: { from: ids[0], to: ids.at(-1) },
     discardedTurnIds: ids,
     discardedEventIds: [],
@@ -349,12 +400,11 @@ test('what a handoff reads does not grow with the history before the compaction'
   expect(rows[1]).toBeLessThan(400)
 })
 
-test('an index from before compactions were recorded is left to the background', async () => {
-  const log = inTurn(turns(messages(9)), 7, finish('c', 7))
-  const { host, fake } = await session(log)
-  const { compactions, ...older } = fake.table.get(0) as TurnIndexHead
-  expect(compactions).toEqual([{ at: 26, turn: 'T7' }])
-  fake.table.set(0, older)
+test('an index with no checkpoint list is left to the background', async () => {
+  const log = inTurn(turns(messages(30)), 27, finish('c', 27))
+  const { host, fake, read } = await session(log)
+  const list = fake.table.get(-2)
+  fake.table.delete(-2)
   const requested: string[] = []
   const requesting = {
     ...host,
@@ -363,35 +413,78 @@ test('an index from before compactions were recorded is left to the background',
     }
   }
   const built = await handoff(requesting, target, options)
-  expect(built.turns.first).toBe('T7')
+  expect(built.turns.first).toBe('T27')
   expect(requested).toEqual([sessionId])
+  // A current index only gets its list. One whose checkpoints say nothing of
+  // the settings is built again.
+  await extendTurnIndex(fake.host, sessionId, { name })
+  expect(fake.table.get(-2)).toEqual(list)
+  const head = fake.table.get(0) as TurnIndexHead
+  const checkpoints = head.checkpoints.map(
+    ({ settings: _settings, ...rest }) => rest
+  )
+  expect(checkpoints.length).toBeGreaterThan(1)
+  fake.table.set(0, { ...head, checkpoints })
   await extendTurnIndex(fake.host, sessionId, {
     name,
     repairRestoreIndex: true
   })
-  expect((fake.table.get(0) as TurnIndexHead).compactions).toEqual(compactions)
+  expect((fake.table.get(0) as TurnIndexHead).checkpoints).toEqual(
+    head.checkpoints
+  )
+  read.rows = 0
+  expect(await handoff(requesting, target, options)).toEqual(built)
+  expect(read.rows).toBeLessThan(log.length)
+  expect(requested).toHaveLength(1)
 })
+
+test('a handoff reads neither the index head nor its tail', async () => {
+  const log = inTurn(turns(messages(60)), 55, finish('c', 55))
+  const { host } = await session(log)
+  const rows: number[] = []
+  const watched = {
+    ...host,
+    readTurnIndexRow: (id: typeof sessionId, row: number) => {
+      rows.push(row)
+      return host.readTurnIndexRow(id, row)
+    }
+  }
+  await handoff(watched, target, options)
+  expect(rows).toHaveLength(2)
+  expect(rows[0]).toBe(-2)
+  expect(rows[1]).toBeGreaterThan(0)
+})
+
+/** `log` with the harness's compactions, in the turn it says each is in. */
+const compacting = (
+  log: readonly LogEntry[],
+  facts: (index: number) => Record<string, unknown> | undefined
+) => {
+  let turn: string | null = null
+  return log.flatMap((item, index) => {
+    if (item.type === 'turn.started') turn = item.turnId ?? null
+    const added = facts(index)
+    if (added === undefined) return [item]
+    const finished = finish(`c${index}`, null, { ...added, turnId: turn })
+    return [item, finished]
+  })
+}
 
 test('the saved boundary is the one the whole log gives', async () => {
   let known = 0
   for (let seed = 1; seed <= 60; seed++) {
-    const log = generated(seed, 300).flatMap((item, index) =>
+    const log = compacting(generated(seed, 300), index =>
       (index + seed) % 23 === 0
-        ? [
-            item,
-            finish(
-              `c${index}`,
-              null,
-              index % 3 === 0 ? { keptTurns: index % 2 } : {}
-            )
-          ]
-        : [item]
+        ? index % 3 === 0
+          ? { keptTurns: index % 2 }
+          : {}
+        : undefined
     )
     const prepared = await prepareTurns(log, null, sliceWork())
     const start = finishWork(activeStartInSteps(log, prepared))
     const { compacted } = log.reduce(
       (pointers, item, at) => advancePointers(pointers, item, at + 1),
-      emptyPointers(true)
+      emptyPointers(0)
     )
     const saved = compacted.at(-1)
     expect(saved?.turn, `seed ${seed}`).toBe(start?.turn)
@@ -404,29 +497,45 @@ test('the saved boundary is the one the whole log gives', async () => {
 
 test('the text read from the index is the one read from the whole log', async () => {
   let bounded = 0
-  for (let seed = 1; seed <= 60; seed++) {
-    const log = generated(seed, 300).flatMap((item, index) =>
+  let cut = 0
+  for (let seed = 1; seed <= 120; seed++) {
+    const log = compacting(generated(seed, 300), index =>
       (index + seed) % 37 === 0
-        ? [
-            item,
-            finish(
-              `c${index}`,
-              null,
-              index % 2 === 0 ? { summary: `compacted ${index}` } : {}
-            )
-          ]
-        : [item]
+        ? index % 2 === 0
+          ? { summary: `compacted ${index}` }
+          : {}
+        : undefined
     )
-    const { host } = await session(log, 40)
+    const saved = log.map(item => {
+      const ids = (events: readonly string[]) =>
+        events.map(id => eventId('root', id))
+      if (item.type === 'session.compacted')
+        return { ...item, collapsedEventIds: ids(item.collapsedEventIds) }
+      if (item.type === 'session.restored')
+        return { ...item, discardedEventIds: ids(item.discardedEventIds) }
+      return item
+    })
+    const { host } = await session(saved, 40)
     const view = host.historySnapshot(sessionId)
-    const text = await activeHandoff(
-      host,
-      { view, check: () => undefined },
-      { name }
-    )
+    const at = { view, check: () => undefined }
+    const text = await activeHandoff(host, at, { name })
     if (text === undefined) continue
     bounded++
     expect(text, `seed ${seed}`).toBe(await wholeHandoff(host, view, name))
+    // And before a restore's point.
+    const { visibleTurns } = await prepareTurns(log, null, sliceWork())
+    const last = visibleTurns.findLast(
+      item => item.kind === 'turn' && item.turn.completed !== null
+    )
+    if (last?.kind !== 'turn') continue
+    const above = last.turn.id
+    const before = await activeHandoff(host, at, { name, above })
+    if (before === undefined) continue
+    cut++
+    expect(before, `seed ${seed}, before ${above}`).toBe(
+      planRestore({ sessionId, at: { turnId: above } }, log, null).handoff
+    )
   }
-  expect(bounded).toBeGreaterThan(20)
+  expect(bounded).toBeGreaterThan(30)
+  expect(cut).toBeGreaterThan(10)
 })

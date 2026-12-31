@@ -2,11 +2,13 @@ import type { JsonValue } from '../../events/json.js'
 import { unreadModelName } from '../../events/model-name.js'
 import type { LogEntry } from '../../events/schema.js'
 import type { ProviderId, SessionId } from '../../events/values.js'
+import { advancePointers, emptyPointers } from '../../host/active-pointers.js'
 import type {
   HistoryEntry,
   SessionDefinition
 } from '../../host/session-store.js'
 import type { Incarnation, SourceKey } from '../../keeper/record.js'
+import { projectHistory } from '../history.js'
 import type { extendTurnIndex } from '../turn-index-cache.js'
 
 export const sessionId = 'session-1' as SessionId
@@ -20,6 +22,23 @@ export const definition: SessionDefinition = {
   bodyVersion: 1
 }
 export const name = (_provider: string, model: string) => unreadModelName(model)
+
+/** The compactions a store that saved `rows` has in its summary. */
+export const savedCompactions = (rows: readonly HistoryEntry<JsonValue>[]) => {
+  const last = rows.at(-1)
+  if (last === undefined) return []
+  const { entries, cursors } = projectHistory(sessionId, {
+    definition: last.definition,
+    entries: [...rows],
+    historyRevision: rows.length,
+    resume: undefined
+  })
+  return entries.reduce(
+    (pointers, entry) =>
+      advancePointers(pointers, entry, cursors.get(entry.id)?.entry ?? 0),
+    emptyPointers(0)
+  ).compacted
+}
 
 /** A session whose history holds `log`, one event a row, read in pages of 64. */
 export const fakeHost = (log: readonly LogEntry[]) => {
@@ -56,6 +75,7 @@ export const fakeHost = (log: readonly LogEntry[]) => {
       through: undefined,
       definition,
       resume: undefined,
+      compactions: savedCompactions(rows.slice(0, state.through)),
       tail: { incarnation, position: state.through, entry: state.through }
     }),
     prepareHistory: async () => undefined,

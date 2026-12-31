@@ -173,6 +173,7 @@ const agent = String.raw`
       if (is('already answered')) { say({type:'event',item:'auto-q',event:{type:'question',questionId:'auto-q',text:'Already answered?'}}); say({type:'event',item:'auto-a',event:{type:'question.answered',questionId:'auto-q',text:'Yes'}}); }
       if (is('already approved')) { say({type:'event',item:'auto-approval',event:{type:'approval.requested',approvalId:'auto-approval',subject:{kind:'other',title:'Already approved?'},choices:[]}}); say({type:'event',item:'auto-resolution',event:{type:'approval.resolved',approvalId:'auto-approval',outcome:'withdrawn'}}); }
       if (is('compact here')) { say({type:'event',item:'compaction',event:{type:'compaction.finished',turnId:turn,attemptId:'attempt',outcome:'completed',message:null}}); }
+      if (is('compact but keep one')) { say({type:'event',item:'compaction',event:{type:'compaction.finished',turnId:turn,attemptId:'attempt',outcome:'completed',message:null,keptTurns:1}}); }
       if (is('hold this turn')) return;
       if (is('request permission') && handle.startsWith('fork-')) { say({type:'approval',id:61,subject:{subject:{kind:'other',title:'Permission'},choices:[]}}); return; }
       if (is('ask a question') && handle.startsWith('fork-')) { say({type:'raw',text:'question-after-turn'}); return; }
@@ -2145,6 +2146,36 @@ contractTest('a session says where its active conversation begins', () =>
     },
     { fork: true }
   )
+)
+
+contractTest(
+  'a turn the harness kept begins the active conversation only with its compaction',
+  () =>
+    fixture(
+      async ({ manager, turn }) => {
+        for (const text of [
+          'first',
+          'second',
+          'compact but keep one',
+          'fourth'
+        ])
+          await turn(text)
+        const active = async (sessionId = 'parent') => {
+          const session = await manager.getSession({ sessionId })
+          return 'activeFrom' in session ? session.activeFrom : undefined
+        }
+        expect(await active()).toMatchObject({ turn: 'T2' })
+        const through = async (throughTurn: typeof T1) =>
+          active(
+            (await manager.forkSession({ ...parent, throughTurn })).sessionId
+          )
+        expect(await through(T3)).toMatchObject({ turn: 'T2' })
+        expect(await through(T2)).toBe('unknown')
+        await manager.restoreTo({ ...parent, at: { turnId: T3 } })
+        expect(await active()).toBe('unknown')
+      },
+      { fork: true }
+    )
 )
 
 contractTest('4.12 restoreTo', async () => {

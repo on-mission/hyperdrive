@@ -2530,7 +2530,8 @@ export class DurableSessionStore<Body extends JsonValue> {
         resume: undefined
       })
       let active =
-        summary.active ?? emptyPointers(summary.projection === undefined)
+        summary.active ??
+        emptyPointers(summary.projection === undefined ? 0 : undefined)
       for (const entry of projected.entries)
         active = advancePointers(
           active,

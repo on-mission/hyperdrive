@@ -23,6 +23,7 @@ import {
   changeDiagnostic,
   measureChangeAsync
 } from '../host/change/diagnostic.js'
+import { activeFromOf } from '../host/files/session-history.js'
 import type { createKeeperHost } from '../host/host.js'
 import type { ConversationTarget } from '../host/session-store.js'
 import type { Catalogue, ResolvedSelection } from '../providers/catalogue.js'
@@ -76,6 +77,25 @@ export const conversationMethods = (options: {
   const readHost = {
     ...host,
     requestTurnIndex: (id: SessionId) => options.requestTurnIndex?.(id)
+  }
+  /** A host for one read, and where the snapshot that read served stood. */
+  const servedRead = (sessionId: string) => {
+    let served: ReturnType<typeof host.historySnapshot> | undefined
+    const historySnapshot: typeof host.historySnapshot = (...input) => {
+      served = host.historySnapshot(...input)
+      return served
+    }
+    return {
+      host: { ...readHost, historySnapshot },
+      // A read of rows rewritten meanwhile starts again from a new snapshot.
+      from: () => {
+        const view = served ?? host.historySnapshot(sessionId as SessionId)
+        return {
+          historyVersion: view.version,
+          activeFrom: activeFromOf(view.compactions)
+        }
+      }
+    }
   }
   const operations = {
     catalogue: options.catalogue,
@@ -304,18 +324,15 @@ export const conversationMethods = (options: {
         const done = options.historyReadActivity?.(input.sessionId)
         try {
           await host.prepareHistory(input.sessionId as SessionId)
-          const historyVersion = host.historyVersion(
-            input.sessionId as SessionId
-          )
-          const activeFrom = host.activeFrom(input.sessionId as SessionId)
+          const served = servedRead(input.sessionId)
           yield* readTurns(
-            readHost,
+            served.host,
             input,
             options.nameModel,
             options.reportRejectedEvent,
             options.report
           )
-          return { historyVersion, activeFrom }
+          return served.from()
         } finally {
           done?.()
         }
@@ -327,20 +344,16 @@ export const conversationMethods = (options: {
         const done = options.historyReadActivity?.(input.sessionId)
         try {
           await host.prepareHistory(input.sessionId as SessionId)
-          const historyVersion = host.historyVersion(
-            input.sessionId as SessionId
-          )
-          const activeFrom = host.activeFrom(input.sessionId as SessionId)
+          const served = servedRead(input.sessionId)
           return {
             ...(await readConversation(
-              readHost,
+              served.host,
               input,
               options.nameModel,
               options.reportRejectedEvent,
               options.report
             )),
-            historyVersion,
-            activeFrom
+            ...served.from()
           }
         } finally {
           done?.()

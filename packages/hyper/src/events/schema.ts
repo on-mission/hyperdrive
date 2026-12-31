@@ -478,6 +478,11 @@ const compactionFinishedSchema = z.object({
    */
   fallback: z.literal(true).exactOptional(),
   /**
+   * The harness accepted the request without an error and never said it
+   * compacted.
+   */
+  unreported: z.literal(true).exactOptional(),
+  /**
    * How many turns before this one the harness kept messages of, word for
    * word. Null: it kept some, and which turn they begin in is not known.
    * Absent: it reported keeping none.

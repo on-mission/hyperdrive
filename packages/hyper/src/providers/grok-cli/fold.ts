@@ -3094,7 +3094,8 @@ const clearCompactMark = (state: State, commandId: string): void => {
 /**
  * Grok's answer to `_x.ai/compact_conversation` ends the request: `{}` after
  * `auto_compact_completed`, or an error. A failure, or an answer with no
- * compaction shown, still gives the command its `compaction.finished`.
+ * compaction shown (`unreported`), still gives the command its
+ * `compaction.finished`.
  * Idle, the command's own turn ends here.
  */
 const onCompactReply = (
@@ -3130,6 +3131,7 @@ const onCompactReply = (
         turnId,
         outcome: failed ? 'failed' : 'completed',
         message: words,
+        ...(failed ? {} : { unreported: true as const }),
         ...by
       })
     )

@@ -2,12 +2,12 @@ import type { NamedModel } from '../events/model-name.js'
 import type { ImageRef, LogEntry } from '../events/schema.js'
 import { TurnId } from '../events/turn-id.js'
 import { HyperFailure } from '../failure.js'
+import { advancePointers, emptyPointers } from '../host/active-pointers.js'
 import type { createKeeperHost } from '../host/host.js'
-import { type ActiveStart, activeParts } from './active.js'
+import { type ActiveStart, activeParts, lastMark } from './active.js'
 import { formatHandoffInSteps, type HandoffPart } from './format-handoff.js'
 import { projectedPages } from './history.js'
 import { type IndexedConversationItem, TurnIndex } from './turn-index.js'
-import { compactedTurn, completedCompaction } from './turn-index-cache.js'
 import { summaryNotice, turnFacts } from './turns.js'
 import { finishWorkInSlices, sliceWork } from './work.js'
 
@@ -84,11 +84,7 @@ const outlineOf = (entry: LogEntry): LogEntry | undefined => {
     case 'notice':
       return entry.kind === undefined ? undefined : { ...entry, message: '' }
     case 'compaction.finished':
-      return entry.summary === undefined
-        ? completedCompaction(entry)
-          ? entry
-          : undefined
-        : { ...entry, summary: '' }
+      return entry.summary === undefined ? undefined : { ...entry, summary: '' }
     case 'approval.resolved':
     case 'message.resolved':
     case 'session.forked':
@@ -180,9 +176,7 @@ const handoffAt = async (
   // Where an entry's text has another key than its id.
   const repeated = new Map<number, string>()
   const keyOf = textKeys()
-  // Compactions the harness completed, and which turn stays active from each.
-  const compactions: { turn: number; at: number; id?: string }[] = []
-  let begun = 0
+  let active = emptyPointers(0)
   let position = 0
   // A turn can start before its vendor id is known: the next entry carrying
   // one names it, whatever that entry is.
@@ -197,6 +191,7 @@ const handoffAt = async (
     for (const full of page.entries) {
       const pause = budget()
       if (pause !== undefined) await pause
+      active = advancePointers(active, full, position)
       const key = textOf(full) === undefined ? full.id : keyOf(full.id)
       // An id names its last entry, so this one is no longer a turn's start.
       if (full.type !== 'turn.started') startedAt.delete(full.id)
@@ -210,7 +205,6 @@ const handoffAt = async (
       if (key !== full.id) repeated.set(at, key)
       if (entry.type === 'turn.started') {
         unnamed = entry.turnId === undefined
-        begun++
         if (!starts.has(entry.id))
           starts.set(entry.id, { id: TurnId.nth(starts.size + 1) })
         startedAt.set(entry.id, at)
@@ -220,14 +214,9 @@ const handoffAt = async (
         entry.type === 'session.restored'
       )
         marks.push(entry)
-      else if (entry.type === 'compaction.finished') {
-        const said = entry.summary !== undefined
-        const turn = compactedTurn(entry, begun)
-        if (turn !== undefined)
-          compactions.push({ turn, at, ...(said ? { id: entry.id } : {}) })
-        if (said)
-          harnessSummaries.push({ position: at, id: entry.id, loose: true })
-      } else if (summaryNotice(entry))
+      else if (entry.type === 'compaction.finished')
+        harnessSummaries.push({ position: at, id: entry.id, loose: true })
+      else if (summaryNotice(entry))
         harnessSummaries.push({
           position: at,
           id: entry.id,
@@ -246,10 +235,7 @@ const handoffAt = async (
     budget
   )
   for (const item of visible) if (item.kind === 'turn') shown.add(item.turn.id)
-  const compacted = compactions.findLast(({ turn: nth }) => {
-    const turn = index.turns[nth - 1]
-    return turn !== undefined && shown.has(turn.id)
-  })
+  const mark = lastMark(active.compacted)
 
   const missing = new Map<string, Text>()
   const textFrom = (id: string, position: number): Text => {
@@ -318,30 +304,18 @@ const handoffAt = async (
         }
       })
   }
-  let start: ActiveStart | null = null
-  const startTurn =
-    compacted === undefined ? undefined : index.turns[compacted.turn - 1]
-  if (
-    compacted !== undefined &&
-    startTurn !== undefined &&
-    placed.some(({ part }) => part.kind === 'turn' && part.id === startTurn.id)
-  ) {
-    const first = visible[0]
-    start = {
-      turn: startTurn.id,
-      at: compacted.at,
-      earlier: first?.kind !== 'turn' || first.turn.id !== startTurn.id
-    }
-  }
+  const compacted =
+    mark !== undefined &&
+    placed.some(({ part }) => part.kind === 'turn' && part.id === mark.turn)
+      ? mark
+      : undefined
+  const said = harnessSummaries.findLast(({ id }) => id === compacted?.by)
   // The compaction's own stands before the turns. Of the others, only the
   // newest one is written.
-  const own =
-    start === null || compacted?.id === undefined
-      ? undefined
-      : textFrom(compacted.id, compacted.at)
+  const own = said === undefined ? undefined : textFrom(said.id, said.position)
   const harness = harnessSummaries.findLast(
     ({ loose, position }) =>
-      position !== start?.at &&
+      position !== said?.position &&
       (loose || facts.unattachedSummaries.has(position))
   )
   if (harness !== undefined)
@@ -379,11 +353,19 @@ const handoffAt = async (
       'The conversation changed while it was read.',
       { sessionId: view.sessionId }
     )
+  const start: Omit<ActiveStart, 'at'> | null =
+    compacted === undefined
+      ? null
+      : {
+          turn: compacted.turn,
+          earlier: compacted.earlier,
+          summary: own?.text
+        }
   const { text } = await finishWorkInSlices(
     formatHandoffInSteps(
       activeParts(
         placed.map(({ part }) => part),
-        start === null ? null : { ...start, summary: own?.text }
+        start
       )
     ),
     budget

@@ -20,7 +20,7 @@ import { createSequencedProjection } from '../../events/sequenced-projection.js'
 import { deliversEntry } from '../../events/typed-read.js'
 import type { JsonValue, SessionId } from '../../events/values.js'
 import { createSessionFiles } from '../../host/files/session-files.js'
-import { pageRows } from '../../host/files/session-history.js'
+import { activeFromOf, pageRows } from '../../host/files/session-history.js'
 import * as keeperHost from '../../host/host.js'
 import {
   MessageTailReleases,
@@ -3434,6 +3434,133 @@ test.each(
   expect(
     entries.map(entry => (entry.type === 'message.user' ? entry.text : ''))
   ).toEqual(Array.from({ length: 20 }, (_, i) => text(version, i + 20)))
+})
+
+test.each(
+  (['read', 'readConversation', 'readTurns'] as const).flatMap(method =>
+    (['rewrite', 'append'] as const).map(change => ({ method, change }))
+  )
+)('$method() says where the active conversation began in the version it returns, after a $change', async ({
+  method,
+  change
+}) => {
+  const { directory, append, view } = fixture()
+  const compactedTurn = (turn: string) =>
+    data([
+      item(`${turn}-start`, { type: 'turn.started', turnId: turn }),
+      item(`${turn}-compacted`, {
+        type: 'compaction.finished',
+        turnId: turn,
+        attemptId: turn,
+        outcome: 'completed',
+        message: null
+      }),
+      item(`${turn}-end`, {
+        type: 'turn.completed',
+        turnId: turn,
+        outcome: 'completed'
+      })
+    ])
+  append(
+    'large',
+    data(
+      Array.from({ length: pageRows * 2 }, (_, i) =>
+        item(`m${i}`, {
+          type: 'message.user',
+          text: 'x'.repeat(16 * 1024),
+          steer: false
+        })
+      )
+    )
+  )
+  append('first', compactedTurn('first'))
+  const before = view()
+  const root = join(directory, '..', '..')
+  const manager = await createTestSessionManager({
+    dataDirectory: root,
+    socketRoot: root,
+    keeperBinary: '/nonexistent',
+    providers: []
+  })
+  onTestFinished(() => manager.close())
+  // A repair of saved history that takes the compaction away.
+  const rewrite = () => {
+    const db = new DatabaseSync(join(directory, 'session.sqlite'))
+    try {
+      const head = db.prepare('SELECT value FROM history_head').get()
+      const summary = decodeSavedValue(head!['value'] as Uint8Array) as {
+        active: { compacted: unknown[] }
+      }
+      summary.active.compacted = []
+      db.prepare('UPDATE history_head SET value = ?').run(
+        encodeSavedValue(summary)
+      )
+      db.exec('UPDATE history SET value = value')
+    } finally {
+      db.close()
+    }
+  }
+  let changed = false
+  /** Runs while the read is parked after its first rows. */
+  const changeOnce = () => {
+    if (changed) return
+    changed = true
+    void setImmediate().then(() =>
+      change === 'rewrite'
+        ? rewrite()
+        : append('second', compactedTurn('second'))
+    )
+  }
+  const { historyPart, historyRange } = DurableSessionStore.prototype
+  const parts = vi
+    .spyOn(DurableSessionStore.prototype, 'historyPart')
+    .mockImplementation(function (
+      this: DurableSessionStore<JsonValue>,
+      ...args
+    ) {
+      changeOnce()
+      return historyPart.apply(this, args)
+    })
+  const ranges = vi
+    .spyOn(DurableSessionStore.prototype, 'historyRange')
+    .mockImplementation(function (
+      this: DurableSessionStore<JsonValue>,
+      ...args
+    ) {
+      changeOnce()
+      return historyRange.apply(this, args)
+    })
+  const now = vi.spyOn(performance, 'now').mockImplementation(() => {
+    slicedClock += 20
+    return slicedClock
+  })
+  const said = async () => {
+    if (method === 'read')
+      return manager.read({ sessionId, messages: 20, raw: true }, () => {})
+    if (method === 'readConversation')
+      return manager.readConversation({ sessionId })
+    const turns = manager.readTurns({ sessionId })
+    let next = await turns.next()
+    while (next.done !== true) next = await turns.next()
+    return next.value
+  }
+  let result: Awaited<ReturnType<typeof said>>
+  try {
+    result = await said()
+  } finally {
+    now.mockRestore()
+    parts.mockRestore()
+    ranges.mockRestore()
+  }
+  expect(changed).toBe(true)
+  const after = view()
+  const served = change === 'rewrite' ? after : before
+  expect(before.compactions).toHaveLength(1)
+  expect(after.compactions).toHaveLength(change === 'rewrite' ? 0 : 2)
+  expect(result).toMatchObject({
+    historyVersion: served.version,
+    activeFrom: activeFromOf(served.compactions)
+  })
 })
 
 test('packed pages return all requested ranges by default and resume after a byte limit', async () => {

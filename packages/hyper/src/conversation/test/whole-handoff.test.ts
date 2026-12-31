@@ -45,7 +45,7 @@ const hostFor = (log: readonly LogEntry[], typed: boolean) => {
 
 /** The generator's log, with the summaries and images it has none of. */
 const logOf = (seed: number): LogEntry[] =>
-  generated(seed).flatMap((item, index) => {
+  generated(seed).flatMap((item, index, log) => {
     if ((index + seed) % 17 === 0)
       return [
         item,
@@ -63,7 +63,10 @@ const logOf = (seed: number): LogEntry[] =>
         item,
         entry(`c${index}`, {
           type: 'compaction.finished',
-          turnId: null,
+          turnId:
+            log
+              .slice(0, index + 1)
+              .findLast(({ type }) => type === 'turn.started')?.turnId ?? null,
           attemptId: `attempt-${index}`,
           outcome: 'completed',
           message: null,
@@ -96,9 +99,9 @@ const fromWholeLog = async (host: ReturnType<typeof hostFor>['host']) => {
   ]
   if (parts.length === 0) return undefined
   const index = TurnIndex.build(log.entries, log.initialBindingId)
-  const visibleTurns = TurnIndex.activeItems(log.entries, { index })
+  const positions = new Map(log.entries.map((entry, at) => [entry.id, at]))
   const start = finishWork(
-    activeStartInSteps(log.entries, { index, visibleTurns })
+    activeStartInSteps(log.entries, { index, positions })
   )
   return finishWork(formatHandoffInSteps(activeParts(parts, start))).text
 }

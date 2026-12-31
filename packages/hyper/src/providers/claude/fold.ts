@@ -85,33 +85,31 @@ const requestedCompaction = (
     ? { commandId: turn, trigger: 'manual' }
     : {}
 
+/** What Claude keeps through a compaction is a tail far shorter than this. */
+const trackedMessages = 256
+
 /**
  * How many turns before the last of `turns` Claude kept messages of. It names
- * a kept message by its uuid, and a message Hyper sent has its turn's id. What
- * comes before the first one named belongs to the turn before it. Null: that
+ * them by uuid. A message Hyper sent has its turn's id, and the others are
+ * the ones `messages` places. Null: the first one kept is neither, so its
  * turn can't be told. Undefined: Claude reported keeping nothing.
  */
 const keptTurns = (
   metadata: Record<string, unknown>,
-  turns: readonly string[]
+  turns: readonly string[],
+  messages: State['recentMessages']
 ): number | null | undefined => {
   const listed = object(metadata['preserved_messages'])['uuids']
-  const head = object(metadata['preserved_segment'])['head_uuid']
-  const kept = Array.isArray(listed) ? listed : head === undefined ? [] : [head]
-  if (kept.length === 0) return undefined
-  const last = turns.length - 1
-  const first = kept.findIndex(uuid => turns.includes(String(uuid)))
-  if (first === 0) return last - turns.indexOf(String(kept[0]))
-  // A segment names only its first message, so nothing after it places it.
-  if (!Array.isArray(listed)) return null
-  // None named: they all come after the newest message Hyper sent, or, when
-  // this turn answers that one, possibly right before it.
-  const before = first < 0 ? last : turns.indexOf(String(kept[first]))
-  // A turn Claude started has an id Hyper made, which Claude never names.
-  const turn = turns.findLastIndex(
-    (id, at) => at < before && !id.startsWith('vendor/')
-  )
-  return turn < 0 ? null : last - turn
+  const first =
+    Array.isArray(listed) && listed.length > 0
+      ? listed[0]
+      : object(metadata['preserved_segment'])['head_uuid']
+  if (first === undefined) return undefined
+  const turn = turns.includes(String(first))
+    ? first
+    : messages.find(([uuid]) => uuid === first)?.[1]
+  const at = turns.lastIndexOf(String(turn))
+  return at < 0 ? null : turns.length - 1 - at
 }
 
 const send = (
@@ -328,6 +326,8 @@ export const createFold = (): ProviderAgent<State, Body>['fold'] => ({
         input.mode === 'new' ? {} : { ...input.body?.compactCommands },
       recentTurns:
         input.mode === 'new' ? [] : [...(input.body?.recentTurns ?? [])],
+      recentMessages:
+        input.mode === 'new' ? [] : [...(input.body?.recentMessages ?? [])],
       blocks: {},
       blockCounts: {},
       reasoningStarted: {},
@@ -992,6 +992,7 @@ export const createFold = (): ProviderAgent<State, Body>['fold'] => ({
               compactionSummary: state.compactionSummary,
               compactCommands: { ...state.compactCommands },
               recentTurns: turnsBegun(),
+              recentMessages: [...state.recentMessages],
               reportedErrorResult: state.reportedErrorResult,
               reportedMcp: { ...state.reportedMcp },
               limits: JSON.parse(JSON.stringify(state.limits)) as JsonValue[]
@@ -2122,6 +2123,21 @@ export const createFold = (): ProviderAgent<State, Body>['fold'] => ({
             )
             turn = null
           }
+          // A compaction names the messages it kept by these. A replayed one
+          // may be from an earlier turn.
+          const { uuid } = message
+          if (
+            (type === 'assistant' || type === 'user') &&
+            parentHelper === null &&
+            message['isReplay'] !== true &&
+            state.turn !== null &&
+            typeof uuid === 'string' &&
+            !state.recentMessages.some(([known]) => known === uuid)
+          ) {
+            state.recentMessages.push([uuid, state.turn])
+            if (state.recentMessages.length > trackedMessages)
+              state.recentMessages.shift()
+          }
           // Held work: Claude's background tasks, and the crons and wakeups the
           // model makes and cancels with its own tools.
           if (type === 'assistant' && parentHelper === null)
@@ -2754,7 +2770,9 @@ export const createFold = (): ProviderAgent<State, Body>['fold'] => ({
                 : undefined
             const tokensBefore = count(facts['pre_tokens'])
             const tokensAfter = count(facts['post_tokens'])
-            const kept = failed ? undefined : keptTurns(facts, turnsBegun())
+            const kept = failed
+              ? undefined
+              : keptTurns(facts, turnsBegun(), state.recentMessages)
             const requested = requestedCompaction(state, turn)
             const trigger =
               facts['trigger'] === 'manual' || facts['trigger'] === 'auto'

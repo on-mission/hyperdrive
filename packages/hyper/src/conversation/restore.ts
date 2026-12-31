@@ -501,7 +501,7 @@ const indexedRestore = async (
         prepared
       )
       const start = await finishWorkInSlices(
-        activeStartInSteps(retained.entries, prepared, range, retained.offset),
+        activeStartInSteps(retained.entries, prepared, range),
         budget
       )
       pinned.check()

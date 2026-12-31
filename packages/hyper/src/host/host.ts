@@ -394,9 +394,6 @@ export const createKeeperHost = (options: KeeperHostOptions) => {
     activeFrom: history.activeFrom,
     forgetHistoryEpoch: history.forgetEpoch,
     clearHistoryEpochs: history.clearEpochs,
-    /** The session's history version now: taken before a read, it never runs ahead of what the read returns. */
-    historyVersion: (sessionId: SessionId) =>
-      history.snapshot(sessionId).version,
     historyPages: history.pages,
     messageTailPages(
       view: Parameters<typeof history.pages>[0],

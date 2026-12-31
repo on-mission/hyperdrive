@@ -49,6 +49,7 @@ Other changes.
 
 - `getSession()`, `read()`, `readTurns()` and `readConversation()` return `activeFrom`: where the active conversation begins, as a position in the usual numbering with the compaction that says so, or `'unknown'`. What reads return is unchanged. A session last compacted by an earlier version says `'unknown'` until its next compaction.
 - `compaction.finished` has `keptTurns`: how many turns before this one the harness kept messages of, when it says. Only Claude does.
+- `compaction.finished` has `unreported: true` when the harness accepted `compact()` and never said it compacted. Only Grok does this. The outcome is still `completed`.
 - Typed entry windows use a packed position index and bounded replay. A page can return fewer entries than requested and still have older matches. During replacement the packed and legacy indexes can temporarily coexist in the root SQLite file. The file keeps its peak size after legacy rows are retired and SQLite reuses the freed space. The store version is unchanged.
 
 - `handoff()`, `planSwitch()`, `switchSession()`, `summarize()` and `summarizeRange()` no longer block your process while they read, index and write out a long conversation: the work is done in short slices, as `restoreTo()` and `ask()` do it. The text is the same.

@@ -54,6 +54,12 @@ const version = 2
 const TAIL_ROW = -1
 
 /**
+ * What a read to the log's end needs of the head: which log it covers and
+ * where its checkpoints lie. Its size doesn't grow with the turns.
+ */
+const LIST_ROW = -2
+
+/**
  * The behaviour the index was built with. Bump it with any change to what
  * the projection, the turn index builder, the facts pass or model naming
  * produce from the same log, so an index built by older code is rebuilt
@@ -112,26 +118,6 @@ export const foregroundTurnIndex = (host: Host): Host => {
 
 type Names = (provider: string, model: string) => NamedModel
 
-/** One the harness confirmed, not one that failed or was cut off. */
-export const completedCompaction = (
-  entry: LogEntry
-): entry is Extract<LogEntry, { type: 'compaction.finished' }> =>
-  entry.type === 'compaction.finished' && entry.outcome === 'completed'
-
-/**
- * Which turn, counting from 1, the active conversation begins with after
- * `entry`, when `begun` turns had begun by then: the last one, or the earliest
- * the harness kept messages of. Undefined when `entry` says nothing about it.
- */
-export const compactedTurn = (
-  entry: LogEntry,
-  begun: number
-): number | undefined => {
-  if (!completedCompaction(entry) || entry.keptTurns === null) return undefined
-  const turn = begun - (entry.keptTurns ?? 0)
-  return turn > 0 ? turn : undefined
-}
-
 type Segment = { incarnation: string | null; base: number; last: number }
 
 /**
@@ -156,9 +142,6 @@ export type TurnIndexCut = {
   /** Includes explicit cut ids, even entries the display fold never showed. */
   explicit?: true
 }
-
-/** A completed compaction at `at`, and the turn the active ones begin with. */
-export type CompactionMark = { at: number; turn: TurnId }
 
 type RestoreVisibleItem = {
   id: string
@@ -189,6 +172,27 @@ const cutRestoreItems = (
     items.splice(first, 0, { id: entry.id, kind: 'compaction', turnIds })
 }
 
+type IndexCheckpoint = {
+  row: number
+  position: number
+  cursor: number | null
+  /**
+   * The settings the log had set by then for the agent that ran when this was
+   * written. Absent on one written before these were recorded, until the
+   * background rebuilds it.
+   */
+  settings?: { incarnation: string; settings: SessionSettings }
+}
+
+/** The part of the head `LIST_ROW` holds. */
+type CheckpointList = Pick<
+  TurnIndexHead,
+  'version' | 'epoch' | 'segments' | 'checkpoints' | 'logic' | 'model'
+> & {
+  /** False when only the whole log tells its turns apart. */
+  usable: boolean
+}
+
 export type TurnIndexHead = {
   version: typeof version
   /** The history epoch it was built at: rows rewritten since make it stale. */
@@ -206,12 +210,7 @@ export type TurnIndexHead = {
   /** Message keys that appeared more than once and need the whole resolver. */
   restoreAmbiguousMessages?: string[]
   restoreIdPositions?: 'history-rows'
-  /**
-   * The compactions the harness completed. Absent on a head built before
-   * these were recorded, until the background rebuilds it.
-   */
-  compactions?: CompactionMark[]
-  checkpoints: { row: number; position: number; cursor: number | null }[]
+  checkpoints: IndexCheckpoint[]
   /**
    * User messages bound to a turn, by entry id and by messageId. A key the
    * head does not have (an unbound batch message, or one past this head)
@@ -267,6 +266,30 @@ const asHead = (value: unknown): TurnIndexHead | undefined =>
   typeof value['position'] === 'number'
     ? (value as TurnIndexHead)
     : undefined
+
+const asList = (value: unknown): CheckpointList | undefined =>
+  isObject(value) &&
+  value['version'] === version &&
+  value['logic'] === TURN_INDEX_LOGIC &&
+  Array.isArray(value['segments']) &&
+  Array.isArray(value['checkpoints'])
+    ? (value as CheckpointList)
+    : undefined
+
+const listRow = (head: TurnIndexHead) => {
+  const { epoch, segments, checkpoints, logic, model, turns, position } = head
+  const starts = new Set(turns.map(({ startId }) => startId))
+  const value: CheckpointList = {
+    version,
+    epoch,
+    segments,
+    checkpoints,
+    logic,
+    model,
+    usable: !starts.has(undefined) && starts.size === turns.length
+  }
+  return { id: LIST_ROW, position, value }
+}
 
 const asCheckpoint = (value: unknown): TurnIndexCheckpointRow | undefined =>
   isObject(value) &&
@@ -359,39 +382,6 @@ export const currentTurnIndex = (host: Host, { view }: SnapshotRead) =>
   })
 
 /**
- * A published index brought up to this snapshot from its tail, with the host
- * to read windows of it through. Undefined, and one asked for in the
- * background, when none is published that can say where the harness compacted.
- */
-export const publishedTurnIndex = async (
-  host: Host,
-  at: SnapshotRead,
-  options: { name: Names; signal?: AbortSignal }
-) => {
-  const { view } = at
-  const id = view.sessionId
-  const complete = (
-    head: TurnIndexHead | undefined
-  ): head is RestoreTurnIndexHead & { compactions: CompactionMark[] } =>
-    head !== undefined &&
-    hasRestoreMetadata(head) &&
-    Array.isArray(head.compactions)
-  const stored = cachedRow(() => asHead(host.readTurnIndexRow(id, 0)))
-  if (
-    !complete(stored) ||
-    stored.epoch !== view.epoch ||
-    stored.model !== modelOf(view) ||
-    !prefixOf(stored.segments, segmentsOf(view))
-  ) {
-    host.requestTurnIndex?.(id)
-    return undefined
-  }
-  const local = foregroundTurnIndex(host)
-  const head = await extendTurnIndex(local, id, { ...options, at })
-  return complete(head) ? { host: local, head } : undefined
-}
-
-/**
  * The session's turn index brought up to its log: read, extended a page at a
  * time from its tail checkpoint (or the last spacing checkpoint when the
  * tail is missing or stale), and saved. `every` overrides the checkpoint
@@ -433,7 +423,8 @@ export const extendTurnIndex = async (
     stored.epoch === view.epoch &&
     stored.model === modelOf(view) &&
     (!options.repairRestoreIndex ||
-      (hasRestoreMetadata(stored) && Array.isArray(stored.compactions))) &&
+      (hasRestoreMetadata(stored) &&
+        stored.checkpoints.every(({ settings }) => settings !== undefined))) &&
     prefixOf(stored.segments, current)
       ? stored
       : undefined
@@ -442,8 +433,12 @@ export const extendTurnIndex = async (
     head.restoreIdPositions !== 'history-rows'
       ? prepareRestoreIds(host, at, head, options, rebuild === true)
       : head
-  if (usable !== undefined && same(usable.segments, current))
+  if (usable !== undefined && same(usable.segments, current)) {
+    // An index published before the list was has none yet.
+    if (asList(host.readTurnIndexRow(id, LIST_ROW)) === undefined)
+      host.saveTurnIndex(id, [listRow(usable)], false)
     return withRestoreIds(usable)
+  }
   const tail = asCheckpoint(host.readTurnIndexRow(id, TAIL_ROW))
   // The tail is the head's own end. Anything else (a gap, a torn write)
   // falls back to the last real checkpoint.
@@ -492,6 +487,7 @@ export const extendTurnIndex = async (
         position: result.tail.position,
         value: result.tail.value
       },
+      listRow(result.head),
       { id: 0, position: result.head.position, value: result.head }
     ],
     resumed === undefined || run === 'from-start'
@@ -568,10 +564,6 @@ const feed = async (
   )
   let turnCount = from?.turnIndex.turnCount ?? 0
   let position = from?.position ?? 0
-  const compactions =
-    resumed === undefined
-      ? []
-      : resumed.head.compactions?.filter(mark => mark.at < position)
   let cursor = from?.cursor ?? null
   let initialBindingId = from?.initialBindingId ?? null
   // Settings stay with the snapshot the index covers. A warm summary looks
@@ -690,9 +682,6 @@ const feed = async (
             startedAt.push([id, position, entry.id])
             restoreItems?.push({ id: entry.id, kind: 'turn', turnIds: [id] })
           }
-          const compacted = compactedTurn(entry, turnCount)
-          if (compacted !== undefined)
-            compactions?.push({ at: position, turn: TurnId.nth(compacted) })
           facts.push(entry, position)
           position++
         }
@@ -713,7 +702,19 @@ const feed = async (
             facts: facts.checkpoint()
           })
         })
-        checkpoints.push({ row, position, cursor })
+        checkpoints.push({
+          row,
+          position,
+          cursor,
+          ...(settingsKnown
+            ? {
+                settings: {
+                  incarnation: view.definition.incarnation,
+                  settings: snapshotSettings ?? view.definition.settings
+                }
+              }
+            : {})
+        })
       }
       await slice()
     }
@@ -865,7 +866,6 @@ const feed = async (
           restoreItems,
           restoreAmbiguousMessages: [...restoreAmbiguousMessages].sort()
         }),
-    ...(compactions === undefined ? {} : { compactions }),
     checkpoints,
     messages: [...bound].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)),
     tail: { row: TAIL_ROW, position, cursor },
@@ -989,6 +989,8 @@ export type TurnReadWindow = {
   definition: ReturnType<Host['historySnapshot']>['definition']
   /** The turns no cut names: the ones the whole log shows. */
   visibleOutside: ReadonlySet<TurnId>
+  /** The turns a message from before this window went to. */
+  answersEarlier: ReadonlySet<TurnId>
   /** Vendor binding after the entries in this window. */
   bindingId: string
   /** History cursor of the last row folded in, when a row was read. */
@@ -1001,6 +1003,186 @@ export type TurnReadWindow = {
   tailBindingId?: string
   /** Settings of that snapshot, when the head recorded them. */
   settings?: SessionSettings
+}
+
+/**
+ * The log from `row`, or from its start, until past position `end`, folded as
+ * a read of the whole log folds it.
+ */
+const foldWindow = async (
+  host: Host,
+  { view, check }: SnapshotRead,
+  row: TurnIndexCheckpointRow | undefined,
+  end: number,
+  options: { signal?: AbortSignal | undefined; restore?: boolean },
+  onPage?: (page: Parameters<typeof foldSnapshotSettings>[1]) => void
+): Promise<Omit<TurnReadWindow, 'visibleOutside' | 'coversEnd'>> => {
+  const projection = structuredClone(
+    row?.projection ?? createHistoryProjection()
+  )
+  // A checkpoint carries the binding it was built with. A read from the
+  // start has no checkpoint: use the first projected row's binding, not
+  // the incarnation a relaunch has since given the session.
+  let index: ReturnType<typeof TurnIndex.builder> | undefined
+  const openIndex = (binding: string | null) => {
+    index ??= TurnIndex.builder(
+      row === undefined ? binding : (row.initialBindingId ?? binding),
+      row?.turnIndex
+    )
+    return index
+  }
+  if (row !== undefined)
+    openIndex(row.initialBindingId ?? view.definition.incarnation)
+  const entries: LogEntry[] = []
+  let position = row?.position ?? 0
+  let initialBindingId = row?.initialBindingId ?? null
+  let cursor = row?.cursor ?? null
+  const slice = timeSlice()
+  const budget = options.restore ? sliceWork(options.signal) : undefined
+  const pages = host.historyPages(view, {
+    raw: false,
+    ...(row?.cursor == null
+      ? {}
+      : { after: { entry: row.cursor, eventIndex: null } })
+  })
+  try {
+    for (const page of pages) {
+      check()
+      if (options.signal?.aborted)
+        throw new HyperFailure('cancelled', 'The reader left.')
+      onPage?.(page)
+      const part = projectHistory(
+        view.sessionId,
+        {
+          entries: page,
+          historyRevision: view.historyRevision,
+          definition: view.definition,
+          resume: view.resume
+        },
+        projection
+      )
+      if (initialBindingId === null && page.length > 0)
+        initialBindingId = part.initialBindingId ?? null
+      const turnIndex = openIndex(
+        part.initialBindingId ?? view.definition.incarnation
+      )
+      const lastRow = page.at(-1)
+      if (lastRow !== undefined) cursor = lastRow.cursor.entry
+      for (const entry of part.entries) {
+        if (budget !== undefined) {
+          const work = turnIndex.pushInSteps(entry)
+          if (work !== undefined) await finishWorkInSlices(work, budget)
+        } else turnIndex.push(entry)
+        entries.push(entry)
+        position++
+      }
+      if (options.restore) check()
+      if (position > end) break
+      await slice()
+    }
+  } finally {
+    pages.return(undefined)
+  }
+  const builder = openIndex(view.definition.incarnation)
+  const built =
+    budget === undefined
+      ? builder.finish()
+      : await finishWorkInSlices(builder.finishInSteps(), budget)
+  if (options.restore) check()
+  const offset = row?.position ?? 0
+  return {
+    entries,
+    offset,
+    answersEarlier: new Set(
+      builder
+        .messageRefs()
+        .flatMap(({ turn, position }) =>
+          turn !== null && position < offset ? [turn] : []
+        )
+    ),
+    checkpointCursor: row?.cursor ?? null,
+    index: built,
+    facts: row?.facts,
+    initialBindingId,
+    definition: view.definition,
+    bindingId: projection.bindingId ?? view.definition.incarnation,
+    cursor,
+    projection
+  }
+}
+
+/**
+ * The log from the checkpoint before history row `from` to its end. An index
+ * behind the log is used as it is: what was saved since is folded here
+ * anyway. Undefined, and an index asked for in the background, when no
+ * checkpoint list covers this log.
+ */
+export const readTailWindow = async (
+  given: Partial<Host> & Omit<Host, 'readTurnIndexRow' | 'saveTurnIndex'>,
+  at: SnapshotRead,
+  from: number,
+  { signal }: { signal?: AbortSignal | undefined }
+): Promise<TurnReadWindow | undefined> => {
+  const { readTurnIndexRow, saveTurnIndex } = given
+  if (readTurnIndexRow === undefined || saveTurnIndex === undefined)
+    return undefined
+  const host = { ...given, readTurnIndexRow, saveTurnIndex }
+  const { view } = at
+  const id = view.sessionId
+  const list = cachedRow(() => asList(readTurnIndexRow(id, LIST_ROW)))
+  if (
+    list === undefined ||
+    list.epoch !== view.epoch ||
+    list.model !== modelOf(view) ||
+    !prefixOf(list.segments, segmentsOf(view))
+  ) {
+    host.requestTurnIndex?.(id)
+    return undefined
+  }
+  if (!list.usable) return undefined
+  const checkpoint = list.checkpoints.findLast(
+    ({ cursor }) => cursor !== null && cursor < from
+  )
+  // A later read starts nearer once the index has caught up.
+  if (
+    from - (checkpoint?.cursor ?? 0) > turnIndexSpacing.every ||
+    (checkpoint !== undefined && checkpoint.settings === undefined)
+  )
+    host.requestTurnIndex?.(id)
+  const row =
+    checkpoint === undefined
+      ? undefined
+      : cachedRow(() => asCheckpoint(readTurnIndexRow(id, checkpoint.row)))
+  at.check()
+  if (
+    row?.position !== checkpoint?.position ||
+    row?.cursor !== checkpoint?.cursor
+  )
+    return undefined
+  const { definition } = view
+  // Settings belong to one agent: another's were left with it.
+  const saved = checkpoint?.settings
+  let settings =
+    saved?.incarnation === definition.incarnation ? saved.settings : undefined
+  const window = await foldWindow(
+    host,
+    at,
+    row,
+    Infinity,
+    { signal, restore: true },
+    page => {
+      settings = foldSnapshotSettings(definition, page, settings)
+    }
+  )
+  return {
+    ...window,
+    visibleOutside: new Set(),
+    coversEnd: true,
+    tailBindingId: window.bindingId,
+    ...(checkpoint !== undefined && saved === undefined
+      ? {}
+      : { settings: settings ?? definition.settings })
+  }
 }
 
 /**
@@ -1127,77 +1309,8 @@ export const readTurnWindow = async (
         row.cursor !== checkpoint.cursor)
     )
       return undefined
-    const projection = structuredClone(
-      row?.projection ?? createHistoryProjection()
-    )
-    // A checkpoint carries the binding it was built with. A read from the
-    // start has no checkpoint: use the first projected row's binding, not
-    // the incarnation a relaunch has since given the session.
-    let index: ReturnType<typeof TurnIndex.builder> | undefined
-    const openIndex = (binding: string | null) => {
-      index ??= TurnIndex.builder(
-        row === undefined ? binding : (row.initialBindingId ?? binding),
-        row?.turnIndex
-      )
-      return index
-    }
-    if (row !== undefined)
-      openIndex(row.initialBindingId ?? view.definition.incarnation)
-    const entries: LogEntry[] = []
-    let position = row?.position ?? 0
-    let initialBindingId = row?.initialBindingId ?? null
-    let cursor = row?.cursor ?? null
-    const slice = timeSlice()
-    const budget = options.restore ? sliceWork(options.signal) : undefined
-    const pages = host.historyPages(view, {
-      raw: false,
-      ...(row?.cursor == null
-        ? {}
-        : { after: { entry: row.cursor, eventIndex: null } })
-    })
-    try {
-      for (const page of pages) {
-        check()
-        if (options.signal?.aborted)
-          throw new HyperFailure('cancelled', 'The reader left.')
-        const part = projectHistory(
-          view.sessionId,
-          {
-            entries: page,
-            historyRevision: view.historyRevision,
-            definition: view.definition,
-            resume: view.resume
-          },
-          projection
-        )
-        if (initialBindingId === null && page.length > 0)
-          initialBindingId = part.initialBindingId ?? null
-        const turnIndex = openIndex(
-          part.initialBindingId ?? view.definition.incarnation
-        )
-        const lastRow = page.at(-1)
-        if (lastRow !== undefined) cursor = lastRow.cursor.entry
-        for (const entry of part.entries) {
-          if (budget !== undefined) {
-            const work = turnIndex.pushInSteps(entry)
-            if (work !== undefined) await finishWorkInSlices(work, budget)
-          } else turnIndex.push(entry)
-          entries.push(entry)
-          position++
-        }
-        if (options.restore) check()
-        if (position > end) break
-        await slice()
-      }
-    } finally {
-      pages.return(undefined)
-    }
-    const builder = openIndex(view.definition.incarnation)
-    const built =
-      budget === undefined
-        ? builder.finish()
-        : await finishWorkInSlices(builder.finishInSteps(), budget)
-    if (options.restore) check()
+    const folded = await foldWindow(host, at, row, end, options)
+    const { index: built } = folded
     // Restore compares event IDs. The carried request reference is enough
     // for the cut, and a fresh handoff reads its retained range from row zero.
     if (!options.restore && from > 0) {
@@ -1238,18 +1351,9 @@ export const readTurnWindow = async (
       if (requestMissing(built.items)) return 'missing-request'
     }
     return {
-      entries,
-      offset: row?.position ?? 0,
-      checkpointCursor: row?.cursor ?? null,
-      index: built,
-      facts: row?.facts,
-      initialBindingId,
-      definition: view.definition,
+      ...folded,
       visibleOutside: new Set(uncut.map(span => span.id)),
-      bindingId: projection.bindingId ?? view.definition.incarnation,
-      cursor,
-      projection,
-      coversEnd: position >= head.position,
+      coversEnd: folded.offset + folded.entries.length >= head.position,
       ...(head.tailBindingId === undefined
         ? {}
         : { tailBindingId: head.tailBindingId }),
