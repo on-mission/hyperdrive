@@ -309,6 +309,13 @@ const copyEvery = 1024
  */
 export const savedCopyInterval = { ms: 5 * 60_000 }
 const lastCopyAt = new Map<string, number>()
+/** Notes a saved copy, and forgets ones older than the interval. */
+const noteCopy = (path: string) => {
+  const now = performance.now()
+  for (const [other, at] of lastCopyAt)
+    if (now - at >= savedCopyInterval.ms) lastCopyAt.delete(other)
+  lastCopyAt.set(path, now)
+}
 
 export type DerivedFile = {
   readonly db: DatabaseSync
@@ -362,7 +369,6 @@ export const openDerivedFile = (
         performance.now() - last < savedCopyInterval.ms
       )
         return undefined
-      lastCopyAt.set(path, performance.now())
       return (async () => {
         const saved = join(directory, savedCopyName)
         const temporary = `${saved}.tmp`
@@ -398,6 +404,7 @@ export const openDerivedFile = (
           opened
             .prepare('UPDATE derived_mark SET index_id = ?, copied = ?')
             .run(index, through)
+          noteCopy(path)
         } finally {
           await clear()
         }
