@@ -1,5 +1,5 @@
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
-import { homedir } from 'node:os'
+import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { expect, onTestFinished, test, vi } from 'vitest'
@@ -51,9 +51,7 @@ const conversation = async (home: string, sql: string) => {
 }
 
 test('a HOME change cannot move the scratch read off the captured profile', async () => {
-  // A profile under the real home keeps realpath equal to the path. A temp
-  // directory under /var is skipped: its realpath crosses the /var link.
-  const root = await mkdtemp(join(homedir(), '.hyper-agy-probe-'))
+  const root = await mkdtemp(join(tmpdir(), 'hyper-agy-probe-'))
   const captured = join(root, 'captured')
   const other = join(root, 'other')
   const executable = join(root, 'agy')

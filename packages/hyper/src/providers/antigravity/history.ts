@@ -74,7 +74,11 @@ const expandHome = (path: string, home: string) =>
       ? join(home, path.slice(2))
       : path
 
-/** T3's five vendor roots; an override replaces them when nonempty. */
+/**
+ * T3's five vendor roots; an override replaces them when nonempty. A root that
+ * is a link, or in a home folder that is one, is followed as agy follows it,
+ * and two names for one folder are one root.
+ */
 export const antigravityHistoryRoots = async (
   input: {
     home?: string
@@ -112,13 +116,6 @@ export const antigravityHistoryRoots = async (
     } catch {
       /* Missing root. */
     }
-    // Default roots are fixed locations, not invitations to follow a link elsewhere.
-    if (
-      !configured?.length &&
-      defaults.includes(root) &&
-      canonical !== absolute
-    )
-      continue
     let selected = canonical
     try {
       const conversations = join(canonical, 'conversations')
