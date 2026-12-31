@@ -10,6 +10,7 @@ All notable changes to `@on-mission/hyperdrive` and its Keeper packages. The pro
 - `compaction.finished` has `unreported: true` when the harness accepted `compact()` and never said it compacted. Only Grok does this. The outcome is still `completed`.
 - Typed entry windows use a packed position index and bounded replay. A page can return fewer entries than requested and still have older matches. During replacement the packed and legacy indexes can temporarily coexist in the root SQLite file. The file keeps its peak size after legacy rows are retired and SQLite reuses the freed space. The store version is unchanged.
 - When an MCP server asks the person for input on Claude, the approval has the choices `accept`, `decline` and `cancel` (it had none, and took only a `response`). For a form with fields, `accept` has a `contentSchema`, and `answerApproval()` takes the values as `content`. An `accept` without `content` is sent as it is, so an app that ignores `contentSchema` accepts the form empty. A `response` still works.
+- The description of Grok's Mode option says a plan approval arrives as an approval. It used to say Hyper declines it, which it doesn't.
 
 ## 0.2.0
 
