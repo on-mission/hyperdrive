@@ -73,3 +73,21 @@ test('an index save counts the raw slots it writes', () => {
   expect(store.saveTimes.writeDiagnostics()).toContain('indexSaves=2 ')
   expect(store.saveTimes.writeDiagnostics()).toContain(' indexSaveRawSlots=2 ')
 })
+
+test('raw slots saved in the main store are timed as their own save', () => {
+  const main = new DatabaseSync(':memory:')
+  const tail = new DatabaseSync(':memory:')
+  onTestFinished(() => {
+    main.close()
+    tail.close()
+  })
+  main.exec(
+    'CREATE TABLE history_raw_slots (position INTEGER PRIMARY KEY, keys)'
+  )
+  const store = new MessageTailStore(main, undefined, tail)
+  store.ensure()
+  store.saveTimes = createSaveTimes()
+  store.stageRawSlots([{ position: 1, keys: null }])
+  expect(store.saveTimes.writeDiagnostics()).toContain('indexSaves=2 ')
+  expect(store.saveTimes.writeDiagnostics()).toContain(' indexSaveRawSlots=1 ')
+})

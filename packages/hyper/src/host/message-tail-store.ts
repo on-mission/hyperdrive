@@ -99,37 +99,47 @@ const prefix = (slot: MessageTailSlot) => prefixes[slot]
 const trimRows = 128
 const retirementSqlMs = 14
 
+const tableExists = (db: DatabaseSync, name: string): boolean =>
+  db
+    .prepare('SELECT 1 FROM sqlite_master WHERE type = ? AND name = ?')
+    .get('table', name) !== undefined
+
 type PayloadPointer = { readonly messageTailPayload: string }
 const payloadPointer = (value: unknown): value is PayloadPointer =>
   value != null &&
   typeof value === 'object' &&
   typeof (value as Partial<PayloadPointer>).messageTailPayload === 'string'
 
-/** The session-wide message index lives beside the turn index in the root store. */
+/**
+ * The session-wide message index. The two message slots live in `tail`, the
+ * session's derived file. Typed coverage lives in `main`, the root store,
+ * beside the message slots an older Hyper used.
+ */
 export class MessageTailStore {
+  private readonly main: DatabaseSync
+  private readonly tail: DatabaseSync
+  /** The file of this slot. */
   private readonly db: DatabaseSync
   readonly slot: MessageTailSlot
   /** Set by a build that is timed. */
   saveTimes: SaveTimes | undefined
 
-  constructor(db: DatabaseSync, slot?: MessageTailSlot) {
-    this.db = db
+  constructor(main: DatabaseSync, slot?: MessageTailSlot, tail = main) {
+    this.main = main
+    this.tail = tail
     this.slot = slot ?? (this.slots()?.['active'] === 1 ? 1 : 0)
+    this.db = this.slot === 0 || this.slot === 1 ? tail : main
   }
 
   private slots(): Record<string, unknown> | undefined {
-    if (!this.exists('message_tail_slot')) return undefined
-    return this.db
+    if (!tableExists(this.tail, 'message_tail_slot')) return undefined
+    return this.tail
       .prepare('SELECT active, retired FROM message_tail_slot WHERE id = 1')
       .get()
   }
 
   private exists(name: string): boolean {
-    return (
-      this.db
-        .prepare('SELECT 1 FROM sqlite_master WHERE type = ? AND name = ?')
-        .get('table', name) !== undefined
-    )
+    return tableExists(this.db, name)
   }
 
   private sql(statement: string): string {
@@ -142,7 +152,14 @@ export class MessageTailStore {
 
   at(slot: MessageTailSlot): MessageTailStore {
     if (this.slot === slot) return this
-    const store = new MessageTailStore(this.db, slot)
+    const store = new MessageTailStore(this.main, slot, this.tail)
+    store.saveTimes = this.saveTimes
+    return store
+  }
+
+  /** The tables in the root store, message slots of an older Hyper included. */
+  inMain(slot?: MessageTailSlot): MessageTailStore {
+    const store = new MessageTailStore(this.main, slot)
     store.saveTimes = this.saveTimes
     return store
   }
@@ -567,7 +584,17 @@ export class MessageTailStore {
     })
   }
 
+  /** Joins the caller's transaction on the root store. */
   invalidateForRepair(): void {
+    if (this.tail !== this.main) {
+      // First, so a crash in between cannot leave it looking current.
+      this.transaction(() => {
+        this.invalidateHead()
+        this.other().invalidateHead()
+      })
+      this.inMain().invalidateForRepair()
+      return
+    }
     this.invalidateHead()
     this.other().invalidateHead()
     this.at(legacyReleaseCoverageSlot).invalidateHead()
@@ -950,6 +977,13 @@ export class MessageTailStore {
 
   private publish(slots: readonly TailRawSlot[], write: () => void): void {
     if (slots.length === 0) {
+      this.transaction(write)
+      return
+    }
+    if (this.db !== this.main) {
+      // Layouts belong to the history, so they go to its store, and first:
+      // a checkpoint promises that the rows before it have theirs.
+      this.inMain().publish(slots, () => {})
       this.transaction(write)
       return
     }

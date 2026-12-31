@@ -403,6 +403,13 @@ Hyper finds the files it needs next to its own code in `node_modules`. If your a
 - **The Keeper.** If npm's `@on-mission/hyperdrive-keeper-<platform>-<arch>` package isn't there, pass the path of the program as `keeperBinary`. The Windows one isn't signed, so Windows 11 blocks it where Smart App Control is on. Sign the copy you ship.
 - **Workers.** Claude and Cursor run in `worker-main.js` and `cursor-worker-main.js`. If you bundle Hyper, emit both as separate files, in the same folder as the chunk that holds Hyper.
 
+### Files Hyper keeps
+
+Each session has a folder in the data folder. `session.sqlite` holds its history and settings. `derived.sqlite` holds an index built from them. Hyper rebuilds the index in the background after the computer restarts, so reading old messages in a very long conversation can be slower until it finishes.
+
+- **Backing up or restoring:** leave `derived.sqlite` out. If you put an older `session.sqlite` back, delete the `derived.sqlite` beside it.
+- **On Windows:** Hyper keeps a random ID in the registry key `HKCU\Software\HyperdriveBoot`, to tell whether the computer restarted. The key is held in memory only and is gone after a restart.
+
 ## Next
 
 - [API reference](api/README.md)

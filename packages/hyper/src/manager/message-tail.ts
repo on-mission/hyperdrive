@@ -1353,7 +1353,9 @@ export const createMessageTail = (
       const result = index(id, store => {
         const slot = store.at(pending)
         if (pending === releaseCoverageSlot) {
-          const retired = store.retireLegacyReleases(jobs.checkAdmission)
+          const retired = store
+            .inMain()
+            .retireLegacyReleases(jobs.checkAdmission)
           if (retired !== undefined) return retired
         }
         if (slot.hasPendingClear()) return slot.clearRows()
@@ -1378,12 +1380,14 @@ export const createMessageTail = (
 
     if (sweep == null) return
     if (sweep.after === undefined) {
-      const more = index(id, store => store.at(sweep.slot).sweepLegacyRows())
+      const more = index(id, store =>
+        store.inMain(sweep.slot).sweepLegacyRows()
+      )
       if (!more) sweep.after = 0
     } else {
       const after = sweep.after
       sweep.after = index(id, store =>
-        store.at(sweep.slot).sweepLegacyPayloads(after)
+        store.inMain(sweep.slot).sweepLegacyPayloads(after)
       )
       if (sweep.after === undefined) {
         if (sweep.slot === 1) sweeps.set(id, null)
@@ -1715,7 +1719,7 @@ export const createMessageTail = (
     const reading = host.withRecentReader(view.sessionId, async active => {
       const typed = active.at(releaseCoverageSlot)
       const store =
-        [typed, active.at(legacyReleaseCoverageSlot), active].find(
+        [typed, active.at(legacyReleaseCoverageSlot), active.inMain()].find(
           candidate =>
             (candidate.releases().through(view.epoch) ?? -1) >= through
         ) ?? typed

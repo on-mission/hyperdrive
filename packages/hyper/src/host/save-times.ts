@@ -1,7 +1,7 @@
 /**
  * Splits index saves into waiting for the write lock, writing, and COMMIT.
- * Counts the raw slots saved with them: those rows live in the main store, so
- * that part would still sync if the index moved to a file of its own.
+ * Counts the raw slots saved: those rows live in the main store, so their
+ * saves still sync, while the message index has a file that never does.
  * Written out only when the work they belong to was slow.
  */
 export const createSaveTimes = (now = () => performance.now()) => {

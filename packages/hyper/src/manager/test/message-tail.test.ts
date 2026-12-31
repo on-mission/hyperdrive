@@ -19,6 +19,7 @@ import { entrySequence, rowEndSequence } from '../../events/sequence.js'
 import { createSequencedProjection } from '../../events/sequenced-projection.js'
 import { deliversEntry } from '../../events/typed-read.js'
 import type { JsonValue, SessionId } from '../../events/values.js'
+import { derivedFileName, openDerivedFile } from '../../host/derived-file.js'
 import { createSessionFiles } from '../../host/files/session-files.js'
 import { pageRows } from '../../host/files/session-history.js'
 import * as keeperHost from '../../host/host.js'
@@ -763,7 +764,7 @@ test('an indexed ID seeks past the probe cap without decoding the head', async (
   expect(syncHead).not.toHaveBeenCalled()
 
   const snapshot = view()
-  const db = new DatabaseSync(join(directory, 'session.sqlite'))
+  const db = new DatabaseSync(join(directory, derivedFileName))
   try {
     db.exec(
       "UPDATE message_tail_seek_metadata SET epoch = 'other' WHERE key = 512"
@@ -1110,7 +1111,7 @@ test.each([
   }
 })
 
-test('a checkpoint and its root and incarnation raw layouts publish or roll back together', async () => {
+test('a checkpoint is saved only after its root and incarnation raw layouts', async () => {
   const { append, definition, directory, files, reader, state, view } =
     fixture()
   append('seed', data(Array.from({ length: 64 }, (_, i) => message(i))))
@@ -1125,8 +1126,10 @@ test('a checkpoint and its root and incarnation raw layouts publish or roll back
   const file = join(source, 'session.sqlite')
   const db = new DatabaseSync(join(directory, 'session.sqlite'))
   const sibling = new DatabaseSync(file)
+  const derived = openDerivedFile(directory, 1_000)
   try {
-    const index = new MessageTailStore(db)
+    const index = new MessageTailStore(db, undefined, derived.db)
+    index.invalidate()
     const keys = encodeSavedValue(['legacy-key'])
     const layouts = [
       { position: 10, keys },
@@ -1136,21 +1139,47 @@ test('a checkpoint and its root and incarnation raw layouts publish or roll back
       store
         .prepare('SELECT keys FROM history_raw_slots WHERE position = 10')
         .get()
-    db.exec(`CREATE TRIGGER refuse_point BEFORE INSERT ON message_tail_head
-      BEGIN SELECT RAISE(ABORT, 'refused checkpoint'); END;`)
+    sibling.exec(`CREATE TRIGGER refuse_layout BEFORE INSERT ON history_raw_slots
+      BEGIN SELECT RAISE(ABORT, 'refused layout'); END;`)
     expect(() => index.save(head, [], undefined, layouts)).toThrow(
-      'refused checkpoint'
+      'refused layout'
     )
     expect(layout(db)).toBeUndefined()
-    expect(layout(sibling)).toBeUndefined()
-    db.exec('DROP TRIGGER refuse_point')
+    expect(index.hasHead()).toBe(false)
+    sibling.exec('DROP TRIGGER refuse_layout')
     index.save(head, [], undefined, layouts)
     expect(layout(db)?.['keys']).toEqual(new Uint8Array(keys))
     expect(layout(sibling)?.['keys']).toEqual(new Uint8Array(keys))
+    expect(index.hasHead()).toBe(true)
   } finally {
+    derived.close()
     sibling.close()
     db.close()
   }
+})
+
+test('a tail from another boot is built again, and the old tables stay as they were', async () => {
+  const { append, directory, reader, state, view } = fixture()
+  append('seed', data(Array.from({ length: 80 }, (_, i) => message(i))))
+  const main = () => {
+    const db = new DatabaseSync(join(directory, 'session.sqlite'), {
+      readOnly: true
+    })
+    try {
+      return db.prepare('SELECT count(*) AS rows FROM message_tail_head').get()
+    } finally {
+      db.close()
+    }
+  }
+  const expected = await reader().read(view(), 5, {})
+  expect(state()).toBeDefined()
+  expect(main()).toEqual({ rows: 0 })
+  const db = new DatabaseSync(join(directory, derivedFileName))
+  db.exec("UPDATE derived_mark SET boot = 'another'")
+  db.close()
+  expect(state()).toBeUndefined()
+  await expect(reader().read(view(), 5, {})).resolves.toEqual(expected)
+  expect(state()).toBeDefined()
 })
 
 test('a suspended repair retries checkpoint work with backoff', async () => {
@@ -1325,7 +1354,7 @@ test('a large checkpoint publishes staged chunks and restores open tool output',
   const output = [...state()!.checkpoint.projection.tools.values()][0]?.output
   expect(output?.length).toBe(1)
   expect(output?.[0] === text).toBe(true)
-  const db = new DatabaseSync(join(directory, 'session.sqlite'), {
+  const db = new DatabaseSync(join(directory, derivedFileName), {
     readOnly: true
   })
   try {
@@ -1472,7 +1501,8 @@ test('root idle sweep parks and deletes legacy orphans in small yielded batches'
     store.messageTailIndex().head()
   )!
   host.withRecent(sessionId, root => {
-    const staged = root.messageTailIndex().other()
+    // The tables an older Hyper left in the root store.
+    const staged = root.messageTailIndex().inMain().other()
     staged.ensure()
     staged.releases().ensure()
     staged.save(point, [], undefined, [], {
@@ -1582,7 +1612,7 @@ test('root idle sweep parks and deletes legacy orphans in small yielded batches'
     expect(orphanCount()).toBe(0)
     expect(
       host.withRecent(sessionId, store =>
-        store.messageTailIndex().other().hasHead()
+        store.messageTailIndex().inMain().other().hasHead()
       )
     ).toBe(false)
     expect(passes).toBeGreaterThanOrEqual(64)
@@ -1642,13 +1672,18 @@ test('typed reconstruction keeps its legacy slot until the read finishes', async
         }
       ]
     })
-    // Freshness will replace this head and retire the captured legacy slot.
-    db.prepare('UPDATE message_tail_head SET value = ? WHERE id = 1').run(
-      Buffer.from([0])
-    )
   } finally {
     db.close()
   }
+  // Freshness will replace this head and retire the slot it is in.
+  host.withRecent(sessionId, store => {
+    store.messageTailIndex()
+    const derived = new DatabaseSync(join(directory, derivedFileName))
+    derived
+      .prepare('UPDATE message_tail_head SET value = ? WHERE id = 1')
+      .run(Buffer.from([0]))
+    derived.close()
+  })
 
   const tail = reader()
   const reconstructing = Promise.withResolvers<void>()
@@ -1818,14 +1853,21 @@ test('a 256-entry typed page slices release fetches and large payload restores',
 })
 
 test.each([
-  { mode: 'ordinary', slot: 0, prefix: 'message_tail_' },
+  {
+    mode: 'ordinary',
+    file: derivedFileName,
+    slot: 0,
+    prefix: 'message_tail_'
+  },
   {
     mode: 'typed',
+    file: 'session.sqlite',
     slot: releaseCoverageSlot,
     prefix: 'message_tail_packed_v1_'
   }
 ])('a parked $mode build resumes without leaving abandoned checkpoint chunks', async ({
   mode,
+  file,
   slot,
   prefix
 }) => {
@@ -1897,7 +1939,7 @@ test.each([
       const key = await park.promise
       abandoned.push(key)
       await setImmediate()
-      const parkedStore = new DatabaseSync(join(directory, 'session.sqlite'), {
+      const parkedStore = new DatabaseSync(join(directory, file), {
         readOnly: true
       })
       try {
@@ -1919,7 +1961,7 @@ test.each([
     for (let turn = 0; turn < 10; turn++) await setImmediate()
     expect(legacy).not.toHaveBeenCalled()
 
-    const db = new DatabaseSync(join(directory, 'session.sqlite'), {
+    const db = new DatabaseSync(join(directory, file), {
       readOnly: true
     })
     try {
@@ -2078,7 +2120,7 @@ test('approval holds keep the durable checkpoint before the hold and drain in sl
   expectWindow(await tail.read(held, 5, {}), expected)
   expect(state()?.cursor).toBe(pageRows)
   expect(state()?.checkpoint.order.pending).toEqual([])
-  const db = new DatabaseSync(join(directory, 'session.sqlite'), {
+  const db = new DatabaseSync(join(directory, derivedFileName), {
     readOnly: true
   })
   try {
@@ -2326,7 +2368,7 @@ test('a legacy tail stays readable while a sequenced index is staged and retired
   append('legacy', data(Array.from({ length: 600 }, (_, i) => message(i))))
   const snapshot = view()
   await reader().read(snapshot, 5, {})
-  const db = new DatabaseSync(join(directory, 'session.sqlite'))
+  const db = new DatabaseSync(join(directory, derivedFileName))
   try {
     db.exec('DROP TABLE message_tail_seek_metadata')
     for (const table of ['message_tail_head', 'message_tail_checkpoint']) {
@@ -2438,7 +2480,7 @@ test('a legacy tail stays readable while a sequenced index is staged and retired
     )
   })
   await vi.waitFor(() => {
-    const legacy = new DatabaseSync(join(directory, 'session.sqlite'), {
+    const legacy = new DatabaseSync(join(directory, derivedFileName), {
       readOnly: true
     })
     try {
@@ -2478,7 +2520,7 @@ test('a wide legacy window replays from its own checkpoint', async () => {
   const snapshot = view()
   const tail = reader()
   const expected = await tail.read(snapshot, 2, {})
-  const db = new DatabaseSync(join(directory, 'session.sqlite'))
+  const db = new DatabaseSync(join(directory, derivedFileName))
   try {
     const row = db
       .prepare('SELECT value FROM message_tail_head WHERE id = 1')
@@ -2551,7 +2593,7 @@ test('an out-of-row checkpoint cannot skip the remainder of a canonical row', as
     last?.seq === undefined
   )
     throw Error('Missing fixture messages')
-  const db = new DatabaseSync(join(directory, 'session.sqlite'))
+  const db = new DatabaseSync(join(directory, derivedFileName))
   try {
     const checkpoint = db
       .prepare('SELECT value FROM message_tail_checkpoint WHERE cursor = 256')
@@ -2629,7 +2671,7 @@ test.each([
     const expected = recentPart(full(), 80, {})
     const snapshot = view()
     await reader().read(snapshot, 80, {})
-    const db = new DatabaseSync(join(directory, 'session.sqlite'))
+    const db = new DatabaseSync(join(directory, derivedFileName))
     try {
       const column = db
         .prepare('SELECT value FROM message_tail_checkpoint WHERE cursor = 512')
@@ -4485,7 +4527,7 @@ test('legacy release retirement yields and parks for foreground work between com
   const store = DurableSessionStore.open(directory)
   try {
     const tail = store.messageTailIndex()
-    const old = tail.releases()
+    const old = tail.inMain().releases()
     const packed = tail.at(releaseCoverageSlot)
     packed.initializePackedSchema(() => {})
     old.ensure()

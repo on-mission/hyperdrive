@@ -46,6 +46,7 @@ Breaking changes to behavior.
 Other changes.
 
 - Typed entry windows use a packed position index and bounded replay. A page can return fewer entries than requested and still have older matches. During replacement the packed and legacy indexes can temporarily coexist in the root SQLite file. The file keeps its peak size after legacy rows are retired and SQLite reuses the freed space. The store version is unchanged.
+- The message index is saved in a new file, `derived.sqlite`, in each session's folder. Saving it no longer waits for the disk to sync, which could hold up the whole manager on a busy disk. It is built again once after this update and after each restart of the computer. On Windows, Hyper keeps an ID for that in the memory-only registry key `HKCU\Software\HyperdriveBoot`.
 
 - `handoff()`, `planSwitch()`, `switchSession()`, `summarize()` and `summarizeRange()` no longer block your process while they read, index and write out a long conversation: the work is done in short slices, as `restoreTo()` and `ask()` do it. The text is the same.
 - `status()` for Claude reports `not-installed` when the provider has no `dataDirectory`, instead of ready. Starting a session already failed then, because Hyper runs the Claude Agent SDK from that folder.

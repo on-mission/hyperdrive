@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto'
-import { mkdirSync, statSync } from 'node:fs'
+import { existsSync, mkdirSync, statSync } from 'node:fs'
 import { join } from 'node:path'
 import {
   DatabaseSync,
@@ -64,6 +64,11 @@ import type {
 import { grokProviderId } from '../providers/grok-cli/provider-id.js'
 import type { DeferredCommand } from './commands.js'
 import { carriesMessage, isHeldQueueCommand, isPrompt } from './commands.js'
+import {
+  type DerivedFile,
+  derivedFileName,
+  openDerivedFile
+} from './derived-file.js'
 import {
   type DeferredViewFact,
   type DeferredViewFacts,
@@ -653,6 +658,7 @@ export class DurableSessionStore<Body extends JsonValue> {
   readonly directory: string
 
   private readonly db: DatabaseSync
+  private derived?: DerivedFile
   private insertLookup?: StatementSync
   private insertHistory?: StatementSync
   private rawHistoryCodec?: RawHistoryCodec
@@ -2125,7 +2131,13 @@ export class DurableSessionStore<Body extends JsonValue> {
   }
 
   messageTailIndex(): MessageTailStore {
-    return new MessageTailStore(this.db)
+    this.derived ??= openDerivedFile(this.directory, storeBusyTimeoutMs)
+    return new MessageTailStore(this.db, undefined, this.derived.db)
+  }
+
+  /** What to throw for an error met while reading or writing the index. */
+  indexFailure(error: unknown): unknown {
+    return this.derived === undefined ? error : this.derived.failure(error)
   }
 
   pendingHistoryRepairs(): readonly HistoryRepair[] {
@@ -2155,7 +2167,10 @@ export class DurableSessionStore<Body extends JsonValue> {
         if (exists(this.db, cache)) this.db.exec(`DELETE FROM ${cache}`)
       if (grok && exists(this.db, 'turn_index_v1'))
         this.db.exec('DELETE FROM turn_index_v1')
-      const tail = this.messageTailIndex()
+      // A replaced store has no derived file, and none is made for it here.
+      const tail = existsSync(join(this.directory, derivedFileName))
+        ? this.messageTailIndex()
+        : new MessageTailStore(this.db)
       tail.invalidateForRepair()
     })
   }
@@ -4155,6 +4170,7 @@ export class DurableSessionStore<Body extends JsonValue> {
 
   close(): void {
     releaseSessionStore(this.db)
+    this.derived?.close()
     this.db.close()
   }
 }
