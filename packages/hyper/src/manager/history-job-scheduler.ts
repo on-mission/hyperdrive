@@ -192,8 +192,13 @@ export const createHistoryJobScheduler = ({
     if (closed) return
     if (urgent) priority.add(id)
     dirty.add(id)
+    // A rest ends as soon as any job asks to run, so it never delays one.
+    for (const wake of [...rests]) wake()
     schedule()
   }
+
+  /** Ends the rests in progress. */
+  const rests = new Set<() => void>()
 
   return {
     request,
@@ -211,6 +216,32 @@ export const createHistoryJobScheduler = ({
     },
     serial,
     hold,
+    /**
+     * Whether no job other than `id` is queued. A rest is only taken then, so
+     * it never makes queued work wait.
+     */
+    isAlone(id: SessionId): boolean {
+      for (const other of dirty) if (other !== id) return false
+      for (const other of priority) if (other !== id) return false
+      return true
+    },
+    /**
+     * Waits `ms`, or until another job is requested, whichever is first. The
+     * slot is still held: the caller keeps its state and resumes after this.
+     */
+    rest(ms: number): Promise<void> {
+      // After close nothing rests: a timer armed now would outlive the job.
+      if (closed) return Promise.resolve()
+      return new Promise<void>(resolve => {
+        const done = () => {
+          clearTimeout(timer)
+          rests.delete(done)
+          resolve()
+        }
+        const timer = setTimeout(done, ms)
+        rests.add(done)
+      })
+    },
     /** Gives this job up until the work settles, then runs it again. */
     parkUntil(id: SessionId, work: Promise<unknown>): never {
       hold(id, work)
@@ -244,6 +275,7 @@ export const createHistoryJobScheduler = ({
     },
     async close() {
       closed = true
+      for (const wake of [...rests]) wake()
       dirty.clear()
       priority.clear()
       awaitingAdmission.clear()

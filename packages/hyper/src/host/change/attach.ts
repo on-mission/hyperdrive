@@ -1,7 +1,12 @@
 import type { JsonValue, SessionId } from '../../events/values.js'
 import { type Failed, failure } from '../failed.js'
 import { DurableSessionStore, type RestartPlan } from '../session-store.js'
-import { timeStartup } from '../startup-phases.js'
+import {
+  type CatchUpScope,
+  describeCatchUp,
+  timeStartup,
+  withCatchUpScope
+} from '../startup-phases.js'
 import { storeOpenFailure } from '../store-migrations/stores.js'
 import { slowWork } from '../store-work.js'
 import type { AbandonReplacement } from './abandon-replacement.js'
@@ -78,11 +83,21 @@ export const createAttach = (
         )
       }
       handedOff = true
+      // Measured only for a reported run, and kept by that run alone.
+      const catchUp: CatchUpScope | undefined =
+        hooks.report === undefined ? undefined : {}
       const result = await slowWork(
         hooks.report,
         'run-ready',
         definition.sessionId,
-        () => run(store, keeper, provider, true, signal)
+        () =>
+          withCatchUpScope(catchUp, () =>
+            run(store, keeper, provider, true, signal)
+          ),
+        undefined,
+        catchUp === undefined
+          ? undefined
+          : (began, ended) => describeCatchUp(catchUp, began, ended)
       )
       return result === null ? null : { ...result, provider: provider.id }
     } catch (error) {

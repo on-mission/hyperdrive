@@ -89,13 +89,18 @@ export const storeWork = (
 export type StoreWork = ReturnType<typeof storeWork>
 export type StoreSlice = ReturnType<NonNullable<StoreWork>['start']>
 
-/** Reports a slow phase's elapsed time, including time spent awaiting work. */
+/**
+ * Reports a slow phase's elapsed time, including time spent awaiting work.
+ * `detail` adds what the work's own parts took, from the time it began and
+ * ended.
+ */
 export const slowWork = async <T>(
   report: ((diagnostic: Diagnostic) => void) | undefined,
   phase: string,
   sessionId: string,
   work: () => Promise<T>,
-  commandId?: string
+  commandId?: string,
+  detail?: (began: number, ended: number) => string
 ): Promise<T> => {
   if (report === undefined) return work()
   const startedAt = Date.now()
@@ -103,7 +108,8 @@ export const slowWork = async <T>(
   try {
     return await work()
   } finally {
-    const elapsed = performance.now() - began
+    const ended = performance.now()
+    const elapsed = ended - began
     if (elapsed >= 500) {
       try {
         report({
@@ -112,6 +118,7 @@ export const slowWork = async <T>(
             `Slow store work ${phase} session=${sessionId}` +
             (commandId === undefined ? '' : ` commandId=${commandId}`) +
             ` startedAt=${new Date(startedAt).toISOString()} endedAt=${new Date().toISOString()} elapsedMs=${elapsed.toFixed(1)}` +
+            (detail === undefined ? '' : detail(began, ended)) +
             memoryNote()
         })
       } catch {

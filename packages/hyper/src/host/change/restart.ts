@@ -13,6 +13,11 @@ import {
 import { requestHoldsSession } from '../commands.js'
 import { type AgentResult, failure } from '../failed.js'
 import { DurableSessionStore, type RestartPlan } from '../session-store.js'
+import {
+  type CatchUpScope,
+  describeCatchUp,
+  withCatchUpScope
+} from '../startup-phases.js'
 import { slowWork } from '../store-work.js'
 import type { ChangeContext } from './context.js'
 import type { Exclusive } from './exclusively.js'
@@ -217,11 +222,18 @@ export const createRestart = ({
         store.saveRestart({ ...plan, step: 'new-spawned' })
         // The pump owns the store and client from here, including on run refusal.
         running = true
+        // Measured only for a reported run, and kept by that run alone.
+        const catchUp: CatchUpScope | undefined =
+          hooks.report === undefined ? undefined : {}
         const result = await slowWork(
           hooks.report,
           'run-ready',
           input.sessionId,
-          () => run(store, keeper, provider)
+          () => withCatchUpScope(catchUp, () => run(store, keeper, provider)),
+          undefined,
+          catchUp === undefined
+            ? undefined
+            : (began, ended) => describeCatchUp(catchUp, began, ended)
         )
         if (result !== null) return { refused: result.failure }
         const newLive = roster.get(input.sessionId)!

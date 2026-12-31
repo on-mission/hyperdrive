@@ -156,6 +156,7 @@ test('a catch-up reports the longest it held the event loop in one go', async ()
   expect(Number(longest)).toBeGreaterThanOrEqual(39)
   // The wait between the two is not part of either. The report rounds to 0.1.
   expect(Number(longest)).toBeLessThanOrEqual(Math.max(first, last) + 0.1)
+  // Outside startup and outside a reported run nothing is timed.
   expect(beginStartupCatchUp('unreported')).toBeUndefined()
 })
 
