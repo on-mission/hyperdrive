@@ -923,7 +923,7 @@ var next = () => {
   port.postMessage({ batch, done: false });
 };
 var readFrames = ({ file, position }) => {
-  const store = new import_node_sqlite.DatabaseSync(file, { readOnly: true });
+  const store = new import_node_sqlite.DatabaseSync(file, { readOnly: true, timeout: 1e3 });
   try {
     const saved = store.prepare("SELECT value,codec FROM history_raw WHERE position = ?").get(position);
     if (saved === void 0) throw new Error("Missing raw source row.");
