@@ -23,13 +23,16 @@ It resolves when the request closes, with no deadline or timer; if the
 vendor never reports a sent answer's result, Stop, turn end, or process
 loss closes it as `unknown`. `note` is text for the model: it goes, as
 given, into the harness's own field for it, and only with a choice that
-`takesNote`; otherwise it is refused with `invalid-request`.
+`takesNote`; otherwise it is refused with `invalid-request`. `content`
+is what the person filled in: it goes, as given and unchecked, with a
+choice that has a `contentSchema`, and is refused the same way with any
+other.
 
 #### Parameters
 
 ##### input
 
-`object` & (\{ `choiceId`: `string`; `note?`: `string`; `response?`: `never`; \} \| \{ `choiceId?`: `never`; `note?`: `never`; `response`: `JsonValue`; \})
+`object` & (\{ `choiceId`: `string`; `content?`: `JsonObject`; `note?`: `string`; `response?`: `never`; \} \| \{ `choiceId?`: `never`; `content?`: `never`; `note?`: `never`; `response`: `JsonValue`; \})
 
 #### Returns
 

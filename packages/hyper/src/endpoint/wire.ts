@@ -157,6 +157,29 @@ const typedEntryWindowSchema = z.object({
   types: z.tuple([z.string().min(1)]).rest(z.string().min(1))
 })
 
+// The manager decides which of these go together, served as local.
+const approvalAnswerFields = {
+  sessionId: identifierSchema,
+  approvalId: z.string().min(1),
+  commandId: identifierSchema.optional(),
+  choiceId: z.string().min(1).optional(),
+  note: z.string().optional(),
+  response: jsonValueSchema.optional()
+}
+
+/**
+ * Its own operation, because an older server strips a field it doesn't know
+ * and would send the choice without the content. It refuses this instead.
+ */
+export const answerApprovalWithContentSchema = z.object({
+  operation: z.literal('answerApprovalWithContent'),
+  ...approvalAnswerFields,
+  content: jsonObjectSchema
+})
+
+/** What a server says of a request it can't read, an unknown operation too. */
+export const unreadableRequest = 'The request could not be read.'
+
 export const serveRequestSchema = z.discriminatedUnion('operation', [
   z.object({
     operation: z.literal('status'),
@@ -386,20 +409,11 @@ export const serveRequestSchema = z.discriminatedUnion('operation', [
     operation: z.literal('restartAgent'),
     sessionId: identifierSchema
   }),
-  z
-    .object({
-      operation: z.literal('answerApproval'),
-      sessionId: identifierSchema,
-      approvalId: z.string().min(1),
-      commandId: identifierSchema.optional(),
-      choiceId: z.string().min(1).optional(),
-      note: z.string().optional(),
-      response: jsonValueSchema.optional()
-    })
-    .refine(
-      input => (input.choiceId === undefined) !== (input.response === undefined)
-    )
-    .refine(input => input.note === undefined || input.choiceId !== undefined),
+  z.object({
+    operation: z.literal('answerApproval'),
+    ...approvalAnswerFields
+  }),
+  answerApprovalWithContentSchema,
   z.object({
     operation: z.literal('declineQuestion'),
     sessionId: identifierSchema,
@@ -528,6 +542,7 @@ export const serveResponseSchemas = {
   clearGoal: goalResultSchema,
   restartAgent: z.object({ restarted: z.literal(true) }),
   answerApproval: z.object({ outcome: approvalOutcomeSchema }),
+  answerApprovalWithContent: z.object({ outcome: approvalOutcomeSchema }),
   answerQuestion: answerResultSchema,
   declineQuestion: answerResultSchema,
   compact: compactResultSchema,

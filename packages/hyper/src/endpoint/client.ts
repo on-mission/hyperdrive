@@ -50,6 +50,7 @@ import {
 } from '../events/session-types.js'
 import { readEndpointFile } from './file.js'
 import {
+  answerApprovalWithContentSchema,
   type InstallFrame,
   installFrameSchema,
   type ServeRequest,
@@ -59,7 +60,8 @@ import {
   streamDropSchema,
   streamEndSchema,
   streamFailureSchema,
-  streamPositionSchema
+  streamPositionSchema,
+  unreadableRequest
 } from './wire.js'
 
 type Reply = {
@@ -1284,23 +1286,41 @@ export const connectSessionManager = async (options: {
       )
     },
     async answerApproval(input) {
-      return call(
-        {
-          operation: 'answerApproval',
-          sessionId: input.sessionId,
-          approvalId: input.approvalId,
-          ...(input.choiceId === undefined
-            ? { response: input.response }
-            : {
-                choiceId: input.choiceId,
-                ...(input.note === undefined ? {} : { note: input.note })
-              }),
-          ...(input.commandId === undefined
-            ? {}
-            : { commandId: input.commandId })
-        },
-        serveResponseSchemas.answerApproval
+      // Every field given goes along, so the manager refuses the same
+      // combinations it refuses locally.
+      const fields = {
+        sessionId: input.sessionId,
+        approvalId: input.approvalId,
+        ...(input.choiceId === undefined ? {} : { choiceId: input.choiceId }),
+        ...(input.note === undefined ? {} : { note: input.note }),
+        ...(input.response === undefined ? {} : { response: input.response }),
+        ...(input.commandId === undefined ? {} : { commandId: input.commandId })
+      }
+      if (input.content === undefined)
+        return call(
+          { operation: 'answerApproval', ...fields },
+          serveResponseSchemas.answerApproval
+        )
+      const request = {
+        operation: 'answerApprovalWithContent' as const,
+        ...fields,
+        content: input.content
+      }
+      const [error, result] = await tryit(() =>
+        call(request, serveResponseSchemas.answerApprovalWithContent)
+      )()
+      if (error === undefined) return result
+      if (
+        error instanceof HyperFailure &&
+        error.message === unreadableRequest &&
+        answerApprovalWithContentSchema.safeParse(request).success
       )
+        throw new HyperFailure(
+          'invalid-request',
+          'The session manager runs an older Hyper that does not take content with an approval. Nothing was sent.',
+          { sessionId: input.sessionId, cause: error }
+        )
+      throw error
     },
     async declineQuestion(input) {
       return call(

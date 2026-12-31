@@ -36,6 +36,7 @@ import { declaredPage } from '../tool-page.js'
 import { mapClaudeApproval } from './approval.js'
 import { ClaudeCatalogue } from './catalogue.js'
 import { claudeCommandList } from './commands.js'
+import { elicitationChoices } from './elicitation.js'
 import {
   assistantBlocks,
   exitCodeOf,
@@ -1712,8 +1713,8 @@ export const createFold = (): ProviderAgent<State, Body>['fold'] => ({
                         : 'MCP elicitation'
                   },
                   request: input as JsonValue,
-                  choices: []
-                }
+                  choices: elicitationChoices(object(input['request']))
+                } as JsonValue
               }
             })
           } else if (name === 'host-tool') {

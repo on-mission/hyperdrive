@@ -37,7 +37,10 @@ export const toolApprovalDecision = (
   if (choiceId === 'reject')
     return {
       kind: 'rejected',
-      reason: typeof answer === 'string' ? declinedText : answer.note
+      reason:
+        typeof answer === 'string'
+          ? declinedText
+          : (answer.note ?? declinedText)
     }
   return null
 }
