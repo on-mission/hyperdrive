@@ -75,7 +75,9 @@
   },
   "scripts": {
     "build": "node scripts/check-compat.mjs && tsc -p tsconfig.json",
-    "type-check": "tsc -p tsconfig.typecheck.json --noEmit && tsc -p test-mutations/tsconfig.json --noEmit && pnpm run docs:check",
+    "type-check": "tsc -p tsconfig.typecheck.json --noEmit && tsc -p test-mutations/tsconfig.json --noEmit && pnpm run worker:check && pnpm run docs:check",
+    "worker:check": "node scripts/build-tail-worker.mjs",
+    "worker:write": "node scripts/build-tail-worker.mjs --write",
     "docs:check": "node scripts/check-docs.mjs",
     "docs:write": "node scripts/check-docs.mjs --write",
     "test": "vitest run --passWithNoTests",

@@ -1180,7 +1180,11 @@ export const createMessageTail = (
     demand.failures++
   }
 
-  async function prepareSession(id: SessionId, priority: boolean) {
+  async function prepareSession(
+    id: SessionId,
+    priority: boolean,
+    ownTurn: boolean
+  ) {
     const turnIndex = turnIndexRequested.get(id)
     if (turnIndex !== undefined) {
       try {
@@ -1255,7 +1259,7 @@ export const createMessageTail = (
       releaseRequests.delete(id)
     if (wanted?.state === 'queued' && wanted.epoch === view.epoch) {
       if (!jobs.isQuiet(id)) return 'idle'
-      if (jobs.hasUrgentWork()) return 'again'
+      if (!ownTurn && jobs.hasUrgentWork()) return 'again'
       if (packedBuilderRunning) throw retryHistoryJob
       const queuedRevision = wanted.revision
       if (wanted.version !== view.version) {

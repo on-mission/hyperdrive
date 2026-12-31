@@ -3,5 +3,10 @@
   "compilerOptions": {
     "sourceMap": false
   },
-  "exclude": ["src/**/test/**", "src/**/*.test.ts", "src/standard/**"]
+  "exclude": [
+    "src/**/test/**",
+    "src/**/*.test.ts",
+    "src/standard/**",
+    "src/host/message-tail-worker.ts"
+  ]
 }

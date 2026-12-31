@@ -99,3 +99,38 @@ test('continuing work goes behind another session already waiting', async () => 
     await jobs.close()
   }
 })
+
+test('a preferred session that is always ready again leaves turns for the others', async () => {
+  const busy = 'busy' as SessionId
+  let preferredRuns = 0
+  const turns: { after: number; ownTurn: boolean }[] = []
+  const done = Promise.withResolvers<void>()
+  const jobs = createHistoryJobScheduler({
+    assertOpen() {},
+    prefer: id => id === busy,
+    async run(id, _priority, ownTurn) {
+      if (id === busy) {
+        preferredRuns++
+        // Another commit arrived while this job ran.
+        jobs.request(busy)
+        return
+      }
+      turns.push({ after: preferredRuns, ownTurn })
+      if (turns.length === 3) done.resolve()
+      return 'again'
+    },
+    report: vi.fn()
+  })
+  try {
+    jobs.request(busy)
+    jobs.request(sessionId)
+    await done.promise
+    expect(turns).toEqual([
+      { after: 8, ownTurn: true },
+      { after: 16, ownTurn: true },
+      { after: 24, ownTurn: true }
+    ])
+  } finally {
+    await jobs.close()
+  }
+})
