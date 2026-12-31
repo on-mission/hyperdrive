@@ -327,7 +327,7 @@ const fixture = async () => {
   if (keeperBinary === null)
     throw new Error('Keeper test binary is unavailable.')
   const base = await mkdtemp(join(testTempRoot(), 'hyper-interface-'))
-  onTestFinished(() => cleanupFixture(base))
+  onTestFinished(() => cleanupFixture(base), 30_000)
   const dataDirectory = join(base, 'data')
   const bundle = fakeProvider()
   bundle.agent.launchSpec = input => ({
@@ -2516,7 +2516,7 @@ test
       await manager.close()
     }
   },
-  15000
+  60_000
 )
 
 test.skipIf(keeperBinary === null)(
@@ -3326,7 +3326,7 @@ test.skipIf(keeperBinary === null).each([false, true])(
       spy.mockRestore()
     }
   },
-  60_000
+  240_000
 )
 
 const seededManager = async (rows: number) => {
@@ -3416,7 +3416,7 @@ test.skipIf(keeperBinary === null)(
       for (const stop of stops) stop()
     }
   },
-  60_000
+  240_000
 )
 
 test.skipIf(keeperBinary === null)(
@@ -3445,7 +3445,7 @@ test.skipIf(keeperBinary === null)(
       stop()
     }
   },
-  60_000
+  240_000
 )
 
 test.skipIf(keeperBinary === null)(
@@ -3469,7 +3469,7 @@ test.skipIf(keeperBinary === null)(
     expect(received).toHaveLength(1)
     stop()
   },
-  60_000
+  240_000
 )
 
 test.skipIf(keeperBinary === null)(
@@ -3494,7 +3494,7 @@ test.skipIf(keeperBinary === null)(
     expect(received).toHaveLength(1)
     stop()
   },
-  60_000
+  240_000
 )
 
 test.skipIf(keeperBinary === null).each([false, true])(

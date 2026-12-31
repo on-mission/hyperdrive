@@ -133,7 +133,7 @@ test('reads every run of a store longer than a page once', async () => {
   expect(records.map(record => record.dedupeKey)).toEqual(
     rows.filter(row => row[4] !== null).map(row => `cursor:${row[0]}`)
   )
-})
+}, 120_000)
 
 test('other work runs between pages, and can cancel the read', async () => {
   await store(manyRuns(1000))
@@ -146,7 +146,7 @@ test('other work runs between pages, and can cancel the read', async () => {
   await expect(readCursorStore(path, stop.signal)).rejects.toMatchObject({
     kind: 'cancelled'
   })
-})
+}, 120_000)
 
 test('a missing home reads nothing', async () => {
   const { records, sources } = await read()

@@ -1,5 +1,11 @@
-import { realpathSync } from 'node:fs'
-import { mkdir, mkdtemp, rm, utimes, writeFile } from 'node:fs/promises'
+import {
+  mkdir,
+  mkdtemp,
+  realpath,
+  rm,
+  utimes,
+  writeFile
+} from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
@@ -429,7 +435,7 @@ describe('Antigravity history metadata reader', () => {
     const name = '11111111-1111-4111-8111-111111111111'
     const db = openDb(name)
     db.close()
-    const canonical = realpathSync(join(root, `${name}.db`))
+    const canonical = await realpath(join(root, `${name}.db`))
     fsTrace.afterStat = async (path, nth) => {
       if (path === canonical && nth === 2) {
         const later = new Date(Date.now() + 60_000)
@@ -500,7 +506,7 @@ describe('Antigravity history metadata reader', () => {
       })
     )
     db.close()
-    const canonical = realpathSync(join(root, 'session-a.db'))
+    const canonical = await realpath(join(root, 'session-a.db'))
     fsTrace.afterStat = async (path, nth) => {
       if (path === canonical && nth === 2) {
         const later = new Date(Date.now() + 60_000)
@@ -527,7 +533,7 @@ describe('Antigravity history metadata reader', () => {
       })
     )
     db.close()
-    const firstDb = realpathSync(join(root, 'session-a.db'))
+    const firstDb = await realpath(join(root, 'session-a.db'))
     const wal = `${firstDb}-wal`
     await writeFile(wal, Buffer.alloc(8))
     const first = await read()
@@ -559,9 +565,9 @@ describe('Antigravity history metadata reader', () => {
     }
     writeDb('session-a')
     writeDb('more/session-b')
-    const rootReal = realpathSync(root)
-    const firstDb = realpathSync(join(root, 'session-a.db'))
-    const nestedDb = realpathSync(join(root, 'more', 'session-b.db'))
+    const rootReal = await realpath(root)
+    const firstDb = await realpath(join(root, 'session-a.db'))
+    const nestedDb = await realpath(join(root, 'more', 'session-b.db'))
     await read()
     fsTrace.stat.length = 0
     fsTrace.realpath.length = 0
@@ -584,7 +590,7 @@ describe('Antigravity history metadata reader', () => {
     await mkdir(root)
     writeSession('session-a')
     const controller = new AbortController()
-    const rootReal = realpathSync(root)
+    const rootReal = await realpath(root)
     fsTrace.afterReaddir = (path, names) => {
       if (path === rootReal && names.some(name => name.endsWith('.db')))
         controller.abort()
@@ -605,7 +611,7 @@ describe('Antigravity history metadata reader', () => {
   test('a listed root keeps files found before a directory disappears', async () => {
     await mkdir(join(root, 'later'), { recursive: true })
     writeSession('session-a')
-    const rootReal = realpathSync(root)
+    const rootReal = await realpath(root)
     fsTrace.afterReaddir = async (path, names) => {
       if (path === rootReal && names.includes('later'))
         await rm(join(root, 'later'), { recursive: true, force: true })
@@ -622,7 +628,7 @@ describe('Antigravity history metadata reader', () => {
   test('a root that vanishes after it is listed is found and unreadable', async () => {
     await mkdir(root)
     writeSession('session-a')
-    const rootReal = realpathSync(root)
+    const rootReal = await realpath(root)
     fsTrace.afterReaddir = async path => {
       if (path === rootReal) await rm(root, { recursive: true, force: true })
     }
@@ -642,8 +648,8 @@ describe('Antigravity history metadata reader', () => {
     writeSession('session-bad')
     writeSession('session-other', other)
     vi.stubEnv('ANTIGRAVITY_DATA_DIR', `${root},${other}`)
-    const rootReal = realpathSync(root)
-    const badDb = realpathSync(join(root, 'session-bad.db'))
+    const rootReal = await realpath(root)
+    const badDb = await realpath(join(root, 'session-bad.db'))
     fsTrace.rejectReaddir = path =>
       path === join(rootReal, 'broken')
         ? new Error('readdir failed')
@@ -684,7 +690,7 @@ describe('Antigravity history metadata reader', () => {
     for (let row = 0; row < 1024; row++) insert.run(row + 1, padding)
     db.exec('COMMIT')
     db.close()
-    const file = realpathSync(join(root, 'session-a.db'))
+    const file = await realpath(join(root, 'session-a.db'))
     scanTrace.holdOnce = true
     const reading = read()
     await vi.waitFor(() => {
