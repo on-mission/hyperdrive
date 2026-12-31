@@ -74,7 +74,11 @@ const expandHome = (path: string, home: string) =>
       ? join(home, path.slice(2))
       : path
 
-/** T3's five vendor roots; an override replaces them when nonempty. */
+/**
+ * T3's five vendor roots; an override replaces them when nonempty. A root that
+ * is a link, or in a home folder that is one, is followed as agy follows it,
+ * and two names for one folder are one root.
+ */
 export const antigravityHistoryRoots = async (
   input: {
     home?: string
@@ -104,22 +108,11 @@ export const antigravityHistoryRoots = async (
     }
   }
   const found = new Set<string>()
-  // The home folder can be reached through a link, or spelled another way
-  // than the disk does (a Windows short name, another letter case).
-  const realHome = await realpath(home).catch(() => resolve(home))
   for (const root of roots) {
     const absolute = resolve(expandHome(root, home))
     let canonical = absolute
     try {
       canonical = await realpath(absolute)
-      // Default roots are fixed locations in the home folder, not invitations
-      // to follow a link elsewhere.
-      if (
-        !configured?.length &&
-        defaults.includes(root) &&
-        canonical !== join(realHome, relative(home, root))
-      )
-        continue
     } catch {
       /* Missing root. */
     }
