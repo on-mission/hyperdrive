@@ -1,4 +1,5 @@
 import { serialize } from 'node:v8'
+import { fitsProjectionBytes } from '../events/projection.js'
 import type { SessionSettings } from '../events/values.js'
 import type { TurnIndexCheckpointRow } from './turn-index-cache.js'
 
@@ -10,15 +11,19 @@ import type { TurnIndexCheckpointRow } from './turn-index-cache.js'
 
 /** Turns, messages and compactions kept, newest last. */
 const kept = { turns: 8, messages: 32, compactions: 32 }
-/** What those can name in turn. Past this many, nothing is encoded. */
-const maxNamed = 1_000
 
 /**
  * The most bytes one takes as saved, a few times what the newest of each
- * need. One turn can still name any number of messages: past this, the row
- * says only that, and the read uses the whole log.
+ * need. One turn can still name any number of messages, and the settings can
+ * hold a prompt of any length: past this, the row says only that, and the read
+ * uses the whole log.
  */
 export const maxActiveCheckpointBytes = 64 * 1024
+/**
+ * What an estimate, which stops as soon as it is over, may come to before
+ * anything is encoded. It counts a few times what a value takes as saved.
+ */
+const maxEstimatedBytes = 4 * maxActiveCheckpointBytes
 
 /** Saved in place of a checkpoint past the limit, so nothing tries to repair it. */
 export type OversizedCheckpointRow = Pick<
@@ -59,16 +64,6 @@ export const activeCheckpoint = (
     ...messages.map(([, { turn }]) => turn)
   ])
   const turns = turnIndex.turns.filter(({ id }) => named.has(id))
-  const oversized: OversizedCheckpointRow = {
-    position: row.position,
-    cursor: row.cursor,
-    oversized: true
-  }
-  const count = turns.reduce(
-    (total, { batchMessages = [] }) => total + batchMessages.length,
-    vendorTurns.length + projection.starts.size + projection.compactions.size
-  )
-  if (count > maxNamed) return oversized
   const finished = newest(projection.finishedCompactions, kept.compactions)
   const small: ActiveCheckpointRow = {
     ...row,
@@ -105,7 +100,8 @@ export const activeCheckpoint = (
       openTools: []
     }
   }
-  return serialize(small).byteLength > maxActiveCheckpointBytes
-    ? oversized
-    : small
+  return fitsProjectionBytes(small, maxEstimatedBytes) &&
+    serialize(small).byteLength <= maxActiveCheckpointBytes
+    ? small
+    : { position: row.position, cursor: row.cursor, oversized: true }
 }

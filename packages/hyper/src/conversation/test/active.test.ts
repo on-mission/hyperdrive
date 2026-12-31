@@ -5,13 +5,17 @@ import { TurnId } from '../../events/turn-id.js'
 import { advancePointers, emptyPointers } from '../../host/active-pointers.js'
 import type { ResumeHandle } from '../../providers/contract.js'
 import { activeHandoff, activeStartInSteps } from '../active.js'
-import { maxActiveCheckpointBytes } from '../active-checkpoint.js'
+import {
+  activeCheckpoint,
+  maxActiveCheckpointBytes
+} from '../active-checkpoint.js'
 import { eventId, projectHistoryInPages } from '../history.js'
 import { prepareTurns } from '../prepared-turns.js'
 import { planRestore } from '../restore.js'
 import { handoff, planSwitch } from '../switch.js'
 import {
   extendTurnIndex,
+  type TurnIndexCheckpointRow,
   type TurnIndexHead,
   turnIndexSpacing
 } from '../turn-index-cache.js'
@@ -623,6 +627,26 @@ test('one long turn of many messages before the active ones: past the limit noth
   // Nothing to repair, and nothing folded to find out.
   expect(over.requested).toEqual([])
   expect(over.rows).toBe(0)
+})
+
+test('settings with a long prompt are part of the checkpoint, and one past the limit is never encoded', async () => {
+  const { fake } = await session(turns(messages(8)))
+  const row = fake.table.get(1) as TurnIndexCheckpointRow
+  const small = (length: number, extra = {}) =>
+    activeCheckpoint(row, {
+      incarnation: 'root',
+      settings: { appendSystemPrompt: 'p'.repeat(length), ...extra }
+    })
+  expect(small(40 * 1024)).not.toHaveProperty('oversized')
+  expect(small(maxActiveCheckpointBytes)).toHaveProperty('oversized', true)
+  // Encoding a function throws, so nothing after the prompt was reached.
+  const unencodable = { probe: () => undefined } as never
+  expect(() => small(1, unencodable)).toThrow()
+  expect(small(4 * 1024 * 1024, unencodable)).toEqual({
+    position: row.position,
+    cursor: row.cursor,
+    oversized: true
+  })
 })
 
 test.each([
