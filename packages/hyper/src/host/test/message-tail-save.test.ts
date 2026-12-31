@@ -23,11 +23,15 @@ test('after one refused transfer, later checkpoints are copied without trying ag
   const saver = createMessageTailSaver()
   onTestFinished(() => saver.close())
   const pause = async () => {}
-  for (const value of [{ a: 'first' }, { b: 'second' }]) {
-    const bytes = Uint8Array.from(await saver.encode(value, pause))
-    markAsUntransferable(bytes.buffer)
-    expect(await saver.decode(bytes, pause, () => () => {})).toEqual(value)
-    // A copy leaves the caller's bytes in place.
-    expect(bytes.byteLength).toBeGreaterThan(0)
-  }
+  const first = Uint8Array.from(await saver.encode({ a: 'first' }, pause))
+  markAsUntransferable(first.buffer)
+  expect(await saver.decode(first, pause, () => () => {})).toEqual({
+    a: 'first'
+  })
+  // This one could be transferred, which would detach it; a copy leaves it.
+  const second = Uint8Array.from(await saver.encode({ b: 'second' }, pause))
+  expect(await saver.decode(second, pause, () => () => {})).toEqual({
+    b: 'second'
+  })
+  expect(second.byteLength).toBeGreaterThan(0)
 })
