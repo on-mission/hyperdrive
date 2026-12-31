@@ -4,6 +4,9 @@ All notable changes to `@on-mission/hyperdrive` and its Keeper packages. The pro
 
 ## Unreleased
 
+- `forkSession({ copyHistory: false })` makes a fork whose saved conversation starts at the fork: nothing of the source's history is read or copied, so it costs the same however long the source is. The harness still gets its own full copy. Reads, handoffs, switches and restores of such a fork see only its own turns. Through an older Hyper server the call is refused, never sent without the option. Without `copyHistory`, a fork copies the history as before.
+- A typed index build rests after each slice for as long as the slice took when no other work is waiting, so a first build on a long session uses about half a core. Waiting work is never held for it.
+- The `Slow store work run-ready` report says where a slow catch-up spent its time: before it, reading, folding, committing and after it, with the rows and bytes it caught up.
 - A busy session saves its restart copy of the message index at most once every five minutes, unless the index is new. It used to save one each time the index moved past 1,024 rows.
 - When an MCP server asks the person to fill in a form on Codex, `accept` has a `contentSchema` and `answerApproval()` takes the values as `content`, as on Claude. It used to offer `accept` only for forms without fields.
 
