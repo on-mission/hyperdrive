@@ -144,7 +144,8 @@ const interactionChoices: Choice[] = [
 const interactionOption: SelectOption = {
   id: optionId.interaction,
   label: 'Mode',
-  description: 'Hyper asks Grok not to plan, and declines any plan approval.',
+  description:
+    'How Grok works. If Grok asks you to approve a plan, it arrives as an approval.',
   role: 'interaction',
   kind: 'select',
   default: choiceId.default,
