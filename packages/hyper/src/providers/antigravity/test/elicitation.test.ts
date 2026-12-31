@@ -252,3 +252,50 @@ test('options that share a label are told apart by position', () => {
     ).result
   ).toEqual({ action: 'accept', content: { q1: ['1', '2'] } })
 })
+
+test('a form that is not from agy’s question tool is an approval, whatever its fields are named', () => {
+  // An MCP server's own confirmation, sent while one of its tools runs.
+  const form = (params: Record<string, unknown>) => {
+    const { feed } = asked()
+    return feed({
+      dir: 'in',
+      frame: {
+        jsonrpc: '2.0',
+        id: '9',
+        method: 'elicitation/create',
+        params: {
+          sessionId: 'v1',
+          mode: 'form',
+          message: 'Please confirm.',
+          requestedSchema: {
+            type: 'object',
+            properties: {
+              q1: {
+                type: 'string',
+                title: 'May I drop the item?',
+                oneOf: [
+                  { const: 'yes', title: 'Yes' },
+                  { const: 'no', title: 'No' }
+                ]
+              }
+            }
+          },
+          ...params
+        }
+      }
+    }).filter(item => item.type === 'request-opened')
+  }
+  for (const params of [{ toolCallId: 'call_drop_item' }, {}])
+    expect(form(params)).toMatchObject([
+      {
+        what: {
+          kind: 'approval',
+          subject: {
+            type: 'approval.requested',
+            subject: { kind: 'other', title: 'elicitation/create' },
+            choices: []
+          }
+        }
+      }
+    ])
+})

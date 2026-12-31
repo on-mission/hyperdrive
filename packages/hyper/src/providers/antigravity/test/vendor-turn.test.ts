@@ -400,15 +400,38 @@ const form: Step = {
   }
 }
 
+// The call agy names before it sends the call's form.
+const askCall = update({
+  sessionUpdate: 'tool_call',
+  toolCallId: 'ask-1',
+  name: 'ask_question',
+  status: 'in_progress',
+  rawInput: {
+    questions: [{ question: 'Pick a fruit', options: ['Apple', 'Pear'] }]
+  }
+})
+
 test('a form of agy’s that opens in its own turn cancels the close, and the turn waits for the answer', () => {
-  const { events, outputs } = fold([chunk('asking'), usage, form, fire])
+  const { events, outputs } = fold([
+    chunk('asking'),
+    usage,
+    askCall,
+    form,
+    fire
+  ])
   expect(outputs.filter(o => o['type'] === 'cancel-timer')).toHaveLength(1)
   expect(outputs.some(o => o['type'] === 'request-opened')).toBe(true)
   expect(turnsOf(events).map(e => e['type'])).toEqual(['turn.started'])
 })
 
 test('no close is armed while a form of that turn waits for an answer', () => {
-  const { outputs, events } = fold([chunk('asking'), form, usage, fire])
+  const { outputs, events } = fold([
+    chunk('asking'),
+    askCall,
+    form,
+    usage,
+    fire
+  ])
   expect(outputs.filter(o => o['type'] === 'arm-timer')).toHaveLength(0)
   expect(turnsOf(events).map(e => e['type'])).toEqual(['turn.started'])
 })
