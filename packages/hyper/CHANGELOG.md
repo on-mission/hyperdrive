@@ -2,9 +2,19 @@
 
 All notable changes to `@on-mission/hyperdrive` and its Keeper packages. The project follows [Semantic Versioning](https://semver.org); while on 0.x, a breaking change raises the minor version.
 
-## Unreleased
+## 0.2.0
 
-Breaking changes to names. Saved sessions are unchanged and need no migration.
+### Migrating from 0.1.x
+
+Update Hyperdrive and any Keeper package you install explicitly to 0.2.0. For normal installs, Hyperdrive pins and installs the matching Keeper automatically. Existing session data needs no manual migration.
+
+- Update call sites to pass `provider` in place of `providerId`, `prompt` in place of `text` for `startSession()`, `send()` and `ask()`, and `role` in place of the old message `kind`. Update message readers and capability checks too.
+- Update provider imports and factories: move provider-author helpers to `@on-mission/hyperdrive/provider`, move provider status, limit and update helpers to `@on-mission/hyperdrive/providers`, and pass `clientName` to each built-in factory.
+- Use `send()` for a turn that should become part of the conversation. Use `ask()` for a side question and read the answer from its `text` field.
+- Pass a `report` callback to `createSessionManager()` if you relied on diagnostics written to stderr.
+- Update `summarize()` calls to use `above` or `below` and a string `prompt`. Set `writeTranscriptFile: true` if you rely on its transcript file.
+
+### Breaking changes to names
 
 - `startSession()`, `send()` and `ask()` take `prompt` instead of `text`.
 - Every call that took `providerId` takes `provider`.
@@ -12,7 +22,7 @@ Breaking changes to names. Saved sessions are unchanged and need no migration.
 - `summarize()` takes the turn or message as `above` or `below`, as `summarizeRange()` and `readTurns()` do (was `direction: 'up' | 'down'` with `at`). `below` includes the named turn. The `direction` of a `summarize()` result, a `session.compacted` entry and the slice a summarizer function gets is `'above'` or `'below'`.
 - `commandId` is optional on `stop()`, `releaseQueue()` and `answerApproval()`, as on every other call that takes one.
 
-Breaking changes to exports.
+### Changes to exports and types
 
 - A new entry point, `@on-mission/hyperdrive/provider`, holds what a provider author needs: the contract types, the record types and helpers such as `stdio`, `sourceKey`, `decodeJsonLines`, `ToolSocket`, `TurnFailure` and `PlanId`. They are no longer in the root entry. `ProviderSetup` there is the contract's; the shape its `read()` returns is `SetupInfo`.
 - `readProviderStatus`, `readProviderLimits` and `checkForUpdate` moved to `@on-mission/hyperdrive/providers`.
@@ -22,7 +32,7 @@ Breaking changes to exports.
 - A switch, restore or summary whose handoff is out of date is refused with `refusal: 'stale-handoff'`.
 - A `plan` entry saved before plans had a `role` is given one when it is read.
 
-Breaking changes to behavior.
+### Breaking changes to behavior
 
 - A catalogue model has no `recommended` flag: which model to suggest is your app's choice. `defaultModelId` and `vendorDefault` still say which model the vendor starts with. Claude's `defaultModelId` is absent when Claude names no default; it used to fall back to Opus.
 - A model's `description` is the vendor's text as given. It used to be cut to one line, and Antigravity's was dropped when it held a control character.
@@ -43,9 +53,10 @@ Breaking changes to behavior.
 - The temporary sessions behind `ask()` and summaries are not in `listSessions()`, their host-tool calls carry the session they work for with `turnId: null`, and one left by a crash is deleted at the next open. A copy the harness fails to delete is reported and tried again at each open.
 - Hyper never prints to your process's stdout or stderr. Problems no call returns go to the `report` function you give `createSessionManager()`, and nowhere without one. `serveSessionManager(hyper, { report })` takes one too. A provider gets it through `configure({ nodeBinary, report })`.
 
-Other changes.
+### Other changes
 
-- Typed entry windows use a packed position index and bounded replay. A page can return fewer entries than requested and still have older matches. During replacement the packed and legacy indexes can temporarily coexist in the root SQLite file. The file keeps its peak size after legacy rows are retired and SQLite reuses the freed space. The store version is unchanged.
+- Use sequence positions from reads or subscriptions to resume after a checkpoint. Subscribe with `after: 'end'` to receive new entries without replay.
+- Typed entry windows use a packed position index and bounded replay. A page can return fewer entries than requested and still have older matches. During replacement the packed and legacy indexes can temporarily coexist in the root SQLite file. The file keeps its peak size after legacy rows are retired and SQLite reuses the freed space.
 
 - `handoff()`, `planSwitch()`, `switchSession()`, `summarize()` and `summarizeRange()` no longer block your process while they read, index and write out a long conversation: the work is done in short slices, as `restoreTo()` and `ask()` do it. The text is the same.
 - `status()` for Claude reports `not-installed` when the provider has no `dataDirectory`, instead of ready. Starting a session already failed then, because Hyper runs the Claude Agent SDK from that folder.
