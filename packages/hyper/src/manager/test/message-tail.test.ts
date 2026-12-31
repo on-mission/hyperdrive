@@ -4593,3 +4593,115 @@ test.each([
     await tail.close()
   }
 })
+
+test('typed coverage resumes a burst of released payloads larger than it holds in memory', async () => {
+  const { append, reader, view, host } = fixture()
+  const count = 6000
+  append(
+    'hold',
+    data([
+      item('start-hold', { type: 'turn.started', turnId: 'turn' }),
+      item('hold-request', {
+        type: 'approval.requested',
+        turnId: 'turn',
+        approvalId: 'hold',
+        subject: { kind: 'command', command: 'pwd' },
+        choices: [
+          { id: 'allow', origin: 'request', effect: 'approve', scope: 'once' }
+        ]
+      }),
+      item('hold-end', {
+        type: 'turn.completed',
+        turnId: 'turn',
+        outcome: 'completed'
+      }),
+      ...Array.from({ length: count }, (_, i) =>
+        item(`held-${i}`, {
+          type: 'notice',
+          message: `${i}`.padEnd(512, 'x')
+        })
+      )
+    ])
+  )
+  append(
+    'release',
+    data([
+      item('release', {
+        type: 'approval.resolved',
+        turnId: 'turn',
+        approvalId: 'hold',
+        outcome: 'withdrawn'
+      })
+    ])
+  )
+  const complete = Promise.withResolvers<void>()
+  const tail = reader(undefined, message => {
+    if (message.includes('state=complete')) complete.resolve()
+    if (message.startsWith('Could not')) complete.reject(new Error(message))
+  })
+  const written: string[] = []
+  let spilled = 0
+  let parked = 0
+  const stagePayloads = MessageTailStore.prototype.stageReleasePayloads
+  const payloads = vi
+    .spyOn(MessageTailStore.prototype, 'stageReleasePayloads')
+    .mockImplementation(function (this: MessageTailStore, parts) {
+      stagePayloads.call(this, parts)
+      for (const { seq, offset } of parts) written.push(`${seq}/${offset}`)
+      // Stop once after entries had to be written early.
+      if (spilled > 0 && parked === 0) {
+        parked = written.length
+        append('later', data([message(1)]))
+        tail.committed(sessionId)
+      }
+    })
+  const stage = MessageTailStore.prototype.stage
+  const rows = vi
+    .spyOn(MessageTailStore.prototype, 'stage')
+    .mockImplementation(function (
+      this: MessageTailStore,
+      messages,
+      releases = []
+    ) {
+      stage.call(this, messages, releases)
+      if (releases.length > 0) spilled++
+    })
+  const lookups = vi.spyOn(MessageTailReleases.prototype, 'payloadSizes')
+  try {
+    tail.requestReleases(view())
+    await complete.promise
+    expect(parked).toBeGreaterThan(3000)
+    expect(new Set(written).size).toBe(written.length)
+    expect(lookups.mock.calls.length).toBeGreaterThan(parked / 128 - 1)
+    for (const { value } of lookups.mock.results)
+      expect(value.length).toBeLessThanOrEqual(128)
+
+    const snapshot = view()
+    const canonical = createSequencedProjection(() =>
+      createSharedProjection(sessionId)
+    )
+    const expected = [...host.historyPages(snapshot)]
+      .flatMap(page => [...canonical.iterate({ ...snapshot, entries: page })])
+      .filter(entry => entry.type === 'notice')
+    expect(expected).toHaveLength(count)
+    const actual: unknown[] = []
+    let before: number | undefined
+    do {
+      const part = await tail.readEntries(
+        snapshot,
+        2000,
+        ['notice'],
+        before,
+        false
+      )
+      actual.unshift(...part!.entries)
+      before = part!.older ? part!.entries[0]!.seq : undefined
+    } while (before !== undefined)
+    expect(actual).toEqual(expected)
+  } finally {
+    payloads.mockRestore()
+    rows.mockRestore()
+    lookups.mockRestore()
+    await tail.close()
+  }
+})

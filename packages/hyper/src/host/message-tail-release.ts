@@ -24,6 +24,8 @@ export type ReleasePayload = {
   seq: number
   offset: number
   bytes: Uint8Array
+  /** Bytes of the whole payload. */
+  size: number
 }
 
 export type ReleasePublication = {
@@ -218,6 +220,20 @@ export class MessageTailReleases {
     this.prepare(
       'INSERT OR REPLACE INTO message_tail_release_payload VALUES (?, ?, ?)'
     ).run(seq, offset, bytes)
+  }
+
+  /** How many bytes of each payload are staged, for the first ones in a range. */
+  payloadSizes(from: number, through: number, count: number) {
+    return this.prepare(`
+      SELECT seq, max(part) AS part, length(bytes) AS bytes
+      FROM message_tail_release_payload
+      WHERE seq >= ? AND seq <= ? GROUP BY seq ORDER BY seq LIMIT ?
+    `)
+      .all(from, through, count)
+      .map(row => ({
+        seq: Number(row['seq']),
+        bytes: Number(row['part']) + Number(row['bytes'])
+      }))
   }
 
   async payload(
