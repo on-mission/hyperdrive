@@ -265,6 +265,14 @@ Requests arrive as `approval.requested` and `question` entries, with the agent's
 await hyper.answerApproval({ sessionId, approvalId, choiceId, commandId })
 // → { outcome }
 
+// A choice with a `contentSchema` also takes the values its form asks for.
+await hyper.answerApproval({
+  sessionId,
+  approvalId,
+  choiceId,
+  content: { name: 'Ada', count: 2 }
+})
+
 // Answer everything the agent asked, in one go, by question id.
 await hyper.answerQuestion({
   sessionId,
