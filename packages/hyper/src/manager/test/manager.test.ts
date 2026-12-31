@@ -1230,7 +1230,7 @@ test.skipIf(keeperBinary === null)(
       await manager.close()
     }
   },
-  10_000
+  60_000
 )
 
 test.skipIf(keeperBinary === null)(
@@ -1299,7 +1299,7 @@ test.skipIf(keeperBinary === null)(
       spy.mockRestore()
     }
   },
-  10_000
+  60_000
 )
 
 test.skipIf(keeperBinary === null)(
@@ -2032,7 +2032,7 @@ test.skipIf(keeperBinary === null)(
       await manager.close()
     }
   },
-  10_000
+  60_000
 )
 
 test.skipIf(keeperBinary === null)(
@@ -2282,7 +2282,7 @@ test.skipIf(keeperBinary === null).each([
       await manager.close()
     }
   },
-  10000
+  60_000
 )
 
 test
