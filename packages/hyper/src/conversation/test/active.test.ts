@@ -424,7 +424,11 @@ test('an index with no checkpoint list is left to the background', async () => {
     ({ settings: _settings, ...rest }) => rest
   )
   expect(checkpoints.length).toBeGreaterThan(1)
-  fake.table.set(0, { ...head, checkpoints })
+  const { restoreItems: _items, ...older } = head
+  fake.table.delete(-2)
+  fake.table.set(0, { ...older, checkpoints })
+  await extendTurnIndex(fake.host, sessionId, { name })
+  expect(fake.table.has(-2)).toBe(false)
   await extendTurnIndex(fake.host, sessionId, {
     name,
     repairRestoreIndex: true

@@ -276,7 +276,9 @@ const asList = (value: unknown): CheckpointList | undefined =>
     ? (value as CheckpointList)
     : undefined
 
-const listRow = (head: TurnIndexHead) => {
+/** None for a head from before turn starts were recorded: a read asks for its repair. */
+const listRows = (head: TurnIndexHead) => {
+  if (!hasRestoreMetadata(head)) return []
   const { epoch, segments, checkpoints, logic, model, turns, position } = head
   const starts = new Set(turns.map(({ startId }) => startId))
   const value: CheckpointList = {
@@ -286,9 +288,9 @@ const listRow = (head: TurnIndexHead) => {
     checkpoints,
     logic,
     model,
-    usable: !starts.has(undefined) && starts.size === turns.length
+    usable: starts.size === turns.length
   }
-  return { id: LIST_ROW, position, value }
+  return [{ id: LIST_ROW, position, value }]
 }
 
 const asCheckpoint = (value: unknown): TurnIndexCheckpointRow | undefined =>
@@ -435,8 +437,11 @@ export const extendTurnIndex = async (
       : head
   if (usable !== undefined && same(usable.segments, current)) {
     // An index published before the list was has none yet.
-    if (asList(host.readTurnIndexRow(id, LIST_ROW)) === undefined)
-      host.saveTurnIndex(id, [listRow(usable)], false)
+    if (
+      hasRestoreMetadata(usable) &&
+      asList(host.readTurnIndexRow(id, LIST_ROW)) === undefined
+    )
+      host.saveTurnIndex(id, listRows(usable), false)
     return withRestoreIds(usable)
   }
   const tail = asCheckpoint(host.readTurnIndexRow(id, TAIL_ROW))
@@ -487,7 +492,7 @@ export const extendTurnIndex = async (
         position: result.tail.position,
         value: result.tail.value
       },
-      listRow(result.head),
+      ...listRows(result.head),
       { id: 0, position: result.head.position, value: result.head }
     ],
     resumed === undefined || run === 'from-start'
