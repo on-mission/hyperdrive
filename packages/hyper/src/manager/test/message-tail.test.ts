@@ -1384,6 +1384,93 @@ test('a page read waits only a moment for the saved copy', async () => {
   await expect(reader().readPrepared(view(), 5, {})).resolves.toEqual(page)
 })
 
+test('no read starts on the file of a session that is being deleted', async () => {
+  const { append, directory, host, reader, view } = fixture()
+  append('seed', data(Array.from({ length: 80 }, (_, i) => message(i))))
+  await reader().read(view(), 5, {})
+  restart(directory)
+  const disk = Promise.withResolvers<void>()
+  const real = host.prepareIndex
+  const prepare = vi
+    .spyOn(host, 'prepareIndex')
+    .mockImplementation(id => disk.promise.then(() => real(id)))
+  onTestFinished(() => prepare.mockRestore())
+  const tail = reader()
+  const snapshot = view()
+  const early = tail.readPrepared(snapshot, 5, {})
+  expect(prepare).toHaveBeenCalledTimes(1)
+
+  const removing = Promise.withResolvers<void>()
+  const taken = Promise.withResolvers<void>()
+  let started = false
+  const deletion = tail.withoutBuild(sessionId, async () => {
+    started = true
+    taken.resolve()
+    await removing.promise
+  })
+  await setImmediate()
+  // Work on the file that was there first is waited for.
+  expect(started).toBe(false)
+  disk.resolve()
+  await taken.promise
+  await early
+
+  // A damaged file would otherwise be checked by the next first read.
+  tail.forget(sessionId)
+  restart(directory)
+  await expect(tail.readPrepared(snapshot, 5, {})).resolves.toBeNull()
+  expect(prepare).toHaveBeenCalledTimes(1)
+  removing.resolve()
+  await deletion
+  await tail.readPrepared(snapshot, 5, {})
+  expect(prepare).toHaveBeenCalledTimes(2)
+  await tail.close()
+})
+
+test.each([
+  'prepared',
+  'copied'
+] as const)("typed coverage of one session goes on while another's file is being %s", async work => {
+  const { append, cover, files, host, tail } = typedFixture()
+  const other = 'slow-disk' as SessionId
+  DurableSessionStore.create<JsonValue>(
+    files.root(other),
+    fixtureDefinition(other, incarnation, {}, { hash: '', tools: [] })
+  ).close()
+  append(
+    'slow',
+    data([makeEntry(other, { type: 'notice', message: 'slow' }, 'slow', 1)]),
+    files.root(other)
+  )
+  append('seed', data(Array.from({ length: 80 }, (_, i) => message(i))))
+  const disk = Promise.withResolvers<void>()
+  const reached = Promise.withResolvers<void>()
+  const wait = (id: SessionId) => {
+    if (id !== other) return undefined
+    reached.resolve()
+    return disk.promise
+  }
+  const spy =
+    work === 'prepared'
+      ? vi.spyOn(host, 'prepareIndex').mockImplementation(wait)
+      : vi.spyOn(host, 'saveIndexCopy').mockImplementation(async id => wait(id))
+  onTestFinished(() => spy.mockRestore())
+  const cursor = () =>
+    host.withRecent(other, store => store.messageTailIndex().head()?.cursor)
+  tail.committed(other)
+  await reached.promise
+  await cover()
+  if (work === 'prepared') expect(cursor()).toBeUndefined()
+  disk.resolve()
+  // The held session goes on by itself: its index is built, with no
+  // messages to count in this session.
+  await expect
+    .poll(() =>
+      host.withRecent(other, store => store.messageTailIndex().seekMetadata(0))
+    )
+    .toMatchObject({ complete: true, cursor: 0 })
+})
+
 test('a typed read never opens the derived file', async () => {
   const { append, directory, host, reader, view } = fixture()
   append('seed', data(Array.from({ length: 80 }, (_, i) => message(i))))

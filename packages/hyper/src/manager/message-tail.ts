@@ -351,13 +351,16 @@ export const createMessageTail = (
     jobs.committed(id)
   }
   const preparing = new Map<SessionId, Promise<void>>()
+  const copying = new Map<SessionId, Promise<void>>()
+  /** Sessions whose files are being removed: nothing new may open them. */
+  const fenced = new Map<SessionId, number>()
   /** Sessions whose first read has checked the index's file. */
   const awaited = new Set<SessionId>()
   /** Sessions whose file was ready, until a use of it fails. */
   const ready = new Set<SessionId>()
   /** Makes the index's file ready to open, off the host thread. */
   const prepareFile = (id: SessionId): Promise<void> | undefined => {
-    if (ready.has(id)) return undefined
+    if (closed || fenced.has(id) || ready.has(id)) return undefined
     const running = preparing.get(id)
     if (running !== undefined) return running
     const start = host.prepareIndex(id)
@@ -371,13 +374,30 @@ export const createMessageTail = (
     preparing.set(id, work)
     return work
   }
+  const failedFiles = new Map<SessionId, unknown>()
+  /** Gives a job up while its file is prepared, so that other sessions' run. */
+  const needFile = (id: SessionId): void => {
+    if (failedFiles.has(id)) {
+      const error = failedFiles.get(id)
+      failedFiles.delete(id)
+      throw error
+    }
+    const work = prepareFile(id)
+    if (work === undefined) return
+    jobs.parkUntil(
+      id,
+      work.catch(error => {
+        failedFiles.set(id, error)
+      })
+    )
+  }
   /**
    * Lets a session's first read wait a moment for a file that starts from its
    * saved copy, because a long session reads far more without it. Only that
    * read waits, never the host, and then it goes on with what it can use.
    */
   const awaitFile = async (id: SessionId): Promise<void> => {
-    if (closed || awaited.has(id)) return
+    if (closed || fenced.has(id) || awaited.has(id)) return
     let timer: ReturnType<typeof setTimeout> | undefined
     try {
       const work = prepareFile(id)
@@ -610,22 +630,28 @@ export const createMessageTail = (
     }
   }
 
-  /** A copy that survives a power loss, made while the session is quiet. */
-  const saveCopy = async (id: SessionId): Promise<void | 'idle'> => {
+  /**
+   * Starts a copy that survives a power loss, while the session is quiet.
+   * Only this session's jobs wait for the disk.
+   */
+  const saveCopy = (id: SessionId): 'idle' | void => {
     if (closed || tailRequested.has(id)) return
     if (!jobs.isQuiet(id)) return 'idle'
     jobs.check(id)
-    try {
-      await host.saveIndexCopy(id)
-    } catch (error) {
-      if (error instanceof UnreadableMessageTail) ready.delete(id)
-      // The working file is unharmed, and the next quiet moment tries again.
-      if (!closed)
-        report(
-          `Could not save a copy of the message tail: ${String(error)}`,
-          id
-        )
-    }
+    const work = host
+      .saveIndexCopy(id)
+      .catch(error => {
+        if (error instanceof UnreadableMessageTail) ready.delete(id)
+        // The working file is unharmed, and the next quiet moment tries again.
+        if (!closed)
+          report(
+            `Could not save a copy of the message tail: ${String(error)}`,
+            id
+          )
+      })
+      .finally(() => copying.delete(id))
+    copying.set(id, work)
+    jobs.hold(id, work)
   }
 
   const heldReleases = Symbol('typed release coverage held by an approval')
@@ -1339,7 +1365,7 @@ export const createMessageTail = (
           (view.version !== views.get(id)?.version || observedSlots.has(id))
         ) {
           const pause = async () => jobs.check(id)
-          await prepareFile(id)
+          needFile(id)
           await cleanRetired(id, pause)
           if (await prepare(view, true, priority || jobs.isQuiet(id)))
             ordinary = 'idle'
@@ -1450,8 +1476,8 @@ export const createMessageTail = (
 
   async function tidy(id: SessionId): Promise<'idle' | 'again' | void> {
     try {
-      await prepareFile(id)
-      return runSweep(id) ?? (await saveCopy(id))
+      needFile(id)
+      return runSweep(id) ?? saveCopy(id)
     } catch (error) {
       if (error instanceof UnreadableMessageTail) ready.delete(id)
       // The file has to be prepared, or a reader still holds the old one.
@@ -2476,7 +2502,7 @@ export const createMessageTail = (
       const finished = jobs.close()
       await activeSaver?.close()
       await finished
-      await Promise.allSettled(preparing.values())
+      await Promise.allSettled([...preparing.values(), ...copying.values()])
     },
     async readPrepared(
       view: HistorySnapshot,
@@ -2502,13 +2528,18 @@ export const createMessageTail = (
     async withoutBuild<T>(id: SessionId, work: () => Promise<T>): Promise<T> {
       // The exceptional raw worker may have a SQLite file open on Windows.
       // Park scheduled work and let that handle close before deleting the store.
+      // The fence comes first: a read could start on the file after the wait.
       const done = foreground(id)
+      fenced.set(id, (fenced.get(id) ?? 0) + 1)
       try {
         return await jobs.serial(id, async () => {
-          await preparing.get(id)?.catch(() => {})
+          await Promise.allSettled([preparing.get(id), copying.get(id)])
           return work()
         })
       } finally {
+        const left = (fenced.get(id) ?? 1) - 1
+        if (left > 0) fenced.set(id, left)
+        else fenced.delete(id)
         done()
       }
     },
@@ -2520,6 +2551,7 @@ export const createMessageTail = (
       unusableOld.delete(id)
       awaited.delete(id)
       ready.delete(id)
+      failedFiles.delete(id)
       jobs.forget(id)
       releaseRequests.delete(id)
       releaseViews.delete(id)
