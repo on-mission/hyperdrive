@@ -132,11 +132,8 @@ const marksOf = (
   store: DurableSessionStore<JsonValue>,
   base: number
 ): readonly CompactionMark[] =>
-  // A summary that can't be read says nothing. The log still can.
-  moveMarks(
-    tryit(() => store.historySummary())()[1]?.active?.compacted ?? [],
-    base
-  )
+  // Marks that can't be read say nothing. The log still can.
+  moveMarks(tryit(() => store.compactionMarks())()[1] ?? [], base)
 
 /** Where the active conversation begins, from a view's compactions. */
 export const activeFromOf = (

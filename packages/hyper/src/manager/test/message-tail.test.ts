@@ -3487,14 +3487,7 @@ test.each(
   const rewrite = () => {
     const db = new DatabaseSync(join(directory, 'session.sqlite'))
     try {
-      const head = db.prepare('SELECT value FROM history_head').get()
-      const summary = decodeSavedValue(head!['value'] as Uint8Array) as {
-        active: { compacted: unknown[] }
-      }
-      summary.active.compacted = []
-      db.prepare('UPDATE history_head SET value = ?').run(
-        encodeSavedValue(summary)
-      )
+      db.exec('DELETE FROM compaction_marks')
       db.exec('UPDATE history SET value = value')
     } finally {
       db.close()
@@ -3534,6 +3527,10 @@ test.each(
     slicedClock += 20
     return slicedClock
   })
+  const summaries = vi.spyOn(DurableSessionStore.prototype, 'historySummary')
+  view()
+  expect(summaries).not.toHaveBeenCalled()
+  summaries.mockRestore()
   const said = async () => {
     if (method === 'read')
       return manager.read({ sessionId, messages: 20, raw: true }, () => {})

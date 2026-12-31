@@ -400,10 +400,10 @@ test('what a handoff reads does not grow with the history before the compaction'
   expect(rows[1]).toBeLessThan(400)
 })
 
-test('an index with no checkpoint list is left to the background', async () => {
+test('an index that does not say what it covers is left to the background', async () => {
   const log = inTurn(turns(messages(30)), 27, finish('c', 27))
   const { host, fake, read } = await session(log)
-  const list = fake.table.get(-2)
+  const indexed = fake.table.get(-2)
   fake.table.delete(-2)
   const requested: string[] = []
   const requesting = {
@@ -415,48 +415,72 @@ test('an index with no checkpoint list is left to the background', async () => {
   const built = await handoff(requesting, target, options)
   expect(built.turns.first).toBe('T27')
   expect(requested).toEqual([sessionId])
-  // A current index only gets its list. One whose checkpoints say nothing of
-  // the settings is built again.
-  await extendTurnIndex(fake.host, sessionId, { name })
-  expect(fake.table.get(-2)).toEqual(list)
+  // Nothing says its checkpoints have settings: it is built again.
   const head = fake.table.get(0) as TurnIndexHead
-  const checkpoints = head.checkpoints.map(
-    ({ settings: _settings, ...rest }) => rest
-  )
-  expect(checkpoints.length).toBeGreaterThan(1)
-  const { restoreItems: _items, ...older } = head
-  fake.table.delete(-2)
-  fake.table.set(0, { ...older, checkpoints })
+  expect(head.checkpoints.length).toBeGreaterThan(1)
   await extendTurnIndex(fake.host, sessionId, { name })
   expect(fake.table.has(-2)).toBe(false)
   await extendTurnIndex(fake.host, sessionId, {
     name,
     repairRestoreIndex: true
   })
-  expect((fake.table.get(0) as TurnIndexHead).checkpoints).toEqual(
-    head.checkpoints
-  )
+  expect(fake.table.get(-2)).toEqual(indexed)
   read.rows = 0
   expect(await handoff(requesting, target, options)).toEqual(built)
   expect(read.rows).toBeLessThan(log.length)
   expect(requested).toHaveLength(1)
 })
 
-test('a handoff reads neither the index head nor its tail', async () => {
+test('a read to the end looks up one checkpoint, and folds nothing when the index has none that near', async () => {
   const log = inTurn(turns(messages(60)), 55, finish('c', 55))
-  const { host } = await session(log)
-  const rows: number[] = []
+  const { host, fake, read } = await session(log)
+  const looked: number[] = []
+  const requested: string[] = []
   const watched = {
     ...host,
     readTurnIndexRow: (id: typeof sessionId, row: number) => {
-      rows.push(row)
+      looked.push(row)
       return host.readTurnIndexRow(id, row)
+    },
+    requestTurnIndex: (id: string) => {
+      requested.push(id)
     }
   }
-  await handoff(watched, target, options)
-  expect(rows).toHaveLength(2)
-  expect(rows[0]).toBe(-2)
-  expect(rows[1]).toBeGreaterThan(0)
+  const at = {
+    view: host.historySnapshot(sessionId),
+    check: () => undefined
+  }
+  const text = await activeHandoff(watched, at, { name })
+  expect(text).toBeDefined()
+  const [covered, nearest, ...more] = looked
+  expect([covered, more]).toEqual([-2, []])
+  // The row that says so names no checkpoint: it is the same size for any log.
+  expect(fake.table.get(-2)).not.toHaveProperty('checkpoints')
+  // An index from before the turn began: its last checkpoint is further back.
+  fake.table.delete(nearest!)
+  read.rows = 0
+  expect(await activeHandoff(watched, at, { name })).toBeUndefined()
+  expect(read.rows).toBe(0)
+  expect(requested).toEqual([sessionId])
+})
+
+test('an old Grok completion counts only with what Grok itself said', async () => {
+  const asked = { trigger: 'manual', commandId: 'k' }
+  const first = async (provider: string, facts: Record<string, unknown>) => {
+    const log = inTurn(
+      inTurn(turns(messages(6)), 2, finish('early', 2, { tokensBefore: 1 })),
+      5,
+      finish('late', 5, facts)
+    )
+    const { fake, unindexed } = await session(log)
+    for (const row of fake.rows)
+      row.definition = { ...row.definition, providerId: provider as never }
+    return (await handoff(unindexed, target, options)).turns.first
+  }
+  expect(await first('grok-cli', asked)).toBe('T2')
+  expect(await first('grok-cli', { ...asked, tokensAfter: 3 })).toBe('T5')
+  expect(await first('grok-cli', {})).toBe('T5')
+  expect(await first('codex', asked)).toBe('T5')
 })
 
 /** `log` with the harness's compactions, in the turn it says each is in. */

@@ -65,6 +65,7 @@ import { grokProviderId } from '../providers/grok-cli/provider-id.js'
 import {
   type ActivePointers,
   advancePointers,
+  type CompactionMark,
   emptyPointers,
   movePointers
 } from './active-pointers.js'
@@ -2517,6 +2518,10 @@ export class DurableSessionStore<Body extends JsonValue> {
       for (const turn of quits) summary.quitTurns.add(turn)
     }
     if (hasUserMessages) summary.hasUserMessages = true
+    const marked =
+      change?.predecessor === undefined
+        ? (summary.active?.compacted ?? [])
+        : undefined
     if (change?.resetSettings) {
       delete summary.settings
       delete summary.selectionIssue
@@ -2694,7 +2699,32 @@ export class DurableSessionStore<Body extends JsonValue> {
     this.db
       .prepare('UPDATE history_head SET value = ?')
       .run(this.encode(summary))
+    const marks = summary.active?.compacted ?? []
+    if (marks !== marked && (marks.length > 0 || marked?.length !== 0))
+      this.saveCompactionMarks(marks)
     this.updateView({ summary })
+  }
+
+  /**
+   * The compactions that still count, on their own: a read says where the
+   * active conversation begins without decoding the summary they come from.
+   */
+  compactionMarks(): readonly CompactionMark[] {
+    if (!exists(this.db, 'compaction_marks')) return []
+    const row = this.db.prepare('SELECT value FROM compaction_marks').get()
+    return row === undefined ? [] : unpack(row)
+  }
+
+  private saveCompactionMarks(marks: readonly CompactionMark[]): void {
+    if (!exists(this.db, 'compaction_marks')) {
+      if (marks.length === 0) return
+      this.db.exec('CREATE TABLE compaction_marks (value BLOB NOT NULL)')
+    }
+    this.db.exec('DELETE FROM compaction_marks')
+    if (marks.length > 0)
+      this.db
+        .prepare('INSERT INTO compaction_marks VALUES (?)')
+        .run(this.encode(marks))
   }
 
   /** Whether this store has the type index. A store that does not is read in full. */

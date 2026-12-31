@@ -15,6 +15,7 @@ import type {
 import { timeSlice } from '../host/time-slice.js'
 import { sourceKeyPosition } from '../keeper/record.js'
 import type { ResumeHandle } from '../providers/contract.js'
+import { grokProviderId } from '../providers/grok-cli/provider-id.js'
 import { Handoff, isConversationEvent } from './handoff.js'
 
 type KeeperHost = ReturnType<typeof createKeeperHost>
@@ -382,6 +383,22 @@ export const historyBatchThrough = <Body extends JsonValue>(
 export const eventId = (incarnation: string, key: string): string =>
   `event-${createHash('sha256').update(incarnation).update('\0').update(key).digest('hex')}`
 
+/**
+ * Grok's answer to `compact()` used to be saved as a completion also when Grok
+ * never said it compacted, and nothing said so. What Grok does say carries
+ * counts, so a requested one without any isn't known to have happened.
+ */
+const withoutConfirmation = (provider: string, entry: LogEntry): LogEntry =>
+  provider === grokProviderId &&
+  entry.type === 'compaction.finished' &&
+  entry.outcome === 'completed' &&
+  (entry.commandId !== undefined || entry.trigger === 'manual') &&
+  entry.tokensBefore === undefined &&
+  entry.tokensAfter === undefined &&
+  entry.durationMs === undefined
+    ? { ...entry, unreported: true }
+    : entry
+
 /** Adapt saved host output to the existing event schema and stable display IDs. */
 type CompactionStart = Extract<LogEntry, { type: 'compaction.started' }>
 
@@ -599,7 +616,11 @@ export function* projectHistoryRows(
         )
           handoffs.set(commandId, { id: event.id, mode: 'full' })
       }
-      add(event, item.cursor, item.incarnation)
+      add(
+        withoutConfirmation(item.definition.providerId, event),
+        item.cursor,
+        item.incarnation
+      )
       if (wrapped?.notice !== undefined) {
         const notice: LogEntry = {
           id: eventId(item.incarnation, `notice/${event.id}`),
@@ -670,7 +691,11 @@ export function* projectHistoryRows(
         )
         continue
       }
-      add(parsed.data, cursor, item.incarnation)
+      add(
+        withoutConfirmation(item.definition.providerId, parsed.data),
+        cursor,
+        item.incarnation
+      )
       if (messageId !== undefined && !publicMessageId.success) {
         const original = jsonValueSchema.parse(
           JSON.parse(JSON.stringify(display.event))
