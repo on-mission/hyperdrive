@@ -49,6 +49,25 @@ const progressOf = (value: unknown): Progress | undefined =>
     ? (value as Progress)
     : undefined
 
+const readTurn = (
+  host: Pick<Host, 'readForkIndexRow'>,
+  sessionId: SessionId,
+  id: TurnId
+) => {
+  const row = host.readForkIndexRow(sessionId, numberOf(id))
+  if (
+    !object(row) ||
+    row['id'] !== id ||
+    typeof row['bindingId'] !== 'string' ||
+    (row['vendorTurnId'] !== null && typeof row['vendorTurnId'] !== 'string') ||
+    (row['completed'] !== null && typeof row['completed'] !== 'string') ||
+    (row['completed'] !== null &&
+      (!object(row['cursor']) || typeof row['cursor']['entry'] !== 'number'))
+  )
+    return undefined
+  return row as ForkTurn
+}
+
 export const indexedForkTurn = (
   host: Pick<Host, 'readForkIndexRow'>,
   view: Pick<SnapshotRead['view'], 'sessionId' | 'version' | 'epoch'>,
@@ -62,9 +81,7 @@ export const indexedForkTurn = (
   )
     return undefined
   if (numberOf(id) > head.turns) return null
-  const row = host.readForkIndexRow(view.sessionId, numberOf(id))
-  if (!object(row) || row['id'] !== id) return undefined
-  return row as ForkTurn
+  return readTurn(host, view.sessionId, id)
 }
 
 const nextBinding = (event: LogEntry): string | undefined => {
@@ -143,7 +160,8 @@ const accept = (
 export const prepareForkIndex = (
   host: Host,
   sessionId: SessionId,
-  checkBackground: () => void
+  checkBackground: () => void,
+  requested: ReadonlySet<TurnId> = new Set()
 ): Promise<void> =>
   readOneEpoch(
     {
@@ -154,8 +172,22 @@ export const prepareForkIndex = (
     sessionId,
     async ({ view, check }) => {
       const saved = progressOf(host.readForkIndexRow(sessionId, 0))
-      if (saved?.epoch === view.epoch && saved.version === view.version) return
+      const repair =
+        saved?.version !== undefined &&
+        saved.epoch === view.epoch &&
+        [...requested].some(
+          id =>
+            numberOf(id) <= saved.turns &&
+            readTurn(host, sessionId, id) === undefined
+        )
+      if (
+        !repair &&
+        saved?.epoch === view.epoch &&
+        saved.version === view.version
+      )
+        return
       const state: Progress =
+        !repair &&
         saved !== undefined &&
         saved.epoch === view.epoch &&
         saved.row <= view.historyRevision

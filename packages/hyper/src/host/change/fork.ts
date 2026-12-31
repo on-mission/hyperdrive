@@ -74,7 +74,10 @@ export const createFork = (
           history,
           sessionId: input.sessionId,
           incarnation: live.store.definition.incarnation,
-          expected: input.expected
+          expected: {
+            ...input.expected,
+            ...(epoch === undefined ? {} : { epoch })
+          }
         }))
     )
       return {

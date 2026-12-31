@@ -209,7 +209,7 @@ type UnseededForkHost = Pick<
   | 'readForkIndexRow'
   | 'createSession'
   | 'unseededForkResume'
-> & { requestForkIndex?(id: SessionId): void }
+> & { requestForkIndex?(id: SessionId, turn: TurnId): void }
 
 export const forkWithoutHistory = async (
   host: UnseededForkHost,
@@ -260,7 +260,7 @@ export const forkWithoutHistory = async (
             'The turn has no confirmed vendor id in the fork index.',
             { sessionId }
           )
-        host.requestForkIndex?.(sessionId)
+        host.requestForkIndex?.(sessionId, input.throughTurn)
         throw new HyperFailure(
           'other',
           'The turn index is warming. Retry the fork when it is ready.',

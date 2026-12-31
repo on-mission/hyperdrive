@@ -807,7 +807,42 @@ export const createSessionHistory = (
    * versions never meet in one read. `maxRawBytes` leaves larger raw frames
    * undecoded in a `parts` read that prepares slots.
    */
-  /** Bounded display-only proof for fork admission and small cold cuts. */
+  /** Read an appended fork suffix out of the active store alone. */
+  const boundedForkSuffix = (
+    sessionId: SessionId,
+    head: ReturnType<typeof sequenceHead>,
+    after: number
+  ): HistoryEntry<JsonValue>[] | undefined => {
+    const count = head.tail.entry - after
+    const from = head.tail.position - count
+    if (count < 0 || count > 64 || from < 0) return undefined
+    const { store, close } = files.openActive(sessionId)
+    try {
+      const tail = store.historyTail()
+      if (
+        tail.incarnation !== head.tail.incarnation ||
+        tail.position !== head.tail.position ||
+        store.displayHistoryBytes(from, tail.position) > 256 * 1024
+      )
+        return undefined
+      const [error, rows] = tryit(() =>
+        store.historyRange(from, tail.position, false, [
+          { definition: store.definition, resume: undefined }
+        ])
+      )()
+      if (error !== undefined || rows.some(row => row.decodeIssues?.length))
+        return undefined
+      const base = head.tail.entry - tail.position
+      return rows.map(row => ({
+        ...row,
+        cursor: { entry: base + row.cursor.entry, eventIndex: null }
+      }))
+    } finally {
+      close()
+    }
+  }
+
+  /** Bounded display-only proof for small cold cuts. */
   const boundedForkHistory = (view: HistorySnapshot, after: number) => {
     if (after < 0 || view.historyRevision - after > 64) return undefined
     const entries: HistoryEntry<JsonValue>[] = []
@@ -1279,6 +1314,7 @@ export const createSessionHistory = (
     extendSnapshot,
     pages,
     boundedForkHistory,
+    boundedForkSuffix,
     typedPages,
     append,
     confirmedMessage

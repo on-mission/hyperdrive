@@ -220,8 +220,7 @@ test('an unseeded fork fences a rewrite or a wide append before reading history'
   }
   const history = {
     sequenceHead: () => head,
-    snapshot: never,
-    boundedForkHistory: never,
+    boundedForkSuffix: never,
     epoch: never,
     read: never
   }

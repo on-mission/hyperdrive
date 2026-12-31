@@ -13,7 +13,7 @@ export const unchangedSince = ({
 }: {
   history: Pick<
     SessionHistory,
-    'sequenceHead' | 'snapshot' | 'boundedForkHistory' | 'epoch' | 'read'
+    'sequenceHead' | 'boundedForkSuffix' | 'epoch' | 'read'
   >
   sessionId: SessionId
   incarnation: Incarnation
@@ -30,12 +30,15 @@ export const unchangedSince = ({
       return false
     if (head.tail.entry === expected.historyRevision) return true
     if (head.tail.entry - expected.historyRevision > 64) return false
-    const view = history.snapshot(sessionId)
-    const entries = history.boundedForkHistory(view, expected.historyRevision)
+    const entries = history.boundedForkSuffix(
+      sessionId,
+      head,
+      expected.historyRevision
+    )
     return (
       entries !== undefined &&
       !conversationChangedSince(
-        { historyRevision: view.historyRevision, entries },
+        { historyRevision: head.tail.entry, entries },
         expected.historyRevision
       )
     )

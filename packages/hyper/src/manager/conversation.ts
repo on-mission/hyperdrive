@@ -17,6 +17,7 @@ import { failedSummary, summarizeRequestOf } from '../conversation/summarize.js'
 import { readTurns } from '../conversation/turns.js'
 import { type HarnessOptions, harnessOptionsSchema } from '../events/json.js'
 import type { NamedModel } from '../events/model-name.js'
+import type { TurnId } from '../events/turn-id.js'
 import type { ProviderId, SessionId } from '../events/values.js'
 import { HyperFailure, operationFailure } from '../failure.js'
 import {
@@ -71,7 +72,7 @@ export const conversationMethods = (options: {
     sessionId: SessionId,
     rebuild?: boolean,
     checkpoint?: number,
-    forkCuts?: boolean
+    forkCut?: TurnId
   ): void
   historyReadActivity?(sessionId: string): () => void
   serialize<T>(sessionId: string, action: () => Promise<T>): Promise<T>
@@ -82,8 +83,8 @@ export const conversationMethods = (options: {
   const { host } = options
   const readHost = {
     ...host,
-    requestForkIndex: (id: SessionId) =>
-      options.requestTurnIndex?.(id, false, undefined, true),
+    requestForkIndex: (id: SessionId, turn: TurnId) =>
+      options.requestTurnIndex?.(id, false, undefined, turn),
     requestTurnIndex: (id: SessionId, rebuild?: boolean, checkpoint?: number) =>
       options.requestTurnIndex?.(id, rebuild, checkpoint)
   }

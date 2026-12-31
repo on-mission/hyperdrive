@@ -2,13 +2,14 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
-import { expect, onTestFinished, test } from 'vitest'
+import { expect, onTestFinished, test, vi } from 'vitest'
 import { makeEntry } from '../../events/projection.js'
 import type { JsonValue } from '../../events/values.js'
 import { HyperFailure } from '../../failure.js'
 import type { Incarnation } from '../../keeper/record.js'
 import { incarnation, sessionId } from '../../test/fake-keeper.js'
 import { fixtureDefinition } from '../../test/fake-provider.js'
+import { unchangedSince } from '../change/unchanged.js'
 import { createSessionFiles } from '../files/session-files.js'
 import { createSessionHistory } from '../files/session-history.js'
 import { DurableSessionStore, openSessionStoreCount } from '../session-store.js'
@@ -48,6 +49,41 @@ const recordOpens = (
   }
   return opened
 }
+
+test('fork admission checks only the bounded suffix after the captured head', () => {
+  const { files, directory } = setup()
+  const history = createSessionHistory(files)
+  const head = history.sequenceHead(sessionId)
+  const expected = {
+    incarnation,
+    epoch: head.epoch,
+    historyRevision: head.tail.entry,
+    bounded: true as const
+  }
+  const seeds = vi.spyOn(DurableSessionStore.prototype, 'seedResumes')
+  const bindings = vi.spyOn(DurableSessionStore.prototype, 'savedBindings')
+  onTestFinished(() => {
+    seeds.mockRestore()
+    bindings.mockRestore()
+  })
+  const store = DurableSessionStore.open(directory)
+  try {
+    const append = (event: Parameters<typeof makeEntry>[1], id: string) =>
+      store.appendHistory(id, [
+        makeEntry(sessionId, event, id, Date.now()) as JsonValue
+      ])
+    const check = () =>
+      unchangedSince({ history, sessionId, incarnation, expected })
+    append({ type: 'notice', message: 'arrived during admission' }, 'notice')
+    expect(check()).toBe(true)
+    append({ type: 'message.user', text: 'new prompt', steer: false }, 'prompt')
+    expect(check()).toBe(false)
+    expect(seeds).not.toHaveBeenCalled()
+    expect(bindings).not.toHaveBeenCalled()
+  } finally {
+    store.close()
+  }
+})
 
 test('an idle epoch guard holds no store connection', () => {
   const { files } = setup()

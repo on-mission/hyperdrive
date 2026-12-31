@@ -16,6 +16,7 @@ import {
   sequenceStride
 } from '../events/sequence.js'
 import { createSequencedProjection } from '../events/sequenced-projection.js'
+import type { TurnId } from '../events/turn-id.js'
 import { deliversEntry } from '../events/typed-read.js'
 import type { SessionId } from '../events/values.js'
 import { HyperFailure } from '../failure.js'
@@ -297,7 +298,7 @@ export const createMessageTail = (
     rebuild: boolean,
     check: () => void,
     checkpoint: number | undefined,
-    forkCuts: boolean,
+    forkCuts: ReadonlySet<TurnId>,
     ordinary: boolean
   ) => Promise<void>
 ) => {
@@ -361,7 +362,7 @@ export const createMessageTail = (
     {
       rebuild: boolean
       checkpoint: number | undefined
-      forkCuts: boolean
+      forkCuts: ReadonlySet<TurnId>
       ordinary: boolean
     }
   >()
@@ -2590,15 +2591,17 @@ export const createMessageTail = (
       id: SessionId,
       rebuild = false,
       checkpoint?: number,
-      forkCuts = false
+      forkCut?: TurnId
     ) {
       if (closed || prepareTurnIndex === undefined) return
       const pending = turnIndexRequested.get(id)
+      const forkCuts = new Set(pending?.forkCuts)
+      if (forkCut !== undefined) forkCuts.add(forkCut)
       turnIndexRequested.set(id, {
         rebuild: rebuild || pending?.rebuild === true,
         checkpoint: checkpoint ?? pending?.checkpoint,
-        forkCuts: forkCuts || pending?.forkCuts === true,
-        ordinary: !forkCuts || pending?.ordinary === true
+        forkCuts,
+        ordinary: forkCut === undefined || pending?.ordinary === true
       })
       jobs.request(id)
     },

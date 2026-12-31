@@ -2216,7 +2216,8 @@ const openSessionManager = async (
         positionContinuations.delete(id)
     },
     async (id, rebuild, checkBackground, checkpoint, forkCuts, ordinary) => {
-      if (forkCuts) await prepareForkIndex(host, id, checkBackground)
+      if (forkCuts.size > 0)
+        await prepareForkIndex(host, id, checkBackground, forkCuts)
       if (ordinary)
         await extendTurnIndex(host, id, {
           name: nameModel,
