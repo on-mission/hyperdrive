@@ -2,7 +2,7 @@
 
 All notable changes to `@on-mission/hyperdrive` and its Keeper packages. The project follows [Semantic Versioning](https://semver.org); while on 0.x, a breaking change raises the minor version.
 
-## Unreleased
+## 0.2.2
 
 - `forkSession({ copyHistory: false })` makes a fork whose saved conversation starts at the fork: nothing of the source's history is read or copied, so it costs the same however long the source is. The harness still gets its own full copy. Reads, handoffs, switches and restores of such a fork see only its own turns. Through an older Hyper server the call is refused, never sent without the option. Without `copyHistory`, a fork copies the history as before.
 - A typed index build rests after each slice for as long as the slice took when no other work is waiting, so a first build on a long session uses about half a core. Waiting work is never held for it.
