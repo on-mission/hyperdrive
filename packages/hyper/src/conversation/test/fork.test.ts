@@ -85,7 +85,7 @@ test('forkSession seeds a distinct child through the exact display offset', asyn
   const sessionSnapshot = () => ({
     definition,
     resume,
-    resumeStatus: 'confirmed',
+    resumeStatus: 'confirmed' as const,
     expected: { incarnation, historyRevision: 1 },
     historyTail: { incarnation, position: 1, entry: 1 },
     idle: true,
@@ -153,7 +153,7 @@ test('unseeded latest and warm through-turn forks use the head without a history
   const sessionSnapshot = () => ({
     definition,
     resume,
-    resumeStatus: 'confirmed',
+    resumeStatus: 'confirmed' as const,
     expected: { incarnation, historyRevision: 1 },
     historyTail: { incarnation, position: 1, entry: 1 },
     idle: true,

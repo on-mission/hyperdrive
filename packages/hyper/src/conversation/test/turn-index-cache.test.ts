@@ -171,7 +171,7 @@ test('a parked fork index resumes inside a release row from its committed facts'
     ...host,
     *historyPages(
       _view: ReturnType<typeof snapshot>,
-      options: { after?: { entry: number } }
+      options: { after?: { entry: number } } = {}
     ) {
       starts.push(options.after?.entry ?? 0)
       yield [release]
