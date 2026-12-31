@@ -477,7 +477,7 @@ export const mapCursorUpdate = (
                     status:
                       todo.status === 'completed'
                         ? ('completed' as const)
-                        : todo.status === 'in_progress'
+                        : todo.status === 'inProgress'
                           ? ('in_progress' as const)
                           : ('pending' as const)
                   })
