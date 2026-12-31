@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs'
 import { expect, test } from 'vitest'
 import type { SessionId } from '../../../events/values.js'
 import type {
@@ -140,45 +141,116 @@ test('a new start sends initialize, then session/new once initialize answers', (
   })
 })
 
-test('a resume sends session/load with the stored id after initialize', () => {
+/** A resume of a short conversation, and both answers for a missing one, recorded live on agy 1.6.4. */
+const reopened = JSON.parse(
+  readFileSync(
+    new URL('./fixtures/session-reopen.json', import.meta.url),
+    'utf8'
+  )
+) as {
+  'session/resume': { frames: Record<string, unknown>[]; missing: unknown }
+  'session/load': { missing: unknown }
+}
+const offersResume = reopened['session/resume'].frames[0]
+
+/** A saved session reopened, fed agy's replies one at a time. */
+const reopen = () => {
   const provider = antigravity({ clientName: 'Hyper test' })
-  const { state, out } = provider.agent.fold.initial({
+  let { state } = provider.agent.fold.initial({
     ...start,
     mode: 'resume',
     body: null,
     resume: { vendorSessionId: 'vendor-9' }
   })
-  expect(out[0]).toMatchObject({ actionId: 'initialize' })
-  const reply = inEntry([{ jsonrpc: '2.0', id: 'initialize', result: {} }], 0)
-  const next = provider.agent.fold.apply(state, reply.entry, reply.ctx)
-  const load = sentJson(next.out)
-  expect(load).toMatchObject({
+  let seq = 0
+  return (...replies: readonly unknown[]) =>
+    replies.flatMap(reply => {
+      const { entry, ctx } = inEntry([reply], seq++)
+      const next = provider.agent.fold.apply(state, entry, ctx)
+      state = next.state
+      return [...next.out]
+    })
+}
+const modelSet = { jsonrpc: '2.0', id: 'session/set_model', result: {} }
+const ready = {
+  type: 'vendor-session',
+  resume: { vendorSessionId: 'vendor-9' }
+}
+const sendsOf = (out: readonly FoldOutput<Body>[]) =>
+  out.flatMap(item => (item.type === 'send' ? [item.actionId] : []))
+
+test('a reopen resumes the stored session, and nothing of the conversation is recorded again', () => {
+  const feed = reopen()
+  const asked = feed(offersResume)
+  expect(sentJson(asked)).toMatchObject({
+    id: 'session/resume',
+    method: 'session/resume',
+    params: { sessionId: 'vendor-9', cwd: folder, mcpServers: [] }
+  })
+  const out = feed(...reopened['session/resume'].frames.slice(1))
+  expect(sendsOf(out)).toEqual(['session/set_model'])
+  const kinds = out.flatMap(item =>
+    item.type === 'raw'
+      ? [
+          (
+            item.frame as {
+              params?: { update?: { sessionUpdate?: string } }
+            }
+          ).params?.update?.sessionUpdate
+        ]
+      : []
+  )
+  // The reopen's own reply, and agy's command list.
+  expect(kinds.filter(kind => kind !== undefined)).toEqual([
+    'available_commands_update'
+  ])
+  expect(feed(modelSet)).toContainEqual(ready)
+})
+
+test('an agy that does not offer resume is loaded', () => {
+  const feed = reopen()
+  const asked = feed({ jsonrpc: '2.0', id: 'initialize', result: {} })
+  expect(sentJson(asked)).toMatchObject({
     id: 'session/load',
     method: 'session/load',
     params: { sessionId: 'vendor-9', cwd: folder, mcpServers: [] }
   })
-  const loaded = inEntry(
-    [{ jsonrpc: '2.0', id: 'session/load', result: {} }],
-    1
-  )
-  const modelSetting = provider.agent.fold.apply(
-    next.state,
-    loaded.entry,
-    loaded.ctx
-  )
-  const modelSet = inEntry(
-    [{ jsonrpc: '2.0', id: 'session/set_model', result: {} }],
-    2
-  )
-  const done = provider.agent.fold.apply(
-    modelSetting.state,
-    modelSet.entry,
-    modelSet.ctx
-  )
-  expect(done.out).toContainEqual({
-    type: 'vendor-session',
-    resume: { vendorSessionId: 'vendor-9' }
+  feed({ jsonrpc: '2.0', id: 'session/load', result: {} })
+  expect(feed(modelSet)).toContainEqual(ready)
+})
+
+test('a refused resume is loaded once, and only that load says the conversation is gone', () => {
+  const refused = {
+    jsonrpc: '2.0',
+    id: 'session/resume',
+    error: reopened['session/resume'].missing
+  }
+  const opened = reopen()
+  opened(offersResume)
+  const fallback = opened(refused)
+  expect(sentJson(fallback)).toMatchObject({
+    method: 'session/load',
+    params: { sessionId: 'vendor-9', cwd: folder, mcpServers: [] }
   })
+  expect(fallback.map(item => item.type)).toEqual(['raw', 'send'])
+  opened({ jsonrpc: '2.0', id: 'session/load', result: {} })
+  expect(opened(modelSet)).toContainEqual(ready)
+
+  const gone = reopen()
+  gone(offersResume, refused)
+  const answer = gone({
+    jsonrpc: '2.0',
+    id: 'session/load',
+    error: reopened['session/load'].missing
+  })
+  expect(sendsOf(answer)).toEqual([])
+  expect(answer).toContainEqual(
+    expect.objectContaining({
+      type: 'resume-status',
+      status: 'missing',
+      failure: expect.objectContaining({ kind: 'conversation-missing' })
+    })
+  )
 })
 
 test("agy's own startup error is the failure, with its code and message", () => {

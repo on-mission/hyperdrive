@@ -17,6 +17,7 @@ import { identifierSchema } from './id.js'
 import { instantSchema } from './instant.js'
 import {
   harnessOptionsSchema,
+  type JsonValue,
   jsonObjectSchema,
   jsonValueSchema
 } from './json.js'
@@ -1450,14 +1451,17 @@ const errorEntrySchema = z.object({
 // One server as the harness reported it. `name` and `status` are the fields
 // Hyper knows, and either may be absent or any JSON value, including null.
 // Every other field stays. A non-object is not a server.
-const mcpServerStatusSchema = z
+export type McpServerStatus = Record<string, JsonValue> & {
+  name?: JsonValue | undefined
+  status?: JsonValue | undefined
+}
+
+const mcpServerStatusSchema: z.ZodType<McpServerStatus> = z
   .object({
     name: jsonValueSchema.optional(),
     status: jsonValueSchema.optional()
   })
   .catchall(jsonValueSchema)
-
-export type McpServerStatus = z.infer<typeof mcpServerStatusSchema>
 
 const noticeSchema = z.object({
   ...envelope,
