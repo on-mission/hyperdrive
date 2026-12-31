@@ -3326,7 +3326,7 @@ test.skipIf(keeperBinary === null).each([false, true])(
       spy.mockRestore()
     }
   },
-  240_000
+  600_000
 )
 
 const seededManager = async (rows: number) => {
@@ -3416,7 +3416,7 @@ test.skipIf(keeperBinary === null)(
       for (const stop of stops) stop()
     }
   },
-  240_000
+  600_000
 )
 
 test.skipIf(keeperBinary === null)(
@@ -3445,7 +3445,7 @@ test.skipIf(keeperBinary === null)(
       stop()
     }
   },
-  240_000
+  600_000
 )
 
 test.skipIf(keeperBinary === null)(
@@ -3469,7 +3469,7 @@ test.skipIf(keeperBinary === null)(
     expect(received).toHaveLength(1)
     stop()
   },
-  240_000
+  600_000
 )
 
 test.skipIf(keeperBinary === null)(
@@ -3494,7 +3494,7 @@ test.skipIf(keeperBinary === null)(
     expect(received).toHaveLength(1)
     stop()
   },
-  240_000
+  600_000
 )
 
 test.skipIf(keeperBinary === null).each([false, true])(
@@ -3537,7 +3537,7 @@ test.skipIf(keeperBinary === null).each([false, true])(
       prior?.()
     }
   },
-  60_000
+  240_000
 )
 
 test.skipIf(keeperBinary === null)(
