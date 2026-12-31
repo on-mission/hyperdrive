@@ -79,9 +79,13 @@ const startThrough = (input: StartInput<Body>) => {
   const out: FoldOutput<Body>[] = [...first.out]
   let state = first.state
   const replies: unknown[] = [
-    { jsonrpc: '2.0', id: 'initialize', result: {} },
+    {
+      jsonrpc: '2.0',
+      id: 'initialize',
+      result: { agentCapabilities: { sessionCapabilities: { resume: {} } } }
+    },
     input.mode === 'resume'
-      ? { jsonrpc: '2.0', id: 'session/load', result: {} }
+      ? { jsonrpc: '2.0', id: 'session/resume', result: {} }
       : input.mode === 'fork'
         ? {
             jsonrpc: '2.0',
@@ -151,7 +155,7 @@ test('a new start arrives: folder, model with effort, mode, consumer servers and
   })
 })
 
-test('a resume arrives the same way: the same servers and prompt on session/load, then the model and mode', () => {
+test('a resume arrives the same way: the same servers and prompt on session/resume, then the model and mode', () => {
   const { out } = startThrough({
     ...all,
     mode: 'resume',
@@ -159,7 +163,7 @@ test('a resume arrives the same way: the same servers and prompt on session/load
     resume: { vendorSessionId: 'vendor-9' }
   })
   const sent = sends(out)
-  expect(sent['session/load']?.params).toEqual({
+  expect(sent['session/resume']?.params).toEqual({
     sessionId: 'vendor-9',
     cwd: folder,
     mcpServers: [

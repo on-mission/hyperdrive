@@ -1,0 +1,114 @@
+{
+  "session/resume": {
+    "frames": [
+      {
+        "jsonrpc": "2.0",
+        "result": {
+          "protocolVersion": 1,
+          "agentCapabilities": {
+            "loadSession": true,
+            "load_session": true,
+            "promptCapabilities": {
+              "image": true,
+              "audio": true,
+              "embeddedContext": true
+            },
+            "sessionCapabilities": {
+              "resume": {},
+              "close": {},
+              "load": {},
+              "list": {},
+              "additionalDirectories": {},
+              "fork": {}
+            },
+            "session_capabilities": {
+              "resume": {},
+              "close": {},
+              "load": {},
+              "list": {},
+              "additionalDirectories": {},
+              "fork": {}
+            },
+            "mcpCapabilities": {
+              "http": true
+            },
+            "mcp_capabilities": {
+              "http": true
+            },
+            "auth": {
+              "logout": {}
+            },
+            "_meta": {
+              "antigravity": {
+                "tier": true,
+                "systemPrompt": {
+                  "append": true
+                },
+                "autoReview": true,
+                "turnUsage": true
+              }
+            }
+          },
+          "agentInfo": {
+            "name": "Antigravity ACP Server",
+            "version": "1.6.4"
+          }
+        },
+        "id": "initialize"
+      },
+      {
+        "jsonrpc": "2.0",
+        "id": "session/resume",
+        "result": {
+          "sessionId": "124b85b0-dcda-4ab3-b54a-c1c69f5a9125",
+          "modes": {
+            "currentModeId": "default",
+            "availableModes": [
+              {
+                "id": "default",
+                "name": "Default",
+                "description": "Ask before edits and commands, per your permission settings."
+              },
+              {
+                "id": "accept-edits",
+                "name": "Accept edits",
+                "description": "Approve file edits in the workspace without asking."
+              },
+              {
+                "id": "plan",
+                "name": "Plan",
+                "description": "Plan carefully before executing a task."
+              }
+            ]
+          }
+        }
+      },
+      {
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": {
+          "sessionId": "124b85b0-dcda-4ab3-b54a-c1c69f5a9125",
+          "update": {
+            "sessionUpdate": "available_commands_update",
+            "availableCommands": [
+              {
+                "name": "goal",
+                "description": "Run until the specified goal is completely finished."
+              }
+            ]
+          }
+        }
+      }
+    ],
+    "missing": {
+      "code": -32603,
+      "message": "Failed to read session 7d10a71f-ce5e-4460-a890-8d3ed42b9213; retry, or load it with session/load"
+    }
+  },
+  "session/load": {
+    "missing": {
+      "code": -32002,
+      "message": "Session not found: 6a51a470-da32-4b81-8b48-0c5654e89b61"
+    }
+  }
+}

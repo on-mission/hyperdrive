@@ -163,11 +163,18 @@ const safePlan = (settings: unknown): StartPlan | null => {
   }
 }
 
-/** `session/new` or `session/load`: the consumer's servers and the appended prompt, sent again every time. */
+/**
+ * The request that opens agy's session: a new one, a fork, or a saved one by
+ * `session/resume` or `session/load`. The consumer's servers and the appended
+ * prompt are sent again every time.
+ */
 const sessionRequest = (
   plan: StartPlan,
   folder: string,
-  opened: { resume: string } | { fork: string } | null,
+  opened:
+    | { reopen: string; by: 'session/resume' | 'session/load' }
+    | { fork: string }
+    | null,
   servers: readonly JsonValue[]
 ): FoldOutput<Body> => {
   const meta = metaOf(plan)
@@ -182,10 +189,26 @@ const sessionRequest = (
       sessionId: opened.fork,
       ...shared
     })
-  return send('session/load', 'session/load', {
-    sessionId: opened.resume,
-    ...shared
-  })
+  return send(opened.by, opened.by, { sessionId: opened.reopen, ...shared })
+}
+
+/**
+ * How a saved session is reopened. `session/load` replays the whole
+ * conversation, which the session's record already has; `session/resume`
+ * replays nothing, where agy's `initialize` answer offers it.
+ */
+const reopenBy = (
+  initialized: JsonValue | undefined
+): 'session/resume' | 'session/load' => {
+  const offered = (
+    initialized as
+      | { agentCapabilities?: { sessionCapabilities?: { resume?: unknown } } }
+      | null
+      | undefined
+  )?.agentCapabilities?.sessionCapabilities?.resume
+  return offered === undefined || offered === null || offered === false
+    ? 'session/load'
+    : 'session/resume'
 }
 
 /** The steps after a session opens: its model, then its mode when the permission level needs one. */
@@ -1600,7 +1623,7 @@ export const createFold = (
             state.plan,
             state.folder,
             state.startup === 'resume' && state.vendorSessionId !== null
-              ? { resume: state.vendorSessionId }
+              ? { reopen: state.vendorSessionId, by: reopenBy(frame.result) }
               : state.startup === 'fork' && state.forkSource !== null
                 ? { fork: state.forkSource }
                 : null,
@@ -1612,10 +1635,28 @@ export const createFold = (
       if (
         isReply(frame) &&
         (frame.id === 'session/new' ||
+          frame.id === 'session/resume' ||
           frame.id === 'session/load' ||
           frame.id === 'session/fork')
       ) {
         if (frame.error !== undefined) {
+          // Only load's error says whether the conversation is gone, so any
+          // refused resume is asked again as a load, once.
+          if (
+            frame.id === 'session/resume' &&
+            state.plan !== null &&
+            state.vendorSessionId !== null
+          ) {
+            out.push(
+              sessionRequest(
+                state.plan,
+                state.folder,
+                { reopen: state.vendorSessionId, by: 'session/load' },
+                state.servers
+              )
+            )
+            continue
+          }
           if (frame.id === 'session/load' && missingSession(frame.error)) {
             out.push({
               type: 'resume-status',
