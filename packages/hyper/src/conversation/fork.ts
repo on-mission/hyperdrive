@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import { z } from 'zod'
 import { createId, identifierSchema } from '../events/id.js'
-import type { LogEntry } from '../events/schema.js'
+import { type LogEntry, logEntrySchema } from '../events/schema.js'
 import { rowEndSequence } from '../events/sequence.js'
 import { TurnId } from '../events/turn-id.js'
 import type { SessionId } from '../events/values.js'
@@ -217,7 +217,9 @@ const sourceBinding = (
   for (let i = view.segments.length - 1; i >= 0; i--) {
     const row = view.segments[i]?.change
     if (row?.type !== 'change') continue
-    const marker = historyChange(row.change)?.event
+    const marker =
+      historyChange(row.change)?.event ??
+      logEntrySchema.safeParse(row.change).data
     if (marker?.type === 'session.switched') return marker.to.bindingId
     if (
       marker?.type === 'session.restored' ||

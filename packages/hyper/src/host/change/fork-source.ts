@@ -234,7 +234,7 @@ export const createForkSource = ({
         return [entry]
       })
     }
-    const marker = seedHistory?.marker ?? forkMarker
+    const marker = seedHistory === undefined ? forkMarker : seedHistory.marker
     if (marker !== undefined)
       seed.push({
         type: 'change',
