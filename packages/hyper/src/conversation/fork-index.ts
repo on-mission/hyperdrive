@@ -51,11 +51,16 @@ const progressOf = (value: unknown): Progress | undefined =>
 
 export const indexedForkTurn = (
   host: Pick<Host, 'readForkIndexRow'>,
-  view: Pick<SnapshotRead['view'], 'sessionId' | 'version'>,
+  view: Pick<SnapshotRead['view'], 'sessionId' | 'version' | 'epoch'>,
   id: TurnId
 ): ForkTurn | null | undefined => {
   const head = progressOf(host.readForkIndexRow(view.sessionId, 0))
-  if (head === undefined || head.version !== view.version) return undefined
+  if (
+    head === undefined ||
+    head.epoch !== view.epoch ||
+    head.version !== view.version
+  )
+    return undefined
   if (numberOf(id) > head.turns) return null
   const row = host.readForkIndexRow(view.sessionId, numberOf(id))
   if (!object(row) || row['id'] !== id || row['ambiguous'] === true)
@@ -113,6 +118,12 @@ const accept = (
   if (active.vendorTurnId === null && event.turnId != null) {
     switch (event.type) {
       case 'message.resolved':
+        if (event.outcome !== 'delivered') {
+          active.vendorTurnId = event.turnId
+          break
+        }
+        active.ambiguous = true
+        return { ...active }
       case 'tool.completed':
       case 'compaction.finished':
         active.ambiguous = true
@@ -137,7 +148,7 @@ export const prepareForkIndex = (
 ): Promise<void> =>
   readOneEpoch(host, sessionId, async ({ view, check }) => {
     const saved = progressOf(host.readForkIndexRow(sessionId, 0))
-    if (saved?.version === view.version) return
+    if (saved?.epoch === view.epoch && saved.version === view.version) return
     const state: Progress =
       saved !== undefined &&
       saved.epoch === view.epoch &&

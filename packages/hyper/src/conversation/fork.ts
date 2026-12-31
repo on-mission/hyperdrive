@@ -238,7 +238,7 @@ export const forkWithoutHistory = async (
   if (input.throughTurn !== undefined) {
     const target = indexedForkTurn(
       host,
-      { sessionId, version: head.version },
+      { sessionId, version: head.version, epoch },
       input.throughTurn
     )
     if (

@@ -12,7 +12,7 @@ import type {
   HistoryEntry
 } from '../../host/session-store.js'
 import type { Incarnation, SourceKey } from '../../keeper/record.js'
-import { forkSession, planFork } from '../fork.js'
+import { forkSession, forkWithoutHistory, planFork } from '../fork.js'
 import { turns } from './history-fixture.js'
 
 const source = {
@@ -82,25 +82,26 @@ test('forkSession seeds a distinct child through the exact display offset', asyn
     if (sessionId === undefined) throw new Error('Expected a child session ID.')
     return sessionId
   })
+  const sessionSnapshot = () => ({
+    definition,
+    resume,
+    resumeStatus: 'confirmed',
+    expected: { incarnation, historyRevision: 1 },
+    historyTail: { incarnation, position: 1, entry: 1 },
+    idle: true,
+    agentGone: false,
+    activeTurnId: null,
+    openRequests: 0,
+    start: undefined,
+    forkedFrom: undefined,
+    since: undefined,
+    pastVendorSessionIds: [],
+    hasUserMessages: false,
+    summary: {}
+  })
   const result = await forkSession(
     {
-      sessionSnapshot: () => ({
-        definition,
-        resume,
-        resumeStatus: 'confirmed',
-        expected: { incarnation, historyRevision: 1 },
-        historyTail: { incarnation, position: 1, entry: 1 },
-        idle: true,
-        agentGone: false,
-        activeTurnId: null,
-        openRequests: 0,
-        start: undefined,
-        forkedFrom: undefined,
-        since: undefined,
-        pastVendorSessionIds: [],
-        hasUserMessages: false,
-        summary: {}
-      }),
+      sessionSnapshot,
       readHistory: () => ({
         definition,
         resume,
@@ -134,6 +135,76 @@ test('forkSession seeds a distinct child through the exact display offset', asyn
     })
   )
   expect(history.batch.display).toHaveLength(12)
+})
+
+test('unseeded latest and warm through-turn forks use the head without a history snapshot', async () => {
+  const parent = 'parent' as SessionId
+  const incarnation = 'initial' as Incarnation
+  const definition = {
+    sessionId: parent,
+    providerId: 'fake' as ProviderId,
+    incarnation,
+    settings: {},
+    declaredTools: { hash: 'empty', tools: [] },
+
+    bodyVersion: 1
+  }
+  const resume = { vendorSessionId: 'original' }
+  const sessionSnapshot = () => ({
+    definition,
+    resume,
+    resumeStatus: 'confirmed',
+    expected: { incarnation, historyRevision: 1 },
+    historyTail: { incarnation, position: 1, entry: 1 },
+    idle: true,
+    agentGone: false,
+    activeTurnId: null,
+    openRequests: 0,
+    start: undefined,
+    forkedFrom: undefined,
+    since: undefined,
+    pastVendorSessionIds: [],
+    hasUserMessages: false,
+    summary: {}
+  })
+  const historySnapshot = vi.fn(() => {
+    throw new Error('The warm fork must not construct a history snapshot.')
+  })
+  const version = 'source-version' as HistoryVersion
+  const turn = TurnId.nth(2)
+  const cutHost = {
+    sessionSnapshot,
+    forkHead: () => ({
+      tail: { incarnation, position: 1, entry: 1 },
+      epoch: 'source-epoch',
+      bindingId: incarnation,
+      version
+    }),
+    historySnapshot,
+    boundedForkHistory: () => undefined,
+    readForkIndexRow: (_id: SessionId, row: number) =>
+      row === 0
+        ? { epoch: 'source-epoch', version, row: 1, offset: 0, turns: 3 }
+        : {
+            id: turn,
+            bindingId: incarnation,
+            vendorTurnId: 'vendor-2',
+            completed: 'e13',
+            cursor: { entry: 1, eventIndex: 7 }
+          },
+    createSession: vi.fn(
+      async ({ sessionId }: CreateSessionInput) => sessionId!
+    ),
+    unseededForkResume: () => undefined
+  }
+  await forkWithoutHistory(cutHost, { sessionId: parent })
+  await forkWithoutHistory(cutHost, { sessionId: parent, throughTurn: turn })
+  expect(historySnapshot).not.toHaveBeenCalled()
+  expect(
+    cutHost.createSession.mock.calls.map(([request]) =>
+      request.start?.kind === 'fork' ? request.start.point : undefined
+    )
+  ).toEqual([{ kind: 'latest' }, { kind: 'through-turn', turnId: 'vendor-2' }])
 })
 
 test('an unseeded fork fences a rewrite or a wide append before reading history', () => {
