@@ -167,14 +167,15 @@ const approvalAnswerFields = {
   response: jsonValueSchema.optional()
 }
 
-/**
- * Its own operation, because an older server strips a field it doesn't know
- * and would send the choice without the content. It refuses this instead.
- */
+// A separate operation prevents an old parser from stripping copyHistory: false.
 export const forkSessionWithoutHistorySchema = forkSessionInputSchema
   .omit({ copyHistory: true })
   .extend({ operation: z.literal('forkSessionWithoutHistory') })
 
+/**
+ * Its own operation, because an older server strips a field it doesn't know
+ * and would send the choice without the content. It refuses this instead.
+ */
 export const answerApprovalWithContentSchema = z.object({
   operation: z.literal('answerApprovalWithContent'),
   ...approvalAnswerFields,

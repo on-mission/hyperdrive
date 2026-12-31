@@ -1005,8 +1005,8 @@ export const connectSessionManager = async (options: {
           serveResponseSchemas.forkSession
         )
       const request = {
-        operation: 'forkSessionWithoutHistory' as const,
-        ...fields
+        ...fields,
+        operation: 'forkSessionWithoutHistory' as const
       }
       const [error, result] = await tryit(() =>
         call(request, serveResponseSchemas.forkSessionWithoutHistory)
