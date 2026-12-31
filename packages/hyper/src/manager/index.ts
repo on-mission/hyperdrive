@@ -992,7 +992,9 @@ const openSessionManager = async (
     if ((candidate?.row ?? 0) === through) return candidate
     const { turn } = view.reading ?? foregroundRead()
     try {
-      const point = await host.withRecentReader(view.sessionId, async store => {
+      await messageTail.awaitFile(view.sessionId)
+      const point = await host.withRecentReader(view.sessionId, async index => {
+        const store = index.readable()
         if (!store.hasHead()) return undefined
         let head: ReturnType<typeof store.head>
         try {

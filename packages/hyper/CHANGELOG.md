@@ -2,6 +2,10 @@
 
 All notable changes to `@on-mission/hyperdrive` and its Keeper packages. The project follows [Semantic Versioning](https://semver.org); while on 0.x, a breaking change raises the minor version.
 
+## 0.2.1
+
+- The message index is saved in a new file, `derived.sqlite`, in each session's folder. Saving it no longer waits for the disk to sync, which could hold up the whole manager on a busy disk. The first use after this update copies the existing index into it. After the computer restarts, Hyper starts from `derived.saved.sqlite`, a copy it saves while a long session is quiet, and adds the rows since then. A session without a usable copy builds its index again in the background. On Windows, Hyper keeps an ID to recognise a restart in the memory-only registry key `HKCU\Software\HyperdriveBoot`.
+
 ## 0.2.0
 
 ### Migrating from 0.1.x

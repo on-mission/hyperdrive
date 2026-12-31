@@ -5,6 +5,7 @@ import type { ReaderCache } from '../events/reader-cache.js'
 import type { Failure, JsonValue, SessionId } from '../events/values.js'
 import { HyperFailure, operationFailure } from '../failure.js'
 import type { Incarnation, RequestId } from '../keeper/record.js'
+import { prepareBootId } from '../platform/boot-id.js'
 import type {
   Command,
   CommandsResult,
@@ -42,6 +43,7 @@ import { createRestart } from './change/restart.js'
 import { createScratch } from './change/scratch.js'
 import { createTakeAway, type TakeAway } from './change/take-away.js'
 import { blocksDelivery, requestHoldsSession } from './commands.js'
+import { prepareDerivedFile } from './derived-file.js'
 import { createSessionFiles } from './files/session-files.js'
 import { createSessionHistory } from './files/session-history.js'
 import { createSessionList } from './files/session-list.js'
@@ -59,7 +61,10 @@ import { createReceipts } from './send/receipt.js'
 import { createSend } from './send/send.js'
 import { createSteers } from './send/steer.js'
 import { createWaits } from './send/waits.js'
-import type { DurableSessionStore } from './session-store.js'
+import {
+  type DurableSessionStore,
+  storeBusyTimeoutMs
+} from './session-store.js'
 import { createStopSignals } from './stop-signals.js'
 import type { StoreSlice } from './store-work.js'
 import { versionsInUse } from './versions-in-use.js'
@@ -74,6 +79,8 @@ export type KeeperHostOptions = HostHooks & {
 }
 
 export const createKeeperHost = (options: KeeperHostOptions) => {
+  // The first message index opened needs it. Startup does not wait for it.
+  void prepareBootId()
   const providerFor = (id: string) => findProvider(options.providers, id)
   const sessionsRoot = join(options.directory, 'sessions')
   const files = createSessionFiles({
@@ -431,7 +438,13 @@ export const createKeeperHost = (options: KeeperHostOptions) => {
       sessionId: SessionId,
       read: (store: DurableSessionStore<JsonValue>) => T
     ): T {
-      return files.withIndex(sessionId, read)
+      return files.withIndex(sessionId, store => {
+        try {
+          return read(store)
+        } catch (error) {
+          throw store.indexFailure(error)
+        }
+      })
     },
     async withRecentReader<T>(
       sessionId: SessionId,
@@ -439,6 +452,8 @@ export const createKeeperHost = (options: KeeperHostOptions) => {
         store: ReturnType<DurableSessionStore<JsonValue>['messageTailIndex']>
       ) => Promise<T>
     ): Promise<T> {
+      const preparing = prepareBootId()
+      if (preparing !== undefined) await preparing
       const root = files.open(sessionId)
       const reader = files.pinHistoryReader(sessionId, () => root.close())
       try {
@@ -447,9 +462,30 @@ export const createKeeperHost = (options: KeeperHostOptions) => {
         return result
       } catch (error) {
         reader.assertOpen()
-        throw error
+        throw root.indexFailure(error)
       } finally {
         reader.close()
+      }
+    },
+    /**
+     * Makes the derived file ready to use, or returns undefined when it is.
+     * The caller keeps the session's folder in place until this settles.
+     */
+    prepareIndex(sessionId: SessionId): Promise<void> | undefined {
+      const start = () =>
+        prepareDerivedFile(files.root(sessionId), storeBusyTimeoutMs)
+      const boot = prepareBootId()
+      return boot === undefined ? start() : boot.then(start)
+    },
+    /** The caller keeps the session's folder in place until this settles. */
+    async saveIndexCopy(sessionId: SessionId): Promise<void> {
+      const root = files.open(sessionId)
+      try {
+        await root.saveIndexCopy()
+      } catch (error) {
+        throw root.indexFailure(error)
+      } finally {
+        root.close()
       }
     },
     /** The derived turn index lives in the session's root store: it outlasts replacements. */

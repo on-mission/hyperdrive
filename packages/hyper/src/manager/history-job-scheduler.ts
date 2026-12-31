@@ -47,6 +47,7 @@ export const createHistoryJobScheduler = ({
   const dirty = new Set<SessionId>()
   const priority = new Set<SessionId>()
   const awaitingAdmission = new Set<SessionId>()
+  const held = new Map<SessionId, Promise<unknown>>()
   const quietAt = new Map<SessionId, number>()
   const quietTimers = new Map<SessionId, ReturnType<typeof setTimeout>>()
   const retryTimers = new Map<SessionId, ReturnType<typeof setTimeout>>()
@@ -110,6 +111,7 @@ export const createHistoryJobScheduler = ({
   const available = (id: SessionId) =>
     !busy.has(id) &&
     !pending.has(id) &&
+    !held.has(id) &&
     !retryTimers.has(id) &&
     (!awaitingAdmission.has(id) || allIdle() || prefer?.(id) === true)
   const preferred = (id: SessionId) => available(id) && prefer?.(id) === true
@@ -175,6 +177,17 @@ export const createHistoryJobScheduler = ({
     })
   }
 
+  /** Keeps a session's jobs waiting for work that others need not wait for. */
+  function hold(id: SessionId, work: Promise<unknown>): void {
+    held.set(id, work)
+    const release = () => {
+      if (held.get(id) !== work) return
+      held.delete(id)
+      schedule()
+    }
+    work.then(release, release)
+  }
+
   function request(id: SessionId, urgent = false): void {
     if (closed) return
     if (urgent) priority.add(id)
@@ -197,6 +210,12 @@ export const createHistoryJobScheduler = ({
       if (!allIdle()) throw parkedForAdmission
     },
     serial,
+    hold,
+    /** Gives this job up until the work settles, then runs it again. */
+    parkUntil(id: SessionId, work: Promise<unknown>): never {
+      hold(id, work)
+      throw parked
+    },
     waitUntilIdle,
     check(id: SessionId) {
       assertOpen()
@@ -220,6 +239,7 @@ export const createHistoryJobScheduler = ({
       }
       priority.delete(id)
       awaitingAdmission.delete(id)
+      held.delete(id)
       dirty.delete(id)
     },
     async close() {
@@ -227,6 +247,7 @@ export const createHistoryJobScheduler = ({
       dirty.clear()
       priority.clear()
       awaitingAdmission.clear()
+      held.clear()
       for (const timers of [quietTimers, retryTimers]) {
         for (const timer of timers.values()) clearTimeout(timer)
         timers.clear()
