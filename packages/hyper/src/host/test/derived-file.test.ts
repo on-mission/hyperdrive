@@ -11,7 +11,7 @@ import {
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
-import { expect, onTestFinished, test } from 'vitest'
+import { beforeEach, expect, onTestFinished, test } from 'vitest'
 import { bootId, prepareBootId } from '../../platform/boot-id.js'
 import {
   type DerivedFile,
@@ -19,9 +19,15 @@ import {
   derivedFileName,
   openDerivedFile as openReady,
   prepareDerivedFile,
+  savedCopyInterval,
   savedCopyName
 } from '../derived-file.js'
 import { UnreadableMessageTail } from '../message-tail-release.js'
+
+// Most tests save copies back to back; the interval has a test of its own.
+beforeEach(() => {
+  savedCopyInterval.ms = 0
+})
 
 const folder = () => {
   const directory = mkdtempSync(join(tmpdir(), 'derived-file-'))
@@ -254,6 +260,16 @@ test('a copy is saved only for a new index or after more than 1,024 rows', async
   expect(await save(directory, 'b', 2_050)).toBe(true)
   expect(await save(directory, 'b', 2_050)).toBe(false)
   expect(existsSync(join(directory, `${savedCopyName}.tmp`))).toBe(false)
+})
+
+test('a busy session saves at most one copy per interval, except for a new index', async () => {
+  const { directory } = folder()
+  savedCopyInterval.ms = 60_000
+  expect(await save(directory, 'a', 1_025)).toBe(true)
+  expect(await save(directory, 'a', 5_000)).toBe(false)
+  expect(await save(directory, 'b', 5_000)).toBe(true)
+  savedCopyInterval.ms = 0
+  expect(await save(directory, 'b', 6_100)).toBe(true)
 })
 
 test('after another boot the file starts from its saved copy, every time', async () => {

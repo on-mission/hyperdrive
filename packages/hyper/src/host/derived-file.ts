@@ -303,6 +303,12 @@ const syncFolder = async (directory: string): Promise<void> => {
 
 /** Whether the saved copy is old enough to replace. */
 const copyEvery = 1024
+/**
+ * At most one saved copy per session in this long. A busy session moves past
+ * copyEvery every minute or so, and each copy is a backup and two syncs.
+ */
+export const savedCopyInterval = { ms: 5 * 60_000 }
+const lastCopyAt = new Map<string, number>()
 
 export type DerivedFile = {
   readonly db: DatabaseSync
@@ -348,6 +354,15 @@ export const openDerivedFile = (
       if (mark === undefined) return undefined
       if (through - (mark.index_id === index ? mark.copied : 0) <= copyEvery)
         return undefined
+      // A new index needs its copy at once; the old one is of no use to it.
+      const last = lastCopyAt.get(path)
+      if (
+        mark.index_id === index &&
+        last !== undefined &&
+        performance.now() - last < savedCopyInterval.ms
+      )
+        return undefined
+      lastCopyAt.set(path, performance.now())
       return (async () => {
         const saved = join(directory, savedCopyName)
         const temporary = `${saved}.tmp`

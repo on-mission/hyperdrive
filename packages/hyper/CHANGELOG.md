@@ -4,6 +4,7 @@ All notable changes to `@on-mission/hyperdrive` and its Keeper packages. The pro
 
 ## Unreleased
 
+- A busy session saves its restart copy of the message index at most once every five minutes, unless the index is new. It used to save one each time the index moved past 1,024 rows.
 - When an MCP server asks the person to fill in a form on Codex, `accept` has a `contentSchema` and `answerApproval()` takes the values as `content`, as on Claude. It used to offer `accept` only for forms without fields.
 
 ## 0.2.1
