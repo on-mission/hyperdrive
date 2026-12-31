@@ -184,6 +184,7 @@ export const forkSessionInputSchema = z.object({
   sessionId: identifierSchema,
   throughTurn: TurnId.schema.optional(),
   ephemeral: z.boolean().optional(),
+  /** Defaults to true. False starts the child log at the fork marker. */
   copyHistory: z.boolean().optional()
 })
 

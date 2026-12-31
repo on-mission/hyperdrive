@@ -1025,7 +1025,7 @@ contractTest('4.1 forkSession results', () =>
     const started = (await entries()).find(
       entry => entry.type === 'turn.started'
     )
-    const latest = await manager.forkSession(parent)
+    const latest = await manager.forkSession({ ...parent, copyHistory: true })
     expect(latest.ephemeral).toBe(false)
     expect(
       (await manager.getSession({ sessionId: latest.sessionId })).lastTurn
