@@ -2,7 +2,11 @@ import { defineConfig } from 'vitest/config'
 
 export default defineConfig({
   test: {
-    testTimeout: 30_000,
+    // GitHub's Windows runners were 20 to 100 times slower than an arm64 Mac
+    // on the 0.2.0 release runs (file syncs and process starts), so their
+    // default budgets are larger. Explicit per-test budgets are unchanged.
+    testTimeout: process.platform === 'win32' ? 120_000 : 30_000,
+    hookTimeout: process.platform === 'win32' ? 30_000 : 10_000,
     // Helper programs start through tsx. Its store is shared by the whole
     // machine and listed in full at every start, which can take many seconds.
     env: { TSX_DISABLE_CACHE: '1' },
