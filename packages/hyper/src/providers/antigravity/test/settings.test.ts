@@ -163,7 +163,9 @@ test('a resume arrives the same way: the same servers and prompt on session/resu
     resume: { vendorSessionId: 'vendor-9' }
   })
   const sent = sends(out)
-  expect(sent['session/resume']?.params).toEqual({
+  // The first reopen is one action, under the id it had when it was a load.
+  expect(sent['session/load']?.method).toBe('session/resume')
+  expect(sent['session/load']?.params).toEqual({
     sessionId: 'vendor-9',
     cwd: folder,
     mcpServers: [

@@ -102,16 +102,17 @@ const countOf = (value: unknown): number | null =>
     : null
 
 const send = (
-  actionId: string,
+  id: string,
   method: string,
-  params?: unknown
+  params?: unknown,
+  actionId = id
 ): FoldOutput<Body> => ({
   type: 'send',
   actionId,
   connection: stdio,
   bytes: bytes({
     jsonrpc: '2.0',
-    id: actionId,
+    id,
     method,
     ...(params === undefined ? {} : { params })
   })
@@ -172,7 +173,11 @@ const sessionRequest = (
   plan: StartPlan,
   folder: string,
   opened:
-    | { reopen: string; by: 'session/resume' | 'session/load' }
+    | {
+        reopen: string
+        by: 'session/resume' | 'session/load'
+        actionId: string
+      }
     | { fork: string }
     | null,
   servers: readonly JsonValue[]
@@ -189,8 +194,22 @@ const sessionRequest = (
       sessionId: opened.fork,
       ...shared
     })
-  return send(opened.by, opened.by, { sessionId: opened.reopen, ...shared })
+  return send(
+    opened.by,
+    opened.by,
+    { sessionId: opened.reopen, ...shared },
+    opened.actionId
+  )
 }
+
+/**
+ * The first reopen of a saved session is one action, whichever method it
+ * uses. Builds before `session/resume` recorded it under this id, so a host
+ * that takes over from one finds its load already sent and sends no other.
+ */
+const reopenAction = 'session/load'
+/** The load that follows a refused resume: a second, separate send. */
+const reopenFallbackAction = 'session/load/after-resume'
 
 /**
  * How a saved session is reopened. `session/load` replays the whole
@@ -1623,7 +1642,11 @@ export const createFold = (
             state.plan,
             state.folder,
             state.startup === 'resume' && state.vendorSessionId !== null
-              ? { reopen: state.vendorSessionId, by: reopenBy(frame.result) }
+              ? {
+                  reopen: state.vendorSessionId,
+                  by: reopenBy(frame.result),
+                  actionId: reopenAction
+                }
               : state.startup === 'fork' && state.forkSource !== null
                 ? { fork: state.forkSource }
                 : null,
@@ -1651,7 +1674,11 @@ export const createFold = (
               sessionRequest(
                 state.plan,
                 state.folder,
-                { reopen: state.vendorSessionId, by: 'session/load' },
+                {
+                  reopen: state.vendorSessionId,
+                  by: 'session/load',
+                  actionId: reopenFallbackAction
+                },
                 state.servers
               )
             )
