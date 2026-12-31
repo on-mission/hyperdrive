@@ -58,6 +58,7 @@ import {
   isParkedHistoryJob,
   retryHistoryJob
 } from './history-job-scheduler.js'
+import { createPacer } from './pacing.js'
 
 type Host = Pick<
   ReturnType<typeof createKeeperHost>,
@@ -719,7 +720,12 @@ export const createMessageTail = (
     // An approval hold prevents saving. A run folds this many held rows, then
     // gives way with nothing saved and waits longer before each new try.
     let heldRows = 0
+    // A typed build rests as long as each slice took, so a large session
+    // uses about half a core. Other sessions' work runs in the rest.
+    const pacer = indexReleases ? createPacer() : undefined
     const pause = async () => {
+      const owed = pacer?.owed() ?? 0
+      if (owed >= 1) await new Promise(resolve => setTimeout(resolve, owed))
       await wait()
       if (
         indexReleases &&
@@ -729,6 +735,7 @@ export const createMessageTail = (
       if (indexReleases && heldRows >= checkpointRows && jobs.hasUrgentWork())
         throw heldReleases
       check()
+      pacer?.resume()
     }
     const yieldPage = async () => {
       await backgroundTurn()

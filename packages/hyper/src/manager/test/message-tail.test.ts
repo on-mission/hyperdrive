@@ -2140,12 +2140,15 @@ test('a 256-entry typed page slices release fetches and large payload restores',
   // Give each fetch a small CPU cost so the real time slice has to yield
   // repeatedly. CPU time excludes the host being scheduled off the thread.
   let longest = 0
+  let total = 0
   let ticks = 0
   let running = true
   let from = process.threadCpuUsage()
   const measureTurn = () => {
     const elapsed = process.threadCpuUsage(from)
-    longest = Math.max(longest, (elapsed.user + elapsed.system) / 1000)
+    const ms = (elapsed.user + elapsed.system) / 1000
+    longest = Math.max(longest, ms)
+    total += ms
     from = process.threadCpuUsage()
   }
   const charge = () => {
@@ -2193,7 +2196,9 @@ test('a 256-entry typed page slices release fetches and large payload restores',
     running = false
     expect(result).toEqual({ entries: expected, older: false, newer: false })
     expect(ticks).toBeGreaterThan(10)
-    expect(longest).toBeLessThanOrEqual(35)
+    // A ratio, not milliseconds: CI machines vary in speed, but a read that
+    // holds the thread for most of its work in one turn still fails this.
+    expect(longest / total).toBeLessThanOrEqual(0.5)
   } finally {
     running = false
     reads.mockRestore()
