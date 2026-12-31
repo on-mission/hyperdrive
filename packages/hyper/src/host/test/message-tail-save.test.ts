@@ -18,3 +18,16 @@ test('a checkpoint whose bytes cannot be transferred is decoded from a copy', as
   expect(serialize(decoded).equals(serialize(value))).toBe(true)
   expect(bytes.byteLength).toBeGreaterThan(0)
 })
+
+test('after one refused transfer, later checkpoints are copied without trying again', async () => {
+  const saver = createMessageTailSaver()
+  onTestFinished(() => saver.close())
+  const pause = async () => {}
+  for (const value of [{ a: 'first' }, { b: 'second' }]) {
+    const bytes = Uint8Array.from(await saver.encode(value, pause))
+    markAsUntransferable(bytes.buffer)
+    expect(await saver.decode(bytes, pause, () => () => {})).toEqual(value)
+    // A copy leaves the caller's bytes in place.
+    expect(bytes.byteLength).toBeGreaterThan(0)
+  }
+})
