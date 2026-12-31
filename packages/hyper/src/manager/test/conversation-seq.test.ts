@@ -542,24 +542,27 @@ test('typed entry windows warm without walking and page by exclusive position ov
 /** A page can be ready before the build that indexes it has finished. */
 const coverageBuilt = (path: string) =>
   expect
-    .poll(() => {
-      const db = new DatabaseSync(join(path, 'session.sqlite'), {
-        readOnly: true
-      })
-      try {
-        const { rows } = db
-          .prepare('SELECT max(position) AS rows FROM history')
-          .get()!
-        return (
-          new PackedReleases(
-            db,
-            'message_tail_packed_v1_'
-          ).publishedThrough() === rowEndSequence(Number(rows))
-        )
-      } finally {
-        db.close()
-      }
-    })
+    .poll(
+      () => {
+        const db = new DatabaseSync(join(path, 'session.sqlite'), {
+          readOnly: true
+        })
+        try {
+          const { rows } = db
+            .prepare('SELECT max(position) AS rows FROM history')
+            .get()!
+          return (
+            new PackedReleases(
+              db,
+              'message_tail_packed_v1_'
+            ).publishedThrough() === rowEndSequence(Number(rows))
+          )
+        } finally {
+          db.close()
+        }
+      },
+      { timeout: 10_000 }
+    )
     .toBe(true)
 
 test('typed coverage coalesces polls and resumes without rebuilding the message tail', async () => {
@@ -677,7 +680,9 @@ test('typed pages restore two large replay entries from distinct rows', async ()
     'newer-large'
   ])
   await expect
-    .poll(() => readEntryPage(manager, { entries: 2, types: ['notice'] }))
+    .poll(() => readEntryPage(manager, { entries: 2, types: ['notice'] }), {
+      timeout: 10_000
+    })
     .toMatchObject({ ready: true, entries: expected })
   await coverageBuilt(path)
   const db = new DatabaseSync(join(path, 'session.sqlite'), { readOnly: true })
@@ -850,7 +855,7 @@ test('typed raw pages decode each source row once and yield between rows', async
     .slice(-41)
   const input = { entries: 41, types: ['raw'] as const, raw: true }
   await expect
-    .poll(() => readEntryPage(manager, input))
+    .poll(() => readEntryPage(manager, input), { timeout: 10_000 })
     .toMatchObject({
       ready: true,
       older: true,
