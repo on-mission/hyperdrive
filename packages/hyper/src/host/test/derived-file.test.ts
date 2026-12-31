@@ -275,14 +275,16 @@ test('a busy session saves at most one copy per interval, except for a new index
 
 test('a copy that fails is tried again without waiting for the interval', async () => {
   const { directory } = folder()
-  savedCopyInterval.ms = 60_000
-  // A folder where the temporary copy goes makes the save fail.
+  savedCopyInterval.ms = 200
+  expect(await save(directory, 'a', 1_025)).toBe(true)
+  await new Promise(resolve => setTimeout(resolve, 250))
+  // A folder where the temporary copy goes makes the next save fail.
   const blocker = join(directory, `${savedCopyName}.tmp`)
   mkdirSync(join(blocker, 'inside'), { recursive: true })
-  await expect(save(directory, 'a', 1_025)).rejects.toThrow()
+  await expect(save(directory, 'a', 3_000)).rejects.toThrow()
   rmSync(blocker, { recursive: true })
-  expect(await save(directory, 'a', 1_025)).toBe(true)
-  expect(existsSync(join(directory, savedCopyName))).toBe(true)
+  // Still inside the interval since the failed try, but not since the last copy.
+  expect(await save(directory, 'a', 3_000)).toBe(true)
 })
 
 test('after another boot the file starts from its saved copy, every time', async () => {
