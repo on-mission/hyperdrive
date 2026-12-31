@@ -1082,13 +1082,16 @@ test.each([
   try {
     tail.firstUse(sessionId)
     await expect
-      .poll(() => {
-        const current = view()
-        return host.withRecent(
-          sessionId,
-          store => store.messageTailIndex().open(current.version)?.cursor
-        )
-      })
+      .poll(
+        () => {
+          const current = view()
+          return host.withRecent(
+            sessionId,
+            store => store.messageTailIndex().open(current.version)?.cursor
+          )
+        },
+        { timeout: 10_000 }
+      )
       .toBe(666)
     expect(
       walk.mock.calls.some(

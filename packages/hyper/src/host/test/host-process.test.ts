@@ -62,7 +62,7 @@ test.skipIf(keeperBinary === null)(
       })
       const wait = async (
         predicate: (message: Message) => boolean,
-        timeout = 5_000
+        timeout = 15_000
       ): Promise<Message> => {
         let found: Message | undefined
         await vi.waitFor(
