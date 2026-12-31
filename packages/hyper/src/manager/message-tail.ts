@@ -724,8 +724,10 @@ export const createMessageTail = (
     // uses about half a core. Other sessions' work runs in the rest.
     const pacer = indexReleases ? createPacer() : undefined
     const pause = async () => {
+      // Rest only when nothing else is queued, and end the rest when something
+      // is: queued work never waits for a rest.
       const owed = pacer?.owed() ?? 0
-      if (owed >= 1) await new Promise(resolve => setTimeout(resolve, owed))
+      if (owed >= 1 && jobs.isAlone(id)) await jobs.rest(owed)
       await wait()
       if (
         indexReleases &&
