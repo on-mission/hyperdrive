@@ -1,8 +1,11 @@
-import { mkdtempSync, rmSync } from 'node:fs'
+import { fork } from 'node:child_process'
+import { once } from 'node:events'
+import { existsSync, mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
-import { setImmediate } from 'node:timers/promises'
+import { setImmediate, setTimeout as sleep } from 'node:timers/promises'
+import { fileURLToPath } from 'node:url'
 import { deserialize, serialize } from 'node:v8'
 import { Worker } from 'node:worker_threads'
 import { expect, onTestFinished, test, vi } from 'vitest'
@@ -19,7 +22,11 @@ import { entrySequence, rowEndSequence } from '../../events/sequence.js'
 import { createSequencedProjection } from '../../events/sequenced-projection.js'
 import { deliversEntry } from '../../events/typed-read.js'
 import type { JsonValue, SessionId } from '../../events/values.js'
-import { derivedFileName, openDerivedFile } from '../../host/derived-file.js'
+import {
+  derivedFileName,
+  openDerivedFile,
+  savedCopyName
+} from '../../host/derived-file.js'
 import { createSessionFiles } from '../../host/files/session-files.js'
 import { pageRows } from '../../host/files/session-history.js'
 import * as keeperHost from '../../host/host.js'
@@ -1158,29 +1165,208 @@ test('a checkpoint is saved only after its root and incarnation raw layouts', as
   }
 })
 
-test('a tail from another boot is built again, and the old tables stay as they were', async () => {
-  const { append, directory, reader, state, view } = fixture()
-  append('seed', data(Array.from({ length: 80 }, (_, i) => message(i))))
-  const main = () => {
-    const db = new DatabaseSync(join(directory, 'session.sqlite'), {
-      readOnly: true
-    })
-    try {
-      return db.prepare('SELECT count(*) AS rows FROM message_tail_head').get()
-    } finally {
-      db.close()
+const slotPrefix = { 0: 'message_tail_', 1: 'message_tail_next_' }
+const slotTables = [
+  'message',
+  'checkpoint',
+  'payload',
+  'payload_ref',
+  'seek_metadata',
+  'open',
+  'head'
+]
+/** Leaves the index as an older Hyper did, in the session's own store. */
+const moveToMain = (directory: string, slot: 0 | 1) => {
+  const path = join(directory, derivedFileName)
+  const db = new DatabaseSync(join(directory, 'session.sqlite'))
+  db.prepare('ATTACH ? AS derived').run(path)
+  const active = db
+    .prepare(
+      "SELECT 1 FROM derived.sqlite_master WHERE name = 'message_tail_slot'"
+    )
+    .get()
+    ? db.prepare('SELECT active FROM derived.message_tail_slot').get()?.[
+        'active'
+      ]
+    : 0
+  const from = slotPrefix[active === 1 ? 1 : 0]
+  const to = slotPrefix[slot]
+  for (const table of slotTables) {
+    const schemas = db
+      .prepare(
+        'SELECT name, sql FROM derived.sqlite_master WHERE tbl_name = ? AND sql IS NOT NULL ORDER BY type DESC'
+      )
+      .all(from + table)
+    if (schemas.length === 0) continue
+    for (const { name, sql } of schemas) {
+      const target = String(name).replace(from, to)
+      const known = db
+        .prepare('SELECT 1 FROM main.sqlite_master WHERE name = ?')
+        .get(target)
+      if (known === undefined) db.exec(String(sql).replaceAll(from, to))
     }
+    db.exec(
+      `INSERT INTO main.${to}${table} SELECT * FROM derived.${from}${table}`
+    )
   }
-  const expected = await reader().read(view(), 5, {})
-  expect(state()).toBeDefined()
-  expect(main()).toEqual({ rows: 0 })
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS main.message_tail_slot (
+      id INTEGER PRIMARY KEY, active INTEGER NOT NULL, retired INTEGER
+    );
+    INSERT OR REPLACE INTO main.message_tail_slot VALUES (1, ${slot}, NULL);
+    DETACH derived
+  `)
+  db.close()
+  rmSync(path)
+}
+const clearMain = (directory: string) => {
+  const db = new DatabaseSync(join(directory, 'session.sqlite'))
+  db.exec('DELETE FROM message_tail_head; DELETE FROM message_tail_next_head')
+  db.close()
+}
+const restart = (directory: string) => {
   const db = new DatabaseSync(join(directory, derivedFileName))
   db.exec("UPDATE derived_mark SET boot = 'another'")
   db.close()
+}
+
+test('a tail from another boot is built again', async () => {
+  const { append, directory, reader, state, view } = fixture()
+  append('seed', data(Array.from({ length: 80 }, (_, i) => message(i))))
+  const expected = await reader().read(view(), 5, {})
+  expect(state()).toBeDefined()
+  restart(directory)
   expect(state()).toBeUndefined()
   await expect(reader().read(view(), 5, {})).resolves.toEqual(expected)
   expect(state()).toBeDefined()
 })
+
+test('after a restart only the rows since the saved copy are folded', async () => {
+  const { append, directory, host, reader, state, view } = fixture()
+  append('seed', data(Array.from({ length: 1_100 }, (_, i) => message(i))))
+  const tail = reader()
+  tail.committed(sessionId)
+  await expect
+    .poll(() => existsSync(join(directory, savedCopyName)), { timeout: 10_000 })
+    .toBe(true)
+  await tail.close()
+  const saved = state()!
+  expect(saved.cursor).toBeGreaterThan(1_024)
+
+  append(
+    'later',
+    data(Array.from({ length: 70 }, (_, i) => message(2_000 + i)))
+  )
+  restart(directory)
+  expect(state()).toEqual(saved)
+  const pages = vi.spyOn(host, 'messageTailPages')
+  const page = await reader().read(view(), 5, {})
+  expect(pages.mock.calls.every(([, after]) => Number(after) >= 1_000)).toBe(
+    true
+  )
+  expect(state()!.cursor).toBeGreaterThan(saved.cursor)
+
+  // The same page from an index built from nothing.
+  for (const name of [derivedFileName, savedCopyName])
+    rmSync(join(directory, name))
+  expect(state()).toBeUndefined()
+  await expect(reader().read(view(), 5, {})).resolves.toEqual(page)
+})
+
+test('a page read brings an index that is far behind up to date', async () => {
+  const { append, directory, reader, state, view } = fixture()
+  append('seed', data(Array.from({ length: 80 }, (_, i) => message(i))))
+  await reader().read(view(), 5, {})
+  moveToMain(directory, 0)
+  append(
+    'later',
+    data(Array.from({ length: 600 }, (_, i) => message(2_000 + i)))
+  )
+  const tail = reader()
+  const page = await tail.readPrepared(view(), 5, {})
+  expect(page).not.toBeNull()
+  await expect
+    .poll(() => state()?.cursor ?? 0, { timeout: 10_000 })
+    .toBeGreaterThan(600)
+  await tail.close()
+})
+
+test.each([
+  0, 1
+] as const)('the tables of an older Hyper in slot %i answer until they are copied', async slot => {
+  const { append, directory, host, reader, state, view } = fixture()
+  append('seed', data(Array.from({ length: 1_100 }, (_, i) => message(i))))
+  const page = await reader().read(view(), 5, {})
+  const head = state()!
+  moveToMain(directory, slot)
+  expect(state()).toBeUndefined()
+
+  const snapshot = view()
+  await expect(reader().readPrepared(snapshot, 5, {})).resolves.toEqual(page)
+  expect(state()).toBeUndefined()
+
+  // Every batch is its own use of the store, as when a read parks the copy.
+  let batches = 1
+  while (
+    host.withRecent(sessionId, store => store.messageTailIndex().copyFromMain())
+  ) {
+    batches++
+    expect(state()).toBeUndefined()
+  }
+  expect(batches).toBeGreaterThan(1)
+  expect(state()).toEqual(head)
+  await expect(reader().readPrepared(snapshot, 5, {})).resolves.toEqual(page)
+})
+
+test('a build starts from the tables of an older Hyper', async () => {
+  const { append, directory, host, reader, state, view } = fixture()
+  append('seed', data(Array.from({ length: 1_100 }, (_, i) => message(i))))
+  await reader().read(view(), 5, {})
+  const head = state()!
+  moveToMain(directory, 1)
+  // A partial copy from before a crash is cleared first.
+  host.withRecent(sessionId, store => store.messageTailIndex().copyFromMain())
+  append(
+    'later',
+    data(Array.from({ length: 70 }, (_, i) => message(2_000 + i)))
+  )
+  const pages = vi.spyOn(host, 'messageTailPages')
+  const page = await reader().read(view(), 5, {})
+  expect(pages.mock.calls.every(([, after]) => Number(after) >= 1_000)).toBe(
+    true
+  )
+  expect(state()!.cursor).toBeGreaterThan(head.cursor)
+  clearMain(directory)
+  rmSync(join(directory, derivedFileName))
+  await expect(reader().read(view(), 5, {})).resolves.toEqual(page)
+})
+
+test('a copy cut off by SIGKILL never changes what is read', async () => {
+  const { append, directory, reader, state, view } = fixture()
+  append('seed', data(Array.from({ length: 1_100 }, (_, i) => message(i))))
+  const page = await reader().read(view(), 5, {})
+  const head = state()!
+  const script = fileURLToPath(
+    new URL('./saved-copy-kill.fixture.ts', import.meta.url)
+  )
+  let cutOff = 0
+  for (let round = 0; round < 20 && cutOff < 3; round++) {
+    const child = fork(script, [directory], { execArgv: [] })
+    const exited = once(child, 'exit')
+    try {
+      await once(child, 'message')
+      await sleep(round * 3)
+    } finally {
+      child.kill('SIGKILL')
+      await exited
+    }
+    if (existsSync(join(directory, `${savedCopyName}.tmp`))) cutOff++
+    restart(directory)
+    expect(state()).toEqual(head)
+    await expect(reader().read(view(), 5, {})).resolves.toEqual(page)
+  }
+  expect(cutOff).toBeGreaterThan(0)
+}, 120_000)
 
 test('a suspended repair retries checkpoint work with backoff', async () => {
   const { append, host, reader, state } = fixture()

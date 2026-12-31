@@ -2135,6 +2135,15 @@ export class DurableSessionStore<Body extends JsonValue> {
     return new MessageTailStore(this.db, undefined, this.derived.db)
   }
 
+  /** Saves a copy of the derived file when its last one has fallen behind. */
+  saveIndexCopy(): Promise<void> | undefined {
+    if (!existsSync(join(this.directory, derivedFileName))) return undefined
+    const head = this.messageTailIndex().seekMetadata(0)
+    return head === undefined
+      ? undefined
+      : this.derived?.saveCopy(`${head.logic} ${head.epoch}`, head.cursor)
+  }
+
   /** What to throw for an error met while reading or writing the index. */
   indexFailure(error: unknown): unknown {
     return this.derived === undefined ? error : this.derived.failure(error)

@@ -13,7 +13,11 @@ import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { expect, onTestFinished, test } from 'vitest'
 import { bootId, prepareBootId } from '../../platform/boot-id.js'
-import { derivedFileName, openDerivedFile } from '../derived-file.js'
+import {
+  derivedFileName,
+  openDerivedFile,
+  savedCopyName
+} from '../derived-file.js'
 import { UnreadableMessageTail } from '../message-tail-release.js'
 
 const folder = () => {
@@ -186,4 +190,112 @@ test("an error that is not this file's damage is passed on", () => {
   expect(file.failure(damage)).toBe(damage)
   const other = new Error('no')
   expect(file.failure(other)).toBe(other)
+})
+
+const save = async (directory: string, index: string, through: number) => {
+  const file = openDerivedFile(directory, 1_000)
+  try {
+    const saving = file.saveCopy(index, through)
+    await saving
+    return saving !== undefined
+  } finally {
+    file.close()
+  }
+}
+const restart = (path: string) => {
+  const db = new DatabaseSync(path)
+  db.exec("UPDATE derived_mark SET boot = 'another'")
+  db.close()
+}
+
+test('a copy is saved only for a new index or after more than 1,024 rows', async () => {
+  const { directory } = folder()
+  expect(await save(directory, 'a', 1_024)).toBe(false)
+  expect(existsSync(join(directory, savedCopyName))).toBe(false)
+  expect(await save(directory, 'a', 1_025)).toBe(true)
+  expect(await save(directory, 'a', 2_049)).toBe(false)
+  expect(await save(directory, 'a', 2_050)).toBe(true)
+  expect(await save(directory, 'b', 2_050)).toBe(true)
+  expect(await save(directory, 'b', 2_050)).toBe(false)
+  expect(existsSync(join(directory, `${savedCopyName}.tmp`))).toBe(false)
+})
+
+test('after another boot the file starts from its saved copy, every time', async () => {
+  const { directory, path } = folder()
+  mark(directory)
+  await save(directory, 'a', 5_000)
+  for (let boot = 0; boot < 2; boot++) {
+    use(directory, db => db.exec('DELETE FROM message_tail_open'))
+    restart(path)
+    expect(kept(directory)).toBe(true)
+  }
+  // The new file knows what its copy holds.
+  expect(await save(directory, 'a', 5_000)).toBe(false)
+})
+
+test.each([
+  {
+    copy: 'cut short',
+    apply: (_: string, saved: string) => truncateSync(saved, 5_000)
+  },
+  {
+    copy: 'no database',
+    apply: (_: string, saved: string) => writeFileSync(saved, 'x'.repeat(8_192))
+  },
+  {
+    copy: 'of another format',
+    apply: (_: string, saved: string) => {
+      const db = new DatabaseSync(saved)
+      db.exec('UPDATE derived_mark SET format = 99')
+      db.close()
+    }
+  },
+  {
+    copy: 'of a session store since replaced',
+    apply: (directory: string) => {
+      const store = join(directory, 'session.sqlite')
+      copyFileSync(store, `${store}.copy`)
+      renameSync(`${store}.copy`, store)
+    }
+  }
+])('a saved copy $copy is not used', async ({ apply }) => {
+  const { directory, path } = folder()
+  mark(directory)
+  await save(directory, 'a', 5_000)
+  apply(directory, join(directory, savedCopyName))
+  restart(path)
+  expect(kept(directory)).toBe(false)
+  mark(directory)
+  expect(kept(directory)).toBe(true)
+  expect(await save(directory, 'a', 5_000)).toBe(true)
+})
+
+test('damage that came from the saved copy drops the copy too', async () => {
+  const { directory, path } = folder()
+  use(directory, db => {
+    db.exec('BEGIN')
+    for (let cursor = 1; cursor < 200; cursor++)
+      db.prepare(
+        'INSERT INTO message_tail_checkpoint VALUES (?, ?, zeroblob(3000))'
+      ).run(cursor, cursor)
+    db.exec('COMMIT')
+  })
+  await save(directory, 'a', 5_000)
+  const saved = join(directory, savedCopyName)
+  const bytes = readFileSync(saved)
+  bytes.fill(0xff, 40_960, 400_000)
+  writeFileSync(saved, bytes)
+  restart(path)
+  const sum = 'SELECT sum(length(value)) AS bytes FROM message_tail_checkpoint'
+  const file = openDerivedFile(directory, 1_000)
+  let met: unknown
+  try {
+    file.db.prepare(sum).get()
+  } catch (error) {
+    met = error
+  }
+  expect(file.failure(met)).toBeInstanceOf(UnreadableMessageTail)
+  file.close()
+  expect(use(directory, db => db.prepare(sum).get())).toEqual({ bytes: null })
+  expect(existsSync(saved)).toBe(false)
 })

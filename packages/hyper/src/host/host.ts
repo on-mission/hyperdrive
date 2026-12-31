@@ -463,6 +463,17 @@ export const createKeeperHost = (options: KeeperHostOptions) => {
         reader.close()
       }
     },
+    /** The caller keeps the session's folder in place until this settles. */
+    async saveIndexCopy(sessionId: SessionId): Promise<void> {
+      const root = files.open(sessionId)
+      try {
+        await root.saveIndexCopy()
+      } catch (error) {
+        throw root.indexFailure(error)
+      } finally {
+        root.close()
+      }
+    },
     /** The derived turn index lives in the session's root store: it outlasts replacements. */
     readTurnIndexRow: (sessionId: SessionId, id: number): unknown =>
       files.withIndex(sessionId, store => store.turnIndexRow(id)),

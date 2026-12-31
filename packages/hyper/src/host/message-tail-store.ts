@@ -1,5 +1,5 @@
 import { existsSync } from 'node:fs'
-import type { DatabaseSync } from 'node:sqlite'
+import type { DatabaseSync, SQLOutputValue } from 'node:sqlite'
 import { deserialize, serialize } from 'node:v8'
 import type { SharedProjectionCheckpoint } from '../events/projection.js'
 import { rowEndSequence } from '../events/sequence.js'
@@ -98,6 +98,9 @@ const prefixes = {
 const prefix = (slot: MessageTailSlot) => prefixes[slot]
 const trimRows = 128
 const retirementSqlMs = 14
+// One batch of an older index copied into the derived file.
+const copyRows = 1024
+const copyBytes = 512 * 1024
 
 const tableExists = (db: DatabaseSync, name: string): boolean =>
   db
@@ -155,6 +158,101 @@ export class MessageTailStore {
     const store = new MessageTailStore(this.main, slot, this.tail)
     store.saveTimes = this.saveTimes
     return store
+  }
+
+  /**
+   * The slot to read message pages from. The tables of an older Hyper answer
+   * until the derived file has an index.
+   */
+  readable(): MessageTailStore {
+    if (this.tail === this.main || this.hasHead()) return this
+    const old = this.inMain()
+    return old.hasHead() ? old : this
+  }
+
+  /**
+   * Copies one batch of an older Hyper's index into this empty slot and
+   * returns whether there is more. The head goes last, with the other rows
+   * that make the index visible, so a partial copy is never read. A later
+   * call goes on after the rows already here.
+   */
+  copyFromMain(): boolean {
+    const old = this.inMain()
+    const tables = [
+      ['message', 'number'],
+      ['checkpoint', 'cursor'],
+      ['payload', 'rowid'],
+      ['payload_ref', 'cursor'],
+      ['seek_metadata', 'key']
+    ] as const
+    let more = false
+    let bytes = 0
+    let count = 0
+    this.transaction(() => {
+      const insert = (
+        target: string,
+        row: Record<string, SQLOutputValue>
+      ): void => {
+        const names = Object.keys(row)
+        this.db
+          .prepare(
+            `INSERT OR REPLACE INTO ${target} (${names.join(', ')}) VALUES (${names.map(() => '?').join(', ')})`
+          )
+          .run(...Object.values(row))
+      }
+      const copy = (table: string, key: string, first: number): boolean => {
+        const source = prefix(old.slot) + table
+        const target = prefix(this.slot) + table
+        if (!tableExists(this.main, source)) return false
+        if (!this.exists(target))
+          for (const { sql } of this.main
+            .prepare(
+              'SELECT sql FROM sqlite_master WHERE tbl_name = ? AND sql IS NOT NULL ORDER BY type DESC'
+            )
+            .all(source))
+            this.db.exec(
+              String(sql).replaceAll(prefix(old.slot), prefix(this.slot))
+            )
+        const last = this.db
+          .prepare(
+            `SELECT max(${key}) AS last FROM ${target} WHERE ${key} >= ?`
+          )
+          .get(first)?.['last']
+        const rows = this.main
+          .prepare(
+            `SELECT ${key === 'rowid' ? 'rowid AS rowid, ' : ''}* FROM ${source} WHERE ${key} > ? ORDER BY ${key} LIMIT ${copyRows}`
+          )
+          .iterate(last == null ? first - 1 : Number(last))
+        for (const row of rows) {
+          const values = Object.values(row)
+          insert(target, row)
+          for (const value of values)
+            if (value instanceof Uint8Array) bytes += value.byteLength
+          if (++count >= copyRows || bytes >= copyBytes) return true
+        }
+        return false
+      }
+      for (const [table, key] of tables) {
+        // Key 0 of the metadata says the index is current.
+        const first = table === 'seek_metadata' ? 1 : -2
+        if (!copy(table, key, first)) continue
+        more = true
+        return
+      }
+      for (const [table, key, value] of [
+        ['seek_metadata', 'key', 0],
+        ['open', 'id', 1],
+        ['head', 'id', 1]
+      ] as const) {
+        const source = prefix(old.slot) + table
+        if (!tableExists(this.main, source)) continue
+        const row = this.main
+          .prepare(`SELECT * FROM ${source} WHERE ${key} = ?`)
+          .get(value)
+        if (row !== undefined) insert(prefix(this.slot) + table, row)
+      }
+    })
+    return more
   }
 
   /** The tables in the root store, message slots of an older Hyper included. */

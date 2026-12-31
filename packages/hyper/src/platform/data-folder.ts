@@ -20,6 +20,7 @@ const deletedPrefix = '.deleted.'
  *   sessions/<id>/session.sqlite  durable session records
  *   sessions/<id>/derived.sqlite  what is built from them; safe to delete
  *                                while no host is running
+ *   sessions/<id>/derived.saved.sqlite  its copy for after a restart; the same
  *   sessions/.deleted.<id>.<n>/  a deleted session's folder, renamed here
  *                                first and swept when a manager opens
  *   deleted-sessions.jsonl       the vendor sessions of deleted sessions

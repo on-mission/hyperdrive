@@ -65,6 +65,7 @@ type Host = Pick<
   | 'messageTailPages'
   | 'messageTailSourcePath'
   | 'readHistory'
+  | 'saveIndexCopy'
   | 'withRecent'
   | 'withRecentReader'
 >
@@ -522,6 +523,50 @@ export const createMessageTail = (
     index(id, store => store.at(retired).finishRetirement())
   }
 
+  /** Sessions whose copy of the old tables has begun in this process. */
+  const copyingOld = new Set<SessionId>()
+  /** Starts an empty index from the tables an older Hyper left, if they hold. */
+  const copyOldIndex = async (
+    view: HistorySnapshot,
+    pause: () => Promise<void>
+  ) => {
+    const id = view.sessionId
+    const holds = await host.withRecentReader(id, async store => {
+      const old = store.readable()
+      return old !== store && validHead(view, await readableHead(old, pause))
+    })
+    if (!holds) return
+    await pause()
+    if (!copyingOld.has(id)) {
+      // Rows without a head can come from an index that was dropped.
+      const slot = index(id, store => store.slot)
+      await clearRows(id, slot, pause)
+      copyingOld.add(id)
+    }
+    while (index(id, store => store.copyFromMain())) {
+      await backgroundTurn()
+      await pause()
+    }
+    copyingOld.delete(id)
+  }
+
+  /** A copy that survives a power loss, made while the session is quiet. */
+  const saveCopy = async (id: SessionId): Promise<void | 'idle'> => {
+    if (closed || tailRequested.has(id)) return
+    if (!jobs.isQuiet(id)) return 'idle'
+    jobs.check(id)
+    try {
+      await host.saveIndexCopy(id)
+    } catch (error) {
+      // The working file is unharmed, and the next quiet moment tries again.
+      if (!closed)
+        report(
+          `Could not save a copy of the message tail: ${String(error)}`,
+          id
+        )
+    }
+  }
+
   const heldReleases = Symbol('typed release coverage held by an approval')
   const staleReleaseCoverage = Symbol('stale typed release coverage')
   const deprioritizeReleases = Symbol('defer typed release coverage')
@@ -614,6 +659,7 @@ export const createMessageTail = (
       })
       slice?.end('selectSlot')
       slice = undefined
+      if (!indexReleases) await copyOldIndex(view, pause)
       const selection = await host.withRecentReader(id, async store => {
         if (indexReleases) {
           const typed = store.at(releaseCoverageSlot)
@@ -1201,7 +1247,7 @@ export const createMessageTail = (
     }
     const wanted = releaseRequests.get(id)
     if (!tailRequested.has(id) && wanted?.state !== 'queued')
-      return runSweep(id)
+      return runSweep(id) ?? saveCopy(id)
     const previous = views.get(id) ?? releaseViews.get(id)
     const timing = timedStoreWork?.(
       'message-tail-snapshot',
@@ -1336,7 +1382,7 @@ export const createMessageTail = (
     }
     if (retryOrdinary) throw retryHistoryJob
     if (ordinary !== undefined) return ordinary
-    return runSweep(id)
+    return runSweep(id) ?? saveCopy(id)
   }
 
   function runSweep(id: SessionId): 'idle' | 'again' | void {
@@ -2122,8 +2168,11 @@ export const createMessageTail = (
     const reading = view.reading ?? foregroundRead()
     view = { ...view, reading }
     let slot: MessageTailSlot | undefined
-    async function capture(store: MessageTailStore) {
+    let old = false
+    async function capture(index: MessageTailStore) {
+      const store = index.readable()
       slot = store.slot
+      old = store !== index
       if (!store.hasHead()) return null
       const published = store.open(view.version)
       const metadata = store.seekMetadata(0)
@@ -2139,6 +2188,10 @@ export const createMessageTail = (
           through - metadata.cursor > maxUnindexedRows)
       )
         return null
+      // After a restart the index can be far behind with no commit to move it,
+      // and every read would fold the same rows again.
+      if (metadata !== undefined && through - metadata.cursor >= freshnessRows)
+        request(id)
       let captured: MessageTailHead | undefined
       const loadHead = async (): Promise<MessageTailHead> => {
         if (captured !== undefined) return captured
@@ -2195,12 +2248,14 @@ export const createMessageTail = (
         assertOpen()
         endPhase?.()
         endPhase = beginPhase?.('checkpoint')
-        range = await host.withRecentReader(id, async store => {
+        range = await host.withRecentReader(id, async index => {
+          const store = index.readable()
           const stillPublished = () =>
             store.isActive() &&
             store.hasHead() &&
             store.generation() === generation
-          if (store.slot !== slot || !stillPublished()) return null
+          if (store.slot !== slot || (store !== index) !== old) return null
+          if (!stillPublished()) return null
           const located = await locate(
             withSuffix(store, head, messages),
             head.messages,
@@ -2251,7 +2306,8 @@ export const createMessageTail = (
     after: string,
     newerThan?: number
   ) =>
-    host.withRecentReader(view.sessionId, async store => {
+    host.withRecentReader(view.sessionId, async index => {
+      const store = index.readable()
       if (!store.hasHead()) return undefined
       const { turn } = view.reading ?? foregroundRead()
       const through = view.through ?? view.historyRevision
@@ -2376,6 +2432,7 @@ export const createMessageTail = (
     forget(id: SessionId) {
       seen.delete(id)
       observedSlots.delete(id)
+      copyingOld.delete(id)
       jobs.forget(id)
       releaseRequests.delete(id)
       releaseViews.delete(id)
