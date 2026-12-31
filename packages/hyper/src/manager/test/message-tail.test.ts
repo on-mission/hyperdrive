@@ -57,6 +57,17 @@ import { fixtureDefinition } from '../../test/fake-provider.js'
 import { createTestSessionManager } from '../../test/session-manager.js'
 import { createMessageTail } from '../message-tail.js'
 
+/**
+ * The most thread CPU one bounded slice may take. GitHub's Windows and Intel
+ * Mac runners are several times slower; a slice that grew with the history
+ * would still be far over either bound.
+ */
+const sliceCpuMs =
+  process.platform === 'win32' ||
+  (process.platform === 'darwin' && process.arch === 'x64')
+    ? 120
+    : 35
+
 const item = (id: string, event: object) => makeEntry(sessionId, event, id, 1)
 const data = (entries: readonly ReturnType<typeof item>[]): JsonValue[] =>
   JSON.parse(JSON.stringify(entries)) as JsonValue[]
@@ -1904,7 +1915,7 @@ test('root idle sweep parks and deletes legacy orphans in small yielded batches'
     const start = process.threadCpuUsage()
     const result = work()
     const elapsed = process.threadCpuUsage(start)
-    expect((elapsed.user + elapsed.system) / 1000).toBeLessThan(35)
+    expect((elapsed.user + elapsed.system) / 1000).toBeLessThan(sliceCpuMs)
     return result
   }
   const cleared = vi
@@ -1975,7 +1986,7 @@ test('root idle sweep parks and deletes legacy orphans in small yielded batches'
     expect(sweptRows.mock.calls.length).toBeGreaterThan(
       cleared.mock.calls.length
     )
-    expect(longest).toBeLessThan(35)
+    expect(longest).toBeLessThan(sliceCpuMs)
     expect(
       db
         .prepare(
