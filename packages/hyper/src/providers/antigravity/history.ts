@@ -104,21 +104,25 @@ export const antigravityHistoryRoots = async (
     }
   }
   const found = new Set<string>()
+  // The home folder can be reached through a link, or spelled another way
+  // than the disk does (a Windows short name, another letter case).
+  const realHome = await realpath(home).catch(() => resolve(home))
   for (const root of roots) {
     const absolute = resolve(expandHome(root, home))
     let canonical = absolute
     try {
       canonical = await realpath(absolute)
+      // Default roots are fixed locations in the home folder, not invitations
+      // to follow a link elsewhere.
+      if (
+        !configured?.length &&
+        defaults.includes(root) &&
+        canonical !== join(realHome, relative(home, root))
+      )
+        continue
     } catch {
       /* Missing root. */
     }
-    // Default roots are fixed locations, not invitations to follow a link elsewhere.
-    if (
-      !configured?.length &&
-      defaults.includes(root) &&
-      canonical !== absolute
-    )
-      continue
     let selected = canonical
     try {
       const conversations = join(canonical, 'conversations')
