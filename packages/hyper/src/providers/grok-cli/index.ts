@@ -64,7 +64,7 @@ const support = {
   vendorTools: {
     changeable: true,
     helpers: ['leave'],
-    questions: ['leave'],
+    questions: ['leave', 'off'],
     memory: ['leave', 'off']
   }
 } satisfies ProviderSupport

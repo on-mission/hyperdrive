@@ -111,6 +111,7 @@ export const createLaunchSpec =
     home?: string
   }): ProviderAgent<State, Body>['launchSpec'] =>
   input => {
+    const vendorTools = record(input.settings['vendorTools'])
     const explicit =
       text(input.settings['executablePath']) ?? options.executable
     return ToolSocket.launch(
@@ -123,8 +124,9 @@ export const createLaunchSpec =
         args: launchArgs(input.settings, false, hostToolAllows(input.tools)),
         env: {
           ...strippedEnvironment(input.settings, options.home),
-          ...(record(input.settings['vendorTools'])?.['memory'] === 'off'
-            ? { GROK_MEMORY: '0' }
+          ...(vendorTools?.['memory'] === 'off' ? { GROK_MEMORY: '0' } : {}),
+          ...(vendorTools?.['questions'] === 'off'
+            ? { GROK_ASK_USER_QUESTION: '0' }
             : {})
         },
         cwd: input.folder,

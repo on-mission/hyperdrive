@@ -459,10 +459,13 @@ test.each([
 test.each([
   'new',
   'resume'
-] as const)('memory off reaches the Grok %s process', async mode => {
+] as const)('memory off and questions off reach the Grok %s process', async mode => {
   const input = {
     ...common,
-    settings: { ...settings, vendorTools: { memory: 'off' } }
+    settings: {
+      ...settings,
+      vendorTools: { memory: 'off', questions: 'off' }
+    }
   }
   const launch = await provider.agent.launchSpec(
     mode === 'new'
@@ -470,6 +473,7 @@ test.each([
       : { ...input, mode, resume: { vendorSessionId: 'old' }, body: null }
   )
   expect(launch.env['GROK_MEMORY']).toBe('0')
+  expect(launch.env['GROK_ASK_USER_QUESTION']).toBe('0')
 })
 
 test('only host tools declared allow get Grok’s own allow rule, one per tool', async () => {
