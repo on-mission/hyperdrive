@@ -45,7 +45,8 @@ import {
   type streamDropSchema,
   type streamEndSchema,
   type streamFailureSchema,
-  type streamPositionSchema
+  type streamPositionSchema,
+  unreadableRequest
 } from './wire.js'
 
 /** A running server. `close()` stops serving. */
@@ -460,10 +461,7 @@ const handle = async (
     }
     const parsed = serveRequestSchema.safeParse(json)
     if (!parsed.success) {
-      throw new HyperFailure(
-        'invalid-request',
-        'The request could not be read.'
-      )
+      throw new HyperFailure('invalid-request', unreadableRequest)
     }
     seen.operation = parsed.data.operation
     seen.sessionId =
@@ -820,23 +818,18 @@ const dispatch = async (
       )
       return
     case 'answerApproval':
+    case 'answerApprovalWithContent': {
+      const { operation, ...input } = body
       writeSuccess(
         response,
-        body.operation,
-        await manager.answerApproval({
-          sessionId: body.sessionId,
-          approvalId: body.approvalId,
-          ...(body.choiceId === undefined
-            ? { response: body.response ?? null }
-            : {
-                choiceId: body.choiceId,
-                ...(body.note === undefined ? {} : { note: body.note }),
-                ...(body.content === undefined ? {} : { content: body.content })
-              }),
-          ...(body.commandId === undefined ? {} : { commandId: body.commandId })
-        })
+        operation,
+        // Fields that don't go together are the manager's to refuse.
+        await manager.answerApproval(
+          input as Parameters<SessionManager['answerApproval']>[0]
+        )
       )
       return
+    }
     case 'declineQuestion':
       writeSuccess(
         response,

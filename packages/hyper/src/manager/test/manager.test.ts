@@ -5050,6 +5050,43 @@ test.skipIf(keeperBinary === null)(
           content
         })
       ).rejects.toMatchObject({ kind: 'invalid-request' })
+      const everything = async () => {
+        const ids: string[] = []
+        await manager.read({ ...session, after: null, raw: true }, entry => {
+          ids.push(entry.id)
+        })
+        return ids
+      }
+      const before = await everything()
+      // Served, the same mixes are refused as here, and nothing is written.
+      const endpoint = await serveSessionManager(manager)
+      try {
+        const client = await connectSessionManager({
+          dataDirectory: options.dataDirectory
+        })
+        const response = { behavior: 'allow' }
+        for (const mixed of [
+          { response, content },
+          { response, choiceId: 'allow', content },
+          { response, choiceId: 'allow' },
+          { response, note: 'no' },
+          { choiceId: 'deny', content }
+        ]) {
+          const input = { ...session, approvalId, ...mixed } as Parameters<
+            typeof manager.answerApproval
+          >[0]
+          const local = await manager.answerApproval(input).catch(e => e)
+          const served = await client.answerApproval(input).catch(e => e)
+          expect(local).toMatchObject({ kind: 'invalid-request' })
+          expect(served).toMatchObject({
+            kind: 'invalid-request',
+            message: local.message
+          })
+        }
+      } finally {
+        await endpoint.close()
+      }
+      expect(await everything()).toEqual(before)
       const answer = {
         ...session,
         approvalId,

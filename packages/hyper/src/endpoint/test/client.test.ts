@@ -379,6 +379,52 @@ endpointTest(
 )
 
 endpointTest(
+  'an older endpoint is never sent an approval whose content it would drop',
+  async () => {
+    // The older request parser strips `content` from an answer.
+    const oldAnswer = z.object({
+      operation: z.literal('answerApproval'),
+      sessionId: z.string(),
+      approvalId: z.string(),
+      choiceId: z.string()
+    })
+    const parse = vi
+      .spyOn(serveRequestSchema, 'safeParse')
+      .mockImplementation(input => oldAnswer.safeParse(input))
+    const answerApproval = vi.fn<Manager['answerApproval']>(async () => ({
+      outcome: 'approved'
+    }))
+    try {
+      await withEndpoint(
+        { install: unused, cancelInstall: unused },
+        async client => {
+          const input = {
+            sessionId: 'session-1',
+            approvalId: 'approval-1',
+            choiceId: 'accept'
+          }
+          await expect(
+            client.answerApproval({ ...input, content: { name: 'Ada' } })
+          ).rejects.toMatchObject({
+            kind: 'invalid-request',
+            message: expect.stringContaining('older Hyper')
+          })
+          expect(answerApproval).not.toHaveBeenCalled()
+          await client.answerApproval(input)
+          expect(answerApproval.mock.calls).toEqual([[input]])
+        },
+        unused,
+        unused,
+        unused,
+        { answerApproval }
+      )
+    } finally {
+      parse.mockRestore()
+    }
+  }
+)
+
+endpointTest(
   'served errors retain conflict, uncertain delivery and too-old kind',
   async () => {
     const failures = [
