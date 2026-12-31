@@ -1,8 +1,13 @@
+import type { JsonObject } from '../../events/json.js'
 import type { JsonValue } from '../../events/values.js'
+
+const isObject = (value: unknown): value is JsonObject =>
+  value !== null && typeof value === 'object' && !Array.isArray(value)
 
 /** Map a request to public choices and the exact corresponding JSON-RPC results. */
 export function approval(method: string, params: Record<string, unknown>) {
   let results: JsonValue[] = []
+  let contentSchema: JsonObject | undefined
   if (method === 'item/commandExecution/requestApproval') {
     const decisions = Array.isArray(params['availableDecisions'])
       ? params['availableDecisions']
@@ -21,16 +26,15 @@ export function approval(method: string, params: Record<string, unknown>) {
     ]
   } else if (method === 'mcpServer/elicitation/request') {
     const schema = params['requestedSchema']
-    const noFields =
+    const form = params['mode'] === 'form' && isObject(schema) ? schema : null
+    const fields = form?.['properties']
+    if (form !== null && isObject(fields) && Object.keys(fields).length > 0)
+      contentSchema = form
+    const acceptsWithoutFields =
       params['mode'] === 'url' ||
-      (params['mode'] === 'form' &&
-        schema !== null &&
-        typeof schema === 'object' &&
-        !Array.isArray(schema) &&
-        Object.keys((schema as Record<string, unknown>)['properties'] ?? {})
-          .length === 0)
+      (form !== null && Object.keys(fields ?? {}).length === 0)
     results = [
-      ...(noFields ? [{ action: 'accept' }] : []),
+      ...(acceptsWithoutFields ? [{ action: 'accept' }] : []),
       { action: 'decline' },
       { action: 'cancel' }
     ]
@@ -106,10 +110,23 @@ export function approval(method: string, params: Record<string, unknown>) {
           })
     }
   })
-  return {
-    choices,
-    results: Object.fromEntries(
-      results.map((result, index) => [`decision-${index + 1}`, result])
-    )
-  }
+  const replies = Object.fromEntries(
+    results.map((result, index) => [`decision-${index + 1}`, result])
+  )
+  // A new id keeps the decline and cancel ids of an already recorded form.
+  if (contentSchema !== undefined)
+    return {
+      choices: [
+        {
+          id: 'accept',
+          origin: 'request',
+          effect: 'approve',
+          scope: 'once',
+          contentSchema
+        },
+        ...choices
+      ],
+      results: { ...replies, accept: { action: 'accept' } }
+    }
+  return { choices, results: replies }
 }
