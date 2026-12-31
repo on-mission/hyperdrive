@@ -31,7 +31,22 @@ export const createMessageTailSaver = () => {
   const request = async (message: unknown, transfer: ArrayBuffer[] = []) => {
     if (failure !== undefined) throw failure
     pending = Promise.withResolvers<Uint8Array | DecodeBatch>()
-    worker.postMessage(message, transfer)
+    try {
+      worker.postMessage(message, transfer)
+    } catch (error) {
+      // Some buffers can't be moved to another thread: Electron's SQLite
+      // BLOBs live outside its memory cage, and Node marks some untransferable.
+      // Send a copy instead.
+      if (
+        transfer.length === 0 ||
+        !(error instanceof Error) ||
+        error.name !== 'DataCloneError'
+      ) {
+        pending = undefined
+        throw error
+      }
+      worker.postMessage(message)
+    }
     try {
       return await pending.promise
     } finally {
