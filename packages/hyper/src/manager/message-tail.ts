@@ -86,6 +86,7 @@ const entryChunk = 128
 // far more than a checkpoint should write at once, and those spill early.
 const heldReleaseEntries = 4096
 const stagedSizeBatch = 128
+const maxPartialPayloads = 8
 let packedBuilderRunning = false
 const rawReleaseBytes = 256 * 1024
 const packedRangeBytes = 512 * 1024
@@ -325,8 +326,8 @@ export const createMessageTail = (
     incarnation: string | undefined
     /** The last entry with a written payload. */
     through: number
-    /** The one payload that is not completely written. */
-    partial: { seq: number; written: number } | undefined
+    /** Payloads up to there that are not completely written. */
+    partial: Set<number>
     /** Entries were written ahead of their checkpoint. */
     spilled: boolean
   }
@@ -709,7 +710,7 @@ export const createMessageTail = (
             epoch: view.epoch,
             incarnation: view.tail.incarnation,
             through: -1,
-            partial: undefined,
+            partial: new Set(),
             spilled: false
           })
         slice = timing?.start()
@@ -722,26 +723,25 @@ export const createMessageTail = (
         for (const { seq, offset, bytes, size } of payloads) {
           if (stagedRelease === undefined) break
           const written = offset + bytes.byteLength
-          const other = stagedRelease.partial
-          if (written === size) {
-            if (other?.seq === seq) stagedRelease.partial = undefined
-          } else {
-            // Only one can be tracked, so the next build starts over.
-            if (other !== undefined && other.seq !== seq)
-              stagedReleases.delete(id)
-            stagedRelease.partial = { seq, written }
-          }
+          if (written === size) stagedRelease.partial.delete(seq)
+          else stagedRelease.partial.add(seq)
           stagedRelease.through = Math.max(stagedRelease.through, seq)
         }
+        // Each stopped build can leave one more. The next one starts over then.
+        if ((stagedRelease?.partial.size ?? 0) > maxPartialPayloads)
+          stagedReleases.delete(id)
         payloads.length = 0
         payloadBytes = 0
       }
-      const releasesPublished = () => {
+      const releasesPublished = (cursor: number) => {
         payloadsWritten()
         releases.length = 0
         if (stagedRelease === undefined) return
-        stagedRelease.through = -1
-        stagedRelease.partial = undefined
+        // An earlier build can have written payloads past this point.
+        const through = rowEndSequence(cursor) ?? Infinity
+        for (const seq of stagedRelease.partial)
+          if (seq <= through) stagedRelease.partial.delete(seq)
+        if (stagedRelease.through <= through) stagedRelease.through = -1
         stagedRelease.spilled = false
       }
       // Entries come in order, so one batch of sizes at a time is enough.
@@ -1005,7 +1005,7 @@ export const createMessageTail = (
               slotRef !== undefined &&
               (slotRef.bytes ?? Infinity) <= rawReleaseBytes
             const staged = smallRaw ? undefined : stagedBytes(entry.seq)
-            const partial = stagedRelease?.partial?.seq === entry.seq
+            const partial = stagedRelease?.partial.has(entry.seq) === true
             if (smallRaw) {
               release.mode = 'raw'
               release.source = slotRef.row.position
@@ -1179,7 +1179,7 @@ export const createMessageTail = (
           slice = timing?.start()
           head = saved
           messages.length = 0
-          releasesPublished()
+          releasesPublished(saved.cursor)
           if (saved.savedCheckpoint === cursor) {
             replayBytes = bytes.byteLength
             replayWork = 0
@@ -1221,7 +1221,7 @@ export const createMessageTail = (
           publication(tail.cursor)
         )
       )
-      releasesPublished()
+      releasesPublished(tail.cursor)
       if (retire !== undefined) published(head)
       finishLayouts()
       slice?.phase('saveTail')

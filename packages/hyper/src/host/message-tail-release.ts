@@ -222,18 +222,34 @@ export class MessageTailReleases {
     ).run(seq, offset, bytes)
   }
 
-  /** How many bytes of each payload are staged, for the first ones in a range. */
-  payloadSizes(from: number, through: number, count: number) {
-    return this.prepare(`
-      SELECT seq, max(part) AS part, length(bytes) AS bytes
-      FROM message_tail_release_payload
-      WHERE seq >= ? AND seq <= ? GROUP BY seq ORDER BY seq LIMIT ?
+  /**
+   * How many bytes of each payload are staged, for the first ones in a range.
+   * Each takes two key lookups, however many chunks it has.
+   */
+  payloadSizes(
+    from: number,
+    through: number,
+    count: number
+  ): { seq: number; bytes: number }[] {
+    const next = this.prepare(`
+      SELECT seq FROM message_tail_release_payload
+      WHERE seq >= ? AND seq <= ? ORDER BY seq LIMIT 1
     `)
-      .all(from, through, count)
-      .map(row => ({
-        seq: Number(row['seq']),
-        bytes: Number(row['part']) + Number(row['bytes'])
-      }))
+    const last = this.prepare(`
+      SELECT part, length(bytes) AS bytes FROM message_tail_release_payload
+      WHERE seq = ? ORDER BY part DESC LIMIT 1
+    `)
+    const sizes: { seq: number; bytes: number }[] = []
+    let cursor = from
+    while (sizes.length < count) {
+      const row = next.get(cursor, through)
+      if (row === undefined) break
+      const seq = Number(row['seq'])
+      const chunk = last.get(seq)!
+      sizes.push({ seq, bytes: Number(chunk['part']) + Number(chunk['bytes']) })
+      cursor = seq + 1
+    }
+    return sizes
   }
 
   async payload(

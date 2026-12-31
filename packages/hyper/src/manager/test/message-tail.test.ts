@@ -4705,3 +4705,68 @@ test('typed coverage resumes a burst of released payloads larger than it holds i
     await tail.close()
   }
 })
+
+test('typed coverage finishes a partly written payload after publishing the rows before it', async () => {
+  const { append, reader, view, host } = fixture()
+  // One row short of a stable page, so nothing past row 0 can be saved yet.
+  for (let i = 1; i < pageRows - 1; i++) append(`row-${i}`, data([message(i)]))
+  append(
+    'large',
+    data([item('large', { type: 'notice', message: 'x'.repeat(700 * 1024) })])
+  )
+  expect(view().historyRevision).toBe(pageRows - 1)
+  const complete = Promise.withResolvers<void>()
+  const tail = reader(undefined, message => {
+    if (message.includes('state=complete')) complete.resolve()
+    if (message.startsWith('Could not')) complete.reject(new Error(message))
+  })
+  const calls: string[] = []
+  let parked = false
+  const stagePayloads = MessageTailStore.prototype.stageReleasePayloads
+  const payloads = vi
+    .spyOn(MessageTailStore.prototype, 'stageReleasePayloads')
+    .mockImplementation(function (this: MessageTailStore, parts) {
+      stagePayloads.call(this, parts)
+      const large = parts.filter(part => part.size > releasePayloadChunk)
+      calls.push(...large.map(part => `payload ${part.offset}`))
+      if (large.length > 0 && !parked) {
+        parked = true
+        append('completes-page', data([message(pageRows)]))
+        tail.committed(sessionId)
+      }
+    })
+  const save = MessageTailStore.prototype.save
+  const saves = vi
+    .spyOn(MessageTailStore.prototype, 'save')
+    .mockImplementation(function (this: MessageTailStore, head, ...rest) {
+      if (this.slot === releaseCoverageSlot) calls.push(`save ${head.cursor}`)
+      return save.call(this, head, ...rest)
+    })
+  try {
+    tail.requestReleases(view())
+    await complete.promise
+    // The retry published earlier rows before it came back to the payload.
+    const resumed = calls.indexOf(`payload ${releasePayloadChunk}`)
+    const published = calls
+      .slice(calls.indexOf('payload 0'), resumed)
+      .filter(call => call.startsWith('save'))
+    expect(published).not.toEqual([])
+    expect(calls.filter(call => call === 'payload 0')).toHaveLength(1)
+
+    const snapshot = view()
+    const canonical = createSequencedProjection(() =>
+      createSharedProjection(sessionId)
+    )
+    const expected = [...host.historyPages(snapshot)]
+      .flatMap(page => [...canonical.iterate({ ...snapshot, entries: page })])
+      .filter(entry => entry.type === 'notice')
+    expect(expected).toHaveLength(1)
+    expect(
+      await tail.readEntries(snapshot, 10, ['notice'], undefined, false)
+    ).toEqual({ entries: expected, older: false, newer: false })
+  } finally {
+    payloads.mockRestore()
+    saves.mockRestore()
+    await tail.close()
+  }
+})
