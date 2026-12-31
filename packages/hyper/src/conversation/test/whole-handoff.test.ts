@@ -7,7 +7,7 @@ import { activeParts, activeStartInSteps } from '../active.js'
 import { formatHandoffInSteps } from '../format-handoff.js'
 import { projectHistoryInPages } from '../history.js'
 import { TurnIndex } from '../turn-index.js'
-import { turnsFromEntries } from '../turns.js'
+import { turnsFromEntriesInSteps } from '../turns.js'
 import { wholeHandoff } from '../whole-handoff.js'
 import { finishWork } from '../work.js'
 import { entry } from './history-fixture.js'
@@ -89,14 +89,14 @@ const logOf = (seed: number): LogEntry[] =>
 const fromWholeLog = async (host: ReturnType<typeof hostFor>['host']) => {
   const log = await projectHistoryInPages(host, sessionId)
   const parts = [
-    ...turnsFromEntries(
+    ...turnsFromEntriesInSteps(
       log.entries,
       log.initialBindingId,
       log.definition,
       { sessionId },
       name
     )
-  ]
+  ].filter(part => part !== undefined)
   if (parts.length === 0) return undefined
   const index = TurnIndex.build(log.entries, log.initialBindingId)
   const positions = new Map(log.entries.map((entry, at) => [entry.id, at]))

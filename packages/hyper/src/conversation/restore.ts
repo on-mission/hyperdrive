@@ -35,7 +35,7 @@ import {
   readTurnWindow,
   turnOfMessage
 } from './turn-index-cache.js'
-import { type PreparedTurns, turnsFromEntries } from './turns.js'
+import { type PreparedTurns, turnsFromEntriesInSteps } from './turns.js'
 import { finishWork, finishWorkInSlices, sliceWork } from './work.js'
 
 /**
@@ -230,7 +230,7 @@ export const planRestore = (
             formatHandoffInSteps(
               activeParts(
                 [
-                  ...turnsFromEntries(
+                  ...turnsFromEntriesInSteps(
                     log,
                     initialBindingId,
                     handoffDefinition,
@@ -239,7 +239,7 @@ export const planRestore = (
                     false,
                     { above: cut.pivotTurn }
                   )
-                ],
+                ].filter(part => part !== undefined),
                 finishWork(
                   activeStartInSteps(log, prepared, { above: cut.pivotTurn })
                 )

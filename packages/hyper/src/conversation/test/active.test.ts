@@ -135,6 +135,42 @@ test.each([
   expect(built.omitted).toEqual([])
 })
 
+test('of several compactions in one turn, only what the harness said from the last one on is written', async () => {
+  const said = (id: string, message: string) =>
+    entry(id, { type: 'notice', kind: 'conversation-summary', message })
+  const during = (...added: LogEntry[]) =>
+    added.reduceRight((log, item) => inTurn(log, 5, item), turns(messages(6)))
+  const written = (...summary: string[]) =>
+    [
+      '[Turns]',
+      note,
+      ...summary.flatMap(text => ['[Summary by the harness]', text]),
+      turnText(5),
+      turnText(6),
+      end
+    ].join('\n')
+  const first = finish('c1', 5, { summary: 'b.txt: not yet.' })
+  const second = finish('c2', 5, { summary: 'b.txt: not yet, still.' })
+  const last = finish('c3', 5, { summary: 'b.txt: done.' })
+  const both = async (log: readonly LogEntry[]) => {
+    const { text } = await handedOver(log)
+    const { host } = await session(log)
+    const view = host.historySnapshot(sessionId)
+    expect(await wholeHandoff(host, view, name)).toBe(text)
+    return text
+  }
+  expect(await both(during(first, last))).toBe(written('b.txt: done.'))
+  expect(await both(during(first, said('n', 'Older.'), second, last))).toBe(
+    written('b.txt: done.')
+  )
+  // The last one gave no summary: what an earlier one said is out of date.
+  expect(await both(during(first, finish('c3', 5)))).toBe(written())
+  const after = await both(during(first, last, said('n', 'Newer.')))
+  expect(after).toContain('b.txt: done.')
+  expect(after).toContain('Newer.')
+  expect(after).not.toContain('not yet')
+})
+
 test('a conversation that never compacted is handed over within the limits', async () => {
   const log = turns(messages(100))
   const built = await handedOver(log)

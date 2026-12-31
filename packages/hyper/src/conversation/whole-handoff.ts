@@ -177,6 +177,7 @@ const handoffAt = async (
   const repeated = new Map<number, string>()
   const keyOf = textKeys()
   let active = emptyPointers(0)
+  const finishes = new Map<string, { at: number; said: boolean }>()
   let position = 0
   // A turn can start before its vendor id is known: the next entry carrying
   // one names it, whatever that entry is.
@@ -191,7 +192,14 @@ const handoffAt = async (
     for (const full of page.entries) {
       const pause = budget()
       if (pause !== undefined) await pause
+      const before = active.compacted
       active = advancePointers(active, full, position)
+      // One without a summary may hold no place here: it is after the last.
+      if (full.type === 'compaction.finished' && active.compacted !== before)
+        finishes.set(full.id, {
+          at: full.summary === undefined ? position - 1 : position,
+          said: full.summary !== undefined
+        })
       const key = textOf(full) === undefined ? full.id : keyOf(full.id)
       // An id names its last entry, so this one is no longer a turn's start.
       if (full.type !== 'turn.started') startedAt.delete(full.id)
@@ -214,7 +222,10 @@ const handoffAt = async (
         entry.type === 'session.restored'
       )
         marks.push(entry)
-      else if (entry.type === 'compaction.finished')
+      else if (
+        entry.type === 'compaction.finished' &&
+        entry.summary !== undefined
+      )
         harnessSummaries.push({ position: at, id: entry.id, loose: true })
       else if (summaryNotice(entry))
         harnessSummaries.push({
@@ -309,13 +320,18 @@ const handoffAt = async (
     placed.some(({ part }) => part.kind === 'turn' && part.id === mark.turn)
       ? mark
       : undefined
-  const said = harnessSummaries.findLast(({ id }) => id === compacted?.by)
-  // The compaction's own stands before the turns. Of the others, only the
+  const finish =
+    compacted === undefined ? undefined : finishes.get(compacted.by)
+  const compactedAt = finish?.at ?? -1
+  // The compaction's own stands before the turns. Of those after it, only the
   // newest one is written.
-  const own = said === undefined ? undefined : textFrom(said.id, said.position)
+  const own =
+    compacted !== undefined && finish?.said
+      ? textFrom(compacted.by, finish.at)
+      : undefined
   const harness = harnessSummaries.findLast(
     ({ loose, position }) =>
-      position !== said?.position &&
+      position > compactedAt &&
       (loose || facts.unattachedSummaries.has(position))
   )
   if (harness !== undefined)
@@ -353,21 +369,17 @@ const handoffAt = async (
       'The conversation changed while it was read.',
       { sessionId: view.sessionId }
     )
-  const start: Omit<ActiveStart, 'at'> | null =
+  const start: ActiveStart | null =
     compacted === undefined
       ? null
       : {
           turn: compacted.turn,
+          at: compactedAt,
           earlier: compacted.earlier,
           summary: own?.text
         }
   const { text } = await finishWorkInSlices(
-    formatHandoffInSteps(
-      activeParts(
-        placed.map(({ part }) => part),
-        start
-      )
-    ),
+    formatHandoffInSteps(activeParts(placed, start)),
     budget
   )
   return text

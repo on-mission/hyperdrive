@@ -68,19 +68,23 @@ export function* activeStartInSteps(
   const begun = index.turns.find(turn => turn.started === first?.id)
   if (begun === undefined) return null
   let pointers = emptyPointers(numberOf(begun.id) - 1)
+  const finishes = new Map<string, number>()
   for (const [row, entry] of entries.entries()) {
+    const before = pointers.compacted
     pointers = advancePointers(pointers, entry, row)
+    if (entry.type === 'compaction.finished' && pointers.compacted !== before)
+      finishes.set(entry.id, row)
     yield
   }
   const mark = lastMark(pointers.compacted, range)
-  const at = mark === undefined ? undefined : positions.get(mark.by)
-  if (mark === undefined || at === undefined) return null
-  const finished = entries.findLast(
-    entry => entry.id === mark.by && entry.type === 'compaction.finished'
-  )
+  const newest = entries.at(-1)
+  const end = newest === undefined ? undefined : positions.get(newest.id)
+  const row = mark === undefined ? undefined : finishes.get(mark.by)
+  if (mark === undefined || end === undefined || row === undefined) return null
+  const finished = entries[row]
   return {
     turn: mark.turn,
-    at,
+    at: end - (entries.length - 1) + row,
     earlier: mark.earlier,
     summary:
       finished?.type === 'compaction.finished' ? finished.summary : undefined
@@ -89,13 +93,15 @@ export function* activeStartInSteps(
 
 /**
  * The parts from `start` on, after what the harness said of the ones before.
+ * What it said before that compaction is behind it, also in the same turn.
  * `anchored` parts already begin after what the reader has seen.
  */
 export const activeParts = (
-  parts: readonly HandoffPart[],
-  start: Omit<ActiveStart, 'at'> | null,
+  placed: readonly { position: number; part: HandoffPart }[],
+  start: ActiveStart | null,
   anchored = false
 ): readonly HandoffPart[] => {
+  const parts = placed.map(({ part }) => part)
   if (start === null) return parts
   const { summary } = start
   const at = parts.findIndex(
@@ -119,11 +125,12 @@ export const activeParts = (
       earlier,
       summary: summary === undefined ? undefined : { text: summary }
     },
-    ...parts
+    ...placed
       .slice(at)
-      .filter(part =>
-        part.kind === 'harness-summary' ? part.text !== summary : !before(part)
+      .filter(({ position, part }) =>
+        part.kind === 'harness-summary' ? position > start.at : !before(part)
       )
+      .map(({ part }) => part)
   ]
 }
 
