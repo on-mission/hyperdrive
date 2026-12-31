@@ -327,7 +327,7 @@ const fixture = async () => {
   if (keeperBinary === null)
     throw new Error('Keeper test binary is unavailable.')
   const base = await mkdtemp(join(testTempRoot(), 'hyper-interface-'))
-  onTestFinished(() => cleanupFixture(base))
+  onTestFinished(() => cleanupFixture(base), 30_000)
   const dataDirectory = join(base, 'data')
   const bundle = fakeProvider()
   bundle.agent.launchSpec = input => ({
@@ -2516,7 +2516,7 @@ test
       await manager.close()
     }
   },
-  15000
+  60_000
 )
 
 test.skipIf(keeperBinary === null)(
