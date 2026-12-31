@@ -28,7 +28,7 @@ A harness is a program that runs an AI agent, such as Codex or Claude Code. Ever
 
 > Never ever redact or try to secure anything ever. Never ever ever never. We absolutely cannot be a middleman if we are tampering with what an agent gave us and not providing the real thing to the consumer.
 
-We don't redact, mask, rewrite, trim, drop, block or flag anything that passes through. Not secrets, not links, not huge files. The moment we change what an agent said, even once and even for a good reason, nobody building on Hyper can know what's real.
+We don't redact, mask, rewrite, trim, drop, block or flag anything that passes through. Not secrets, not links, not huge files. The moment we change what an agent said, even once and even for a good reason, nobody building on Hyper can know what's real. The one place Hyper shortens by default is the text it writes itself to hand a conversation to a new model (see [The active conversation](#the-active-conversation)); what the harness said is still stored and readable, whole.
 
 ## Security is not our job
 
@@ -118,6 +118,13 @@ Built-in providers get nothing that a stranger's provider can't have.
 - **"It works on our conversations" proves nothing.** Ours are already over 10 GB; others will be bigger.
 
 **Review check:** for every change that reads, replays, decodes or indexes history, state how its cost grows with the conversation's size. If any request path grows with the whole history rather than with what it returns, the change is wrong.
+
+## The active conversation
+
+**Hyper stores everything and changes nothing.** Work that needs what the agent knows uses the active conversation: what the harness still has in context since its last confirmed compaction. Reads start at the newest end and can always go back through everything, with the same calls. Hyper always says where the active conversation starts, never guesses it, and never hides or drops what came before.
+
+- **The boundary is a fact, not a guess.** It is the latest compaction the harness confirmed on the main conversation, or a switch, restore or summarize that started a new harness conversation. A harness that gives no signal has no boundary: the whole conversation is active.
+- **A handoff carries the active conversation.** It is the one place Hyper shortens by default: the active turns, with long messages and answers trimmed and the middle turns left out, plus the harness's own summary when it gave one. A consumer can pass its own limits or ask for all of it. A new model needs what the agent was working with, not everything that ever happened.
 
 ## What else Hyper will never do
 
