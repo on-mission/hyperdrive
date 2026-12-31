@@ -68,17 +68,17 @@ export const createFork = (
       (!insideReplacement && gates.isChanging(input.sessionId)) ||
       requestHoldsSession(live.requests.values()) ||
       live.store.state().activeTurnId !== null ||
-      (epoch !== undefined && history.epoch(input.sessionId) !== epoch) ||
-      (!insideReplacement &&
-        !unchangedSince({
-          history,
-          sessionId: input.sessionId,
-          incarnation: live.store.definition.incarnation,
-          expected: {
-            ...input.expected,
-            ...(epoch === undefined ? {} : { epoch })
-          }
-        }))
+      (insideReplacement
+        ? epoch !== undefined && history.epoch(input.sessionId) !== epoch
+        : !unchangedSince({
+            history,
+            sessionId: input.sessionId,
+            incarnation: live.store.definition.incarnation,
+            expected: {
+              ...input.expected,
+              ...(epoch === undefined ? {} : { epoch })
+            }
+          }))
     )
       return {
         refused: failure(
