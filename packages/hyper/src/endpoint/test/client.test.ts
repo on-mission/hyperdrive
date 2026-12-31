@@ -632,3 +632,53 @@ test('a read from a server that sends no history version has none: it is not cac
     serveResponseSchemas.readConversation.parse({ turns: [], items: [] })
   ).toEqual({ turns: [], items: [] })
 })
+
+endpointTest(
+  'an older endpoint never receives a history-copying fallback for an unseeded fork',
+  async () => {
+    const oldFork = z.object({
+      operation: z.literal('forkSession'),
+      sessionId: z.string(),
+      throughTurn: z.string().optional(),
+      ephemeral: z.boolean().optional()
+    })
+    const parse = vi
+      .spyOn(serveRequestSchema, 'safeParse')
+      .mockImplementation(
+        input =>
+          oldFork.safeParse(input) as ReturnType<
+            typeof serveRequestSchema.safeParse
+          >
+      )
+    const forkSession = vi.fn<Manager['forkSession']>(async () => ({
+      sessionId: 'child',
+      ephemeral: false
+    }))
+    try {
+      await withEndpoint(
+        { install: unused, cancelInstall: unused },
+        async client => {
+          const input = { sessionId: 'session-1' }
+          await expect(
+            client.forkSession({ ...input, copyHistory: false })
+          ).rejects.toMatchObject({
+            kind: 'invalid-request',
+            message: expect.stringContaining('older Hyper')
+          })
+          expect(forkSession).not.toHaveBeenCalled()
+          expect(parse.mock.calls[0]?.[0]).toMatchObject({
+            operation: 'forkSessionWithoutHistory'
+          })
+          await client.forkSession({ ...input, copyHistory: true })
+          expect(forkSession.mock.calls).toEqual([[input]])
+        },
+        unused,
+        unused,
+        unused,
+        { forkSession }
+      )
+    } finally {
+      parse.mockRestore()
+    }
+  }
+)

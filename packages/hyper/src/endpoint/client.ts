@@ -51,6 +51,7 @@ import {
 import { readEndpointFile } from './file.js'
 import {
   answerApprovalWithContentSchema,
+  forkSessionWithoutHistorySchema,
   type InstallFrame,
   installFrameSchema,
   type ServeRequest,
@@ -997,10 +998,31 @@ export const connectSessionManager = async (options: {
       return Catalogue.storedSelection(selection)
     },
     async forkSession(input) {
-      return call(
-        { operation: 'forkSession', ...input },
-        serveResponseSchemas.forkSession
+      const { copyHistory, ...fields } = input
+      if (copyHistory !== false)
+        return call(
+          { operation: 'forkSession', ...fields },
+          serveResponseSchemas.forkSession
+        )
+      const request = {
+        operation: 'forkSessionWithoutHistory' as const,
+        ...fields
+      }
+      const [error, result] = await tryit(() =>
+        call(request, serveResponseSchemas.forkSessionWithoutHistory)
+      )()
+      if (error === undefined) return result
+      if (
+        error instanceof HyperFailure &&
+        error.message === unreadableRequest &&
+        forkSessionWithoutHistorySchema.safeParse(request).success
       )
+        throw new HyperFailure(
+          'invalid-request',
+          'The session manager runs an older Hyper that cannot fork without copying history. No fork was requested.',
+          { sessionId: input.sessionId, cause: error }
+        )
+      throw error
     },
     async summarizeRange(input) {
       const { signal, ...fields } = input

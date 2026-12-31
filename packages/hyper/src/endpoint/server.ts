@@ -875,6 +875,16 @@ const dispatch = async (
         await manager.startSession(startFields(body))
       )
       return
+    case 'forkSessionWithoutHistory':
+      writeSuccess(
+        response,
+        body.operation,
+        await manager.forkSession({
+          ...omit(body, ['operation']),
+          copyHistory: false
+        })
+      )
+      return
     case 'forkSession':
       writeSuccess(
         response,

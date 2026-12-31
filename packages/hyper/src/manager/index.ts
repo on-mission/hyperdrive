@@ -4,6 +4,7 @@ import { join, resolve } from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
 import { tryit } from 'radash'
 import { compact } from '../conversation/compact.js'
+import { prepareForkIndex } from '../conversation/fork-index.js'
 import { Handoff } from '../conversation/handoff.js'
 import {
   createHistoryProjection,
@@ -2214,15 +2215,16 @@ const openSessionManager = async (
       if (pending?.epoch === epoch && canResume(pending.through))
         positionContinuations.delete(id)
     },
-    async (id, rebuild, checkBackground, checkpoint, forkCuts) => {
-      await extendTurnIndex(host, id, {
-        name: nameModel,
-        rebuild,
-        checkBackground,
-        repairRestoreIndex: true,
-        forkCuts,
-        checkpoint
-      })
+    async (id, rebuild, checkBackground, checkpoint, forkCuts, ordinary) => {
+      if (forkCuts) await prepareForkIndex(host, id, checkBackground)
+      if (ordinary)
+        await extendTurnIndex(host, id, {
+          name: nameModel,
+          rebuild,
+          checkBackground,
+          repairRestoreIndex: true,
+          checkpoint
+        })
     }
   )
   const savedSettings = (sessionId: string, value: unknown) => {

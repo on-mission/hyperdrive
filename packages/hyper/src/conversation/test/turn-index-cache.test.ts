@@ -9,13 +9,10 @@ import type {
   SessionDefinition
 } from '../../host/session-store.js'
 import type { Incarnation, SourceKey } from '../../keeper/record.js'
+import { indexedForkTurn, prepareForkIndex } from '../fork-index.js'
 import { eventId, projectHistory } from '../history.js'
 import { TurnIndex } from '../turn-index.js'
-import {
-  extendTurnIndex,
-  indexedForkTurn,
-  type TurnIndexHead
-} from '../turn-index-cache.js'
+import { extendTurnIndex, type TurnIndexHead } from '../turn-index-cache.js'
 import { turnFacts } from '../turns.js'
 import { turns } from './history-fixture.js'
 import {
@@ -117,25 +114,28 @@ test('fork cuts are keyed to the exact source version and survive an incremental
     epoch: 'fork-epoch',
     version: String(state.through) as ReturnType<typeof snapshot>['version']
   })
+  const rows = new Map<number, unknown>()
+  const cutHost = {
+    ...host,
+    readForkIndexRow: (_session: SessionId, id: number) => rows.get(id),
+    saveForkIndexRows: (
+      _session: SessionId,
+      batch: { id: number; value: unknown }[]
+    ) => {
+      for (const { id, value } of batch) rows.set(id, structuredClone(value))
+    }
+  }
   const id = TurnId.nth(2)
+  const lookup = () =>
+    indexedForkTurn(cutHost, host.historySnapshot(sessionId), id)
   state.through = events.length - 1
-  await extendTurnIndex(host, sessionId, { name, every: 2 })
-  expect(
-    indexedForkTurn(host, host.historySnapshot(sessionId), id)
-  ).toBeUndefined()
-  const work = { name, every: 2, forkCuts: true, checkBackground: () => {} }
-  await extendTurnIndex(host, sessionId, work)
-  expect(
-    indexedForkTurn(host, host.historySnapshot(sessionId), id)
-  ).toMatchObject({ completed: null })
+  expect(lookup()).toBeUndefined()
+  await prepareForkIndex(cutHost, sessionId, () => {})
+  expect(lookup()).toMatchObject({ completed: null })
   state.through = events.length
-  expect(
-    indexedForkTurn(host, host.historySnapshot(sessionId), id)
-  ).toBeUndefined()
-  await extendTurnIndex(host, sessionId, work)
-  expect(
-    indexedForkTurn(host, host.historySnapshot(sessionId), id)
-  ).toMatchObject({
+  expect(lookup()).toBeUndefined()
+  await prepareForkIndex(cutHost, sessionId, () => {})
+  expect(lookup()).toMatchObject({
     completed: eventId(definition.incarnation, events.at(-1)!.id),
     vendorTurnId: 'vendor-2',
     cursor: { entry: events.length, eventIndex: 0 }

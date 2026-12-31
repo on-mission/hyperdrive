@@ -1,12 +1,13 @@
 import { randomUUID } from 'node:crypto'
 import { z } from 'zod'
 import { createId, identifierSchema } from '../events/id.js'
-import { type LogEntry, logEntrySchema } from '../events/schema.js'
+import type { LogEntry } from '../events/schema.js'
 import { rowEndSequence } from '../events/sequence.js'
 import { TurnId } from '../events/turn-id.js'
 import type { SessionId } from '../events/values.js'
 import { HyperFailure, unsupportedByProvider } from '../failure.js'
 import type { createKeeperHost } from '../host/host.js'
+import { indexedForkTurn } from './fork-index.js'
 import {
   conversationChange,
   historyChange,
@@ -14,7 +15,6 @@ import {
   reportedForkEphemeral
 } from './history.js'
 import { TurnIndex } from './turn-index.js'
-import { indexedForkTurn } from './turn-index-cache.js'
 
 export const forkSessionInputSchema = z.object({
   sessionId: identifierSchema,
@@ -203,36 +203,13 @@ export const forkSession = async (
 type UnseededForkHost = Pick<
   ReturnType<typeof createKeeperHost>,
   | 'historySnapshot'
+  | 'forkHead'
   | 'sessionSnapshot'
   | 'boundedForkHistory'
-  | 'readTurnIndexRow'
+  | 'readForkIndexRow'
   | 'createSession'
   | 'unseededForkResume'
 > & { requestForkIndex?(id: SessionId): void }
-
-const sourceBinding = (
-  view: ReturnType<UnseededForkHost['historySnapshot']>,
-  forked: boolean
-): string => {
-  for (let i = view.segments.length - 1; i >= 0; i--) {
-    const row = view.segments[i]?.change
-    if (row?.type !== 'change') continue
-    const marker =
-      historyChange(row.change)?.event ??
-      logEntrySchema.safeParse(row.change).data
-    if (marker?.type === 'session.switched') return marker.to.bindingId
-    if (
-      marker?.type === 'session.restored' ||
-      marker?.type === 'session.compacted' ||
-      marker?.type === 'session.rebound'
-    )
-      return marker.toBindingId
-  }
-  return forked
-    ? view.sessionId
-    : (view.segments[0]?.bindings[0]?.definition.incarnation ??
-        view.definition.incarnation)
-}
 
 export const forkWithoutHistory = async (
   host: UnseededForkHost,
@@ -246,11 +223,10 @@ export const forkWithoutHistory = async (
       'A running turn cannot be forked.',
       { sessionId }
     )
-  const view = host.historySnapshot(sessionId)
-  const { epoch, historyRevision } = view
-  const { incarnation } = view.definition
-  const bindingId = sourceBinding(view, source.forkedFrom !== undefined)
-  const vendorSessionId = view.resume?.vendorSessionId ?? null
+  const head = host.forkHead(sessionId, source.forkedFrom !== undefined)
+  const { epoch, bindingId } = head
+  const { incarnation, entry: historyRevision } = head.tail
+  const vendorSessionId = source.resume?.vendorSessionId ?? null
   if (vendorSessionId === null)
     throw new HyperFailure(
       'invalid-request',
@@ -260,13 +236,22 @@ export const forkWithoutHistory = async (
 
   let point: ForkPoint = { kind: 'latest' }
   if (input.throughTurn !== undefined) {
-    const target = indexedForkTurn(host, view, input.throughTurn)
+    const target = indexedForkTurn(
+      host,
+      { sessionId, version: head.version },
+      input.throughTurn
+    )
     if (
       target === undefined ||
       (target !== null && target.completed !== null && target.cursor === null)
     ) {
-      const entries = host.boundedForkHistory(view, 0)
-      if (entries === undefined) {
+      const view =
+        historyRevision <= 64 ? host.historySnapshot(sessionId) : undefined
+      const entries =
+        view?.version === head.version
+          ? host.boundedForkHistory(view, 0)
+          : undefined
+      if (view === undefined || entries === undefined) {
         host.requestForkIndex?.(sessionId)
         throw new HyperFailure(
           'other',

@@ -171,6 +171,10 @@ const approvalAnswerFields = {
  * Its own operation, because an older server strips a field it doesn't know
  * and would send the choice without the content. It refuses this instead.
  */
+export const forkSessionWithoutHistorySchema = forkSessionInputSchema
+  .omit({ copyHistory: true })
+  .extend({ operation: z.literal('forkSessionWithoutHistory') })
+
 export const answerApprovalWithContentSchema = z.object({
   operation: z.literal('answerApprovalWithContent'),
   ...approvalAnswerFields,
@@ -253,9 +257,11 @@ export const serveRequestSchema = z.discriminatedUnion('operation', [
   startSessionInputSchema.extend({
     operation: z.literal('startSession')
   }),
-  forkSessionInputSchema.extend({
-    operation: z.literal('forkSession')
+  forkSessionInputSchema.omit({ copyHistory: true }).extend({
+    operation: z.literal('forkSession'),
+    copyHistory: z.literal(true).optional()
   }),
+  forkSessionWithoutHistorySchema,
   z.object({
     operation: z.literal('summarize'),
     sessionId: identifierSchema,
@@ -516,6 +522,7 @@ export const serveResponseSchemas = {
     sessionId: identifierSchema
   }),
   forkSession: forkSessionResultSchema,
+  forkSessionWithoutHistory: forkSessionResultSchema,
   summarize: summarizeResultSchema,
   summarizeRange: summarizeRangeResultSchema,
   restoreTo: restoreResultSchema,

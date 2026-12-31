@@ -419,6 +419,7 @@ export const createSessionHistory = (
     epoch: string
     base: number
     prefix: string[]
+    replacementBinding?: string
   }
   const epochs = new Map<SessionId, CachedSequenceChain>()
   const forgetEpoch = (sessionId: SessionId): void => {
@@ -446,30 +447,62 @@ export const createSessionHistory = (
     if (token !== undefined && cached?.key === key && cached.token === token)
       return cached
     const prefix: string[] = []
+    let replacementBinding: string | undefined
     const { epoch, base } = boundedChain(
       sessionId,
       index,
       store,
       promotion,
       (segment, _start, _last, plan) => {
-        if (plan !== undefined) prefix.push(plan.result.to)
+        if (plan !== undefined) {
+          prefix.push(plan.result.to)
+          const row = plan.input.historyChange
+          if (row !== null && typeof row === 'object' && !Array.isArray(row)) {
+            const event = row['event'] ?? row
+            if (
+              event !== null &&
+              typeof event === 'object' &&
+              !Array.isArray(event)
+            ) {
+              const to = event['to']
+              if (
+                event['type'] === 'session.switched' &&
+                to !== null &&
+                typeof to === 'object' &&
+                !Array.isArray(to) &&
+                typeof to['bindingId'] === 'string'
+              )
+                replacementBinding = to['bindingId']
+              if (
+                [
+                  'session.compacted',
+                  'session.restored',
+                  'session.rebound'
+                ].some(type => type === event['type']) &&
+                typeof event['toBindingId'] === 'string'
+              )
+                replacementBinding = event['toBindingId']
+            }
+          }
+        }
         if (segment !== store) prefix.push(segment.historyVersion())
       }
     )
-    const chain = { key, token: token ?? null, epoch, base, prefix }
+    const chain = {
+      key,
+      token: token ?? null,
+      epoch,
+      base,
+      prefix,
+      ...(replacementBinding === undefined ? {} : { replacementBinding })
+    }
     if (token !== undefined) epochs.set(sessionId, chain)
     else forgetEpoch(sessionId)
     return chain
   }
 
   /** Check the mutable stores and reuse the effective base of their archive chain. */
-  const sequenceHead = (
-    sessionId: SessionId
-  ): {
-    epoch: string
-    tail: HistorySnapshot['tail']
-    version: HistoryVersion
-  } => {
+  const readHead = (sessionId: SessionId, forked?: boolean) => {
     const { index, store, promotion, close } = files.openActive(sessionId)
     try {
       const chain = rememberedChain(sessionId, index, store, promotion)
@@ -478,6 +511,13 @@ export const createSessionHistory = (
       return {
         epoch: chain.epoch,
         tail,
+        ...(forked === undefined
+          ? {}
+          : {
+              bindingId:
+                chain.replacementBinding ??
+                (forked ? sessionId : index.initialBindingId())
+            }),
         version: historyVersion(
           [...chain.prefix, store.historyVersion()],
           tail.entry,
@@ -487,6 +527,11 @@ export const createSessionHistory = (
     } finally {
       close()
     }
+  }
+  const sequenceHead = (sessionId: SessionId) => readHead(sessionId)
+  const forkHead = (sessionId: SessionId, forked: boolean) => {
+    const head = readHead(sessionId, forked)
+    return { ...head, bindingId: head.bindingId ?? head.tail.incarnation }
   }
   const epoch = (sessionId: SessionId): string => sequenceHead(sessionId).epoch
 
@@ -1225,6 +1270,7 @@ export const createSessionHistory = (
     epoch,
     guardEpoch,
     sequenceHead,
+    forkHead,
     activeFrom,
     forgetEpoch,
     clearEpochs,

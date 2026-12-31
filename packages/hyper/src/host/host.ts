@@ -398,6 +398,7 @@ export const createKeeperHost = (options: KeeperHostOptions) => {
     guardHistoryEpoch: history.guardEpoch,
     trackHistoryRead: (sessionId: string) => files.pinHistoryReader(sessionId),
     historySequenceHead: history.sequenceHead,
+    forkHead: history.forkHead,
     activeFrom: history.activeFrom,
     forgetHistoryEpoch: history.forgetEpoch,
     clearHistoryEpochs: history.clearEpochs,
@@ -493,6 +494,12 @@ export const createKeeperHost = (options: KeeperHostOptions) => {
       }
     },
     /** The derived turn index lives in the session's root store: it outlasts replacements. */
+    readForkIndexRow: (sessionId: SessionId, id: number): unknown =>
+      files.withIndex(sessionId, store => store.forkIndexRow(id)),
+    saveForkIndexRows: (
+      sessionId: SessionId,
+      rows: readonly { id: number; value: unknown }[]
+    ) => files.withIndex(sessionId, store => store.saveForkIndexRows(rows)),
     readTurnIndexRow: (sessionId: SessionId, id: number): unknown =>
       files.withIndex(sessionId, store => store.turnIndexRow(id)),
     saveTurnIndex: (

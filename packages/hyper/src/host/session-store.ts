@@ -2254,6 +2254,33 @@ export class DurableSessionStore<Body extends JsonValue> {
     }
   }
 
+  forkIndexRow(id: number): unknown {
+    try {
+      if (!exists(this.db, 'fork_index_v1')) return undefined
+      const row = this.db
+        .prepare('SELECT value FROM fork_index_v1 WHERE id = ?')
+        .get(id)
+      return row === undefined
+        ? undefined
+        : deserialize(row['value'] as Uint8Array)
+    } catch {
+      return undefined
+    }
+  }
+
+  saveForkIndexRows(rows: readonly { id: number; value: unknown }[]): void {
+    const values = rows.map(({ id, value }) => [id, serialize(value)] as const)
+    this.db.exec(
+      'CREATE TABLE IF NOT EXISTS fork_index_v1 (id INTEGER PRIMARY KEY, value BLOB NOT NULL)'
+    )
+    const upsert = this.db.prepare(
+      'INSERT OR REPLACE INTO fork_index_v1 VALUES (?, ?)'
+    )
+    this.transaction(() => {
+      for (const [id, value] of values) upsert.run(id, value)
+    })
+  }
+
   /** Writes turn index rows; `fresh` drops every earlier row first. */
   saveTurnIndex(
     rows: readonly { id: number; position: number; value: unknown }[],
@@ -3611,6 +3638,15 @@ export class DurableSessionStore<Body extends JsonValue> {
     }
     this.transaction(() => this.recordUserMessage(entry, { images, turnId }))
     return this.userMessage(id)
+  }
+
+  initialBindingId(): Incarnation {
+    const row = this.db
+      .prepare('SELECT id FROM bindings ORDER BY rowid LIMIT 1')
+      .get()
+    return (
+      (row?.['id'] as Incarnation | undefined) ?? this.definition.incarnation
+    )
   }
 
   savedBindings(

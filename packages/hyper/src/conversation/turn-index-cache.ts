@@ -4,7 +4,6 @@ import { TurnId } from '../events/turn-id.js'
 import type { SessionId, SessionSettings } from '../events/values.js'
 import { HyperFailure } from '../failure.js'
 import type { createKeeperHost } from '../host/host.js'
-import type { HistoryCursor } from '../host/session-store.js'
 import { timeSlice } from '../host/time-slice.js'
 import {
   type ActiveCheckpointRow,
@@ -55,35 +54,6 @@ export const turnIndexSpacing = { every: TURN_INDEX_CHECKPOINT_EVERY }
  * historyVersion does not move because of it.
  */
 const version = 2
-
-// Keep fork facts disjoint from the nonnegative checkpoints and the
-// descending active checkpoints (one per history page).
-const FORK_HEAD = Number.MIN_SAFE_INTEGER
-const forkRow = (turn: TurnId) => FORK_HEAD + numberOf(turn)
-
-type ForkTurn = Pick<
-  ReturnType<typeof TurnIndex.build>['turns'][number],
-  'id' | 'bindingId' | 'vendorTurnId' | 'completed'
-> & { cursor: HistoryCursor | null }
-
-export const indexedForkTurn = (
-  host: Pick<Host, 'readTurnIndexRow'>,
-  view: Pick<SnapshotRead['view'], 'sessionId' | 'version'>,
-  id: TurnId
-): ForkTurn | null | undefined =>
-  cachedRow(() => {
-    const head = host.readTurnIndexRow(view.sessionId, FORK_HEAD)
-    if (
-      !isObject(head) ||
-      head['version'] !== view.version ||
-      typeof head['turns'] !== 'number'
-    )
-      return undefined
-    if (numberOf(id) > head['turns']) return null
-    const row = host.readTurnIndexRow(view.sessionId, forkRow(id))
-    if (!isObject(row) || row['id'] !== id) return undefined
-    return row as ForkTurn
-  })
 
 /** The rolling tail checkpoint. Never a window start, so not 0 or 1, 2, ... */
 const TAIL_ROW = -1
@@ -445,7 +415,6 @@ export const extendTurnIndex = async (
     every?: number
     checkBackground?: () => void
     repairRestoreIndex?: boolean
-    forkCuts?: boolean
     /** The checkpoint whose small row a read could not use. */
     checkpoint?: number | undefined
     rebuild?: boolean
@@ -465,22 +434,10 @@ export const extendTurnIndex = async (
   const stored = asHead(host.readTurnIndexRow(id, 0))
   // A forced repair invalidates an already-published proof. An unfinished
   // background scan leaves its prepared turn head available for the retry.
-  const forkHead =
-    options.checkBackground === undefined
-      ? undefined
-      : host.readTurnIndexRow(id, FORK_HEAD)
-  const buildFork =
-    options.checkBackground !== undefined &&
-    (options.forkCuts === true || isObject(forkHead))
-  const forkAt = (cursor: number | null) =>
-    isObject(forkHead) &&
-    forkHead['epoch'] === view.epoch &&
-    forkHead['cursor'] === cursor
   const rebuild =
-    (buildFork && stored !== undefined && !forkAt(stored.cursor)) ||
-    (options.rebuild &&
-      (options.repairRestoreIndex !== true ||
-        stored?.restoreIdPositions === 'history-rows'))
+    options.rebuild &&
+    (options.repairRestoreIndex !== true ||
+      stored?.restoreIdPositions === 'history-rows')
   // The one a read could not use is looked at again: it may only not have been
   // reached yet, or been written since.
   const doubted = stored?.checkpoints.find(
@@ -514,23 +471,6 @@ export const extendTurnIndex = async (
     // An index published before this row was has none yet.
     const rows = told || !complete ? [] : logRows(usable, every)
     if (rows.length > 0) host.saveTurnIndex(id, rows, false)
-    if (buildFork && forkAt(usable.cursor))
-      host.saveTurnIndex(
-        id,
-        [
-          {
-            id: FORK_HEAD,
-            position: usable.position,
-            value: {
-              epoch: view.epoch,
-              version: view.version,
-              cursor: usable.cursor,
-              turns: forkHead && isObject(forkHead) ? forkHead['turns'] : 0
-            }
-          }
-        ],
-        false
-      )
     return withRestoreIds(usable)
   }
   const tail = asCheckpoint(host.readTurnIndexRow(id, TAIL_ROW))
@@ -557,16 +497,16 @@ export const extendTurnIndex = async (
     row.cursor === last.cursor
       ? row
       : undefined
-  const from = tailFrom ?? (buildFork ? undefined : checkpointFrom)
+  const from = tailFrom ?? checkpointFrom
   const resumed =
     from === undefined || usable === undefined
       ? undefined
       : { head: usable, from }
-  const run = await feed(host, at, current, resumed, every, options, buildFork)
+  const run = await feed(host, at, current, resumed, every, options)
   // A cut of an entry fed before the checkpoint is only exact from the start.
   const result =
     run === 'from-start'
-      ? await feed(host, at, current, undefined, every, options, buildFork)
+      ? await feed(host, at, current, undefined, every, options)
       : run
   if (result === 'from-start')
     throw new Error('A fresh turn index cannot need a fresh start.')
@@ -588,39 +528,6 @@ export const extendTurnIndex = async (
     ],
     resumed === undefined || run === 'from-start'
   )
-  if (buildFork) {
-    // Publish the exact revision only after the keyed facts are durable.
-    // A parked or rewritten build leaves its admission header unavailable.
-    const slice = timeSlice()
-    for (let offset = 0; offset < result.forkTurns.length; offset += 128) {
-      check()
-      options.checkBackground?.()
-      host.saveTurnIndex(
-        id,
-        result.forkTurns.slice(offset, offset + 128),
-        false
-      )
-      await slice()
-    }
-    check()
-    options.checkBackground?.()
-    host.saveTurnIndex(
-      id,
-      [
-        {
-          id: FORK_HEAD,
-          position: result.head.position,
-          value: {
-            epoch: view.epoch,
-            version: view.version,
-            cursor: result.head.cursor,
-            turns: result.tail.value.turnIndex.turnCount
-          }
-        }
-      ],
-      false
-    )
-  }
   return withRestoreIds(result.head)
 }
 
@@ -634,15 +541,13 @@ const feed = async (
     name: Names
     signal?: AbortSignal
     checkBackground?: () => void
-  },
-  buildFork: boolean
+  }
 ): Promise<
   | 'from-start'
   | {
       head: TurnIndexHead
       rows: { id: number; position: number; value: SavedCheckpointRow }[]
       tail: { position: number; value: TurnIndexCheckpointRow }
-      forkTurns: { id: number; position: number; value: ForkTurn }[]
     }
 > => {
   const { from } = resumed ?? {}
@@ -654,22 +559,7 @@ const feed = async (
   // A resumed checkpoint already carries its binding. A build from the start
   // does not: the session's incarnation may be a later relaunch, and the
   // first projected row still names the binding the log began in.
-  const forkTurns = new Map<TurnId, ForkTurn>()
-  let forkCursor: HistoryCursor | null = null
   const observe = {
-    ...(buildFork
-      ? {
-          forkTurn: (turn: Omit<ForkTurn, 'cursor'>) => {
-            forkTurns.set(turn.id, {
-              id: turn.id,
-              completed: turn.completed,
-              bindingId: turn.bindingId,
-              vendorTurnId: turn.vendorTurnId,
-              cursor: turn.completed === null ? null : forkCursor
-            })
-          }
-        }
-      : {}),
     cut: (at: number, positions: readonly number[]) =>
       pendingCuts.push({ at, positions })
   }
@@ -814,7 +704,6 @@ const feed = async (
           }
           fed.set(entry.id, position)
           if (entry.type === 'turn.completed') completed.add(entry.id)
-          if (buildFork) forkCursor = part.cursors.get(entry.id) ?? null
           turnIndex.push(entry)
           if (
             restoreItems !== undefined &&
@@ -1017,16 +906,7 @@ const feed = async (
       ? { settings: snapshotSettings ?? view.definition.settings }
       : {})
   }
-  return {
-    head,
-    rows,
-    tail: { position, value: tailValue },
-    forkTurns: [...forkTurns].map(([id, value]) => ({
-      id: forkRow(id),
-      position,
-      value
-    }))
-  }
+  return { head, rows, tail: { position, value: tailValue } }
 }
 
 type RestoreIdProgress = {
