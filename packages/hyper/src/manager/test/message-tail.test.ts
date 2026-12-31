@@ -15,7 +15,11 @@ import {
 import { readerCacheVersion } from '../../events/reader-cache.js'
 import { recentPart } from '../../events/recent.js'
 import type { PublicEntry, SharedEntry } from '../../events/schema.js'
-import { entrySequence, rowEndSequence } from '../../events/sequence.js'
+import {
+  entrySequence,
+  rowEndSequence,
+  sequenceStride
+} from '../../events/sequence.js'
 import { createSequencedProjection } from '../../events/sequenced-projection.js'
 import { deliversEntry } from '../../events/typed-read.js'
 import type { JsonValue, SessionId } from '../../events/values.js'
@@ -4767,6 +4771,148 @@ test('typed coverage finishes a partly written payload after publishing the rows
   } finally {
     payloads.mockRestore()
     saves.mockRestore()
+    await tail.close()
+  }
+})
+
+test('typed coverage finishes two partly written payloads left by separate stops', async () => {
+  const { append, reader, view, host } = fixture()
+  const large = (id: string, kilobytes: number) =>
+    append(
+      id,
+      data([
+        item(id, { type: 'notice', message: id.padEnd(kilobytes * 1024, 'x') })
+      ])
+    )
+  for (let row = 1; row < pageRows; row++)
+    if (row === 20) large('early', 200)
+    else if (row === pageRows - 1) large('late', 700)
+    else append(`row-${row}`, data([message(row)]))
+  const complete = Promise.withResolvers<void>()
+  const tail = reader(undefined, message => {
+    if (message.includes('state=complete')) complete.resolve()
+    if (message.startsWith('Could not')) complete.reject(new Error(message))
+  })
+  const calls: string[] = []
+  let stops = 0
+  const stop = () => {
+    append(`stop-${++stops}`, data([message(pageRows + stops)]))
+    tail.committed(sessionId)
+  }
+  const stagePayloads = MessageTailStore.prototype.stageReleasePayloads
+  const payloads = vi
+    .spyOn(MessageTailStore.prototype, 'stageReleasePayloads')
+    .mockImplementation(function (this: MessageTailStore, parts) {
+      stagePayloads.call(this, parts)
+      for (const { seq, offset, size } of parts) {
+        if (size <= releasePayloadChunk) continue
+        const row = Math.floor(seq / sequenceStride)
+        calls.push(`${row}/${offset / releasePayloadChunk}`)
+        // The first build stops in the late payload, the third in the early one.
+        if (offset === 0 && stops === (row === 20 ? 2 : 0)) stop()
+      }
+    })
+  const save = MessageTailStore.prototype.save
+  const saves = vi
+    .spyOn(MessageTailStore.prototype, 'save')
+    .mockImplementation(function (this: MessageTailStore, head, ...rest) {
+      const result = save.call(this, head, ...rest)
+      // The second build stops at a save that is not a replay point. The next
+      // one then stores the early entry, which the first left to replay.
+      if (this.slot === releaseCoverageSlot && head.cursor > 0 && stops === 1) {
+        expect(head.cursor).toBeLessThan(20)
+        stop()
+      }
+      return result
+    })
+  try {
+    tail.requestReleases(view())
+    await complete.promise
+    expect(stops).toBe(3)
+    expect(calls.slice(0, 2)).toEqual([`${pageRows - 1}/0`, '20/0'])
+    expect(new Set(calls).size).toBe(calls.length)
+
+    const snapshot = view()
+    const canonical = createSequencedProjection(() =>
+      createSharedProjection(sessionId)
+    )
+    const expected = [...host.historyPages(snapshot)]
+      .flatMap(page => [...canonical.iterate({ ...snapshot, entries: page })])
+      .filter(entry => entry.type === 'notice')
+    expect(expected).toHaveLength(2)
+    expect(
+      await tail.readEntries(snapshot, 10, ['notice'], undefined, false)
+    ).toEqual({ entries: expected, older: false, newer: false })
+  } finally {
+    payloads.mockRestore()
+    saves.mockRestore()
+    await tail.close()
+  }
+})
+
+test.each([
+  { incomplete: 8, reused: true },
+  { incomplete: 9, reused: false }
+])('typed coverage with $incomplete partly written payloads reuses them: $reused', async ({
+  incomplete,
+  reused
+}) => {
+  const { append, reader, view, host } = fixture()
+  for (let i = 0; i < 40; i++)
+    append(
+      `large-${i}`,
+      data([
+        item(`large-${i}`, {
+          type: 'notice',
+          message: `${i}`.padEnd(100 * 1024, 'x')
+        })
+      ])
+    )
+  const complete = Promise.withResolvers<void>()
+  const tail = reader(undefined, message => {
+    if (message.includes('state=complete')) complete.resolve()
+    if (message.startsWith('Could not')) complete.reject(new Error(message))
+  })
+  const written: string[] = []
+  let marked = 0
+  const stagePayloads = MessageTailStore.prototype.stageReleasePayloads
+  const payloads = vi
+    .spyOn(MessageTailStore.prototype, 'stageReleasePayloads')
+    .mockImplementation(function (this: MessageTailStore, parts) {
+      stagePayloads.call(this, parts)
+      for (const part of parts) {
+        written.push(`${part.seq}/${part.offset}`)
+        // Ordinary stops leave at most a few of these, so make whole payloads
+        // look unfinished. The next build finds nothing left to add to them.
+        if (marked === incomplete) continue
+        marked++
+        part.size++
+        if (marked === incomplete) {
+          append('later', data([message(1)]))
+          tail.committed(sessionId)
+        }
+      }
+    })
+  try {
+    tail.requestReleases(view())
+    await complete.promise
+    expect(marked).toBe(incomplete)
+    const repeated = written.length - new Set(written).size
+    expect(repeated).toBe(reused ? 0 : incomplete)
+
+    const snapshot = view()
+    const canonical = createSequencedProjection(() =>
+      createSharedProjection(sessionId)
+    )
+    const expected = [...host.historyPages(snapshot)]
+      .flatMap(page => [...canonical.iterate({ ...snapshot, entries: page })])
+      .filter(entry => entry.type === 'notice')
+    expect(expected).toHaveLength(40)
+    expect(
+      await tail.readEntries(snapshot, 100, ['notice'], undefined, false)
+    ).toEqual({ entries: expected, older: false, newer: false })
+  } finally {
+    payloads.mockRestore()
     await tail.close()
   }
 })
