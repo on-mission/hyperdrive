@@ -4,19 +4,16 @@ import { join } from 'node:path'
 import { expect, test } from 'vitest'
 import { TurnId } from '../../events/turn-id.js'
 import { formatHandoff } from '../format-handoff.js'
-import type { SummarizeRequest } from '../summarize.js'
+import { type SummarizeRequest, summarizerTextInSteps } from '../summarize.js'
 import { writeSummaryTranscript } from '../transcript.js'
+import { finishWork } from '../work.js'
 import {
   entry,
   lateSteerBoundary,
   reassignedLateSteer,
   turns
 } from './history-fixture.js'
-import {
-  formatSliceForPrompt,
-  planSummary,
-  summaryHandoff
-} from './plan-summary.js'
+import { formatSlice, planSummary, summaryHandoff } from './plan-summary.js'
 
 test('both summary directions keep a reassigned late steer on its own turn', () => {
   const history = reassignedLateSteer()
@@ -25,7 +22,7 @@ test('both summary directions keep a reassigned late steer on its own turn', () 
     history,
     'binding'
   )
-  expect(formatSliceForPrompt(up.slice)).not.toContain('late steer')
+  expect(formatSlice(up.slice)).not.toContain('late steer')
   expect(formatHandoff(up.keptParts).text.split('late steer')).toHaveLength(2)
   const down = planSummary(
     {
@@ -36,7 +33,7 @@ test('both summary directions keep a reassigned late steer on its own turn', () 
     history,
     'binding'
   )
-  expect(formatSliceForPrompt(down.slice).split('late steer')).toHaveLength(2)
+  expect(formatSlice(down.slice).split('late steer')).toHaveLength(2)
   expect(down.collapsedEventIds).toContain('e50')
 })
 
@@ -47,8 +44,8 @@ test('summary splits a steer-started third turn without losing the second turn a
     history,
     'binding'
   )
-  expect(formatSliceForPrompt(up.slice)).toContain('answer 2')
-  expect(formatSliceForPrompt(up.slice)).not.toContain('next turn steer')
+  expect(formatSlice(up.slice)).toContain('answer 2')
+  expect(formatSlice(up.slice)).not.toContain('next turn steer')
   expect(up.collapsedEventIds).toContain('e12')
   const down = planSummary(
     {
@@ -59,8 +56,8 @@ test('summary splits a steer-started third turn without losing the second turn a
     history,
     'binding'
   )
-  expect(formatSliceForPrompt(down.slice)).toContain('next turn steer')
-  expect(formatSliceForPrompt(down.slice)).not.toContain('answer 2')
+  expect(formatSlice(down.slice)).toContain('next turn steer')
+  expect(formatSlice(down.slice)).not.toContain('answer 2')
   expect(down.collapsedEventIds).not.toContain('e12')
 })
 
@@ -100,10 +97,9 @@ test('summarize up preserves the pivot, and down collapses it', () => {
   )
 })
 
-test('summary prompt and handoff preserve large turns, tool arguments and tool output', () => {
+test('a summarizer that has not seen the turns gets them as a handoff would carry them', () => {
   const user = 'user text '.repeat(9_000)
   const assistant = 'answer '.repeat(15_000)
-  const output = 'command output '.repeat(8_000)
   const log = turns([user, 'Pivot']).map(event =>
     event.type === 'text.completed' ? { ...event, text: assistant } : event
   )
@@ -112,34 +108,12 @@ test('summary prompt and handoff preserve large turns, tool arguments and tool o
     log,
     'binding'
   )
-  expect(formatSliceForPrompt(plan.slice)).toContain(user)
-  expect(formatSliceForPrompt(plan.slice)).toContain(assistant)
-  expect(
-    summaryHandoff(input, plan, 'summary', null, false).composedText
-  ).toContain('summary')
-  const body = formatSliceForPrompt({
-    ...plan.slice,
-    turns: [
-      {
-        turnId: TurnId.nth(1),
-        items: [
-          {
-            type: 'tool_call',
-            turnId: TurnId.nth(1),
-            toolCallId: 'tool',
-            toolKind: 'command',
-            toolName: 'output',
-            args: { command: 'read example.txt' },
-            files: [],
-            status: 'completed',
-            output
-          }
-        ]
-      }
-    ]
-  })
-  expect(body).toContain('Arguments: {"command":"read example.txt"}')
-  expect(body).toContain(output)
+  expect(finishWork(summarizerTextInSteps(plan.collapsedParts))).toBe(
+    `[Turns]\nT1 user: ${user.slice(0, 1498)} …\n   agent: ${assistant.slice(0, 2998)} …`
+  )
+  // A summarizer function still gets every turn whole.
+  expect(formatSlice(plan.slice)).toContain(user)
+  expect(formatSlice(plan.slice)).toContain(assistant)
 })
 
 test('writes private JSONL before promotion and safely repeats the same transcript path', async () => {
@@ -246,7 +220,7 @@ test('summary follows saved order through late items and turnless messages', () 
     log,
     'binding'
   )
-  const prompt = formatSliceForPrompt(plan.slice)
+  const prompt = formatSlice(plan.slice)
   const fragments = [
     'delete the build',
     'only the cache',
@@ -344,7 +318,7 @@ test('a second summary uses the visible earlier summary and retains original tur
     log,
     'binding'
   )
-  const prompt = formatSliceForPrompt(second.slice)
+  const prompt = formatSlice(second.slice)
   expect(prompt).toContain('First summary')
   expect(prompt).toContain('Third')
   expect(prompt).not.toContain('only the cache')
@@ -356,7 +330,7 @@ test('a second summary uses the visible earlier summary and retains original tur
     log,
     'binding'
   )
-  expect(formatSliceForPrompt(below.slice)).not.toContain('First summary')
+  expect(formatSlice(below.slice)).not.toContain('First summary')
   expect(formatHandoff(below.keptParts).text).toContain('First summary')
 })
 
@@ -388,7 +362,7 @@ test('summary handoff includes collapsed messages, but native prefixes do not re
   expect(explicit.composedText).toContain('T1 user: First')
 })
 
-test('a summary hands over every collapsed and kept turn', () => {
+test('a summary hands over the collapsed and kept turns within the limits', () => {
   const long = turns(
     Array.from({ length: 75 }, (_, index) => `message-${index + 1}`)
   )
@@ -401,7 +375,8 @@ test('a summary hands over every collapsed and kept turn', () => {
   const result = summaryHandoff(request, plan, 'complete summary', null, false)
   expect(result.composedText).toContain('T1 user: message-1')
   expect(result.handoff).toContain('complete summary')
-  expect(result.handoff.match(/^T\d+ user:/gmu)).toHaveLength(75)
+  expect(result.handoff.match(/^T\d+ user:/gmu)).toHaveLength(60)
+  expect(result.handoff).toContain('T75 user: message-75')
 })
 
 test('caller summaries are kept exactly, with only the requested kept turns after them', () => {
@@ -449,39 +424,4 @@ test('caller summaries are kept exactly, with only the requested kept turns afte
     expect(nativeWithMessages.handoff).toContain('T1 user: First')
     expect(nativeWithMessages.handoff).not.toContain('T3 user: Pivot')
   }
-})
-
-test('summary prompts and handoffs name image paths and URLs without embedding image data', () => {
-  const id = TurnId.nth(1)
-  const images = [
-    { path: '/work/photo.png' },
-    { url: 'https://example.test/image.png' },
-    { data: 'c2VjcmV0', mediaType: 'image/png' }
-  ]
-  const slice = {
-    sessionId: 's',
-    direction: 'above' as const,
-    pivotTurn: id,
-    collapsedTurns: { from: id, to: id },
-    collapsedTurnIds: [id],
-    turns: [
-      {
-        turnId: id,
-        items: [
-          {
-            type: 'user_message' as const,
-            turnId: id,
-            text: 'look',
-            images
-          }
-        ]
-      }
-    ],
-    filesChanged: []
-  }
-  const summary = formatSliceForPrompt(slice)
-  expect(summary).toContain(
-    'look [image: /work/photo.png] [image: https://example.test/image.png] [1 image]'
-  )
-  expect(summary).not.toContain('c2VjcmV0')
 })

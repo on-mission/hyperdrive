@@ -8,7 +8,7 @@ import {
   lateSteerBoundary,
   reassignedLateSteer
 } from './history-fixture.js'
-import { formatSliceForPrompt, planSummary } from './plan-summary.js'
+import { formatSlice, planSummary } from './plan-summary.js'
 
 test('a reassigned late steer starts its own turn range', async () => {
   const definition = {
@@ -55,7 +55,7 @@ test('a late decision summarized before the next turn is cut by its own id', asy
     history,
     'binding'
   )
-  expect(formatSliceForPrompt(up.slice)).toContain('"outcome":"approved"')
+  expect(formatSlice(up.slice)).toContain('"outcome":"approved"')
   expect(up.collapsedEventIds).toContain('e41')
   history.push(
     entry('e99', {

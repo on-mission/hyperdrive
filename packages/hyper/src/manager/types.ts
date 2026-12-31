@@ -1,4 +1,5 @@
 import type { AskInput, AskResult } from '../conversation/ask.js'
+import type { HandoffLimits } from '../conversation/format-handoff.js'
 import type {
   HandoffResult,
   SwitchPlan,
@@ -37,6 +38,7 @@ import type {
   SendInput
 } from '../events/send-input.js'
 import type {
+  ActiveFrom,
   ConversationCursor,
   SequencePosition,
   SubscriptionStop
@@ -285,6 +287,17 @@ export type SessionManager = {
     sessionId: string
     provider: string
     model?: string
+    /**
+     * `active`, the default, begins at the turn the harness last compacted
+     * in, after its own summary when it gave one. `all` is everything the
+     * conversation shows.
+     */
+    history?: 'active' | 'all'
+    /**
+     * How the text is shortened. What is left out has its default; `false`
+     * leaves no turn out and cuts nothing.
+     */
+    limits?: HandoffLimits | false
     summary?: true | { words?: number | undefined }
   }) => Promise<HandoffResult>
   /**
@@ -295,7 +308,7 @@ export type SessionManager = {
     input: ReadTurnsInput
   ) => AsyncGenerator<
     ConversationPart,
-    { historyVersion?: HistoryVersion },
+    { historyVersion?: HistoryVersion; activeFrom?: ActiveFrom },
     undefined
   >
   /**
@@ -313,6 +326,8 @@ export type SessionManager = {
     items: ConversationItem[]
     /** The history version taken when the read began (see readTurns). */
     historyVersion?: HistoryVersion
+    /** Where the active conversation begins. Absent through an endpoint whose server predates it. */
+    activeFrom?: ActiveFrom
   }>
   /**
    * Asks a side question: with the conversation's context, and without
@@ -522,6 +537,8 @@ export type SessionManager = {
     | (SessionView & {
         /** The session's history version now (see readTurns). */
         historyVersion?: HistoryVersion
+        /** Where the active conversation begins. Absent through an endpoint whose server predates it. */
+        activeFrom?: ActiveFrom
         lastSeq?: number | null
         epoch?: string
         lastEntryId: string | null
@@ -580,6 +597,8 @@ export type SessionManager = {
       ready?: boolean
       /** The history version taken when the read began (see readTurns). */
       historyVersion?: HistoryVersion
+      /** Where the active conversation begins. Absent through an endpoint whose server predates it. */
+      activeFrom?: ActiveFrom
     } & Partial<SequencePosition>
   >
   /**

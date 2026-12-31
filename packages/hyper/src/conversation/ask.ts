@@ -5,6 +5,7 @@ import type { SessionId } from '../events/values.js'
 import { HyperFailure, unsupportedByProvider } from '../failure.js'
 import type { createKeeperHost } from '../host/host.js'
 import type { Diagnostic } from '../manager/public.js'
+import { type ActiveHost, activeHandoff } from './active.js'
 import { forkFailure } from './fork.js'
 import { openScratch, type ScratchHost } from './scratch.js'
 import { wholeHandoff } from './whole-handoff.js'
@@ -22,6 +23,7 @@ export type AskResult = {
 }
 
 type AskHost = ScratchHost &
+  ActiveHost &
   Parameters<typeof wholeHandoff>[0] &
   Pick<
     ReturnType<typeof createKeeperHost>,
@@ -36,6 +38,34 @@ type AskOptions = {
   nameModel(provider: string, model: string): NamedModel
   report?: ((diagnostic: Diagnostic) => void) | undefined
   signal: AbortSignal
+}
+
+/** The active conversation as it stood at `view`, where the index has it. */
+const activeText = async (
+  host: AskHost,
+  view: ReturnType<AskHost['historySnapshot']>,
+  { nameModel: name, signal }: AskOptions
+): Promise<string | undefined> => {
+  const guard = host.guardHistoryEpoch(view.sessionId, view.epoch)
+  // The whole read starts again by itself when saved rows were rewritten.
+  const rewritten = new Error('The conversation changed while it was read.')
+  try {
+    return await activeHandoff(
+      host,
+      {
+        view,
+        check: () => {
+          if (!guard.check()) throw rewritten
+        }
+      },
+      { name, signal }
+    )
+  } catch (error) {
+    if (error === rewritten) return undefined
+    throw error
+  } finally {
+    guard.close()
+  }
 }
 
 /**
@@ -92,12 +122,9 @@ export const openSideQuestion = async (
   const view = host.historySnapshot(sessionId)
   return () =>
     host.cleanupWork(async () => {
-      const handoff = await wholeHandoff(
-        host,
-        view,
-        options.nameModel,
-        options.signal
-      )
+      const handoff =
+        (await activeText(host, view, options)) ??
+        (await wholeHandoff(host, view, options.nameModel, options.signal))
       if (handoff !== undefined && !options.canDeliverHandoff(providerId))
         throw unsupportedByProvider(
           providerId,

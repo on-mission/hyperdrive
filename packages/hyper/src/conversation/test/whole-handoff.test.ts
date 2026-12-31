@@ -3,10 +3,13 @@ import { runInNewContext } from 'node:vm'
 import { expect, test } from 'vitest'
 import type { LogEntry } from '../../events/schema.js'
 import type { HistoryEntry } from '../../host/session-store.js'
-import { formatHandoff } from '../format-handoff.js'
+import { activeParts, activeStartInSteps } from '../active.js'
+import { formatHandoffInSteps } from '../format-handoff.js'
 import { projectHistoryInPages } from '../history.js'
-import { turnsFromEntries } from '../turns.js'
+import { TurnIndex } from '../turn-index.js'
+import { turnsFromEntriesInSteps } from '../turns.js'
 import { wholeHandoff } from '../whole-handoff.js'
+import { finishWork } from '../work.js'
 import { entry } from './history-fixture.js'
 import { fakeHost, name, sessionId } from './turn-index-fake-host.js'
 import { generated } from './turn-index-generator.js'
@@ -42,7 +45,7 @@ const hostFor = (log: readonly LogEntry[], typed: boolean) => {
 
 /** The generator's log, with the summaries and images it has none of. */
 const logOf = (seed: number): LogEntry[] =>
-  generated(seed).flatMap((item, index) => {
+  generated(seed).flatMap((item, index, log) => {
     if ((index + seed) % 17 === 0)
       return [
         item,
@@ -60,7 +63,10 @@ const logOf = (seed: number): LogEntry[] =>
         item,
         entry(`c${index}`, {
           type: 'compaction.finished',
-          turnId: null,
+          turnId:
+            log
+              .slice(0, index + 1)
+              .findLast(({ type }) => type === 'turn.started')?.turnId ?? null,
           attemptId: `attempt-${index}`,
           outcome: 'completed',
           message: null,
@@ -83,15 +89,19 @@ const logOf = (seed: number): LogEntry[] =>
 const fromWholeLog = async (host: ReturnType<typeof hostFor>['host']) => {
   const log = await projectHistoryInPages(host, sessionId)
   const parts = [
-    ...turnsFromEntries(
+    ...turnsFromEntriesInSteps(
       log.entries,
       log.initialBindingId,
       log.definition,
       { sessionId },
       name
     )
-  ]
-  return parts.length === 0 ? undefined : formatHandoff(parts).text
+  ].filter(part => part !== undefined)
+  if (parts.length === 0) return undefined
+  const index = TurnIndex.build(log.entries, log.initialBindingId)
+  const positions = new Map(log.entries.map((entry, at) => [entry.id, at]))
+  const start = finishWork(activeStartInSteps(log, { index, positions }))
+  return finishWork(formatHandoffInSteps(activeParts(parts, start))).text
 }
 
 /** Starts sharing ids, late completions, and the harness's summaries of turns. */

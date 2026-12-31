@@ -32,6 +32,7 @@ import {
   turnCompletedEntrySchema
 } from '../events/schema.js'
 import {
+  activeFromSchema,
   conversationCursorSchema,
   sequenceNumberSchema,
   sequencePositionSchema
@@ -135,6 +136,7 @@ export const streamEndSchema = z.object({
   newer: z.boolean(),
   ready: z.boolean().exactOptional(),
   /** Absent from a server that predates it. */
+  activeFrom: activeFromSchema.exactOptional(),
   historyVersion: historyVersionSchema.exactOptional(),
   epoch: z.string().exactOptional(),
   through: sequenceNumberSchema.exactOptional(),
@@ -281,6 +283,19 @@ export const serveRequestSchema = z.discriminatedUnion('operation', [
     provider: identifierSchema,
     model: z.string().min(1).optional(),
     template: Handoff.schema.template.optional(),
+    history: z.enum(['active', 'all']).optional(),
+    limits: z
+      .union([
+        z.literal(false),
+        z.object({
+          messageChars: z.number().optional(),
+          answerChars: z.number().optional(),
+          firstTurns: z.number().optional(),
+          middleTurns: z.number().optional(),
+          lastTurns: z.number().optional()
+        })
+      ])
+      .optional(),
     summary: z
       .union([z.literal(true), z.object({ words: z.number().optional() })])
       .optional()
@@ -496,6 +511,7 @@ export const serveResponseSchemas = {
   readConversation: z.object({
     turns: z.array(TurnIndex.conversationTurnSchema),
     items: z.array(conversationItemSchema),
+    activeFrom: activeFromSchema.exactOptional(),
     historyVersion: historyVersionSchema.exactOptional()
   }),
   ask: z.object({ text: z.string(), usage: summaryUsageSchema.optional() }),
@@ -517,6 +533,7 @@ export const serveResponseSchemas = {
   compact: compactResultSchema,
   getSession: z.union([
     sessionViewSchema.extend({
+      activeFrom: activeFromSchema.exactOptional(),
       historyVersion: historyVersionSchema.exactOptional(),
       epoch: z.string().exactOptional(),
       lastSeq: sequenceNumberSchema.nullable().exactOptional(),

@@ -83,6 +83,7 @@ import {
   sweepDeletedSessions
 } from '../host/deleted-sessions.js'
 import {
+  activeFromOf,
   HistoryRewritten,
   pageRows,
   wholePages
@@ -924,6 +925,7 @@ const openSessionManager = async (
         older: part.older,
         newer: part.newer,
         historyVersion: view.version,
+        activeFrom: activeFromOf(view.compactions),
         epoch: view.epoch,
         ...(part.through === undefined ? {} : { through: part.through })
       }
@@ -2200,12 +2202,13 @@ const openSessionManager = async (
       if (pending?.epoch === epoch && canResume(pending.through))
         positionContinuations.delete(id)
     },
-    async (id, rebuild, checkBackground) => {
+    async (id, rebuild, checkBackground, checkpoint) => {
       await extendTurnIndex(host, id, {
         name: nameModel,
         rebuild,
         checkBackground,
-        repairRestoreIndex: true
+        repairRestoreIndex: true,
+        checkpoint
       })
     }
   )
@@ -3912,6 +3915,7 @@ const openSessionManager = async (
       }
       return {
         ...view,
+        activeFrom: host.activeFrom(id),
         historyVersion,
         epoch,
         ...(position !== undefined
@@ -4012,6 +4016,7 @@ const openSessionManager = async (
           older: false,
           newer: false,
           historyVersion: view.version,
+          activeFrom: activeFromOf(view.compactions),
           epoch: view.epoch,
           through
         }
@@ -4093,6 +4098,7 @@ const openSessionManager = async (
             older: false,
             newer: false,
             historyVersion: head.version,
+            activeFrom: host.activeFrom(id),
             epoch: head.epoch,
             through,
             reset: true as const
@@ -4145,13 +4151,19 @@ const openSessionManager = async (
             'That event id is not in this session.',
             { sessionId: input.sessionId }
           )
-        return { older: after !== null, newer: false, historyVersion }
+        return {
+          older: after !== null,
+          newer: false,
+          historyVersion,
+          activeFrom: activeFromOf(view.compactions)
+        }
       }
       const view = host.historySnapshot(id)
       const entryBound = input.entries
       if (view.historyRevision > pageRows || entryBound !== undefined)
         messageTail.firstUse(id)
       const historyVersion = view.version
+      const activeFrom = activeFromOf(view.compactions)
       const epoch = view.epoch
       const pending = positionContinuations.get(id)
       const compatible =
@@ -4166,6 +4178,7 @@ const openSessionManager = async (
           older: false,
           newer: false,
           historyVersion,
+          activeFrom,
           epoch,
           through: head,
           reset: true as const
@@ -4344,6 +4357,7 @@ const openSessionManager = async (
                     older: (cursor?.seq ?? 0) > 0,
                     newer: true,
                     historyVersion,
+                    activeFrom,
                     epoch,
                     through: lastDelivered
                   }
@@ -4420,6 +4434,7 @@ const openSessionManager = async (
             older: part.older || (cursor?.seq ?? 0) > 0,
             newer: part.newer,
             historyVersion,
+            activeFrom,
             epoch,
             through: part.newer ? (pageThrough ?? cursor?.seq ?? 0) : through
           }
@@ -4428,6 +4443,7 @@ const openSessionManager = async (
           older: (cursor?.seq ?? 0) > 0,
           newer: false,
           historyVersion,
+          activeFrom,
           epoch,
           through: lastDelivered ?? through
         }

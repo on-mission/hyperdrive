@@ -607,16 +607,20 @@ test('the default handoff uses every incoming message and the final answer only'
   )
 })
 
-test('a handoff is whole by default, and marks the turns its limits leave out', async () => {
+test('a handoff keeps 60 turns by default, marks the ones it leaves out, and is whole when asked', async () => {
   const { formatHandoff } = await import('../format-handoff.js')
   const parts = await read(
     turns(Array.from({ length: 70 }, (_, i) => `message ${i + 1}`))
   )
-  expect(formatHandoff(parts).included).toHaveLength(70)
-  const result = formatHandoff(parts, {
-    summary: 'one two three',
-    limits: { firstTurns: 5, middleTurns: 15, lastTurns: 40 }
-  })
+  const whole = formatHandoff(parts, { limits: false })
+  expect(whole.included).toHaveLength(70)
+  expect(whole.leftOut).toEqual([])
+  expect(formatHandoff(parts, { limits: { lastTurns: 50 } }).included).toEqual(
+    parts.flatMap(part => (part.kind === 'turn' ? [part.id] : []))
+  )
+  const result = formatHandoff(parts, { summary: 'one two three' })
+  expect(result.included.slice(0, 5)).toEqual(['T1', 'T2', 'T3', 'T4', 'T5'])
+  expect(result.included.at(-40)).toBe('T31')
   expect(result.text).toContain('one two three')
   expect(result.included).toHaveLength(60)
   expect(result.leftOut.reduce((n, gap) => n + gap.count, 0)).toBe(10)
@@ -654,6 +658,38 @@ test('the formatter keeps saved and harness summaries whole and cuts characters 
   expect(output).toContain('[Summary of T1 to T1, made earlier]\nsaved context')
   expect(output).toContain('[Summary by the harness]\nharness context')
   expect(output).toContain('T1 user: A😀 …')
+})
+
+test('huge messages and answers are cut, images are named, and a turn cut off mid-way keeps its message', async () => {
+  const { formatHandoff } = await import('../format-handoff.js')
+  const huge = '😀'.repeat(2_000_000)
+  const history = turns([huge, 'Unanswered']).flatMap((item): LogEntry[] => {
+    if (item.type === 'message.user' && item.text === huge)
+      return [
+        {
+          ...item,
+          images: [
+            { path: '/work/photo.png' },
+            { data: 'c2VjcmV0'.repeat(100_000), mediaType: 'image/png' }
+          ]
+        }
+      ]
+    if (item.type === 'text.completed')
+      return item.id === 'e2' ? [{ ...item, text: huge }] : []
+    if (item.type === 'turn.completed') return item.id === 'e3' ? [item] : []
+    return [item]
+  })
+  const parts = await read(history)
+  expect(formatHandoff(parts).text).toBe(
+    [
+      '[Turns]',
+      `T1 user: ${'😀'.repeat(1498)} … [image: /work/photo.png] [1 image]`,
+      `   agent: ${'😀'.repeat(2998)} …`,
+      'T2 user: Unanswered',
+      '[End of the earlier conversation. The next message follows.]'
+    ].join('\n')
+  )
+  expect(formatHandoff(parts, { limits: false }).text).toContain(huge)
 })
 
 test('the formatter passes an agent summary through without cutting it', async () => {

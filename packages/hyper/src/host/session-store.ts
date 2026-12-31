@@ -62,6 +62,13 @@ import type {
   SteerOutcome
 } from '../providers/contract.js'
 import { grokProviderId } from '../providers/grok-cli/provider-id.js'
+import {
+  type ActivePointers,
+  advancePointers,
+  type CompactionMark,
+  emptyPointers,
+  movePointers
+} from './active-pointers.js'
 import type { DeferredCommand } from './commands.js'
 import { carriesMessage, isHeldQueueCommand, isPrompt } from './commands.js'
 import {
@@ -399,6 +406,8 @@ export type HistorySummary = {
    * summary saved before goals, where none was ever reported.
    */
   goal?: Goal | null
+  /** Where the active conversation begins. Absent in a summary saved before it was kept. */
+  active?: ActivePointers
 }
 
 const summaryEvent = (type: unknown): boolean =>
@@ -1474,7 +1483,15 @@ export class DurableSessionStore<Body extends JsonValue> {
       )
       for (const [binding, resume] of seedResumes)
         saveResume.run(this.encode(resume), binding)
-      this.advanceHistory(seed.length, seed, { seed: true })
+      this.advanceHistory(
+        seed.length,
+        // A seed row's cursor is where it lay in the source.
+        seed.map((row, index) => ({
+          ...row,
+          cursor: { ...row.cursor, entry: index + 1 }
+        })),
+        { seed: true }
+      )
       // Before the view is refreshed: a scratch session is never listed.
       if (scratch !== undefined)
         this.db
@@ -2081,6 +2098,7 @@ export class DurableSessionStore<Body extends JsonValue> {
 
   preparePromotion(
     predecessor: HistorySummary,
+    predecessorRows: number,
     plan: ReplacementPlan,
     inheritedHandoff?: SavedState<Body>['pendingHandoff']
   ): void {
@@ -2107,7 +2125,14 @@ export class DurableSessionStore<Body extends JsonValue> {
         ...this.history(false)
       ]
       this.advanceHistory(entries.length, entries, {
-        predecessor,
+        predecessor: {
+          ...predecessor,
+          ...(predecessor.active === undefined
+            ? {}
+            : {
+                active: movePointers(predecessor.active, predecessorRows + 1)
+              })
+        },
         resetSettings: true
       })
     })
@@ -2534,6 +2559,10 @@ export class DurableSessionStore<Body extends JsonValue> {
       for (const turn of quits) summary.quitTurns.add(turn)
     }
     if (hasUserMessages) summary.hasUserMessages = true
+    const marked =
+      change?.predecessor === undefined
+        ? (summary.active?.compacted ?? [])
+        : undefined
     if (change?.resetSettings) {
       delete summary.settings
       delete summary.selectionIssue
@@ -2546,6 +2575,17 @@ export class DurableSessionStore<Body extends JsonValue> {
         historyRevision: count,
         resume: undefined
       })
+      let active =
+        summary.active ??
+        emptyPointers(summary.projection === undefined ? 0 : undefined)
+      for (const entry of projected.entries)
+        active = advancePointers(
+          active,
+          entry,
+          projected.cursors.get(entry.id)?.entry ?? 0,
+          projected.unconfirmed
+        )
+      summary.active = active
       const entries = projected.entries.map(entry => {
         if (entry.type === 'session.forked') {
           summary.openTools?.clear()
@@ -2701,7 +2741,32 @@ export class DurableSessionStore<Body extends JsonValue> {
     this.db
       .prepare('UPDATE history_head SET value = ?')
       .run(this.encode(summary))
+    const marks = summary.active?.compacted ?? []
+    if (marks !== marked && (marks.length > 0 || marked?.length !== 0))
+      this.saveCompactionMarks(marks)
     this.updateView({ summary })
+  }
+
+  /**
+   * The compactions that still count, on their own: a read says where the
+   * active conversation begins without decoding the summary they come from.
+   */
+  compactionMarks(): readonly CompactionMark[] {
+    if (!exists(this.db, 'compaction_marks')) return []
+    const row = this.db.prepare('SELECT value FROM compaction_marks').get()
+    return row === undefined ? [] : unpack(row)
+  }
+
+  private saveCompactionMarks(marks: readonly CompactionMark[]): void {
+    if (!exists(this.db, 'compaction_marks')) {
+      if (marks.length === 0) return
+      this.db.exec('CREATE TABLE compaction_marks (value BLOB NOT NULL)')
+    }
+    this.db.exec('DELETE FROM compaction_marks')
+    if (marks.length > 0)
+      this.db
+        .prepare('INSERT INTO compaction_marks VALUES (?)')
+        .run(this.encode(marks))
   }
 
   /** Whether this store has the type index. A store that does not is read in full. */

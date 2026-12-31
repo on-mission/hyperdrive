@@ -295,7 +295,8 @@ export const createMessageTail = (
   prepareTurnIndex?: (
     id: SessionId,
     rebuild: boolean,
-    check: () => void
+    check: () => void,
+    checkpoint: number | undefined
   ) => Promise<void>
 ) => {
   let closed = false
@@ -353,7 +354,10 @@ export const createMessageTail = (
     sweeps.set(id, { slot: 0, after: undefined })
     queueCleanup(id, 0, 1, legacyReleaseCoverageSlot, releaseCoverageSlot)
   }
-  const turnIndexRequested = new Map<SessionId, { rebuild: boolean }>()
+  const turnIndexRequested = new Map<
+    SessionId,
+    { rebuild: boolean; checkpoint: number | undefined }
+  >()
   const tailRequested = new Map<SessionId, symbol>()
   const jobs = createHistoryJobScheduler({
     assertOpen,
@@ -1411,7 +1415,12 @@ export const createMessageTail = (
     const turnIndex = turnIndexRequested.get(id)
     if (turnIndex !== undefined) {
       try {
-        await prepareTurnIndex?.(id, turnIndex.rebuild, () => jobs.check(id))
+        await prepareTurnIndex?.(
+          id,
+          turnIndex.rebuild,
+          () => jobs.check(id),
+          turnIndex.checkpoint
+        )
       } catch (error) {
         if (isParkedHistoryJob(error)) throw error
         if (!closed) report(`Could not update turn index: ${String(error)}`, id)
@@ -2568,10 +2577,12 @@ export const createMessageTail = (
     read,
     readEntries,
     requestReleases,
-    requestTurnIndex(id: SessionId, rebuild = false) {
+    requestTurnIndex(id: SessionId, rebuild = false, checkpoint?: number) {
       if (closed || prepareTurnIndex === undefined) return
+      const pending = turnIndexRequested.get(id)
       turnIndexRequested.set(id, {
-        rebuild: rebuild || turnIndexRequested.get(id)?.rebuild === true
+        rebuild: rebuild || pending?.rebuild === true,
+        checkpoint: checkpoint ?? pending?.checkpoint
       })
       jobs.request(id)
     },

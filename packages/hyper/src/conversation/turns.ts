@@ -464,8 +464,11 @@ export function* turnsFromEntries(
   ...args: Parameters<typeof turnsFromEntriesInSteps>
 ): Generator<ConversationPart> {
   for (const part of turnsFromEntriesInSteps(...args))
-    if (part !== undefined) yield part
+    if (part !== undefined) yield part.part
 }
+
+/** A part of a conversation, and where in the log it begins. */
+export type PlacedPart = { position: number; part: ConversationPart }
 
 /** The same projection used by readTurns, for internal handoff planning. */
 export function* turnsFromEntriesInSteps(
@@ -478,7 +481,7 @@ export function* turnsFromEntriesInSteps(
   range?: { above?: IndexedTurn['id']; below?: IndexedTurn['id'] },
   windowed?: TurnWindow,
   prepared?: PreparedTurns
-): Generator<ConversationPart | undefined> {
+): Generator<PlacedPart | undefined> {
   const cooperative = prepared !== undefined
   // A window is a part of the log read from a turn index checkpoint: its
   // entries begin at `offset`, and the index and facts go on from there.
@@ -854,6 +857,7 @@ export function* turnsFromEntriesInSteps(
   }
   parts.sort((a, b) => a.position - b.position)
   let between: ConversationItem[] = []
+  let betweenFrom = anchor
   let through = anchor
   for (const item of parts) {
     if (cooperative) yield
@@ -863,28 +867,38 @@ export function* turnsFromEntriesInSteps(
     const part = 'kind' in made ? made : yield* made
     if (part.kind === 'between') {
       through = Math.max(through, item.through)
+      if (between.length === 0) betweenFrom = item.position
       between.push(...part.items)
     } else {
       if (between.length) {
         yield {
-          kind: 'between',
-          items: between,
-          throughEntryId: entryAt(through)!.id
+          position: betweenFrom,
+          part: {
+            kind: 'between',
+            items: between,
+            throughEntryId: entryAt(through)!.id
+          }
         }
         between = []
         if (input.signal?.aborted)
           throw new HyperFailure('cancelled', 'The reader left.')
       }
       through = Math.max(through, item.through)
-      yield { ...part, throughEntryId: entryAt(through)!.id }
+      yield {
+        position: item.position,
+        part: { ...part, throughEntryId: entryAt(through)!.id }
+      }
     }
   }
   if (input.signal?.aborted)
     throw new HyperFailure('cancelled', 'The reader left.')
   if (between.length)
     yield {
-      kind: 'between',
-      items: between,
-      throughEntryId: entryAt(through)!.id
+      position: betweenFrom,
+      part: {
+        kind: 'between',
+        items: between,
+        throughEntryId: entryAt(through)!.id
+      }
     }
 }

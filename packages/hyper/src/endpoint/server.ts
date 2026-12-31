@@ -979,6 +979,8 @@ const dispatch = async (
           provider: body.provider,
           ...(body.model === undefined ? {} : { model: body.model }),
           ...(body.template === undefined ? {} : { template: body.template }),
+          ...(body.history === undefined ? {} : { history: body.history }),
+          ...(body.limits === undefined ? {} : { limits: body.limits }),
           ...(body.summary === undefined ? {} : { summary: body.summary })
         })
       )
@@ -1225,7 +1227,10 @@ const writeRead = async (
             newer: false,
             ...(next.value.historyVersion === undefined
               ? {}
-              : { historyVersion: next.value.historyVersion })
+              : { historyVersion: next.value.historyVersion }),
+            ...(next.value.activeFrom === undefined
+              ? {}
+              : { activeFrom: next.value.activeFrom })
           }
         await push(next.value)
       }

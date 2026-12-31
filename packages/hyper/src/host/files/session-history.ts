@@ -1,9 +1,12 @@
 import { createHash } from 'node:crypto'
 import { existsSync } from 'node:fs'
 import { join } from 'node:path'
+import { tryit } from 'radash'
 import { TURN_INDEX_LOGIC } from '../../conversation/turn-index-cache.js'
 import { projectionVersion } from '../../events/projection.js'
 import {
+  type ActiveFrom,
+  rowEndSequence,
   sequenceProjectionVersion,
   sequenceStride
 } from '../../events/sequence.js'
@@ -16,6 +19,7 @@ import { HyperFailure } from '../../failure.js'
 import type { Incarnation } from '../../keeper/record.js'
 import type { Diagnostic } from '../../manager/public.js'
 import type { ResumeHandle } from '../../providers/contract.js'
+import { type CompactionMark, moveMarks } from '../active-pointers.js'
 import type {
   DurableSessionStore,
   HistoryCursor,
@@ -107,6 +111,11 @@ export type HistorySnapshot = {
   tail: HistoryTail & { entry: number }
   /** The history version of what this view reads. */
   version: HistoryVersion
+  /**
+   * The compactions the saved summary has at the view's end, by history row.
+   * Empty for a view that leaves later entries out.
+   */
+  compactions: readonly CompactionMark[]
   epoch: string
   activeRewrite: string | null
   /** Per-store versions for extending a write-side snapshot on the same active store. */
@@ -117,6 +126,31 @@ export type HistorySnapshot = {
   ) => IteratorResult<HistoryEntry<JsonValue>[]>
   /** The turns of the read this view was taken for; its steps share them. */
   reading?: ForegroundRead
+}
+
+const marksOf = (
+  store: DurableSessionStore<JsonValue>,
+  base: number
+): readonly CompactionMark[] =>
+  // Marks that can't be read say nothing. The log still can.
+  moveMarks(tryit(() => store.compactionMarks())()[1] ?? [], base)
+
+/** Where the active conversation begins, from a view's compactions. */
+export const activeFromOf = (
+  compactions: readonly CompactionMark[]
+): ActiveFrom => {
+  const start = compactions.at(-1)
+  const seq =
+    start !== undefined && start.row > 0
+      ? rowEndSequence(start.row - 1)
+      : undefined
+  if (start === undefined || seq === undefined) return 'unknown'
+  return {
+    entryId: start.entryId,
+    seq,
+    ...(start.turn === undefined ? {} : { turn: start.turn }),
+    evidence: { type: 'compaction', entryId: start.by }
+  }
 }
 
 const historyVersion = (
@@ -368,7 +402,8 @@ export const createSessionHistory = (
         counters,
         epoch,
         activeRewrite: store.historyGeneration().rewrite,
-        version: historyVersion(counters, revision, tail.incarnation)
+        version: historyVersion(counters, revision, tail.incarnation),
+        compactions: through === undefined ? marksOf(store, base) : []
       }
     } finally {
       close()
@@ -451,6 +486,17 @@ export const createSessionHistory = (
     }
   }
   const epoch = (sessionId: SessionId): string => sequenceHead(sessionId).epoch
+
+  /** Where the active conversation begins, as the saved summary has it. Reads no history. */
+  const activeFrom = (sessionId: SessionId): ActiveFrom => {
+    const { index, store, promotion, close } = files.openActive(sessionId)
+    try {
+      const { base } = rememberedChain(sessionId, index, store, promotion)
+      return activeFromOf(marksOf(store, base))
+    } finally {
+      close()
+    }
+  }
 
   /**
    * Watch one epoch. Checks keep the stores they open, so a read or a
@@ -664,6 +710,7 @@ export const createSessionHistory = (
         tail: { ...local, entry: revision },
         counters,
         version,
+        compactions: marksOf(store, last.base),
         segments: [
           ...previous.segments.slice(0, -1),
           {
@@ -1132,6 +1179,7 @@ export const createSessionHistory = (
     epoch,
     guardEpoch,
     sequenceHead,
+    activeFrom,
     forgetEpoch,
     clearEpochs,
     extendSnapshot,

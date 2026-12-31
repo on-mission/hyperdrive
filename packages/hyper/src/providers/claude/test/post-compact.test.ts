@@ -252,3 +252,117 @@ test('a compaction carries what Claude said about it, and its summary is no noti
     text: ' The summary.\n'
   })
 })
+
+const uuid = (n: number) => `00000000-0000-4000-8000-00000000000${n}`
+
+test.each([
+  ['nothing', undefined, undefined],
+  ['its own turn on', [uuid(3), 'reply'], 0],
+  ['the turn before on', [uuid(2), 'reply', uuid(3)], 1],
+  ['partway through an earlier turn', ['reply 1', 'other', uuid(2)], 2],
+  ['messages after the newest one sent', ['reply 3'], 0],
+  ['a message nothing places', ['reply', uuid(2), uuid(3)], null],
+  ['messages from a turn long gone', ['reply 0', uuid(1)], null]
+])('Claude says it kept %s', (_what, uuids, expected) => {
+  const provider = claude({ clientName: 'Hyper' })
+  const { state } = provider.agent.fold.initial({
+    nodeBinary: process.execPath,
+    mode: 'new',
+    folder: '/',
+    sessionId: 'session-1' as SessionId,
+    incarnation,
+    settings: {},
+    tools: { hash: '', tools: [] }
+  })
+  state.turn = uuid(3)
+  state.recentTurns = [uuid(1), uuid(2), uuid(3)]
+  state.recentMessages = [
+    ['reply 0', uuid(0)],
+    ['reply 1', uuid(1)],
+    ['reply 3', uuid(3)]
+  ]
+  state.compaction = 'attempt'
+  const keeper = new FakeKeeper()
+  keeper.inbound(
+    `${JSON.stringify({
+      kind: 'message',
+      message: {
+        type: 'system',
+        subtype: 'compact_boundary',
+        compact_metadata: {
+          trigger: 'auto',
+          pre_tokens: 9,
+          ...(uuids === undefined
+            ? {}
+            : { preserved_messages: { anchor_uuid: 'summary', uuids } })
+        }
+      }
+    })}\n`
+  )
+  const frame = keeper.record.at(-1)
+  if (frame?.kind !== 'bytes') throw new Error('Missing frame')
+  const { out } = provider.agent.fold.apply(state, frame, {
+    incarnation,
+    startByte: 0,
+    anchorAt: byteOffset => ({
+      incarnation,
+      connection: stdio,
+      dir: 'in',
+      seq: frame.stamp.seq,
+      byteOffset
+    })
+  })
+  const finished = out.find(
+    item => item.type === 'event' && item.event.type === 'compaction.finished'
+  )
+  if (finished?.type !== 'event') throw new Error('Missing finish')
+  expect(finished.event).toMatchObject({ outcome: 'completed' })
+  expect(finished.event['keptTurns']).toBe(expected)
+})
+
+test('a message of the conversation itself is placed in its turn, a helper’s or a replayed one is not', () => {
+  const provider = claude({ clientName: 'Hyper' })
+  let { state } = provider.agent.fold.initial({
+    nodeBinary: process.execPath,
+    mode: 'new',
+    folder: '/',
+    sessionId: 'session-1' as SessionId,
+    incarnation,
+    settings: {},
+    tools: { hash: '', tools: [] }
+  })
+  const keeper = new FakeKeeper()
+  const feed = (turn: string, message: Record<string, unknown>) => {
+    state.turn = turn
+    keeper.inbound(`${JSON.stringify({ kind: 'message', message })}\n`)
+    const frame = keeper.record.at(-1)
+    if (frame?.kind !== 'bytes') throw new Error('Missing frame')
+    ;({ state } = provider.agent.fold.apply(state, frame, {
+      incarnation,
+      startByte: 0,
+      anchorAt: byteOffset => ({
+        incarnation,
+        connection: stdio,
+        dir: 'in',
+        seq: frame.stamp.seq,
+        byteOffset
+      })
+    }))
+  }
+  const said = (type: string, id: string, more = {}) => ({
+    type,
+    uuid: id,
+    message: { role: type, content: [{ type: 'text', text: id }] },
+    ...more
+  })
+  feed(uuid(1), said('assistant', 'one'))
+  feed(uuid(1), said('assistant', 'helper', { parent_tool_use_id: 'tool' }))
+  feed(uuid(1), said('user', 'result'))
+  feed(uuid(2), said('user', 'older', { isReplay: true }))
+  feed(uuid(2), said('assistant', 'two'))
+  expect(state.recentMessages).toEqual([
+    ['one', uuid(1)],
+    ['result', uuid(1)],
+    ['two', uuid(2)]
+  ])
+})

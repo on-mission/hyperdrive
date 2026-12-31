@@ -2,7 +2,9 @@ import type { NamedModel } from '../events/model-name.js'
 import type { ImageRef, LogEntry } from '../events/schema.js'
 import { TurnId } from '../events/turn-id.js'
 import { HyperFailure } from '../failure.js'
+import { advancePointers, emptyPointers } from '../host/active-pointers.js'
 import type { createKeeperHost } from '../host/host.js'
+import { type ActiveStart, activeParts, lastMark } from './active.js'
 import { formatHandoffInSteps, type HandoffPart } from './format-handoff.js'
 import { projectedPages } from './history.js'
 import { type IndexedConversationItem, TurnIndex } from './turn-index.js'
@@ -114,8 +116,8 @@ type View = ReturnType<KeeperHost['historySnapshot']>
 type PagesHost = Pick<KeeperHost, 'historyPages' | 'historyPagesTyped'>
 
 /**
- * The handoff text of a whole conversation as it stood at `first`, nothing
- * left out. Undefined when there is nothing to hand over. When saved history
+ * The handoff text of a conversation as it stood at `first`, from a read of
+ * its whole log. Undefined when there is nothing to hand over. When saved history
  * is rewritten while it is read, it is read again from the start.
  */
 export const wholeHandoff = async (
@@ -174,6 +176,8 @@ const handoffAt = async (
   // Where an entry's text has another key than its id.
   const repeated = new Map<number, string>()
   const keyOf = textKeys()
+  let active = emptyPointers(0)
+  const finishes = new Map<string, { at: number; said: boolean }>()
   let position = 0
   // A turn can start before its vendor id is known: the next entry carrying
   // one names it, whatever that entry is.
@@ -188,6 +192,14 @@ const handoffAt = async (
     for (const full of page.entries) {
       const pause = budget()
       if (pause !== undefined) await pause
+      const before = active.compacted
+      active = advancePointers(active, full, position, page.unconfirmed)
+      // One without a summary may hold no place here: it is after the last.
+      if (full.type === 'compaction.finished' && active.compacted !== before)
+        finishes.set(full.id, {
+          at: full.summary === undefined ? position - 1 : position,
+          said: full.summary !== undefined
+        })
       const key = textOf(full) === undefined ? full.id : keyOf(full.id)
       // An id names its last entry, so this one is no longer a turn's start.
       if (full.type !== 'turn.started') startedAt.delete(full.id)
@@ -210,7 +222,10 @@ const handoffAt = async (
         entry.type === 'session.restored'
       )
         marks.push(entry)
-      else if (entry.type === 'compaction.finished')
+      else if (
+        entry.type === 'compaction.finished' &&
+        entry.summary !== undefined
+      )
         harnessSummaries.push({ position: at, id: entry.id, loose: true })
       else if (summaryNotice(entry))
         harnessSummaries.push({
@@ -226,11 +241,12 @@ const handoffAt = async (
   if (builder === undefined) return undefined
   const index = await finishWorkInSlices(builder.finishInSteps(), budget)
   const shown = new Set<TurnId>()
-  for (const item of await finishWorkInSlices(
+  const visible = await finishWorkInSlices(
     TurnIndex.activeItemsInSteps(marks, index),
     budget
-  ))
-    if (item.kind === 'turn') shown.add(item.turn.id)
+  )
+  for (const item of visible) if (item.kind === 'turn') shown.add(item.turn.id)
+  const mark = lastMark(active.compacted)
 
   const missing = new Map<string, Text>()
   const textFrom = (id: string, position: number): Text => {
@@ -299,9 +315,24 @@ const handoffAt = async (
         }
       })
   }
-  // Only the newest one is written.
+  const compacted =
+    mark !== undefined &&
+    placed.some(({ part }) => part.kind === 'turn' && part.id === mark.turn)
+      ? mark
+      : undefined
+  const finish =
+    compacted === undefined ? undefined : finishes.get(compacted.by)
+  const compactedAt = finish?.at ?? -1
+  // The compaction's own stands before the turns. Of those after it, only the
+  // newest one is written.
+  const own =
+    compacted !== undefined && finish?.said
+      ? textFrom(compacted.by, finish.at)
+      : undefined
   const harness = harnessSummaries.findLast(
-    ({ loose, position }) => loose || facts.unattachedSummaries.has(position)
+    ({ loose, position }) =>
+      position > compactedAt &&
+      (loose || facts.unattachedSummaries.has(position))
   )
   if (harness !== undefined)
     placed.push({
@@ -338,8 +369,17 @@ const handoffAt = async (
       'The conversation changed while it was read.',
       { sessionId: view.sessionId }
     )
+  const start: ActiveStart | null =
+    compacted === undefined
+      ? null
+      : {
+          turn: compacted.turn,
+          at: compactedAt,
+          earlier: compacted.earlier,
+          summary: own?.text
+        }
   const { text } = await finishWorkInSlices(
-    formatHandoffInSteps(placed.map(({ part }) => part)),
+    formatHandoffInSteps(activeParts(placed, start)),
     budget
   )
   return text

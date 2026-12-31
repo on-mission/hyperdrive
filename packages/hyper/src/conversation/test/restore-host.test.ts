@@ -26,6 +26,7 @@ import { TurnIndex } from '../turn-index.js'
 import { extendTurnIndex } from '../turn-index-cache.js'
 import { readTurns } from '../turns.js'
 import { entry, reassignedLateSteer, turns } from './history-fixture.js'
+import { savedCompactions } from './turn-index-fake-host.js'
 
 const sessionId = 'session-1' as SessionId
 const source = 'source' as Incarnation
@@ -118,6 +119,7 @@ const fakeHost = (
       through: undefined,
       epoch: 'fixture',
       activeRewrite: null,
+      compactions: savedCompactions(history),
       definition: history.at(-1)?.definition ?? definition,
       resume: history.at(-1)?.resume,
       tail: {

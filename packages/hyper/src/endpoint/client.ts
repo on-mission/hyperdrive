@@ -14,7 +14,7 @@ import {
   parseJsonText
 } from '../events/json.js'
 import { rawEntrySchema } from '../events/schema.js'
-import type { SequencePosition } from '../events/sequence.js'
+import type { ActiveFrom, SequencePosition } from '../events/sequence.js'
 import type { HistoryVersion } from '../events/values.js'
 import { failureFromFields, HyperFailure, unreachable } from '../failure.js'
 import type { SessionManager } from '../manager/index.js'
@@ -1088,13 +1088,15 @@ export const connectSessionManager = async (options: {
         done: boolean
         error: Error | null
         historyVersion: HistoryVersion | undefined
+        activeFrom: ActiveFrom | undefined
       } = {
         item: null,
         wake: null,
         consumed: null,
         done: false,
         error: null,
-        historyVersion: undefined
+        historyVersion: undefined,
+        activeFrom: undefined
       }
       const wake = (): void => {
         state.wake?.()
@@ -1108,7 +1110,10 @@ export const connectSessionManager = async (options: {
           const failure = streamFailureSchema.safeParse(value)
           if (end.success || failure.success) {
             state.done = true
-            if (end.success) state.historyVersion = end.data.historyVersion
+            if (end.success) {
+              state.historyVersion = end.data.historyVersion
+              state.activeFrom = end.data.activeFrom
+            }
             if (failure.success)
               state.error = failureFromFields(failure.data.failure)
             wake()
@@ -1168,9 +1173,14 @@ export const connectSessionManager = async (options: {
         }
         if (state.error !== null) throw state.error
         // An older server sends no version: the read is not cacheable.
-        return state.historyVersion === undefined
-          ? {}
-          : { historyVersion: state.historyVersion }
+        return {
+          ...(state.historyVersion === undefined
+            ? {}
+            : { historyVersion: state.historyVersion }),
+          ...(state.activeFrom === undefined
+            ? {}
+            : { activeFrom: state.activeFrom })
+        }
       } finally {
         signal?.removeEventListener('abort', abort)
         state.consumed?.()
@@ -1432,7 +1442,10 @@ export const connectSessionManager = async (options: {
                 : { reset: end.data.reset }),
               ...(end.data.historyVersion === undefined
                 ? {}
-                : { historyVersion: end.data.historyVersion })
+                : { historyVersion: end.data.historyVersion }),
+              ...(end.data.activeFrom === undefined
+                ? {}
+                : { activeFrom: end.data.activeFrom })
             })
             stop()
             return

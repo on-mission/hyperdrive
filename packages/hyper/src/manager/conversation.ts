@@ -23,6 +23,7 @@ import {
   changeDiagnostic,
   measureChangeAsync
 } from '../host/change/diagnostic.js'
+import { activeFromOf } from '../host/files/session-history.js'
 import type { createKeeperHost } from '../host/host.js'
 import type { ConversationTarget } from '../host/session-store.js'
 import type { Catalogue, ResolvedSelection } from '../providers/catalogue.js'
@@ -65,7 +66,11 @@ export const conversationMethods = (options: {
   canFork(provider: string): boolean
   canDisableMemory(provider: string): boolean
   validate(sessionId: string): void
-  requestTurnIndex?(sessionId: SessionId, rebuild?: boolean): void
+  requestTurnIndex?(
+    sessionId: SessionId,
+    rebuild?: boolean,
+    checkpoint?: number
+  ): void
   historyReadActivity?(sessionId: string): () => void
   serialize<T>(sessionId: string, action: () => Promise<T>): Promise<T>
   changed(sessionId: string): void
@@ -75,7 +80,27 @@ export const conversationMethods = (options: {
   const { host } = options
   const readHost = {
     ...host,
-    requestTurnIndex: (id: SessionId) => options.requestTurnIndex?.(id)
+    requestTurnIndex: (id: SessionId, rebuild?: boolean, checkpoint?: number) =>
+      options.requestTurnIndex?.(id, rebuild, checkpoint)
+  }
+  /** A host for one read, and where the snapshot that read served stood. */
+  const servedRead = (sessionId: string) => {
+    let served: ReturnType<typeof host.historySnapshot> | undefined
+    const historySnapshot: typeof host.historySnapshot = (...input) => {
+      served = host.historySnapshot(...input)
+      return served
+    }
+    return {
+      host: { ...readHost, historySnapshot },
+      // A read of rows rewritten meanwhile starts again from a new snapshot.
+      from: () => {
+        const view = served ?? host.historySnapshot(sessionId as SessionId)
+        return {
+          historyVersion: view.version,
+          activeFrom: activeFromOf(view.compactions)
+        }
+      }
+    }
   }
   const operations = {
     catalogue: options.catalogue,
@@ -234,7 +259,7 @@ export const conversationMethods = (options: {
             mutating(
               sessionId,
               () =>
-                openSideQuestion(host, sessionId as SessionId, {
+                openSideQuestion(readHost, sessionId as SessionId, {
                   ...options,
                   signal
                 }),
@@ -266,10 +291,10 @@ export const conversationMethods = (options: {
       const summaryOption = input.summary
       if (summaryOption === undefined) {
         await host.prepareHistory(input.sessionId as SessionId)
-        return handoff(host, input, operations)
+        return handoff(readHost, input, operations)
       }
       return mutating(input.sessionId, async signal => {
-        const plan = await planSwitch(host, input, operations)
+        const plan = await planSwitch(readHost, input, operations)
         const summary =
           plan.mode === 'delta' && plan.fromTurn === null
             ? failedSummary(
@@ -290,13 +315,13 @@ export const conversationMethods = (options: {
                 signal.throwIfAborted()
                 return failedSummary(error)
               })
-        return handoff(host, input, operations, summary)
+        return handoff(readHost, input, operations, summary)
       })
     },
     planSwitch: async input => {
       options.validate(input.sessionId)
       await host.prepareHistory(input.sessionId as SessionId)
-      return planSwitch(host, input, operations)
+      return planSwitch(readHost, input, operations)
     },
     readTurns: input => {
       options.validate(input.sessionId)
@@ -304,17 +329,15 @@ export const conversationMethods = (options: {
         const done = options.historyReadActivity?.(input.sessionId)
         try {
           await host.prepareHistory(input.sessionId as SessionId)
-          const historyVersion = host.historyVersion(
-            input.sessionId as SessionId
-          )
+          const served = servedRead(input.sessionId)
           yield* readTurns(
-            readHost,
+            served.host,
             input,
             options.nameModel,
             options.reportRejectedEvent,
             options.report
           )
-          return { historyVersion }
+          return served.from()
         } finally {
           done?.()
         }
@@ -326,18 +349,16 @@ export const conversationMethods = (options: {
         const done = options.historyReadActivity?.(input.sessionId)
         try {
           await host.prepareHistory(input.sessionId as SessionId)
-          const historyVersion = host.historyVersion(
-            input.sessionId as SessionId
-          )
+          const served = servedRead(input.sessionId)
           return {
             ...(await readConversation(
-              readHost,
+              served.host,
               input,
               options.nameModel,
               options.reportRejectedEvent,
               options.report
             )),
-            historyVersion
+            ...served.from()
           }
         } finally {
           done?.()
@@ -357,15 +378,22 @@ export const conversationMethods = (options: {
       return mutating(
         input.sessionId,
         async signal => {
-          let requested: boolean | undefined
+          let requested: { rebuild: boolean; checkpoint?: number } | undefined
           try {
             return await measureChangeAsync(diagnostic, 'restore', () =>
               restoreTo(host, input, {
                 ...operations,
                 diagnostic,
                 signal,
-                requestTurnIndex: (_id, rebuild = false) => {
-                  requested = rebuild || requested === true
+                requestTurnIndex: (
+                  _id,
+                  rebuild = false,
+                  checkpoint = requested?.checkpoint
+                ) => {
+                  requested = {
+                    rebuild: rebuild || requested?.rebuild === true,
+                    ...(checkpoint === undefined ? {} : { checkpoint })
+                  }
                 }
               })
             )
@@ -373,7 +401,8 @@ export const conversationMethods = (options: {
             if (requested !== undefined)
               options.requestTurnIndex?.(
                 input.sessionId as SessionId,
-                requested
+                requested.rebuild,
+                requested.checkpoint
               )
           }
         },
@@ -398,7 +427,7 @@ export const conversationMethods = (options: {
             model: input.model,
             settings: input.settings ?? {}
           })
-          return switchSession(host, input, operations)
+          return switchSession(readHost, input, operations)
         })
       )
   }

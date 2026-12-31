@@ -480,6 +480,21 @@ Changes nothing.
 
 ##### input
 
+###### history?
+
+`"active"` \| `"all"`
+
+`active`, the default, begins at the turn the harness last compacted
+in, after its own summary when it gave one. `all` is everything the
+conversation shows.
+
+###### limits?
+
+[`HandoffLimits`](HandoffLimits.md) \| `false`
+
+How the text is shortened. What is left out has its default; `false`
+leaves no turn out and cuts nothing.
+
 ###### model?
 
 `string`
@@ -741,7 +756,7 @@ filtered to that list: same snapshot, order, ids, and anchors.
 
 ### readConversation
 
-> **readConversation**: (`input`) => `Promise`\<\{ `historyVersion?`: [`HistoryVersion`](HistoryVersion.md); `items`: [`ConversationItem`](ConversationItem.md)[]; `turns`: [`ConversationTurn`](ConversationTurn.md)[]; \}\>
+> **readConversation**: (`input`) => `Promise`\<\{ `activeFrom?`: [`ActiveFrom`](ActiveFrom.md); `historyVersion?`: [`HistoryVersion`](HistoryVersion.md); `items`: [`ConversationItem`](ConversationItem.md)[]; `turns`: [`ConversationTurn`](ConversationTurn.md)[]; \}\>
 
 Reads a conversation, or the turns from `fromTurn` to `toTurn`, into
 memory. For a long conversation use `read()` with `messages`, or
@@ -765,7 +780,7 @@ memory. For a long conversation use `read()` with `messages`, or
 
 #### Returns
 
-`Promise`\<\{ `historyVersion?`: [`HistoryVersion`](HistoryVersion.md); `items`: [`ConversationItem`](ConversationItem.md)[]; `turns`: [`ConversationTurn`](ConversationTurn.md)[]; \}\>
+`Promise`\<\{ `activeFrom?`: [`ActiveFrom`](ActiveFrom.md); `historyVersion?`: [`HistoryVersion`](HistoryVersion.md); `items`: [`ConversationItem`](ConversationItem.md)[]; `turns`: [`ConversationTurn`](ConversationTurn.md)[]; \}\>
 
 ***
 
@@ -794,7 +809,7 @@ when the provider has no such call.
 
 ### readTurns
 
-> **readTurns**: (`input`) => `AsyncGenerator`\<[`ConversationPart`](ConversationPart.md), \{ `historyVersion?`: [`HistoryVersion`](HistoryVersion.md); \}, `undefined`\>
+> **readTurns**: (`input`) => `AsyncGenerator`\<[`ConversationPart`](ConversationPart.md), \{ `activeFrom?`: [`ActiveFrom`](ActiveFrom.md); `historyVersion?`: [`HistoryVersion`](HistoryVersion.md); \}, `undefined`\>
 
 Its return value carries the history version taken when the read began;
 absent through an endpoint whose server predates it: not cacheable.
@@ -807,7 +822,7 @@ absent through an endpoint whose server predates it: not cacheable.
 
 #### Returns
 
-`AsyncGenerator`\<[`ConversationPart`](ConversationPart.md), \{ `historyVersion?`: [`HistoryVersion`](HistoryVersion.md); \}, `undefined`\>
+`AsyncGenerator`\<[`ConversationPart`](ConversationPart.md), \{ `activeFrom?`: [`ActiveFrom`](ActiveFrom.md); `historyVersion?`: [`HistoryVersion`](HistoryVersion.md); \}, `undefined`\>
 
 ***
 

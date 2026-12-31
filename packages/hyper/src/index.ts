@@ -92,6 +92,7 @@ export type {
   SendInput
 } from './events/send-input.js'
 export type {
+  ActiveFrom,
   ConversationCursor,
   SequencePosition,
   SubscriptionStop

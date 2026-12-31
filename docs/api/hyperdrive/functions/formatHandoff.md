@@ -18,7 +18,9 @@ readonly ((\{ `answers`: `object`[]; `continued?`: `true`; `endedAt`: `number` \
 
 #### limits?
 
-[`HandoffLimits`](../type-aliases/HandoffLimits.md)
+`false` \| [`HandoffLimits`](../type-aliases/HandoffLimits.md)
+
+`false` leaves nothing out and cuts nothing.
 
 #### summary?
 
