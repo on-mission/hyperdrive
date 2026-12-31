@@ -1150,7 +1150,7 @@ contractTest.each(['latest', 'through'] as const)(
 contractTest(
   'a cold or damaged unseeded turn cut waits for indexing before a native fork',
   () =>
-    fixture(async ({ manager, turn, audit, root }) => {
+    fixture(async ({ manager, turn, audit, root, reopen }) => {
       await turn('parent')
       const store = DurableSessionStore.open(
         join(root, 'data', 'sessions', parent.sessionId)
@@ -1186,24 +1186,30 @@ contractTest(
       expect((await manager.getSession(child)).forkedFrom).toMatchObject({
         throughTurn: T1
       })
-      const index = new DatabaseSync(
-        join(root, 'data', 'sessions', parent.sessionId, 'session.sqlite')
-      )
-      try {
-        expect(
-          index.prepare('DELETE FROM fork_index_v1 WHERE id = 1').run().changes
-        ).toBe(1)
-      } finally {
-        index.close()
-      }
-      await expect(manager.forkSession(input)).rejects.toMatchObject({
+      // Windows refuses a second connection's write while the manager holds
+      // the store, so the row is damaged with the manager closed.
+      const reopened = await reopen(undefined, () => {
+        const index = new DatabaseSync(
+          join(root, 'data', 'sessions', parent.sessionId, 'session.sqlite')
+        )
+        try {
+          expect(
+            index.prepare('DELETE FROM fork_index_v1 WHERE id = 1').run()
+              .changes
+          ).toBe(1)
+        } finally {
+          index.close()
+        }
+      })
+      await expect(reopened.forkSession(input)).rejects.toMatchObject({
         refusal: 'fork-index-not-ready'
       })
-      const repairedChild = await vi.waitFor(() => manager.forkSession(input), {
-        timeout: 10_000
-      })
+      const repairedChild = await vi.waitFor(
+        () => reopened.forkSession(input),
+        { timeout: 10_000 }
+      )
       expect(
-        (await manager.getSession(repairedChild)).forkedFrom
+        (await reopened.getSession(repairedChild)).forkedFrom
       ).toMatchObject({
         throughTurn: T1
       })
