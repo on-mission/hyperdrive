@@ -1147,6 +1147,48 @@ contractTest.each(['latest', 'through'] as const)(
     })
 )
 
+contractTest(
+  'a cold unseeded turn cut waits for indexing before any native fork',
+  () =>
+    fixture(async ({ manager, turn, audit, root }) => {
+      await turn('parent')
+      const store = DurableSessionStore.open(
+        join(root, 'data', 'sessions', parent.sessionId)
+      )
+      try {
+        store.appendHistory(
+          'fork-budget-fixture',
+          Array.from({ length: 80 }, (_, index) => ({
+            id: `fork-note-${index}`,
+            type: 'notice',
+            formatVersion: 1,
+            sessionId: parent.sessionId,
+            at: index,
+            message: 'fixture'
+          }))
+        )
+      } finally {
+        store.close()
+      }
+      const input = { ...parent, copyHistory: false, throughTurn: T1 }
+      await expect(manager.forkSession(input)).rejects.toMatchObject({
+        refusal: 'fork-index-not-ready'
+      })
+      expect(
+        (await audit()).filter(row => row.command.type === 'fork')
+      ).toHaveLength(0)
+      const child = await vi.waitFor(async () => manager.forkSession(input), {
+        timeout: 10_000
+      })
+      expect(
+        (await audit()).filter(row => row.command.type === 'fork')
+      ).toHaveLength(1)
+      expect((await manager.getSession(child)).forkedFrom).toMatchObject({
+        throughTurn: T1
+      })
+    })
+)
+
 contractTest('4.4 Fork after a restart, and an ephemeral fork', () =>
   fixture(async ({ turn, reopen, audit, entries }) => {
     await turn('hello')
