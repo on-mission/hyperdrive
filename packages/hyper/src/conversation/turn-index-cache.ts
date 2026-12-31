@@ -99,7 +99,14 @@ type Host = Pick<
       ReturnType<typeof createKeeperHost>,
       'stageRestoreIds' | 'readRestoreIdsProgress'
     >
-  > & { requestTurnIndex?(sessionId: SessionId): void }
+  > & {
+    /** `checkpoint` is the one whose small row a read could not use. */
+    requestTurnIndex?(
+      sessionId: SessionId,
+      rebuild?: boolean,
+      checkpoint?: number
+    ): void
+  }
 /** Foreground range preparation can consult the published cache and fold
  * an appended suffix, while keeping any new rows local to the request. */
 export const foregroundTurnIndex = (host: Host): Host => {
@@ -408,6 +415,8 @@ export const extendTurnIndex = async (
     every?: number
     checkBackground?: () => void
     repairRestoreIndex?: boolean
+    /** The checkpoint whose small row a read could not use. */
+    checkpoint?: number | undefined
     rebuild?: boolean
     /** The log this build and any window taken from it must share. */
     at?: SnapshotRead
@@ -429,18 +438,17 @@ export const extendTurnIndex = async (
     options.rebuild &&
     (options.repairRestoreIndex !== true ||
       stored?.restoreIdPositions === 'history-rows')
-  // A repair also looks for the small checkpoints themselves: a read asks for
-  // one when the row it needs is missing or unreadable.
+  // The one a read could not use is looked at again: it may only not have been
+  // reached yet, or been written since.
+  const doubted = stored?.checkpoints.find(
+    ({ row }) => row === options.checkpoint
+  )
   const told =
     asLog(host.readTurnIndexRow(id, LOG_ROW))?.every === every &&
-    (options.repairRestoreIndex !== true ||
-      stored === undefined ||
-      stored.checkpoints.every(
-        ({ row, cursor }) =>
-          cachedRow(() =>
-            asActiveCheckpoint(host.readTurnIndexRow(id, activeRow(row)))
-          )?.cursor === cursor
-      ))
+    (doubted === undefined ||
+      cachedRow(() =>
+        asActiveCheckpoint(host.readTurnIndexRow(id, activeRow(doubted.row)))
+      )?.cursor === doubted.cursor)
   const usable =
     stored !== undefined &&
     !rebuild &&
@@ -1165,8 +1173,8 @@ export const readTailWindow = async (
   const { view } = at
   const id = view.sessionId
   const log = cachedRow(() => asLog(readTurnIndexRow(id, LOG_ROW)))
-  const miss = () => {
-    host.requestTurnIndex?.(id)
+  const miss = (checkpoint?: number) => {
+    host.requestTurnIndex?.(id, false, checkpoint)
     return undefined
   }
   if (
@@ -1186,7 +1194,7 @@ export const readTailWindow = async (
           asActiveCheckpoint(readTurnIndexRow(id, activeRow(nearest)))
         )
   at.check()
-  if (nearest > 0 && row?.cursor !== nearest * log.every) return miss()
+  if (nearest > 0 && row?.cursor !== nearest * log.every) return miss(nearest)
   if (row !== undefined && 'oversized' in row) return undefined
   const { definition } = view
   // Settings belong to one agent: another's were left with it.

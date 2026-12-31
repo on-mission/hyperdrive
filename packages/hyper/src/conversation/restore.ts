@@ -270,9 +270,15 @@ export type RestoreHost = Pick<
     >
   >
 
+type RequestTurnIndex = (
+  sessionId: SessionId,
+  rebuild?: boolean,
+  checkpoint?: number
+) => void
+
 const indexedHost = (
   host: RestoreHost,
-  requestTurnIndex?: (sessionId: SessionId) => void
+  requestTurnIndex?: RequestTurnIndex
 ) => {
   const { readTurnIndexRow, saveTurnIndex, hasRestorePrefixIds } = host
   if (readTurnIndexRow === undefined || saveTurnIndex === undefined)
@@ -282,7 +288,8 @@ const indexedHost = (
     readTurnIndexRow,
     saveTurnIndex,
     hasRestorePrefixIds,
-    requestTurnIndex: (id: SessionId) => requestTurnIndex?.(id)
+    requestTurnIndex: (...args: Parameters<RequestTurnIndex>) =>
+      requestTurnIndex?.(...args)
   }
 }
 
@@ -524,7 +531,7 @@ export const restoreTo = async (
   input: RestoreInput,
   options: {
     canDeliverHandoff?: (providerId: string) => boolean
-    requestTurnIndex?: (sessionId: SessionId, rebuild?: boolean) => void
+    requestTurnIndex?: RequestTurnIndex
     diagnostic?: ChangeDiagnostic | undefined
     signal?: AbortSignal | undefined
   } = {}

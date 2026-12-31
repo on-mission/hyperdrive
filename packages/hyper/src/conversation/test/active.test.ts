@@ -473,15 +473,19 @@ test('a read to the end looks up one checkpoint, and folds nothing when the inde
   const log = inTurn(turns(messages(60)), 55, finish('c', 55))
   const { host, fake, read } = await session(log)
   const looked: number[] = []
-  const requested: string[] = []
+  const requested: (number | undefined)[] = []
   const watched = {
     ...host,
     readTurnIndexRow: (id: typeof sessionId, row: number) => {
       looked.push(row)
       return host.readTurnIndexRow(id, row)
     },
-    requestTurnIndex: (id: string) => {
-      requested.push(id)
+    requestTurnIndex: (
+      _id: string,
+      _rebuild?: boolean,
+      checkpoint?: number
+    ) => {
+      requested.push(checkpoint)
     }
   }
   const at = {
@@ -504,11 +508,21 @@ test('a read to the end looks up one checkpoint, and folds nothing when the inde
     read.rows = 0
     expect(await activeHandoff(watched, at, { name })).toBeUndefined()
     expect(read.rows).toBe(0)
-    expect(requested).toEqual([sessionId])
-    await extendTurnIndex(fake.host, sessionId, {
-      name,
-      repairRestoreIndex: true
-    })
+    expect(requested).toEqual([-2 - nearest!])
+    const repaired: number[] = []
+    await extendTurnIndex(
+      {
+        ...fake.host,
+        readTurnIndexRow: (id: typeof sessionId, row: number) => {
+          repaired.push(row)
+          return fake.host.readTurnIndexRow(id, row)
+        }
+      },
+      sessionId,
+      { name, repairRestoreIndex: true, checkpoint: requested[0] }
+    )
+    // Of the small ones, only that one is looked at.
+    expect(repaired.filter(row => row < -2)).toEqual([nearest])
     read.rows = 0
     expect(await activeHandoff(watched, at, { name })).toBe(text)
     expect(read.rows).toBeLessThan(40)

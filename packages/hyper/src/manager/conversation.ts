@@ -66,7 +66,11 @@ export const conversationMethods = (options: {
   canFork(provider: string): boolean
   canDisableMemory(provider: string): boolean
   validate(sessionId: string): void
-  requestTurnIndex?(sessionId: SessionId, rebuild?: boolean): void
+  requestTurnIndex?(
+    sessionId: SessionId,
+    rebuild?: boolean,
+    checkpoint?: number
+  ): void
   historyReadActivity?(sessionId: string): () => void
   serialize<T>(sessionId: string, action: () => Promise<T>): Promise<T>
   changed(sessionId: string): void
@@ -76,7 +80,8 @@ export const conversationMethods = (options: {
   const { host } = options
   const readHost = {
     ...host,
-    requestTurnIndex: (id: SessionId) => options.requestTurnIndex?.(id)
+    requestTurnIndex: (id: SessionId, rebuild?: boolean, checkpoint?: number) =>
+      options.requestTurnIndex?.(id, rebuild, checkpoint)
   }
   /** A host for one read, and where the snapshot that read served stood. */
   const servedRead = (sessionId: string) => {
@@ -373,15 +378,22 @@ export const conversationMethods = (options: {
       return mutating(
         input.sessionId,
         async signal => {
-          let requested: boolean | undefined
+          let requested: { rebuild: boolean; checkpoint?: number } | undefined
           try {
             return await measureChangeAsync(diagnostic, 'restore', () =>
               restoreTo(host, input, {
                 ...operations,
                 diagnostic,
                 signal,
-                requestTurnIndex: (_id, rebuild = false) => {
-                  requested = rebuild || requested === true
+                requestTurnIndex: (
+                  _id,
+                  rebuild = false,
+                  checkpoint = requested?.checkpoint
+                ) => {
+                  requested = {
+                    rebuild: rebuild || requested?.rebuild === true,
+                    ...(checkpoint === undefined ? {} : { checkpoint })
+                  }
                 }
               })
             )
@@ -389,7 +401,8 @@ export const conversationMethods = (options: {
             if (requested !== undefined)
               options.requestTurnIndex?.(
                 input.sessionId as SessionId,
-                requested
+                requested.rebuild,
+                requested.checkpoint
               )
           }
         },

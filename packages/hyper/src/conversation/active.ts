@@ -147,7 +147,11 @@ export type ActiveHost = Pick<
   'historySnapshot' | 'historyPages' | 'guardHistoryEpoch' | 'prepareHistory'
 > &
   Partial<Pick<KeeperHost, 'readTurnIndexRow' | 'saveTurnIndex'>> & {
-    requestTurnIndex?(sessionId: SnapshotRead['view']['sessionId']): void
+    requestTurnIndex?(
+      sessionId: SnapshotRead['view']['sessionId'],
+      rebuild?: boolean,
+      checkpoint?: number
+    ): void
   }
 
 type ActiveOptions = {

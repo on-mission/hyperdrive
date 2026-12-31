@@ -10,6 +10,8 @@ import type { TurnIndexCheckpointRow } from './turn-index-cache.js'
 
 /** Turns, messages and compactions kept, newest last. */
 const kept = { turns: 8, messages: 32, compactions: 32 }
+/** What those can name in turn. Past this many, nothing is encoded. */
+const maxNamed = 1_000
 
 /**
  * The most bytes one takes as saved, a few times what the newest of each
@@ -56,6 +58,17 @@ export const activeCheckpoint = (
     latest?.turn,
     ...messages.map(([, { turn }]) => turn)
   ])
+  const turns = turnIndex.turns.filter(({ id }) => named.has(id))
+  const oversized: OversizedCheckpointRow = {
+    position: row.position,
+    cursor: row.cursor,
+    oversized: true
+  }
+  const count = turns.reduce(
+    (total, { batchMessages = [] }) => total + batchMessages.length,
+    vendorTurns.length + projection.starts.size + projection.compactions.size
+  )
+  if (count > maxNamed) return oversized
   const finished = newest(projection.finishedCompactions, kept.compactions)
   const small: ActiveCheckpointRow = {
     ...row,
@@ -71,9 +84,9 @@ export const activeCheckpoint = (
     },
     turnIndex: {
       ...turnIndex,
-      turns: turnIndex.turns
-        .filter(({ id }) => named.has(id))
-        .map(turn => ('tools' in turn ? { ...turn, tools: [] } : turn)),
+      turns: turns.map(turn =>
+        'tools' in turn ? { ...turn, tools: [] } : turn
+      ),
       vendorTurns,
       tools: [],
       messages,
@@ -93,6 +106,6 @@ export const activeCheckpoint = (
     }
   }
   return serialize(small).byteLength > maxActiveCheckpointBytes
-    ? { position: row.position, cursor: row.cursor, oversized: true }
+    ? oversized
     : small
 }
