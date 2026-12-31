@@ -685,7 +685,9 @@ test('a typed live subscription replays the whole log and filters its listener',
 
 test('a typed read falls back when the marker is missing or the backfill throws', async () => {
   const prepare = async (name: string) => {
-    const base = await mkdtemp(`/tmp/hyper-typed-read-${name}-`)
+    const base = await mkdtemp(
+      join(testTempRoot(), `hyper-typed-read-${name}-`)
+    )
     onTestFinished(() => rm(base, { recursive: true, force: true }))
     const dataDirectory = join(base, 'data')
     cpSync(fixture, dataDirectory, { recursive: true })

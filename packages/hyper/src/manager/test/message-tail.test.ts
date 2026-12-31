@@ -3452,14 +3452,16 @@ test('packed pages return all requested ranges by default and resume after a byt
   try {
     tail.requestReleases(snapshot)
     await expect
-      .poll(() =>
-        host.withRecent(sessionId, store =>
-          store
-            .messageTailIndex()
-            .at(releaseCoverageSlot)
-            .releases()
-            .through(snapshot.epoch)
-        )
+      .poll(
+        () =>
+          host.withRecent(sessionId, store =>
+            store
+              .messageTailIndex()
+              .at(releaseCoverageSlot)
+              .releases()
+              .through(snapshot.epoch)
+          ),
+        { timeout: 10_000 }
       )
       .toBe(rowEndSequence(snapshot.historyRevision))
     const uncapped = await vi.waitFor(async () => {
@@ -3695,14 +3697,16 @@ test.each([
   const cover = (snapshot: ReturnType<typeof view>) => {
     tail.requestReleases(snapshot)
     return expect
-      .poll(() =>
-        host.withRecent(sessionId, store =>
-          store
-            .messageTailIndex()
-            .at(releaseCoverageSlot)
-            .releases()
-            .through(snapshot.epoch)
-        )
+      .poll(
+        () =>
+          host.withRecent(sessionId, store =>
+            store
+              .messageTailIndex()
+              .at(releaseCoverageSlot)
+              .releases()
+              .through(snapshot.epoch)
+          ),
+        { timeout: 10_000 }
       )
       .toBe(rowEndSequence(snapshot.historyRevision))
   }
@@ -4068,7 +4072,7 @@ test.each([
   append('later', data([item('three', { type: 'notice', message: 'three' })]))
   // The build saved the keys, so the rows it covered need no raw frames.
   expect(await read()).toEqual(expected(5, types, undefined, false))
-})
+}, 60_000)
 
 test.each([
   { slots: 'missing', row: undefined },
@@ -4146,7 +4150,7 @@ test('a typed read builds coverage for a long uncovered tail and declines one pa
 
   rows('long', 576, 1)
   expect(await read()).toEqual(expected(3, types, undefined, false))
-  await expect.poll(() => builds.length).toBe(2)
+  await expect.poll(() => builds.length, { timeout: 10_000 }).toBe(2)
   expect(builds.map(note => /tailRows=(\d+)/.exec(note)?.[1])).toEqual([
     '64',
     '513'

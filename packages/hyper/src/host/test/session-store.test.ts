@@ -32,7 +32,7 @@ const testSession = 'session' as SessionId
 
 test('slow appends report store spans and extended SQLite errors without saved payloads', () => {
   const directory = mkdtempSync(join(testTempRoot(), 'hyper-write-spans-'))
-  const store = DurableSessionStore.create(
+  let store = DurableSessionStore.create(
     directory,
     {
       sessionId: testSession,
@@ -70,6 +70,7 @@ test('slow appends report store spans and extended SQLite errors without saved p
         /connectionId=\d+ .*journalMode=persist openMs=.+ beginSqlMs=100\.0 rawInsertMs=0\.0 mainInsertMs=100\.0 lookupInsertMs=100\.0 commitSqlMs=100\.0$/u
       )
     })
+    store.close()
     const db = new DatabaseSync(join(directory, 'session.sqlite'))
     try {
       db.exec(
@@ -78,6 +79,7 @@ test('slow appends report store spans and extended SQLite errors without saved p
     } finally {
       db.close()
     }
+    store = DurableSessionStore.open(directory)
     expect(() =>
       store.appendHistory(
         'failed',
