@@ -11,6 +11,7 @@
       "apps/**",
       "packages/**",
       "!packages/hyper/src/keeper/protocol.gen.ts",
+      "!packages/hyper/src/host/message-tail-worker.gen.ts",
       "!**/dist",
       "!**/out",
       "!**/node_modules"
