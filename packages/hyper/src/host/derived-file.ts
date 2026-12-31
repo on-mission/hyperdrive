@@ -160,8 +160,17 @@ const promote = async (
   directory: string,
   path: string,
   source: string,
-  timeout: number
+  timeout: number,
+  report?: (message: string) => void
 ): Promise<void> => {
+  // A report helps a diagnosis and must never change what happens here.
+  const say = (message: string) => {
+    try {
+      report?.(message)
+    } catch {
+      // A report observer cannot change the index.
+    }
+  }
   const next = `${path}.tmp`
   await discard(next)
   try {
@@ -178,8 +187,12 @@ const promote = async (
         mark?.format !== format ||
         mark.boot !== savedCopy ||
         mark.source !== source
-      )
+      ) {
+        say(
+          `The saved index copy was not used: ${JSON.stringify(mark ?? null)}`
+        )
         return
+      }
       db.prepare('UPDATE derived_mark SET boot = ?, file = ?').run(
         bootId(),
         identity(next)
@@ -188,8 +201,9 @@ const promote = async (
       db.close()
     }
     await rename(next, path)
-  } catch {
-    // An unreadable copy only means building the index again.
+  } catch (error) {
+    // An unreadable copy only means building the index again. Say why.
+    say(`The saved index copy could not be used: ${String(error)}`)
   } finally {
     await discard(next)
   }
@@ -233,7 +247,8 @@ const isWhole = (path: string, timeout: number): Promise<boolean> =>
 const prepare = async (
   directory: string,
   path: string,
-  timeout: number
+  timeout: number,
+  report?: (message: string) => void
 ): Promise<void> => {
   if (suspect.has(path)) {
     // The session store was open too, and the damage may be there.
@@ -259,7 +274,7 @@ const prepare = async (
   damaged.delete(path)
   const source = identity(join(directory, 'session.sqlite'))
   if (exists(join(directory, savedCopyName)))
-    await promote(directory, path, source, timeout)
+    await promote(directory, path, source, timeout, report)
   // An unusable copy would keep the file from being made.
   if (!exists(path)) create(path, source, timeout).close()
 }
@@ -270,7 +285,8 @@ const prepare = async (
  */
 export const prepareDerivedFile = (
   directory: string,
-  timeout: number
+  timeout: number,
+  report?: (message: string) => void
 ): Promise<void> | undefined => {
   const path = join(directory, derivedFileName)
   const running = preparing.get(path)
@@ -280,7 +296,7 @@ export const prepareDerivedFile = (
     file.close()
     return undefined
   }
-  const work = prepare(directory, path, timeout).finally(() =>
+  const work = prepare(directory, path, timeout, report).finally(() =>
     preparing.delete(path)
   )
   preparing.set(path, work)

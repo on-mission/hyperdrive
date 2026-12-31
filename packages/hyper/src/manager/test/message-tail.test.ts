@@ -96,12 +96,15 @@ const fixture = () => {
   )
   const store = DurableSessionStore.create<JsonValue>(directory, definition)
   store.close()
+  // What the host reports, so a failed assertion can say why.
+  const reports: string[] = []
   const host = keeperHost.createKeeperHost({
     directory: root,
     socketRoot: root,
     keeperBinary: '/nonexistent',
     nodeBinary: process.execPath,
-    providers: []
+    providers: [],
+    report: ({ message }) => reports.push(message)
   })
   const append = (
     id: string,
@@ -144,6 +147,7 @@ const fixture = () => {
     files,
     append,
     reader,
+    reports,
     state,
     view,
     full
@@ -1505,7 +1509,7 @@ test('a typed read never opens the derived file', async () => {
 })
 
 test('a copy cut off by SIGKILL never changes what is read', async () => {
-  const { append, directory, host, reader, state, view } = fixture()
+  const { append, directory, host, reader, reports, state, view } = fixture()
   append('seed', data(Array.from({ length: 1_100 }, (_, i) => message(i))))
   const page = await reader().read(view(), 5, {})
   const head = state()!
@@ -1526,7 +1530,8 @@ test('a copy cut off by SIGKILL never changes what is read', async () => {
     if (existsSync(join(directory, `${savedCopyName}.tmp`))) cutOff++
     restart(directory)
     await host.prepareIndex(sessionId)
-    expect(state()).toEqual(head)
+    // On failure, the reports name why the saved copy was not used.
+    expect(state(), reports.join('\n')).toEqual(head)
     await expect(reader().read(view(), 5, {})).resolves.toEqual(page)
   }
   expect(cutOff).toBeGreaterThan(0)
