@@ -38,8 +38,8 @@ test('a save that fails on the lock keeps its time but counts no raw slots', () 
     rmSync(directory, { recursive: true, force: true })
   })
   const store = new MessageTailStore(db)
-  store.saveTimes = createSaveTimes()
   store.ensure()
+  store.saveTimes = createSaveTimes()
   db.exec('CREATE TABLE history_raw_slots (position INTEGER PRIMARY KEY, keys)')
   const slots = [
     { position: 1, keys: null },
