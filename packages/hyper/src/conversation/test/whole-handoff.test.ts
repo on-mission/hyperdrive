@@ -100,9 +100,7 @@ const fromWholeLog = async (host: ReturnType<typeof hostFor>['host']) => {
   if (parts.length === 0) return undefined
   const index = TurnIndex.build(log.entries, log.initialBindingId)
   const positions = new Map(log.entries.map((entry, at) => [entry.id, at]))
-  const start = finishWork(
-    activeStartInSteps(log.entries, { index, positions })
-  )
+  const start = finishWork(activeStartInSteps(log, { index, positions }))
   return finishWork(formatHandoffInSteps(activeParts(parts, start))).text
 }
 

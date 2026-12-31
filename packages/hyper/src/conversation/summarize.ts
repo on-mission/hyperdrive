@@ -492,6 +492,7 @@ type SummaryView = {
 type ReadForSummary = {
   view: SummaryView
   entries: readonly LogEntry[]
+  unconfirmed: ReadonlySet<string>
   initialBindingId: string | null
 }
 
@@ -499,6 +500,7 @@ const viewOf = (
   read: Awaited<ReturnType<typeof projectHistoryInPages>>
 ): ReadForSummary => ({
   entries: read.entries,
+  unconfirmed: read.unconfirmed,
   initialBindingId: read.initialBindingId,
   view: {
     source: read.source,
@@ -511,7 +513,7 @@ const viewOf = (
 const activeRange = async (
   budget: ReturnType<typeof sliceWork>,
   sessionId: SessionId,
-  { entries, initialBindingId }: Omit<ReadForSummary, 'view'>,
+  { entries, unconfirmed, initialBindingId }: Omit<ReadForSummary, 'view'>,
   prepared: PreparedTurns,
   range?: TurnRange,
   window?: TurnReadWindow
@@ -530,7 +532,7 @@ const activeRange = async (
       prepared
     ),
     await finishWorkInSlices(
-      activeStartInSteps(entries, prepared, range),
+      activeStartInSteps({ entries, unconfirmed }, prepared, range),
       budget
     )
   )
@@ -781,13 +783,14 @@ const viewFromWindow = async (
   { view: source, check }: SnapshotRead,
   signal?: AbortSignal
 ): Promise<ReadForSummary> => {
-  const { entries, initialBindingId } = part
+  const { entries, unconfirmed, initialBindingId } = part
   // A warm index already folded this snapshot: its tail binding and its
   // settings. Decoding every page again would re-read the log the window
   // did not need.
   if (part.settings !== undefined && part.tailBindingId !== undefined)
     return {
       entries,
+      unconfirmed,
       initialBindingId,
       view: {
         source,
@@ -823,6 +826,7 @@ const viewFromWindow = async (
   }
   return {
     entries,
+    unconfirmed,
     initialBindingId,
     view: {
       source,
@@ -894,7 +898,7 @@ export const summarizeRange = async (
         })
   const { window, viewed } = indexedRead ?? {}
   const budget = sliceWork(options.signal)
-  const { view, entries, initialBindingId } =
+  const { view, entries, unconfirmed, initialBindingId } =
     viewed ??
     viewOf(
       await projectHistoryInPages(host, sessionId, undefined, options.signal)
@@ -1003,7 +1007,7 @@ export const summarizeRange = async (
         activeRange(
           budget,
           sessionId,
-          { entries, initialBindingId },
+          { entries, unconfirmed, initialBindingId },
           prepared,
           whole
             ? undefined
@@ -1047,7 +1051,7 @@ export const summarize = async (
   const existing = await replacement.replay()
   if (existing !== undefined) return summarizeResultOf(existing)
 
-  const { view, entries, initialBindingId } = viewOf(
+  const { view, entries, unconfirmed, initialBindingId } = viewOf(
     await projectHistoryInPages(host, sessionId, undefined, options.signal)
   )
   if (!host.sessionSnapshot({ sessionId }).idle)
@@ -1078,7 +1082,7 @@ export const summarize = async (
     activeRange(
       budget,
       sessionId,
-      { entries, initialBindingId },
+      { entries, unconfirmed, initialBindingId },
       prepared,
       range
     )

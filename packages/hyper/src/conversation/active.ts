@@ -58,9 +58,15 @@ export const lastMark = (
   return undefined
 }
 
+/** A log, and the compactions in it not known to have happened. */
+export type ActiveRead = {
+  entries: readonly LogEntry[]
+  unconfirmed: ReadonlySet<string>
+}
+
 /** Where the shown turns of `range` begin to be active. Null: at their start. */
 export function* activeStartInSteps(
-  entries: readonly LogEntry[],
+  { entries, unconfirmed }: ActiveRead,
   { index, positions }: Pick<PreparedTurns, 'index' | 'positions'>,
   range?: TurnRange
 ): Generator<void, ActiveStart | null> {
@@ -71,7 +77,7 @@ export function* activeStartInSteps(
   const finishes = new Map<string, number>()
   for (const [row, entry] of entries.entries()) {
     const before = pointers.compacted
-    pointers = advancePointers(pointers, entry, row)
+    pointers = advancePointers(pointers, entry, row, unconfirmed)
     if (entry.type === 'compaction.finished' && pointers.compacted !== before)
       finishes.set(entry.id, row)
     yield
@@ -184,10 +190,10 @@ export const readActive = async (
       budget,
       window
     )
-    const { offset, index, entries } = window
+    const { index, entries } = window
     const { byId, positions, visibleTurns } = prepared
     const start = await finishWorkInSlices(
-      activeStartInSteps(entries, prepared, range),
+      activeStartInSteps(window, prepared, range),
       budget
     )
     if (start?.turn !== mark.turn || positions.get(mark.by) !== start.at)
@@ -225,11 +231,14 @@ export const readActive = async (
     )
       return undefined
     // A late item of a turn from before the part: whether that turn is still
-    // shown can't be told.
+    // shown can't be told. One from before the start is left out either way.
+    const begun = index.turns.find(({ id }) => id === mark.turn)
+    const from = positions.get(begun?.started ?? '')
     if (
+      from === undefined ||
       index.items.some(
         ({ position, turn }) =>
-          turn !== null && position >= offset && !byId.has(turn.started)
+          turn !== null && position > from && !byId.has(turn.started)
       )
     )
       return undefined

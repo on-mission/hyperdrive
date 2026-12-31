@@ -241,7 +241,11 @@ export const planRestore = (
                   )
                 ].filter(part => part !== undefined),
                 finishWork(
-                  activeStartInSteps(log, prepared, { above: cut.pivotTurn })
+                  activeStartInSteps(
+                    { entries: log, unconfirmed: new Set() },
+                    prepared,
+                    { above: cut.pivotTurn }
+                  )
                 )
               )
             )
@@ -501,7 +505,7 @@ const indexedRestore = async (
         prepared
       )
       const start = await finishWorkInSlices(
-        activeStartInSteps(retained.entries, prepared, range),
+        activeStartInSteps(retained, prepared, range),
         budget
       )
       pinned.check()
@@ -554,6 +558,7 @@ export const restoreTo = async (
     const {
       source,
       log,
+      unconfirmed,
       byId,
       positions,
       projection,
@@ -567,6 +572,7 @@ export const restoreTo = async (
         const { view: source, check } = at
         const slice = timeSlice()
         const log: LogEntry[] = []
+        const unconfirmed = new Set<string>()
         const byId = new Map<string, LogEntry>()
         const positions = new Map<string, number>()
         const projection = createHistoryProjection()
@@ -585,6 +591,7 @@ export const restoreTo = async (
             initialBindingId = part.initialBindingId
             builder = TurnIndex.builder(initialBindingId)
           }
+          for (const id of part.unconfirmed) unconfirmed.add(id)
           for (const entry of part.entries) {
             byId.set(entry.id, entry)
             positions.set(entry.id, log.length)
@@ -600,6 +607,7 @@ export const restoreTo = async (
         return {
           source,
           log,
+          unconfirmed,
           byId,
           positions,
           projection,
@@ -648,7 +656,7 @@ export const restoreTo = async (
           prepared
         )
         const start = await finishWorkInSlices(
-          activeStartInSteps(log, prepared, range),
+          activeStartInSteps({ entries: log, unconfirmed }, prepared, range),
           budget
         )
         return (

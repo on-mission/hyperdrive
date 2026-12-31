@@ -244,6 +244,7 @@ const readBounded = (
       read: {
         source: at.view,
         entries: window.entries,
+        unconfirmed: window.unconfirmed,
         initialBindingId: window.initialBindingId,
         bindingId: tailBindingId,
         definition,
@@ -277,7 +278,7 @@ const readWhole = async (
   const start =
     input.history === 'all'
       ? null
-      : await finishWorkInSlices(activeStartInSteps(entries, prepared), budget)
+      : await finishWorkInSlices(activeStartInSteps(read, prepared), budget)
   return {
     read,
     changes: entries,

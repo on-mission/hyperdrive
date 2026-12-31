@@ -27,7 +27,7 @@ export const name = (_provider: string, model: string) => unreadModelName(model)
 export const savedCompactions = (rows: readonly HistoryEntry<JsonValue>[]) => {
   const last = rows.at(-1)
   if (last === undefined) return []
-  const { entries, cursors } = projectHistory(sessionId, {
+  const { entries, cursors, unconfirmed } = projectHistory(sessionId, {
     definition: last.definition,
     entries: [...rows],
     historyRevision: rows.length,
@@ -35,7 +35,12 @@ export const savedCompactions = (rows: readonly HistoryEntry<JsonValue>[]) => {
   })
   return entries.reduce(
     (pointers, entry) =>
-      advancePointers(pointers, entry, cursors.get(entry.id)?.entry ?? 0),
+      advancePointers(
+        pointers,
+        entry,
+        cursors.get(entry.id)?.entry ?? 0,
+        unconfirmed
+      ),
     emptyPointers(0)
   ).compacted
 }

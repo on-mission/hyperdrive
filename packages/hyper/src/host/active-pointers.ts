@@ -109,12 +109,14 @@ const without = (
 /** What `entry` proves, or undefined when it proves no boundary. */
 const markOf = (
   { recent, running }: ActivePointers,
-  entry: Extract<LogEntry, { type: 'compaction.finished' }>
+  entry: Extract<LogEntry, { type: 'compaction.finished' }>,
+  unconfirmed: ReadonlySet<string>
 ): CompactionMark | undefined => {
   if (
     entry.outcome !== 'completed' ||
     entry.helperId !== undefined ||
     entry.unreported === true ||
+    unconfirmed.has(entry.id) ||
     entry.fallback === true ||
     entry.keptTurns === null
   )
@@ -155,7 +157,9 @@ const markOf = (
 export const advancePointers = (
   pointers: ActivePointers,
   entry: LogEntry,
-  row: number
+  row: number,
+  /** Compactions not known to have happened, as the projection found them. */
+  unconfirmed: ReadonlySet<string>
 ): ActivePointers => {
   switch (entry.type) {
     case 'message.user': {
@@ -205,7 +209,7 @@ export const advancePointers = (
       return another ? pointers : { ...pointers, running: null }
     }
     case 'compaction.finished': {
-      const mark = markOf(pointers, entry)
+      const mark = markOf(pointers, entry, unconfirmed)
       if (mark === undefined) return pointers
       return {
         ...pointers,

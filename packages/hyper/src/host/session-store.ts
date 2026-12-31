@@ -2541,7 +2541,8 @@ export class DurableSessionStore<Body extends JsonValue> {
         active = advancePointers(
           active,
           entry,
-          projected.cursors.get(entry.id)?.entry ?? 0
+          projected.cursors.get(entry.id)?.entry ?? 0,
+          projected.unconfirmed
         )
       summary.active = active
       const entries = projected.entries.map(entry => {

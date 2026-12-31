@@ -4,7 +4,7 @@ import { TurnId } from '../../events/turn-id.js'
 import { advancePointers, emptyPointers } from '../../host/active-pointers.js'
 import type { ResumeHandle } from '../../providers/contract.js'
 import { activeHandoff, activeStartInSteps } from '../active.js'
-import { eventId } from '../history.js'
+import { eventId, projectHistoryInPages } from '../history.js'
 import { prepareTurns } from '../prepared-turns.js'
 import { planRestore } from '../restore.js'
 import { handoff, planSwitch } from '../switch.js'
@@ -500,6 +500,77 @@ test('a read to the end looks up one checkpoint, and folds nothing when the inde
   expect(requested).toEqual([sessionId])
 })
 
+/** `count` finished turns of batched prompts that used tools and asked, then two more, the harness having compacted in the first. */
+const longPrefix = (count: number, late?: LogEntry) => {
+  let next = 0
+  const id = () => `e${next++}`
+  const turn = (n: number, ...during: LogEntry[]) => {
+    const at = { turnId: `vendor-${n}` }
+    return [
+      entry(id(), { type: 'turn.started', ...at }),
+      ...['a', 'b'].map(part =>
+        entry(id(), {
+          type: 'message.user',
+          messageId: `m${n}${part}`,
+          batchId: `batch-${n}`,
+          text: `message ${n}${part}`,
+          steer: false,
+          ...at
+        })
+      ),
+      entry(id(), {
+        type: 'approval.requested',
+        approvalId: `ask-${n}`,
+        subject: { kind: 'other', title: 'delete' },
+        choices: [],
+        ...at
+      }),
+      ...during,
+      entry(id(), { type: 'turn.completed', outcome: 'completed', ...at })
+    ]
+  }
+  return [
+    ...Array.from({ length: count }, (_, i) => turn(i + 1)).flat(),
+    ...turn(count + 1, finish('c', count + 1, { summary: 'So far.' })),
+    ...turn(count + 2, ...(late === undefined ? [] : [late]))
+  ]
+}
+
+test('what a read of the active turns starts from is the same size after any number of turns', async () => {
+  const read = async (count: number) => {
+    const { host, fake } = await session(longPrefix(count))
+    const view = host.historySnapshot(sessionId)
+    const at = { view, check: () => undefined }
+    const text = await activeHandoff(host, at, { name })
+    expect(text).toBe(await wholeHandoff(host, view, name))
+    const bytes = (row: number) =>
+      JSON.stringify(fake.table.get(row), (_key, value) =>
+        value instanceof Map || value instanceof Set ? [...value] : value
+      ).length
+    const nearest = Math.floor((view.compactions.at(-1)!.row - 1) / 16)
+    return { full: bytes(nearest), small: bytes(-2 - nearest) }
+  }
+  const few = await read(40)
+  const many = await read(1200)
+  expect(many.full).toBeGreaterThan(20 * few.full)
+  // Longer ids and numbers only.
+  expect(many.small).toBeLessThan(1.1 * few.small)
+})
+
+test.each([
+  [
+    'message',
+    { type: 'message.resolved', messageId: 'm3a', outcome: 'delivered' }
+  ],
+  ['turn', { type: 'text.completed', turnId: 'vendor-3', text: 'late' }]
+])('something late about a %s the small checkpoint left out sends the read to the whole log', async (_what, body) => {
+  const log = longPrefix(60, entry('late', body))
+  const { host } = await session(log)
+  const at = { view: host.historySnapshot(sessionId), check: () => undefined }
+  expect(await activeHandoff(host, at, { name })).toBeUndefined()
+  expect((await handedOver(log)).turns.first).toBe('T61')
+})
+
 test('an old Grok completion counts only with what Grok itself said', async () => {
   const asked = { trigger: 'manual', commandId: 'k' }
   const first = async (provider: string, facts: Record<string, unknown>) => {
@@ -511,6 +582,9 @@ test('an old Grok completion counts only with what Grok itself said', async () =
     const { fake, unindexed } = await session(log)
     for (const row of fake.rows)
       row.definition = { ...row.definition, providerId: provider as never }
+    // It is read back as it was saved.
+    const { entries } = await projectHistoryInPages(unindexed, sessionId)
+    for (const item of entries) expect(item).not.toHaveProperty('unreported')
     return (await handoff(unindexed, target, options)).turns.first
   }
   expect(await first('grok-cli', asked)).toBe('T2')
@@ -545,9 +619,12 @@ test('the saved boundary is the one the whole log gives', async () => {
         : undefined
     )
     const prepared = await prepareTurns(log, null, sliceWork())
-    const start = finishWork(activeStartInSteps(log, prepared))
+    const start = finishWork(
+      activeStartInSteps({ entries: log, unconfirmed: new Set() }, prepared)
+    )
     const { compacted } = log.reduce(
-      (pointers, item, at) => advancePointers(pointers, item, at + 1),
+      (pointers, item, at) =>
+        advancePointers(pointers, item, at + 1, new Set()),
       emptyPointers(0)
     )
     const saved = compacted.at(-1)
@@ -562,13 +639,15 @@ test('the saved boundary is the one the whole log gives', async () => {
 test('the text read from the index is the one read from the whole log', async () => {
   let bounded = 0
   let cut = 0
-  for (let seed = 1; seed <= 120; seed++) {
-    const log = compacting(generated(seed, 300), index =>
-      (index + seed) % 37 === 0
-        ? index % 2 === 0
-          ? { summary: `compacted ${index}` }
-          : {}
-        : undefined
+  for (let seed = 1; seed <= 240; seed++) {
+    const log = compacting(
+      generated(seed, 300, seed % 4 === 0 ? Infinity : 3),
+      index =>
+        (index + seed) % 37 === 0
+          ? index % 2 === 0
+            ? { summary: `compacted ${index}` }
+            : {}
+          : undefined
     )
     const saved = log.map(item => {
       const ids = (events: readonly string[]) =>

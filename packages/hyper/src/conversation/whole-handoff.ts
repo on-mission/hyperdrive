@@ -193,7 +193,7 @@ const handoffAt = async (
       const pause = budget()
       if (pause !== undefined) await pause
       const before = active.compacted
-      active = advancePointers(active, full, position)
+      active = advancePointers(active, full, position, page.unconfirmed)
       // One without a summary may hold no place here: it is after the last.
       if (full.type === 'compaction.finished' && active.compacted !== before)
         finishes.set(full.id, {

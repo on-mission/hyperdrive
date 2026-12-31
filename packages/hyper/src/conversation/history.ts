@@ -386,9 +386,10 @@ export const eventId = (incarnation: string, key: string): string =>
 /**
  * Grok's answer to `compact()` used to be saved as a completion also when Grok
  * never said it compacted, and nothing said so. What Grok does say carries
- * counts, so a requested one without any isn't known to have happened.
+ * counts, so a requested one without any isn't known to have happened. Only
+ * the boundary of the active conversation asks: the entry is read as saved.
  */
-const withoutConfirmation = (provider: string, entry: LogEntry): LogEntry =>
+const isUnconfirmed = (provider: string, entry: LogEntry): boolean =>
   provider === grokProviderId &&
   entry.type === 'compaction.finished' &&
   entry.outcome === 'completed' &&
@@ -396,8 +397,6 @@ const withoutConfirmation = (provider: string, entry: LogEntry): LogEntry =>
   entry.tokensBefore === undefined &&
   entry.tokensAfter === undefined &&
   entry.durationMs === undefined
-    ? { ...entry, unreported: true }
-    : entry
 
 /** Adapt saved host output to the existing event schema and stable display IDs. */
 type CompactionStart = Extract<LogEntry, { type: 'compaction.started' }>
@@ -463,6 +462,7 @@ export function* projectHistoryRows(
 ) {
   const entries: LogEntry[] = []
   const cursors = new Map<string, HistoryCursor>()
+  const unconfirmed = new Set<string>()
   const { starts, handoffs, compactions, finishedCompactions } = projection
   const add = (
     entry: LogEntry,
@@ -616,11 +616,9 @@ export function* projectHistoryRows(
         )
           handoffs.set(commandId, { id: event.id, mode: 'full' })
       }
-      add(
-        withoutConfirmation(item.definition.providerId, event),
-        item.cursor,
-        item.incarnation
-      )
+      if (isUnconfirmed(item.definition.providerId, event))
+        unconfirmed.add(event.id)
+      add(event, item.cursor, item.incarnation)
       if (wrapped?.notice !== undefined) {
         const notice: LogEntry = {
           id: eventId(item.incarnation, `notice/${event.id}`),
@@ -691,11 +689,9 @@ export function* projectHistoryRows(
         )
         continue
       }
-      add(
-        withoutConfirmation(item.definition.providerId, parsed.data),
-        cursor,
-        item.incarnation
-      )
+      if (isUnconfirmed(item.definition.providerId, parsed.data))
+        unconfirmed.add(parsed.data.id)
+      add(parsed.data, cursor, item.incarnation)
       if (messageId !== undefined && !publicMessageId.success) {
         const original = jsonValueSchema.parse(
           JSON.parse(JSON.stringify(display.event))
@@ -744,6 +740,8 @@ export function* projectHistoryRows(
   return {
     entries,
     cursors,
+    /** Compactions among them not known to have happened, by entry id. */
+    unconfirmed,
     initialBindingId: first?.incarnation ?? history.definition.incarnation,
     bindingId,
     resume: history.resume,
@@ -934,6 +932,7 @@ export const projectHistoryInPages = async (
   readOneEpoch(host, sessionId as SessionId, async ({ view, check }) => {
     const onPage = follow?.()
     const entries: LogEntry[] = []
+    const unconfirmed = new Set<string>()
     let initialBindingId: string | undefined
     let bindingId: string | undefined
     let settingsRows: HistoryEntry<JsonValue>[] = []
@@ -947,6 +946,7 @@ export const projectHistoryInPages = async (
       initialBindingId ??= part.initialBindingId
       bindingId = part.bindingId
       for (const entry of part.entries) entries.push(entry)
+      for (const id of part.unconfirmed) unconfirmed.add(id)
       for (const row of part.rows)
         if (row.incarnation !== view.definition.incarnation) settingsRows = []
         else if (changesSettings(row)) settingsRows.push(row)
@@ -956,6 +956,7 @@ export const projectHistoryInPages = async (
     return {
       source: view,
       entries,
+      unconfirmed,
       initialBindingId: initialBindingId ?? definition.incarnation,
       bindingId: bindingId ?? definition.incarnation,
       /** As the agent was started. */
