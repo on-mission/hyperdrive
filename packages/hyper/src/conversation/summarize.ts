@@ -29,7 +29,8 @@ import type {
 } from '../host/session-store.js'
 import { timeSlice } from '../host/time-slice.js'
 import type { Diagnostic } from '../manager/public.js'
-import { formatHandoffInSteps } from './format-handoff.js'
+import { activeParts, activeStartInSteps, type TurnRange } from './active.js'
+import { formatHandoffInSteps, type HandoffPart } from './format-handoff.js'
 import { earlierConversationEnd, isConversationEvent } from './handoff.js'
 import {
   changesSettings,
@@ -41,7 +42,6 @@ import {
   recheckHistory,
   type SnapshotRead
 } from './history.js'
-import { withImageReferences } from './image-text.js'
 import { handoffParts, prepareTurns } from './prepared-turns.js'
 import {
   operationFingerprint,
@@ -65,7 +65,7 @@ import {
   type TurnReadWindow,
   turnOfMessage
 } from './turn-index-cache.js'
-import type { ConversationPart, PreparedTurns } from './turns.js'
+import type { PreparedTurns } from './turns.js'
 import { finishWorkInSlices, sliceWork } from './work.js'
 
 export type { CompactionSlice, CompactionTurnItem } from './slice.js'
@@ -150,34 +150,15 @@ export const summarizeRequestOf = (input: SummarizeInput): SummarizeRequest => {
     : { ...rest, direction: 'down', at: point.below }
 }
 
-/** The turns as text for a summarizer that has not seen them. */
-export function* formatSliceInSteps(
-  slice: CompactionSlice
+/**
+ * The turns as text for a summarizer that has not seen them: what a handoff
+ * would carry of them, with no message to follow.
+ */
+export function* summarizerTextInSteps(
+  parts: readonly HandoffPart[]
 ): Generator<void, string> {
-  const chunks: string[] = []
-  for (const turn of slice.turns) {
-    const lines: string[] = [
-      turn.turnId === null ? '### Unassigned' : `### Turn ${turn.turnId}`
-    ]
-    for (const item of turn.items) {
-      yield
-      if (item.type === 'user_message') {
-        lines.push(`User: ${withImageReferences(item.text, item.images)}`)
-      } else if (item.type === 'assistant_message') {
-        lines.push(`Assistant: ${item.text}`)
-      } else if (item.type === 'conversation_item') {
-        lines.push(item.context ?? JSON.stringify(item.item))
-      } else if (item.type === 'tool_call') {
-        const fileNote =
-          item.files.length > 0 ? ` files=[${item.files.join(', ')}]` : ''
-        lines.push(
-          `Tool ${item.toolName} (${item.status}${fileNote}):\nArguments: ${JSON.stringify(item.args)}\nOutput: ${item.output}`
-        )
-      }
-    }
-    chunks.push(lines.join('\n'))
-  }
-  return chunks.join('\n\n')
+  const { text } = yield* formatHandoffInSteps(parts)
+  return text.slice(0, -earlierConversationEnd.length - 1)
 }
 
 /** The request sent to the summarizer. The caller's text is sent as given. */
@@ -417,8 +398,8 @@ export function* summaryHandoffInSteps(
   input: SummarizeRequest,
   plan: {
     slice: Pick<CompactionSlice, 'collapsedTurns'>
-    collapsedParts: readonly ConversationPart[]
-    keptParts: readonly ConversationPart[]
+    collapsedParts: readonly HandoffPart[]
+    keptParts: readonly HandoffPart[]
   },
   summary: string,
   transcriptPath: string | null,
@@ -441,7 +422,7 @@ export function* summaryHandoffInSteps(
   const parts =
     input.direction === 'up' ? [...collapsed, ...kept] : [...kept, ...collapsed]
   const render = function* (
-    items: readonly ConversationPart[]
+    items: readonly HandoffPart[]
   ): Generator<void, string> {
     const { text: formatted } = yield* formatHandoffInSteps(items, {
       summary: summaryOption
@@ -526,6 +507,34 @@ const viewOf = (
   }
 })
 
+/** The active parts of `range`, or of everything `entries` show. */
+const activeRange = async (
+  budget: ReturnType<typeof sliceWork>,
+  sessionId: SessionId,
+  { entries, initialBindingId }: Omit<ReadForSummary, 'view'>,
+  prepared: PreparedTurns,
+  range?: TurnRange,
+  window?: TurnReadWindow
+): Promise<readonly HandoffPart[]> =>
+  activeParts(
+    await handoffParts(
+      budget,
+      entries,
+      initialBindingId,
+      { providerId: '', settings: {} },
+      { sessionId },
+      (_provider, model) => unreadModelName(model),
+      false,
+      range,
+      window,
+      prepared
+    ),
+    await finishWorkInSlices(
+      activeStartInSteps(entries, prepared, range, window?.offset),
+      budget
+    )
+  )
+
 const generateSummary = async (
   host: SummaryHost,
   input: SummarizeRequest,
@@ -533,6 +542,8 @@ const generateSummary = async (
   view: SummaryView,
   plan: Pick<SummaryPlan, 'slice' | 'pivotUserPreview' | 'collapsedLastItem'>,
   operationId: string,
+  /** The turns to summarize, for a summarizer that has not seen them. */
+  parts: () => Promise<readonly HandoffPart[]>,
   /** Set for summarizeRange. */
   range?: { words?: number; whole: boolean; fallback?: false }
 ): Promise<{
@@ -645,7 +656,7 @@ const generateSummary = async (
       )
     const target = await options.scratchTarget(definition, custom)
     const sliceText = await finishWorkInSlices(
-      formatSliceInSteps(plan.slice),
+      summarizerTextInSteps(await parts()),
       sliceWork(options.signal)
     )
     return scratch(target, prompt(sliceText))
@@ -668,7 +679,7 @@ export type SummarizeRangeInput = {
   signal?: AbortSignal
   above?: { messageId: string } | undefined
   below?: { messageId: string } | undefined
-  /** Ask for at most this many words. No length is asked for without it. */
+  /** Ask for at most this many words: 300 by default. A `prompt` is asked as given. */
   words?: number | undefined
   /** Asked in place of Hyper's own request for a summary. */
   prompt?: string | undefined
@@ -951,6 +962,7 @@ export const summarizeRange = async (
       ? {}
       : { prompt: { template: input.prompt } })
   }
+  const words = input.words ?? (input.prompt === undefined ? 300 : undefined)
   const plan: Pick<
     SummaryPlan,
     'slice' | 'pivotUserPreview' | 'collapsedLastItem'
@@ -987,8 +999,21 @@ export const summarizeRange = async (
       view,
       plan,
       createId(),
+      () =>
+        activeRange(
+          budget,
+          sessionId,
+          { entries, initialBindingId },
+          prepared,
+          whole
+            ? undefined
+            : input.above === undefined
+              ? { below: plan.slice.pivotTurn }
+              : { above: plan.slice.pivotTurn },
+          window
+        ),
       {
-        ...(input.words === undefined ? {} : { words: input.words }),
+        ...(words === undefined ? {} : { words }),
         whole,
         ...(input.fallback === false ? { fallback: false } : {})
       }
@@ -1048,13 +1073,25 @@ export const summarize = async (
       sessionId
     )
 
+  const { pivotTurn } = plan.slice
+  const partsOf = (range: TurnRange) =>
+    activeRange(
+      budget,
+      sessionId,
+      { entries, initialBindingId },
+      prepared,
+      range
+    )
+  const above = await partsOf({ above: pivotTurn })
+  const below = await partsOf({ below: pivotTurn })
   const generated = await generateSummary(
     host,
     input,
     options,
     view,
     plan,
-    operationId
+    operationId,
+    async () => (input.direction === 'up' ? above : below)
   )
   const { summary, summaryUsage } = generated
 
@@ -1077,22 +1114,6 @@ export const summarize = async (
           lines: plan.transcriptLines
         })
       : null
-  const partsOf = (range: { above: TurnId } | { below: TurnId }) =>
-    handoffParts(
-      budget,
-      entries,
-      initialBindingId,
-      { providerId: '', settings: {} },
-      { sessionId },
-      (_provider, model) => unreadModelName(model),
-      false,
-      range,
-      undefined,
-      prepared
-    )
-  const { pivotTurn } = plan.slice
-  const above = await partsOf({ above: pivotTurn })
-  const below = await partsOf({ below: pivotTurn })
   const [collapsedParts, keptParts] =
     input.direction === 'up' ? [above, below] : [below, above]
   const compacted = await replacement.apply(point, async (id, mode) => {

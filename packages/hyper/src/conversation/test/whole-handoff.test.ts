@@ -3,10 +3,13 @@ import { runInNewContext } from 'node:vm'
 import { expect, test } from 'vitest'
 import type { LogEntry } from '../../events/schema.js'
 import type { HistoryEntry } from '../../host/session-store.js'
-import { formatHandoff } from '../format-handoff.js'
+import { activeParts, activeStartInSteps } from '../active.js'
+import { formatHandoffInSteps } from '../format-handoff.js'
 import { projectHistoryInPages } from '../history.js'
+import { TurnIndex } from '../turn-index.js'
 import { turnsFromEntries } from '../turns.js'
 import { wholeHandoff } from '../whole-handoff.js'
+import { finishWork } from '../work.js'
 import { entry } from './history-fixture.js'
 import { fakeHost, name, sessionId } from './turn-index-fake-host.js'
 import { generated } from './turn-index-generator.js'
@@ -91,7 +94,13 @@ const fromWholeLog = async (host: ReturnType<typeof hostFor>['host']) => {
       name
     )
   ]
-  return parts.length === 0 ? undefined : formatHandoff(parts).text
+  if (parts.length === 0) return undefined
+  const index = TurnIndex.build(log.entries, log.initialBindingId)
+  const visibleTurns = TurnIndex.activeItems(log.entries, { index })
+  const start = finishWork(
+    activeStartInSteps(log.entries, { index, visibleTurns })
+  )
+  return finishWork(formatHandoffInSteps(activeParts(parts, start))).text
 }
 
 /** Starts sharing ids, late completions, and the harness's summaries of turns. */

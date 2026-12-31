@@ -20,6 +20,7 @@ Everything exported from `@on-mission/hyperdrive`.
 
 - [AccountLimits](type-aliases/AccountLimits.md)
 - [AccountLimitWindow](type-aliases/AccountLimitWindow.md)
+- [ActiveFrom](type-aliases/ActiveFrom.md)
 - [AnswerQuestionInput](type-aliases/AnswerQuestionInput.md)
 - [AnswerResult](type-aliases/AnswerResult.md)
 - [Apply](type-aliases/Apply.md)

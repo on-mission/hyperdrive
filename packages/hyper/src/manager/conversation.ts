@@ -234,7 +234,7 @@ export const conversationMethods = (options: {
             mutating(
               sessionId,
               () =>
-                openSideQuestion(host, sessionId as SessionId, {
+                openSideQuestion(readHost, sessionId as SessionId, {
                   ...options,
                   signal
                 }),
@@ -266,10 +266,10 @@ export const conversationMethods = (options: {
       const summaryOption = input.summary
       if (summaryOption === undefined) {
         await host.prepareHistory(input.sessionId as SessionId)
-        return handoff(host, input, operations)
+        return handoff(readHost, input, operations)
       }
       return mutating(input.sessionId, async signal => {
-        const plan = await planSwitch(host, input, operations)
+        const plan = await planSwitch(readHost, input, operations)
         const summary =
           plan.mode === 'delta' && plan.fromTurn === null
             ? failedSummary(
@@ -290,13 +290,13 @@ export const conversationMethods = (options: {
                 signal.throwIfAborted()
                 return failedSummary(error)
               })
-        return handoff(host, input, operations, summary)
+        return handoff(readHost, input, operations, summary)
       })
     },
     planSwitch: async input => {
       options.validate(input.sessionId)
       await host.prepareHistory(input.sessionId as SessionId)
-      return planSwitch(host, input, operations)
+      return planSwitch(readHost, input, operations)
     },
     readTurns: input => {
       options.validate(input.sessionId)
@@ -307,6 +307,7 @@ export const conversationMethods = (options: {
           const historyVersion = host.historyVersion(
             input.sessionId as SessionId
           )
+          const activeFrom = host.activeFrom(input.sessionId as SessionId)
           yield* readTurns(
             readHost,
             input,
@@ -314,7 +315,7 @@ export const conversationMethods = (options: {
             options.reportRejectedEvent,
             options.report
           )
-          return { historyVersion }
+          return { historyVersion, activeFrom }
         } finally {
           done?.()
         }
@@ -329,6 +330,7 @@ export const conversationMethods = (options: {
           const historyVersion = host.historyVersion(
             input.sessionId as SessionId
           )
+          const activeFrom = host.activeFrom(input.sessionId as SessionId)
           return {
             ...(await readConversation(
               readHost,
@@ -337,7 +339,8 @@ export const conversationMethods = (options: {
               options.reportRejectedEvent,
               options.report
             )),
-            historyVersion
+            historyVersion,
+            activeFrom
           }
         } finally {
           done?.()
@@ -398,7 +401,7 @@ export const conversationMethods = (options: {
             model: input.model,
             settings: input.settings ?? {}
           })
-          return switchSession(host, input, operations)
+          return switchSession(readHost, input, operations)
         })
       )
   }

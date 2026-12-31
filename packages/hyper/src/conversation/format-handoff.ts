@@ -8,16 +8,35 @@ export const earlierConversationEnd =
 import type { ConversationPart } from './turns.js'
 import { finishWork } from './work.js'
 
-/**
- * How to shorten a handoff. With none of these, every turn and message is
- * whole. Naming any of the three turn counts keeps only the turns they name.
- */
+/** How to shorten a handoff. What is left out has its default. */
 export type HandoffLimits = {
-  messageChars?: number
-  answerChars?: number
-  firstTurns?: number
-  middleTurns?: number
-  lastTurns?: number
+  messageChars?: number | undefined
+  answerChars?: number | undefined
+  firstTurns?: number | undefined
+  middleTurns?: number | undefined
+  lastTurns?: number | undefined
+}
+
+/**
+ * A handoff is a message to a new agent, not a copy of the log. Whole, a long
+ * conversation is far more than the last agent still had in context.
+ */
+export const defaultHandoffLimits: Readonly<
+  Record<keyof HandoffLimits, number>
+> = {
+  messageChars: 1500,
+  answerChars: 3000,
+  firstTurns: 5,
+  middleTurns: 15,
+  lastTurns: 40
+}
+
+const noLimits: Readonly<Record<keyof HandoffLimits, number>> = {
+  messageChars: Infinity,
+  answerChars: Infinity,
+  firstTurns: Infinity,
+  middleTurns: 0,
+  lastTurns: 0
 }
 
 type HandoffText = { text: string; images?: readonly ImageRef[] | undefined }
@@ -32,6 +51,13 @@ export type HandoffPart =
     }
   | { kind: 'summary'; replaces: readonly TurnId[]; text: string }
   | { kind: 'harness-summary'; text: string }
+  /** Where the harness last compacted: the turns that follow are active. */
+  | {
+      kind: 'compacted'
+      /** Whether turns before it are left out. */
+      earlier: boolean
+      summary?: { text: string } | undefined
+    }
   | {
       kind: 'between'
       items: readonly (
@@ -44,7 +70,8 @@ export type HandoffPart =
 export const formatHandoffInSteps = function* (
   parts: readonly HandoffPart[],
   options: {
-    limits?: HandoffLimits
+    /** `false` leaves nothing out and cuts nothing. */
+    limits?: HandoffLimits | false
     summary?:
       | string
       | { text: string; from: TurnId; to: TurnId; source?: 'caller' | 'agent' }
@@ -66,17 +93,15 @@ export const formatHandoffInSteps = function* (
     else if (part.kind === 'harness-summary') newestHarness = position
     if (cooperative) yield
   }
-  const { firstTurns, middleTurns, lastTurns, messageChars, answerChars } =
-    options.limits ?? {}
-  const first = firstTurns ?? 0
-  const middleCount = middleTurns ?? 0
-  const last = lastTurns ?? 0
-  const everyTurn =
-    firstTurns === undefined &&
-    middleTurns === undefined &&
-    lastTurns === undefined
+  const defaults = options.limits === false ? noLimits : defaultHandoffLimits
+  const limits = options.limits || {}
+  const first = limits.firstTurns ?? defaults.firstTurns
+  const middleCount = limits.middleTurns ?? defaults.middleTurns
+  const last = limits.lastTurns ?? defaults.lastTurns
+  const messageChars = limits.messageChars ?? defaults.messageChars
+  const answerChars = limits.answerChars ?? defaults.answerChars
   const selected = new Set<number>()
-  if (everyTurn || turns.length <= first + middleCount + last)
+  if (turns.length <= first + middleCount + last)
     turns.forEach((_, i) => {
       selected.add(i)
     })
@@ -115,8 +140,8 @@ export const formatHandoffInSteps = function* (
       )
   }
   if (callerSummary === undefined || parts.length > 0) lines.push('[Turns]')
-  const clip = (value: string, limit: number | undefined) => {
-    if (limit === undefined || value.length <= limit) return value
+  const clip = (value: string, limit: number) => {
+    if (value.length <= limit) return value
     const chars: string[] = []
     for (const char of value) {
       chars.push(char)
@@ -172,7 +197,14 @@ export const formatHandoffInSteps = function* (
         )
       else if (part.kind === 'harness-summary')
         lines.push('[Summary by the harness]', part.text)
-      else
+      else if (part.kind === 'compacted') {
+        if (part.earlier)
+          lines.push(
+            '[Earlier turns left out: the harness had compacted the conversation]'
+          )
+        if (part.summary !== undefined)
+          lines.push('[Summary by the harness]', part.summary.text)
+      } else
         for (const item of part.items) {
           if (cooperative) yield
           if (item.kind === 'message') lines.push(`user: ${messageText(item)}`)

@@ -803,14 +803,16 @@ const activeItems = (
 const selectInSteps = function* (
   entries: readonly LogEntry[],
   index: TurnIndexResult,
-  seenThrough: string | null
+  seenThrough: string | null,
+  /** Where `entries` begin in the log. */
+  offset = 0
 ): Generator<void, readonly IndexedConversationItem[]> {
   if (seenThrough === null) return index.items
   // The first entry with that id: a log can repeat one.
   let position = -1
   for (const [at, entry] of entries.entries()) {
     if (entry.id === seenThrough) {
-      position = at
+      position = offset + at
       break
     }
     yield

@@ -477,6 +477,12 @@ const compactionFinishedSchema = z.object({
    */
   fallback: z.literal(true).exactOptional(),
   /**
+   * How many turns before this one the harness kept messages of, word for
+   * word. Null: it kept some, and which turn they begin in is not known.
+   * Absent: it reported keeping none.
+   */
+  keptTurns: z.number().int().nonnegative().nullable().exactOptional(),
+  /**
    * The harness refused the request because a turn was running. No
    * compaction started; `compact()` throws this refusal.
    */

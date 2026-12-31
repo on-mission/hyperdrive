@@ -112,6 +112,26 @@ export const foregroundTurnIndex = (host: Host): Host => {
 
 type Names = (provider: string, model: string) => NamedModel
 
+/** One the harness confirmed, not one that failed or was cut off. */
+export const completedCompaction = (
+  entry: LogEntry
+): entry is Extract<LogEntry, { type: 'compaction.finished' }> =>
+  entry.type === 'compaction.finished' && entry.outcome === 'completed'
+
+/**
+ * Which turn, counting from 1, the active conversation begins with after
+ * `entry`, when `begun` turns had begun by then: the last one, or the earliest
+ * the harness kept messages of. Undefined when `entry` says nothing about it.
+ */
+export const compactedTurn = (
+  entry: LogEntry,
+  begun: number
+): number | undefined => {
+  if (!completedCompaction(entry) || entry.keptTurns === null) return undefined
+  const turn = begun - (entry.keptTurns ?? 0)
+  return turn > 0 ? turn : undefined
+}
+
 type Segment = { incarnation: string | null; base: number; last: number }
 
 /**
@@ -136,6 +156,9 @@ export type TurnIndexCut = {
   /** Includes explicit cut ids, even entries the display fold never showed. */
   explicit?: true
 }
+
+/** A completed compaction at `at`, and the turn the active ones begin with. */
+export type CompactionMark = { at: number; turn: TurnId }
 
 type RestoreVisibleItem = {
   id: string
@@ -183,6 +206,11 @@ export type TurnIndexHead = {
   /** Message keys that appeared more than once and need the whole resolver. */
   restoreAmbiguousMessages?: string[]
   restoreIdPositions?: 'history-rows'
+  /**
+   * The compactions the harness completed. Absent on a head built before
+   * these were recorded, until the background rebuilds it.
+   */
+  compactions?: CompactionMark[]
   checkpoints: { row: number; position: number; cursor: number | null }[]
   /**
    * User messages bound to a turn, by entry id and by messageId. A key the
@@ -331,6 +359,39 @@ export const currentTurnIndex = (host: Host, { view }: SnapshotRead) =>
   })
 
 /**
+ * A published index brought up to this snapshot from its tail, with the host
+ * to read windows of it through. Undefined, and one asked for in the
+ * background, when none is published that can say where the harness compacted.
+ */
+export const publishedTurnIndex = async (
+  host: Host,
+  at: SnapshotRead,
+  options: { name: Names; signal?: AbortSignal }
+) => {
+  const { view } = at
+  const id = view.sessionId
+  const complete = (
+    head: TurnIndexHead | undefined
+  ): head is RestoreTurnIndexHead & { compactions: CompactionMark[] } =>
+    head !== undefined &&
+    hasRestoreMetadata(head) &&
+    Array.isArray(head.compactions)
+  const stored = cachedRow(() => asHead(host.readTurnIndexRow(id, 0)))
+  if (
+    !complete(stored) ||
+    stored.epoch !== view.epoch ||
+    stored.model !== modelOf(view) ||
+    !prefixOf(stored.segments, segmentsOf(view))
+  ) {
+    host.requestTurnIndex?.(id)
+    return undefined
+  }
+  const local = foregroundTurnIndex(host)
+  const head = await extendTurnIndex(local, id, { ...options, at })
+  return complete(head) ? { host: local, head } : undefined
+}
+
+/**
  * The session's turn index brought up to its log: read, extended a page at a
  * time from its tail checkpoint (or the last spacing checkpoint when the
  * tail is missing or stale), and saved. `every` overrides the checkpoint
@@ -371,7 +432,8 @@ export const extendTurnIndex = async (
     !rebuild &&
     stored.epoch === view.epoch &&
     stored.model === modelOf(view) &&
-    (!options.repairRestoreIndex || hasRestoreMetadata(stored)) &&
+    (!options.repairRestoreIndex ||
+      (hasRestoreMetadata(stored) && Array.isArray(stored.compactions))) &&
     prefixOf(stored.segments, current)
       ? stored
       : undefined
@@ -506,6 +568,10 @@ const feed = async (
   )
   let turnCount = from?.turnIndex.turnCount ?? 0
   let position = from?.position ?? 0
+  const compactions =
+    resumed === undefined
+      ? []
+      : resumed.head.compactions?.filter(mark => mark.at < position)
   let cursor = from?.cursor ?? null
   let initialBindingId = from?.initialBindingId ?? null
   // Settings stay with the snapshot the index covers. A warm summary looks
@@ -624,6 +690,9 @@ const feed = async (
             startedAt.push([id, position, entry.id])
             restoreItems?.push({ id: entry.id, kind: 'turn', turnIds: [id] })
           }
+          const compacted = compactedTurn(entry, turnCount)
+          if (compacted !== undefined)
+            compactions?.push({ at: position, turn: TurnId.nth(compacted) })
           facts.push(entry, position)
           position++
         }
@@ -796,6 +865,7 @@ const feed = async (
           restoreItems,
           restoreAmbiguousMessages: [...restoreAmbiguousMessages].sort()
         }),
+    ...(compactions === undefined ? {} : { compactions }),
     checkpoints,
     messages: [...bound].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)),
     tail: { row: TAIL_ROW, position, cursor },

@@ -3004,12 +3004,16 @@ const openSessionManager = async (
           )
       }
       try {
+        // A session that can't be opened says so in the read's own words.
+        const [closed, activeFrom] = tryit(host.activeFrom)(
+          asId(input.sessionId)
+        )
         const result = await read(input, entry => {
           checkDelivery()
           return onEntry(publicEntry(entry))
         })
         checkDelivery()
-        return result
+        return closed === undefined ? { ...result, activeFrom } : result
       } finally {
         reader.close()
         done()
@@ -3910,6 +3914,7 @@ const openSessionManager = async (
       }
       return {
         ...view,
+        activeFrom: host.activeFrom(id),
         historyVersion,
         epoch,
         ...(position !== undefined

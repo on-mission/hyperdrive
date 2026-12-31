@@ -4,6 +4,8 @@ import { join } from 'node:path'
 import { TURN_INDEX_LOGIC } from '../../conversation/turn-index-cache.js'
 import { projectionVersion } from '../../events/projection.js'
 import {
+  type ActiveFrom,
+  rowEndSequence,
   sequenceProjectionVersion,
   sequenceStride
 } from '../../events/sequence.js'
@@ -451,6 +453,27 @@ export const createSessionHistory = (
     }
   }
   const epoch = (sessionId: SessionId): string => sequenceHead(sessionId).epoch
+
+  /** Where the active conversation begins, as the saved summary has it. Reads no history. */
+  const activeFrom = (sessionId: SessionId): ActiveFrom => {
+    const { index, store, promotion, close } = files.openActive(sessionId)
+    try {
+      const start = store.historySummary().active?.compacted.at(-1)
+      if (start === undefined) return 'unknown'
+      const { base } = rememberedChain(sessionId, index, store, promotion)
+      const row = base + start.row
+      const seq = row > 0 ? rowEndSequence(row - 1) : undefined
+      if (seq === undefined) return 'unknown'
+      return {
+        entryId: start.entryId,
+        seq,
+        ...(start.turn === undefined ? {} : { turn: start.turn }),
+        evidence: { type: 'compaction', entryId: start.by }
+      }
+    } finally {
+      close()
+    }
+  }
 
   /**
    * Watch one epoch. Checks keep the stores they open, so a read or a
@@ -1132,6 +1155,7 @@ export const createSessionHistory = (
     epoch,
     guardEpoch,
     sequenceHead,
+    activeFrom,
     forgetEpoch,
     clearEpochs,
     extendSnapshot,

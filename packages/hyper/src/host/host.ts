@@ -391,6 +391,7 @@ export const createKeeperHost = (options: KeeperHostOptions) => {
     guardHistoryEpoch: history.guardEpoch,
     trackHistoryRead: (sessionId: string) => files.pinHistoryReader(sessionId),
     historySequenceHead: history.sequenceHead,
+    activeFrom: history.activeFrom,
     forgetHistoryEpoch: history.forgetEpoch,
     clearHistoryEpochs: history.clearEpochs,
     /** The session's history version now: taken before a read, it never runs ahead of what the read returns. */

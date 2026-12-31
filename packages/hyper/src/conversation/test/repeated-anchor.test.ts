@@ -55,7 +55,7 @@ test('a handoff back to a provider starts after the first entry with the id it s
       }
     } as typeof host,
     { sessionId, provider: 'fake' },
-    { catalogue: async () => undefined }
+    { catalogue: async () => undefined, nameModel: name }
   )
   expect(facts).toMatchObject({ mode: 'delta', fromTurn: 'T2', toTurn: 'T3' })
 })

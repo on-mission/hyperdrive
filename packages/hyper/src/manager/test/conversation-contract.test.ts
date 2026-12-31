@@ -172,6 +172,7 @@ const agent = String.raw`
       say({type:'start', turn, commandId:id});
       if (is('already answered')) { say({type:'event',item:'auto-q',event:{type:'question',questionId:'auto-q',text:'Already answered?'}}); say({type:'event',item:'auto-a',event:{type:'question.answered',questionId:'auto-q',text:'Yes'}}); }
       if (is('already approved')) { say({type:'event',item:'auto-approval',event:{type:'approval.requested',approvalId:'auto-approval',subject:{kind:'other',title:'Already approved?'},choices:[]}}); say({type:'event',item:'auto-resolution',event:{type:'approval.resolved',approvalId:'auto-approval',outcome:'withdrawn'}}); }
+      if (is('compact here')) { say({type:'event',item:'compaction',event:{type:'compaction.finished',turnId:turn,attemptId:'attempt',outcome:'completed',message:null}}); }
       if (is('hold this turn')) return;
       if (is('request permission') && handle.startsWith('fork-')) { say({type:'approval',id:61,subject:{subject:{kind:'other',title:'Permission'},choices:[]}}); return; }
       if (is('ask a question') && handle.startsWith('fork-')) { say({type:'raw',text:'question-after-turn'}); return; }
@@ -2060,6 +2061,88 @@ contractTest('4.11 summarize', async () => {
     ).toEqual(['first', 'second'])
   })
 })
+
+contractTest('a session says where its active conversation begins', () =>
+  fixture(
+    async ({ manager, turn, reopen, entries }) => {
+      type Manager = Pick<
+        typeof manager,
+        'getSession' | 'read' | 'readConversation' | 'readTurns'
+      >
+      /** What every read says, and what a read from there on begins with. */
+      const active = async (from: Manager, sessionId = 'parent') => {
+        const session = await from.getSession({ sessionId })
+        if (!('epoch' in session)) throw new Error('Unreadable session.')
+        const { activeFrom, epoch } = session
+        expect(await from.read({ sessionId }, () => {})).toMatchObject({
+          activeFrom
+        })
+        expect(await from.readConversation({ sessionId })).toMatchObject({
+          activeFrom
+        })
+        const parts = from.readTurns({ sessionId })
+        let part = await parts.next()
+        while (part.done !== true) part = await parts.next()
+        expect(part.value).toMatchObject({ activeFrom })
+        if (activeFrom === undefined || activeFrom === 'unknown')
+          return activeFrom
+        const read: PublicEntry[] = []
+        await from.read(
+          { sessionId, after: { epoch: epoch ?? '', seq: activeFrom.seq } },
+          entry => {
+            read.push(entry)
+          }
+        )
+        expect(read[0]).toMatchObject({
+          id: activeFrom.entryId,
+          type: 'message.user',
+          text: 'compact here'
+        })
+        expect(
+          read.some(entry => entry.id === activeFrom.evidence.entryId)
+        ).toBe(true)
+        return activeFrom
+      }
+      await turn('first')
+      expect(await active(manager)).toBe('unknown')
+      await turn('compact here')
+      await turn('third')
+      const start = await active(manager)
+      expect(start).toMatchObject({ turn: 'T2' })
+
+      const served = await serveSessionManager(manager)
+      try {
+        const remote = await connectSessionManager({
+          dataDirectory: manager.dataDirectory
+        })
+        expect(await active(remote)).toEqual(start)
+      } finally {
+        await served.close()
+      }
+
+      const fork = await manager.forkSession(parent)
+      expect(await active(manager, fork.sessionId)).toMatchObject({
+        turn: 'T2'
+      })
+      const earlier = await manager.forkSession({ ...parent, throughTurn: T1 })
+      expect(await active(manager, earlier.sessionId)).toBe('unknown')
+
+      // A switch carries the active conversation over: it begins where it did.
+      const { throughEventId, text } = await manager.handoff(other)
+      await manager.switchSession({ ...other, throughEventId, handoff: text })
+      const reopened = await reopen()
+      expect(await active(reopened)).toEqual(start)
+      await reopened.restoreTo({ ...parent, at: { turnId: T3 } })
+      expect(await active(reopened)).toEqual(start)
+      await reopened.restoreTo({ ...parent, at: { turnId: T2 } })
+      expect(await active(reopened)).toBe('unknown')
+      expect(
+        (await entries()).filter(entry => entry.type === 'compaction.finished')
+      ).toHaveLength(1)
+    },
+    { fork: true }
+  )
+)
 
 contractTest('4.12 restoreTo', async () => {
   for (const fork of [true, false])

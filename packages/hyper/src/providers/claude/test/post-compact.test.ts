@@ -252,3 +252,64 @@ test('a compaction carries what Claude said about it, and its summary is no noti
     text: ' The summary.\n'
   })
 })
+
+const uuid = (n: number) => `00000000-0000-4000-8000-00000000000${n}`
+
+test.each([
+  ['nothing', undefined, undefined],
+  ['its own turn on', [uuid(3), 'reply'], 0],
+  ['the turn before on', [uuid(2), 'reply', uuid(3)], 1],
+  ['partway through an earlier turn', ['reply', uuid(2), uuid(3)], 2],
+  ['messages after the newest one sent', ['reply'], 1],
+  ['partway through a turn it cannot name', ['reply', uuid(1)], null]
+])('Claude says it kept %s', (_what, uuids, expected) => {
+  const provider = claude({ clientName: 'Hyper' })
+  const { state } = provider.agent.fold.initial({
+    nodeBinary: process.execPath,
+    mode: 'new',
+    folder: '/',
+    sessionId: 'session-1' as SessionId,
+    incarnation,
+    settings: {},
+    tools: { hash: '', tools: [] }
+  })
+  state.turn = uuid(3)
+  state.recentTurns = [uuid(1), uuid(2), uuid(3)]
+  state.compaction = 'attempt'
+  const keeper = new FakeKeeper()
+  keeper.inbound(
+    `${JSON.stringify({
+      kind: 'message',
+      message: {
+        type: 'system',
+        subtype: 'compact_boundary',
+        compact_metadata: {
+          trigger: 'auto',
+          pre_tokens: 9,
+          ...(uuids === undefined
+            ? {}
+            : { preserved_messages: { anchor_uuid: 'summary', uuids } })
+        }
+      }
+    })}\n`
+  )
+  const frame = keeper.record.at(-1)
+  if (frame?.kind !== 'bytes') throw new Error('Missing frame')
+  const { out } = provider.agent.fold.apply(state, frame, {
+    incarnation,
+    startByte: 0,
+    anchorAt: byteOffset => ({
+      incarnation,
+      connection: stdio,
+      dir: 'in',
+      seq: frame.stamp.seq,
+      byteOffset
+    })
+  })
+  const finished = out.find(
+    item => item.type === 'event' && item.event.type === 'compaction.finished'
+  )
+  if (finished?.type !== 'event') throw new Error('Missing finish')
+  expect(finished.event).toMatchObject({ outcome: 'completed' })
+  expect(finished.event['keptTurns']).toBe(expected)
+})

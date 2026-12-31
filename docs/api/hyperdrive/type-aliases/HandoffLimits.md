@@ -8,8 +8,7 @@
 
 > **HandoffLimits** = `object`
 
-How to shorten a handoff. With none of these, every turn and message is
-whole. Naming any of the three turn counts keeps only the turns they name.
+How to shorten a handoff. What is left out has its default.
 
 ## Properties
 

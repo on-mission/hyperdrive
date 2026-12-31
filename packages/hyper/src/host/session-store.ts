@@ -62,6 +62,12 @@ import type {
   SteerOutcome
 } from '../providers/contract.js'
 import { grokProviderId } from '../providers/grok-cli/provider-id.js'
+import {
+  type ActivePointers,
+  advancePointers,
+  emptyPointers,
+  movePointers
+} from './active-pointers.js'
 import type { DeferredCommand } from './commands.js'
 import { carriesMessage, isHeldQueueCommand, isPrompt } from './commands.js'
 import {
@@ -393,6 +399,8 @@ export type HistorySummary = {
    * summary saved before goals, where none was ever reported.
    */
   goal?: Goal | null
+  /** Where the active conversation begins. Absent in a summary saved before it was kept. */
+  active?: ActivePointers
 }
 
 const summaryEvent = (type: unknown): boolean =>
@@ -1467,7 +1475,15 @@ export class DurableSessionStore<Body extends JsonValue> {
       )
       for (const [binding, resume] of seedResumes)
         saveResume.run(this.encode(resume), binding)
-      this.advanceHistory(seed.length, seed, { seed: true })
+      this.advanceHistory(
+        seed.length,
+        // A seed row's cursor is where it lay in the source.
+        seed.map((row, index) => ({
+          ...row,
+          cursor: { ...row.cursor, entry: index + 1 }
+        })),
+        { seed: true }
+      )
       // Before the view is refreshed: a scratch session is never listed.
       if (scratch !== undefined)
         this.db
@@ -2074,6 +2090,7 @@ export class DurableSessionStore<Body extends JsonValue> {
 
   preparePromotion(
     predecessor: HistorySummary,
+    predecessorRows: number,
     plan: ReplacementPlan,
     inheritedHandoff?: SavedState<Body>['pendingHandoff']
   ): void {
@@ -2100,7 +2117,14 @@ export class DurableSessionStore<Body extends JsonValue> {
         ...this.history(false)
       ]
       this.advanceHistory(entries.length, entries, {
-        predecessor,
+        predecessor: {
+          ...predecessor,
+          ...(predecessor.active === undefined
+            ? {}
+            : {
+                active: movePointers(predecessor.active, predecessorRows + 1)
+              })
+        },
         resetSettings: true
       })
     })
@@ -2505,6 +2529,15 @@ export class DurableSessionStore<Body extends JsonValue> {
         historyRevision: count,
         resume: undefined
       })
+      let active =
+        summary.active ?? emptyPointers(summary.projection === undefined)
+      for (const entry of projected.entries)
+        active = advancePointers(
+          active,
+          entry,
+          projected.cursors.get(entry.id)?.entry ?? 0
+        )
+      summary.active = active
       const entries = projected.entries.map(entry => {
         if (entry.type === 'session.forked') {
           summary.openTools?.clear()
