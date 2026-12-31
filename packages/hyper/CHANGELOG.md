@@ -8,9 +8,14 @@ All notable changes to `@on-mission/hyperdrive` and its Keeper packages. The pro
 - `getSession()`, `read()`, `readTurns()` and `readConversation()` return `activeFrom`: where the active conversation begins, as a position in the usual numbering with the compaction that says so, or `'unknown'`. What reads return is unchanged. A session last compacted by an earlier version says `'unknown'` until its next compaction.
 - `compaction.finished` has `keptTurns`: how many turns before this one the harness kept messages of, when it says. Only Claude does.
 - `compaction.finished` has `unreported: true` when the harness accepted `compact()` and never said it compacted. Only Grok does this. The outcome is still `completed`.
-- Typed entry windows use a packed position index and bounded replay. A page can return fewer entries than requested and still have older matches. During replacement the packed and legacy indexes can temporarily coexist in the root SQLite file. The file keeps its peak size after legacy rows are retired and SQLite reuses the freed space. The store version is unchanged.
+- A default handoff begins at the turn the harness last compacted in, after the harness's own summary when it gave one, and is shortened: messages at 1,500 characters, answers at 3,000, and 60 turns at most. In 0.2.0 it handed over every turn whole. This is the text of `handoff()`, of `restoreTo()` without a native prefix, of the turns `summarize()` carries, and of what `ask()` gives a new conversation. `handoff({ history: 'all' })` goes back to the start, `limits` changes the limits, and `limits: false` cuts nothing.
+- `formatHandoff()` takes `limits: false` to leave nothing out.
+- A summarizer that has to start as a new conversation is given the same text. In 0.2.0 it got every turn whole, with tool calls and their output. A summarizer function still gets those.
+- `summarizeRange()` asks for at most 300 words, or for `words`, but not when you give a `prompt`.
 - When an MCP server asks the person for input on Claude, the approval has the choices `accept`, `decline` and `cancel` (it had none, and took only a `response`). For a form with fields, `accept` has a `contentSchema`, and `answerApproval()` takes the values as `content`. An `accept` without `content` is sent as it is, so an app that ignores `contentSchema` accepts the form empty. A `response` still works.
 - The description of Grok's Mode option says a plan approval arrives as an approval. It used to say Hyper declines it, which it doesn't.
+- Antigravity follows a home folder or `~/.gemini` folder that is a link. In 0.2.0 such a setup made `status()` and the model catalogue fail and left an empty conversation each time, and its usage history was skipped.
+- An Antigravity form is a `question` only when it comes from Antigravity's own question tool. Any other form is an approval of kind `other`.
 
 ## 0.2.0
 
@@ -48,10 +53,8 @@ Update Hyperdrive and any Keeper package you install explicitly to 0.2.0. For no
 - A model's `description` is the vendor's text as given. It used to be cut to one line, and Antigravity's was dropped when it held a control character.
 - `install()` runs the vendor's installer with your process's whole environment. It used to pass a fixed list of variables, and refused to run when a proxy variable held a password.
 - A provider may offer a sign-in that takes a secret, such as an API key. The input goes to the provider as given.
-- A default handoff begins at the turn the harness last compacted in, after the harness's own summary when it gave one. It used to go back over the whole conversation. This is the text of `handoff()`, of `restoreTo()` without a native prefix, of the turns `summarize()` carries, and of what `ask()` gives a new conversation. The limits are unchanged: messages at 1,500 characters, answers at 3,000, and 60 turns. `handoff({ history: 'all' })` goes back to the start, and `limits` changes the limits; `limits: false` cuts nothing.
-- `formatHandoff()` takes `limits: false` to leave nothing out.
-- A summarizer that has to start as a new conversation is given the same text. It used to get every turn whole, with tool calls and their output. A summarizer function still gets those.
-- A summary request asks only for a summary. It used to ask for four fixed headings. `summarizeRange()` still asks for at most 300 words, or for `words`, but no longer when you give a `prompt`.
+- `handoff()`, `restoreTo()` and `summarize()` hand over every turn whole. They used to cut messages at 1,500 characters and answers at 3,000, and to leave out turns past 60. `formatHandoff()` shortens only by the `limits` you give it.
+- A summary request asks only for a summary. It used to ask for four fixed headings, and `summarizeRange()` for at most 300 words. `words` still asks for a length.
 - `summarize()` takes `prompt` as a string, like `summarizeRange()` (was `{ system, template }`), and sends `instructions` along with it. Both used to drop part of what you gave when a prompt was set.
 - `summarize()` saves a transcript file only with `writeTranscriptFile: true`.
 - `hostTools.messages` is `{ thrown?, timeout? }`. The other overrides were never sent. The `HostToolCutoff` type is gone.
