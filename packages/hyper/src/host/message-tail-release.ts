@@ -17,13 +17,21 @@ export type TailRelease = {
   source?: number
   offset?: number
   size?: number
-  stagedPayload?: Uint8Array
+}
+
+/** One chunk of a payload that a payload release points at. */
+export type ReleasePayload = {
+  seq: number
+  offset: number
+  bytes: Uint8Array
 }
 
 export type ReleasePublication = {
   epoch: string
   through: number
   entries: readonly TailRelease[]
+  /** Chunks of these entries that were not staged earlier. */
+  payloads?: readonly ReleasePayload[]
 }
 
 /** Entries in the active slot are visible only up to its published row end. */
@@ -97,23 +105,28 @@ export class MessageTailReleases {
     return this.published()?.through
   }
 
-  /** Only the prefix covered by the published bound is visible to readers. */
-  trimUnpublished(): boolean {
+  /**
+   * Only the prefix covered by the published bound is visible to readers.
+   * keepPayloads leaves the staged payloads for the build that wrote them.
+   */
+  trimUnpublished(keepPayloads = false): boolean {
     if (!this.exists) return false
     const through = this.publishedThrough() ?? -1
-    const payloads = this.prepare(`
+    const payloads = keepPayloads
+      ? 0
+      : this.prepare(`
       DELETE FROM message_tail_release_payload WHERE rowid IN (
         SELECT rowid FROM message_tail_release_payload WHERE seq > ?
         ORDER BY seq, part LIMIT 2
       )
-    `).run(through)
+    `).run(through).changes
     const entries = this.prepare(`
       DELETE FROM message_tail_release WHERE seq IN (
         SELECT seq FROM message_tail_release WHERE seq > ?
         ORDER BY seq LIMIT 32
       )
     `).run(through)
-    return payloads.changes === 2 || entries.changes === 32
+    return payloads === 2 || entries.changes === 32
   }
 
   invalidate(): void {
@@ -137,7 +150,14 @@ export class MessageTailReleases {
       )
   }
 
-  publish({ epoch, through, entries }: ReleasePublication): void {
+  publish({
+    epoch,
+    through,
+    entries,
+    payloads = []
+  }: ReleasePublication): void {
+    for (const { seq, offset, bytes } of payloads)
+      this.stagePayload(seq, offset, bytes)
     this.write(entries)
     this.prepare(
       'INSERT OR REPLACE INTO message_tail_release_progress VALUES (1, ?, ?)'

@@ -4521,3 +4521,75 @@ test('legacy release retirement yields and parks for foreground work between com
     timed.mockRestore()
   }
 })
+
+test.each([
+  'same process',
+  'new process'
+])('typed coverage stopped before its checkpoint reuses written payloads in the $0', async process => {
+  const { append, reader, view, host } = fixture()
+  // Past the replay limit, each notice is saved as its own payload.
+  for (let i = 0; i < 40; i++)
+    append(
+      `large-${i}`,
+      data([
+        item(`large-${i}`, {
+          type: 'notice',
+          message: `${i}`.padEnd(200 * 1024, 'x')
+        })
+      ])
+    )
+  const canonical = createSequencedProjection(() =>
+    createSharedProjection(sessionId)
+  )
+  const complete = Promise.withResolvers<void>()
+  const start = () =>
+    reader(undefined, message => {
+      if (message.includes('state=complete')) complete.resolve()
+      if (message.startsWith('Could not')) complete.reject(new Error(message))
+    })
+  let tail = start()
+  const stopped = Promise.withResolvers<void>()
+  const written: string[] = []
+  const early: number[] = []
+  const stage = MessageTailStore.prototype.stageReleasePayloads
+  const payloads = vi
+    .spyOn(MessageTailStore.prototype, 'stageReleasePayloads')
+    .mockImplementation(function (this: MessageTailStore, parts) {
+      stage.call(this, parts)
+      for (const { seq, offset } of parts) written.push(`${seq}/${offset}`)
+      if (written.length >= 12 && early.length === 0) {
+        early.push(written.length)
+        append('later', data([message(1)]))
+        tail.committed(sessionId)
+        stopped.resolve()
+      }
+    })
+  const rows = vi.spyOn(MessageTailStore.prototype, 'stage')
+  try {
+    tail.requestReleases(view())
+    await stopped.promise
+    if (process === 'new process') {
+      await tail.close()
+      tail = start()
+      tail.requestReleases(view())
+    }
+    await complete.promise
+    const repeated = written.length - new Set(written).size
+    if (process === 'same process') expect(repeated).toBe(0)
+    else expect(repeated).toBe(early[0])
+    expect(rows.mock.calls.filter(call => call[1]?.length)).toEqual([])
+
+    const snapshot = view()
+    const expected = [...host.historyPages(snapshot)]
+      .flatMap(page => [...canonical.iterate({ ...snapshot, entries: page })])
+      .filter(entry => entry.type === 'notice')
+    expect(expected).toHaveLength(40)
+    expect(
+      await tail.readEntries(snapshot, 100, ['notice'], undefined, false)
+    ).toEqual({ entries: expected, older: false, newer: false })
+  } finally {
+    payloads.mockRestore()
+    rows.mockRestore()
+    await tail.close()
+  }
+})

@@ -8,7 +8,7 @@ import {
 
 const blockEntries = 96
 const modes = ['replay', 'raw', 'payload'] as const
-type Posting = Omit<TailRelease, 'value' | 'stagedPayload'>
+type Posting = Omit<TailRelease, 'value'>
 
 function pack(entries: readonly Posting[]): Uint8Array {
   const bytes: number[] = []
@@ -140,8 +140,6 @@ export class PackedReleases extends MessageTailReleases {
   override write(entries: readonly TailRelease[]): void {
     const groups = new Map<string, Posting[]>()
     for (const entry of entries) {
-      if (entry.stagedPayload !== undefined)
-        this.stagePayload(entry.seq, 0, entry.stagedPayload)
       const group = groups.get(entry.type)
       if (group === undefined) groups.set(entry.type, [entry])
       else group.push(entry)
@@ -164,10 +162,10 @@ export class PackedReleases extends MessageTailReleases {
     }
   }
 
-  override trimUnpublished(): boolean {
+  override trimUnpublished(keepPayloads = false): boolean {
     if (!this.exists) return false
     const through = this.publishedThrough() ?? -1
-    if (super.trimUnpublished()) return true
+    if (super.trimUnpublished(keepPayloads)) return true
     const blocks = this.prepare(`
       SELECT seq, type, positions FROM message_tail_release
       WHERE last > ? ORDER BY last LIMIT 4
