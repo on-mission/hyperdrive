@@ -15,7 +15,11 @@ import {
 import { readerCacheVersion } from '../../events/reader-cache.js'
 import { recentPart } from '../../events/recent.js'
 import type { PublicEntry, SharedEntry } from '../../events/schema.js'
-import { entrySequence, rowEndSequence } from '../../events/sequence.js'
+import {
+  entrySequence,
+  rowEndSequence,
+  sequenceStride
+} from '../../events/sequence.js'
 import { createSequencedProjection } from '../../events/sequenced-projection.js'
 import { deliversEntry } from '../../events/typed-read.js'
 import type { JsonValue, SessionId } from '../../events/values.js'
@@ -4526,5 +4530,396 @@ test('legacy release retirement yields and parks for foreground work between com
     release?.()
     await tail.close()
     timed.mockRestore()
+  }
+})
+
+test.each([
+  'same process',
+  'new process'
+])('typed coverage stopped before its checkpoint reuses written payloads in the $0', async process => {
+  const { append, reader, view, host } = fixture()
+  // Past the replay limit, each notice is saved as its own payload.
+  for (let i = 0; i < 40; i++)
+    append(
+      `large-${i}`,
+      data([
+        item(`large-${i}`, {
+          type: 'notice',
+          message: `${i}`.padEnd(200 * 1024, 'x')
+        })
+      ])
+    )
+  const canonical = createSequencedProjection(() =>
+    createSharedProjection(sessionId)
+  )
+  const complete = Promise.withResolvers<void>()
+  const start = () =>
+    reader(undefined, message => {
+      if (message.includes('state=complete')) complete.resolve()
+      if (message.startsWith('Could not')) complete.reject(new Error(message))
+    })
+  let tail = start()
+  const stopped = Promise.withResolvers<void>()
+  const written: string[] = []
+  const early: number[] = []
+  const stage = MessageTailStore.prototype.stageReleasePayloads
+  const payloads = vi
+    .spyOn(MessageTailStore.prototype, 'stageReleasePayloads')
+    .mockImplementation(function (this: MessageTailStore, parts) {
+      stage.call(this, parts)
+      for (const { seq, offset } of parts) written.push(`${seq}/${offset}`)
+      if (written.length >= 12 && early.length === 0) {
+        early.push(written.length)
+        append('later', data([message(1)]))
+        tail.committed(sessionId)
+        stopped.resolve()
+      }
+    })
+  const rows = vi.spyOn(MessageTailStore.prototype, 'stage')
+  try {
+    tail.requestReleases(view())
+    await stopped.promise
+    if (process === 'new process') {
+      await tail.close()
+      tail = start()
+      tail.requestReleases(view())
+    }
+    await complete.promise
+    const repeated = written.length - new Set(written).size
+    if (process === 'same process') expect(repeated).toBe(0)
+    else expect(repeated).toBe(early[0])
+    expect(rows.mock.calls.filter(call => call[1]?.length)).toEqual([])
+
+    const snapshot = view()
+    const expected = [...host.historyPages(snapshot)]
+      .flatMap(page => [...canonical.iterate({ ...snapshot, entries: page })])
+      .filter(entry => entry.type === 'notice')
+    expect(expected).toHaveLength(40)
+    expect(
+      await tail.readEntries(snapshot, 100, ['notice'], undefined, false)
+    ).toEqual({ entries: expected, older: false, newer: false })
+  } finally {
+    payloads.mockRestore()
+    rows.mockRestore()
+    await tail.close()
+  }
+})
+
+test('typed coverage resumes a burst of released payloads larger than it holds in memory', async () => {
+  const { append, reader, view, host } = fixture()
+  const count = 6000
+  append(
+    'hold',
+    data([
+      item('start-hold', { type: 'turn.started', turnId: 'turn' }),
+      item('hold-request', {
+        type: 'approval.requested',
+        turnId: 'turn',
+        approvalId: 'hold',
+        subject: { kind: 'command', command: 'pwd' },
+        choices: [
+          { id: 'allow', origin: 'request', effect: 'approve', scope: 'once' }
+        ]
+      }),
+      item('hold-end', {
+        type: 'turn.completed',
+        turnId: 'turn',
+        outcome: 'completed'
+      }),
+      ...Array.from({ length: count }, (_, i) =>
+        item(`held-${i}`, {
+          type: 'notice',
+          message: `${i}`.padEnd(512, 'x')
+        })
+      )
+    ])
+  )
+  append(
+    'release',
+    data([
+      item('release', {
+        type: 'approval.resolved',
+        turnId: 'turn',
+        approvalId: 'hold',
+        outcome: 'withdrawn'
+      })
+    ])
+  )
+  const complete = Promise.withResolvers<void>()
+  const tail = reader(undefined, message => {
+    if (message.includes('state=complete')) complete.resolve()
+    if (message.startsWith('Could not')) complete.reject(new Error(message))
+  })
+  const written: string[] = []
+  let spilled = 0
+  let parked = 0
+  const stagePayloads = MessageTailStore.prototype.stageReleasePayloads
+  const payloads = vi
+    .spyOn(MessageTailStore.prototype, 'stageReleasePayloads')
+    .mockImplementation(function (this: MessageTailStore, parts) {
+      stagePayloads.call(this, parts)
+      for (const { seq, offset } of parts) written.push(`${seq}/${offset}`)
+      // Stop once after entries had to be written early.
+      if (spilled > 0 && parked === 0) {
+        parked = written.length
+        append('later', data([message(1)]))
+        tail.committed(sessionId)
+      }
+    })
+  const stage = MessageTailStore.prototype.stage
+  const rows = vi
+    .spyOn(MessageTailStore.prototype, 'stage')
+    .mockImplementation(function (
+      this: MessageTailStore,
+      messages,
+      releases = []
+    ) {
+      stage.call(this, messages, releases)
+      if (releases.length > 0) spilled++
+    })
+  const lookups = vi.spyOn(MessageTailReleases.prototype, 'payloadSizes')
+  try {
+    tail.requestReleases(view())
+    await complete.promise
+    expect(parked).toBeGreaterThan(3000)
+    expect(new Set(written).size).toBe(written.length)
+    expect(lookups.mock.calls.length).toBeGreaterThan(parked / 128 - 1)
+    for (const { value } of lookups.mock.results)
+      expect(value.length).toBeLessThanOrEqual(128)
+
+    const snapshot = view()
+    const canonical = createSequencedProjection(() =>
+      createSharedProjection(sessionId)
+    )
+    const expected = [...host.historyPages(snapshot)]
+      .flatMap(page => [...canonical.iterate({ ...snapshot, entries: page })])
+      .filter(entry => entry.type === 'notice')
+    expect(expected).toHaveLength(count)
+    const actual: unknown[] = []
+    let before: number | undefined
+    do {
+      const part = await tail.readEntries(
+        snapshot,
+        2000,
+        ['notice'],
+        before,
+        false
+      )
+      actual.unshift(...part!.entries)
+      before = part!.older ? part!.entries[0]!.seq : undefined
+    } while (before !== undefined)
+    expect(actual).toEqual(expected)
+  } finally {
+    payloads.mockRestore()
+    rows.mockRestore()
+    lookups.mockRestore()
+    await tail.close()
+  }
+})
+
+test('typed coverage finishes a partly written payload after publishing the rows before it', async () => {
+  const { append, reader, view, host } = fixture()
+  // One row short of a stable page, so nothing past row 0 can be saved yet.
+  for (let i = 1; i < pageRows - 1; i++) append(`row-${i}`, data([message(i)]))
+  append(
+    'large',
+    data([item('large', { type: 'notice', message: 'x'.repeat(700 * 1024) })])
+  )
+  expect(view().historyRevision).toBe(pageRows - 1)
+  const complete = Promise.withResolvers<void>()
+  const tail = reader(undefined, message => {
+    if (message.includes('state=complete')) complete.resolve()
+    if (message.startsWith('Could not')) complete.reject(new Error(message))
+  })
+  const calls: string[] = []
+  let parked = false
+  const stagePayloads = MessageTailStore.prototype.stageReleasePayloads
+  const payloads = vi
+    .spyOn(MessageTailStore.prototype, 'stageReleasePayloads')
+    .mockImplementation(function (this: MessageTailStore, parts) {
+      stagePayloads.call(this, parts)
+      const large = parts.filter(part => part.size > releasePayloadChunk)
+      calls.push(...large.map(part => `payload ${part.offset}`))
+      if (large.length > 0 && !parked) {
+        parked = true
+        append('completes-page', data([message(pageRows)]))
+        tail.committed(sessionId)
+      }
+    })
+  const save = MessageTailStore.prototype.save
+  const saves = vi
+    .spyOn(MessageTailStore.prototype, 'save')
+    .mockImplementation(function (this: MessageTailStore, head, ...rest) {
+      if (this.slot === releaseCoverageSlot) calls.push(`save ${head.cursor}`)
+      return save.call(this, head, ...rest)
+    })
+  try {
+    tail.requestReleases(view())
+    await complete.promise
+    // The retry published earlier rows before it came back to the payload.
+    const resumed = calls.indexOf(`payload ${releasePayloadChunk}`)
+    const published = calls
+      .slice(calls.indexOf('payload 0'), resumed)
+      .filter(call => call.startsWith('save'))
+    expect(published).not.toEqual([])
+    expect(calls.filter(call => call === 'payload 0')).toHaveLength(1)
+
+    const snapshot = view()
+    const canonical = createSequencedProjection(() =>
+      createSharedProjection(sessionId)
+    )
+    const expected = [...host.historyPages(snapshot)]
+      .flatMap(page => [...canonical.iterate({ ...snapshot, entries: page })])
+      .filter(entry => entry.type === 'notice')
+    expect(expected).toHaveLength(1)
+    expect(
+      await tail.readEntries(snapshot, 10, ['notice'], undefined, false)
+    ).toEqual({ entries: expected, older: false, newer: false })
+  } finally {
+    payloads.mockRestore()
+    saves.mockRestore()
+    await tail.close()
+  }
+})
+
+test('typed coverage finishes two partly written payloads left by separate stops', async () => {
+  const { append, reader, view, host } = fixture()
+  const large = (id: string, kilobytes: number) =>
+    append(
+      id,
+      data([
+        item(id, { type: 'notice', message: id.padEnd(kilobytes * 1024, 'x') })
+      ])
+    )
+  for (let row = 1; row < pageRows; row++)
+    if (row === 20) large('early', 200)
+    else if (row === pageRows - 1) large('late', 700)
+    else append(`row-${row}`, data([message(row)]))
+  const complete = Promise.withResolvers<void>()
+  const tail = reader(undefined, message => {
+    if (message.includes('state=complete')) complete.resolve()
+    if (message.startsWith('Could not')) complete.reject(new Error(message))
+  })
+  const calls: string[] = []
+  let stops = 0
+  const stop = () => {
+    append(`stop-${++stops}`, data([message(pageRows + stops)]))
+    tail.committed(sessionId)
+  }
+  const stagePayloads = MessageTailStore.prototype.stageReleasePayloads
+  const payloads = vi
+    .spyOn(MessageTailStore.prototype, 'stageReleasePayloads')
+    .mockImplementation(function (this: MessageTailStore, parts) {
+      stagePayloads.call(this, parts)
+      for (const { seq, offset, size } of parts) {
+        if (size <= releasePayloadChunk) continue
+        const row = Math.floor(seq / sequenceStride)
+        calls.push(`${row}/${offset / releasePayloadChunk}`)
+        // The first build stops in the late payload, the third in the early one.
+        if (offset === 0 && stops === (row === 20 ? 2 : 0)) stop()
+      }
+    })
+  const save = MessageTailStore.prototype.save
+  const saves = vi
+    .spyOn(MessageTailStore.prototype, 'save')
+    .mockImplementation(function (this: MessageTailStore, head, ...rest) {
+      const result = save.call(this, head, ...rest)
+      // The second build stops at a save that is not a replay point. The next
+      // one then stores the early entry, which the first left to replay.
+      if (this.slot === releaseCoverageSlot && head.cursor > 0 && stops === 1) {
+        expect(head.cursor).toBeLessThan(20)
+        stop()
+      }
+      return result
+    })
+  try {
+    tail.requestReleases(view())
+    await complete.promise
+    expect(stops).toBe(3)
+    expect(calls.slice(0, 2)).toEqual([`${pageRows - 1}/0`, '20/0'])
+    expect(new Set(calls).size).toBe(calls.length)
+
+    const snapshot = view()
+    const canonical = createSequencedProjection(() =>
+      createSharedProjection(sessionId)
+    )
+    const expected = [...host.historyPages(snapshot)]
+      .flatMap(page => [...canonical.iterate({ ...snapshot, entries: page })])
+      .filter(entry => entry.type === 'notice')
+    expect(expected).toHaveLength(2)
+    expect(
+      await tail.readEntries(snapshot, 10, ['notice'], undefined, false)
+    ).toEqual({ entries: expected, older: false, newer: false })
+  } finally {
+    payloads.mockRestore()
+    saves.mockRestore()
+    await tail.close()
+  }
+})
+
+test.each([
+  { incomplete: 8, reused: true },
+  { incomplete: 9, reused: false }
+])('typed coverage with $incomplete partly written payloads reuses them: $reused', async ({
+  incomplete,
+  reused
+}) => {
+  const { append, reader, view, host } = fixture()
+  for (let i = 0; i < 40; i++)
+    append(
+      `large-${i}`,
+      data([
+        item(`large-${i}`, {
+          type: 'notice',
+          message: `${i}`.padEnd(100 * 1024, 'x')
+        })
+      ])
+    )
+  const complete = Promise.withResolvers<void>()
+  const tail = reader(undefined, message => {
+    if (message.includes('state=complete')) complete.resolve()
+    if (message.startsWith('Could not')) complete.reject(new Error(message))
+  })
+  const written: string[] = []
+  let marked = 0
+  const stagePayloads = MessageTailStore.prototype.stageReleasePayloads
+  const payloads = vi
+    .spyOn(MessageTailStore.prototype, 'stageReleasePayloads')
+    .mockImplementation(function (this: MessageTailStore, parts) {
+      stagePayloads.call(this, parts)
+      for (const part of parts) {
+        written.push(`${part.seq}/${part.offset}`)
+        // Ordinary stops leave at most a few of these, so make whole payloads
+        // look unfinished. The next build finds nothing left to add to them.
+        if (marked === incomplete) continue
+        marked++
+        part.size++
+        if (marked === incomplete) {
+          append('later', data([message(1)]))
+          tail.committed(sessionId)
+        }
+      }
+    })
+  try {
+    tail.requestReleases(view())
+    await complete.promise
+    expect(marked).toBe(incomplete)
+    const repeated = written.length - new Set(written).size
+    expect(repeated).toBe(reused ? 0 : incomplete)
+
+    const snapshot = view()
+    const canonical = createSequencedProjection(() =>
+      createSharedProjection(sessionId)
+    )
+    const expected = [...host.historyPages(snapshot)]
+      .flatMap(page => [...canonical.iterate({ ...snapshot, entries: page })])
+      .filter(entry => entry.type === 'notice')
+    expect(expected).toHaveLength(40)
+    expect(
+      await tail.readEntries(snapshot, 100, ['notice'], undefined, false)
+    ).toEqual({ entries: expected, older: false, newer: false })
+  } finally {
+    payloads.mockRestore()
+    await tail.close()
   }
 })

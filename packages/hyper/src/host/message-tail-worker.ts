@@ -54,7 +54,8 @@ const next = (): void => {
 }
 
 const readFrames = ({ file, position }: RawSource): Frame[] => {
-  const store = new DatabaseSync(file, { readOnly: true })
+  // The host can be writing this store. Wait for its lock as the host does.
+  const store = new DatabaseSync(file, { readOnly: true, timeout: 1_000 })
   try {
     const saved = store
       .prepare('SELECT value,codec FROM history_raw WHERE position = ?')

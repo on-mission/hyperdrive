@@ -26,6 +26,7 @@ import {
 } from '../host/files/session-history.js'
 import type { createKeeperHost } from '../host/host.js'
 import {
+  type ReleasePayload,
   type ReleasePublication,
   releasePayloadChunk,
   releaseReplayRows,
@@ -81,8 +82,11 @@ const checkpointRows = 256
 const freshnessRows = 2 * checkpointRows
 export const maxEntrySeekRows = 2 * checkpointRows + pageRows
 const entryChunk = 128
-const packedWriteEntries = 64
-const packedWriteBytes = 64 * 1024
+// Typed entries are written with their checkpoint. One saved row can release
+// far more than a checkpoint should write at once, and those spill early.
+const heldReleaseEntries = 4096
+const stagedSizeBatch = 128
+const maxPartialPayloads = 8
 let packedBuilderRunning = false
 const rawReleaseBytes = 256 * 1024
 const packedRangeBytes = 512 * 1024
@@ -311,6 +315,23 @@ export const createMessageTail = (
     SessionId,
     { version: string; pending: boolean }
   >()
+  /**
+   * How far builds wrote release payloads past the published coverage. The
+   * next build reuses them, so giving way does not write a payload again. Only
+   * this process knows it: one that starts anew trims what it finds. The sizes
+   * stay in the store, so a burst of payloads takes no memory here.
+   */
+  type StagedReleases = {
+    epoch: string
+    incarnation: string | undefined
+    /** The last entry with a written payload. */
+    through: number
+    /** Payloads up to there that are not completely written. */
+    partial: Set<number>
+    /** Entries were written ahead of their checkpoint. */
+    spilled: boolean
+  }
+  const stagedReleases = new Map<SessionId, StagedReleases>()
   type LegacySweep = { slot: 0 | 1; after: number | undefined }
   const sweeps = new Map<SessionId, LegacySweep | null>()
   const cleanups = new Map<SessionId, Set<MessageTailSlot>>()
@@ -674,12 +695,73 @@ export const createMessageTail = (
       if (indexReleases) {
         slice?.end('loadHead')
         slice = undefined
-        while (write(store => store.trimUnpublishedReleases()))
-          await yieldPage()
+        const kept = stagedReleases.get(id)
+        const reusable =
+          selection.saved !== undefined &&
+          kept?.epoch === view.epoch &&
+          kept.incarnation === view.tail.incarnation
+        if (!reusable) stagedReleases.delete(id)
+        if (!reusable || kept.spilled)
+          while (write(store => store.trimUnpublishedReleases(reusable)))
+            await yieldPage()
+        if (reusable) kept.spilled = false
+        else
+          stagedReleases.set(id, {
+            epoch: view.epoch,
+            incarnation: view.tail.incarnation,
+            through: -1,
+            partial: new Set(),
+            spilled: false
+          })
         slice = timing?.start()
       }
+      const stagedRelease = indexReleases ? stagedReleases.get(id) : undefined
       const releases: TailRelease[] = []
-      let releaseBytes = 0
+      const payloads: ReleasePayload[] = []
+      let payloadBytes = 0
+      const payloadsWritten = () => {
+        for (const { seq, offset, bytes, size } of payloads) {
+          if (stagedRelease === undefined) break
+          const written = offset + bytes.byteLength
+          if (written === size) stagedRelease.partial.delete(seq)
+          else stagedRelease.partial.add(seq)
+          stagedRelease.through = Math.max(stagedRelease.through, seq)
+        }
+        // Each stopped build can leave one more. The next one starts over then.
+        if ((stagedRelease?.partial.size ?? 0) > maxPartialPayloads)
+          stagedReleases.delete(id)
+        payloads.length = 0
+        payloadBytes = 0
+      }
+      const releasesPublished = (cursor: number) => {
+        payloadsWritten()
+        releases.length = 0
+        if (stagedRelease === undefined) return
+        // An earlier build can have written payloads past this point.
+        const through = rowEndSequence(cursor) ?? Infinity
+        for (const seq of stagedRelease.partial)
+          if (seq <= through) stagedRelease.partial.delete(seq)
+        if (stagedRelease.through <= through) stagedRelease.through = -1
+        stagedRelease.spilled = false
+      }
+      // Entries come in order, so one batch of sizes at a time is enough.
+      const reusableThrough = stagedRelease?.through ?? -1
+      let sizes = new Map<number, number>()
+      let sizesThrough = -1
+      const stagedBytes = (seq: number): number | undefined => {
+        if (seq > reusableThrough) return undefined
+        if (seq > sizesThrough) {
+          const batch = write(store =>
+            store.releases().payloadSizes(seq, reusableThrough, stagedSizeBatch)
+          )
+          sizes = new Map(batch.map(({ seq, bytes }) => [seq, bytes]))
+          sizesThrough =
+            batch.length === stagedSizeBatch
+              ? batch.at(-1)!.seq
+              : reusableThrough
+        }
+        return sizes.get(seq)
+      }
       const publication = (cursor: number): ReleasePublication | undefined => {
         if (!indexReleases) return undefined
         const through = rowEndSequence(cursor)
@@ -687,7 +769,8 @@ export const createMessageTail = (
         return {
           epoch: view.epoch,
           through: Math.max(covered, through),
-          entries: releases
+          entries: releases,
+          payloads
         }
       }
       slice?.phase('loadHead')
@@ -822,10 +905,11 @@ export const createMessageTail = (
       const flush = (limit: number) => {
         assertOpen()
         const staged = messages.splice(0, limit)
+        if (stagedRelease !== undefined && releases.length > 0)
+          stagedRelease.spilled = true
         if (staged.length > 0 || releases.length > 0)
           write(store => store.stage(staged, releases))
         releases.length = 0
-        releaseBytes = 0
       }
       slice?.phase('restoreProjection')
       // A resumable head can be ahead of the checkpoint used by readers.
@@ -917,14 +1001,20 @@ export const createMessageTail = (
             }
             const slotRef = isRawSlot(entry) ? entry[rawSlot] : undefined
             const releaseRow = Math.floor(entry.seq / sequenceStride)
-            if (
+            const smallRaw =
               slotRef !== undefined &&
               (slotRef.bytes ?? Infinity) <= rawReleaseBytes
-            ) {
+            const staged = smallRaw ? undefined : stagedBytes(entry.seq)
+            const partial = stagedRelease?.partial.has(entry.seq) === true
+            if (smallRaw) {
               release.mode = 'raw'
               release.source = slotRef.row.position
               release.offset = slotRef.offset
+            } else if (staged !== undefined && !partial) {
+              release.mode = 'payload'
+              release.size = staged
             } else if (
+              staged === undefined &&
               slotRef === undefined &&
               head.savedCheckpoint < releaseRow &&
               releaseRow - head.savedCheckpoint <= releaseReplayRows &&
@@ -968,28 +1058,26 @@ export const createMessageTail = (
                 )
               }
               await pause()
-              if (bytes.byteLength <= 16 * 1024) {
-                release.stagedPayload = bytes
-                releaseBytes += bytes.byteLength
-              } else {
-                for (
-                  let offset = 0;
-                  offset < bytes.byteLength;
-                  offset += releasePayloadChunk
-                ) {
+              let offset = staged ?? 0
+              for (; offset < bytes.byteLength; offset += releasePayloadChunk) {
+                const part = bytes.subarray(
+                  offset,
+                  offset + releasePayloadChunk
+                )
+                if (payloadBytes + part.byteLength > releaseWriteBytes) {
                   const stage = timing?.start()
-                  write(store =>
-                    store
-                      .releases()
-                      .stagePayload(
-                        release.seq,
-                        offset,
-                        bytes.subarray(offset, offset + releasePayloadChunk)
-                      )
-                  )
+                  write(store => store.stageReleasePayloads(payloads))
+                  payloadsWritten()
                   stage?.end('stageRelease')
                   await yieldPage()
                 }
+                payloads.push({
+                  seq: release.seq,
+                  offset,
+                  bytes: part,
+                  size: bytes.byteLength
+                })
+                payloadBytes += part.byteLength
               }
               release.mode = 'payload'
               release.size = bytes.byteLength
@@ -998,16 +1086,11 @@ export const createMessageTail = (
             releases.push(release)
           }
           providers?.delete(entry.id)
-          if (
-            ++work === entryChunk ||
-            releases.length >= packedWriteEntries ||
-            releaseBytes >= packedWriteBytes
-          ) {
+          if (++work === entryChunk || releases.length >= heldReleaseEntries) {
             slice?.phase('fold')
             if (
               messages.length >= stageLimit ||
-              releases.length >= packedWriteEntries ||
-              releaseBytes >= packedWriteBytes
+              releases.length >= heldReleaseEntries
             )
               flush(stageLimit)
             work = 0
@@ -1096,15 +1179,14 @@ export const createMessageTail = (
           slice = timing?.start()
           head = saved
           messages.length = 0
-          releases.length = 0
-          releaseBytes = 0
+          releasesPublished(saved.cursor)
           if (saved.savedCheckpoint === cursor) {
             replayBytes = bytes.byteLength
             replayWork = 0
           }
         } else if (
           messages.length >= stageLimit ||
-          releases.length >= packedWriteEntries
+          releases.length >= heldReleaseEntries
         )
           flush(stageLimit)
         if (cursor < view.historyRevision) {
@@ -1139,6 +1221,7 @@ export const createMessageTail = (
           publication(tail.cursor)
         )
       )
+      releasesPublished(tail.cursor)
       if (retire !== undefined) published(head)
       finishLayouts()
       slice?.phase('saveTail')
@@ -1251,6 +1334,7 @@ export const createMessageTail = (
       }
     }
 
+    if (stagedReleases.get(id)?.epoch !== view.epoch) stagedReleases.delete(id)
     if (
       wanted?.state === 'queued' &&
       wanted.epoch !== view.epoch &&
@@ -2055,6 +2139,7 @@ export const createMessageTail = (
             pending: true
           })
           releaseRequests.delete(view.sessionId)
+          stagedReleases.delete(view.sessionId)
         }
         return undefined
       })
@@ -2326,6 +2411,7 @@ export const createMessageTail = (
       releaseRequests.clear()
       releaseViews.clear()
       brokenReleases.clear()
+      stagedReleases.clear()
       declinedSuffixes.clear()
       tailRequested.clear()
       turnIndexRequested.clear()
@@ -2373,6 +2459,7 @@ export const createMessageTail = (
       releaseRequests.delete(id)
       releaseViews.delete(id)
       brokenReleases.delete(id)
+      stagedReleases.delete(id)
       declinedSuffixes.delete(id)
       tailRequested.delete(id)
       turnIndexRequested.delete(id)

@@ -6,6 +6,7 @@ import { rowEndSequence } from '../events/sequence.js'
 import type { SequencedProjectionCheckpoint } from '../events/sequenced-projection.js'
 import {
   MessageTailReleases,
+  type ReleasePayload,
   type ReleasePublication,
   type TailRelease,
   UnreadableMessageTail
@@ -627,12 +628,22 @@ export class MessageTailStore {
     return undefined
   }
 
-  trimUnpublishedReleases(): boolean {
+  trimUnpublishedReleases(keepPayloads = false): boolean {
     let more = false
     this.transaction(() => {
-      more = this.releases().trimUnpublished()
+      more = this.releases().trimUnpublished(keepPayloads)
     })
     return more
+  }
+
+  /** Stage chunks that a later save publishes with their entries. */
+  stageReleasePayloads(payloads: readonly ReleasePayload[]): void {
+    if (payloads.length === 0) return
+    this.transaction(() => {
+      const releases = this.releases()
+      for (const { seq, offset, bytes } of payloads)
+        releases.stagePayload(seq, offset, bytes)
+    })
   }
 
   /** Remove at most one batch from each retired or abandoned table. */
