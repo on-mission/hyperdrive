@@ -3642,10 +3642,11 @@ export class DurableSessionStore<Body extends JsonValue> {
 
   initialBindingId(): Incarnation {
     const row = this.db
-      .prepare('SELECT id FROM bindings ORDER BY rowid LIMIT 1')
+      .prepare('SELECT binding FROM history ORDER BY position LIMIT 1')
       .get()
     return (
-      (row?.['id'] as Incarnation | undefined) ?? this.definition.incarnation
+      (row?.['binding'] as Incarnation | undefined) ??
+      this.definition.incarnation
     )
   }
 
