@@ -534,7 +534,10 @@ input.on('line', line => {
           protocolVersion: 1,
           agentCapabilities: {
             loadSession: true,
-            sessionCapabilities: { fork: {} }
+            // STAND_IN_NO_RESUME=1 is an agy that only loads.
+            sessionCapabilities: process.env.STAND_IN_NO_RESUME
+              ? { fork: {} }
+              : { fork: {}, resume: {} }
           },
           agentInfo: {
             name: 'Antigravity ACP Server (stand-in)',
@@ -556,6 +559,7 @@ input.on('line', line => {
       })
       return
     }
+    case 'session/resume':
     case 'session/load': {
       const session = sessionNamed(request.params.sessionId)
       session.cwd = request.params.cwd ?? session.cwd

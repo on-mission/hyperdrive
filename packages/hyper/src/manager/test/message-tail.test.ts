@@ -3690,25 +3690,24 @@ test.each([
   )
   const initial = view()
   let tail = reader()
-  const ready = async (
-    snapshot: ReturnType<typeof view>,
-    type: 'message.user' | 'notice'
-  ) => {
+  // A read can be answered by folding the rows a build has not reached, so
+  // only the coverage says that the build is done.
+  const cover = (snapshot: ReturnType<typeof view>) => {
     tail.requestReleases(snapshot)
-    return vi.waitFor(async () => {
-      const result = await tail.readEntries(
-        snapshot,
-        1,
-        [type],
-        undefined,
-        false
+    return expect
+      .poll(() =>
+        host.withRecent(sessionId, store =>
+          store
+            .messageTailIndex()
+            .at(releaseCoverageSlot)
+            .releases()
+            .through(snapshot.epoch)
+        )
       )
-      expect(result).toBeDefined()
-      return result!
-    })
+      .toBe(rowEndSequence(snapshot.historyRevision))
   }
   try {
-    await ready(initial, 'message.user')
+    await cover(initial)
     expect(
       host.withRecent(sessionId, store =>
         store.messageTailIndex().at(releaseCoverageSlot).head()
@@ -3723,19 +3722,7 @@ test.each([
       data([item('small-latest', { type: 'notice', message: 'ready' })])
     )
     const updated = view()
-    tail.requestReleases(updated)
-    // The read alone would fold the new row. Wait for the build to cover it.
-    await expect
-      .poll(() =>
-        host.withRecent(sessionId, store =>
-          store
-            .messageTailIndex()
-            .at(releaseCoverageSlot)
-            .releases()
-            .through(updated.epoch)
-        )
-      )
-      .toBe(rowEndSequence(updated.historyRevision))
+    await cover(updated)
     const history = vi.spyOn(host, 'messageTailPages')
     try {
       const page = await tail.readEntries(

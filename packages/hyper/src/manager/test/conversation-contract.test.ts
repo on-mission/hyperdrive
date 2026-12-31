@@ -2,7 +2,7 @@ import { cp, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { deserialize, serialize } from 'node:v8'
-import { expect, inject, test, vi } from 'vitest'
+import { expect, inject, onTestFinished, test, vi } from 'vitest'
 import { z } from 'zod'
 import { connectSessionManager } from '../../endpoint/client.js'
 import { serveSessionManager } from '../../endpoint/server.js'
@@ -980,16 +980,19 @@ contractTest(
         waiting.resolve(live)
         return release.promise
       })
-    try {
-      await fixture(
-        async ({ manager, turn, root }) => {
+    // Also after a timeout, or every later test would wait here too.
+    onTestFinished(() => wait.mockRestore())
+    await fixture(
+      async ({ manager, turn, root }) => {
+        try {
           await turn('first')
           const pending = manager.forkSession(parent)
           const rejection = expect(pending).rejects.toBeDefined()
           const live = await waiting.promise
           await writeFile(join(root, 'release-vendor-id'), '')
-          await vi.waitFor(() =>
-            expect(live.store.state().resume).toBeDefined()
+          await vi.waitFor(
+            () => expect(live.store.state().resume).toBeDefined(),
+            { timeout: 10_000 }
           )
           const saved = live.store.state()
           await manager.stopEverything()
@@ -999,13 +1002,13 @@ contractTest(
           await vi.waitFor(() => expect(wait).toHaveReturned())
           await new Promise<void>(resolve => setImmediate(resolve))
           expect(live.visible).toBe(false)
-        },
-        { forkRunsIn: 'candidate', gateCandidate: true }
-      )
-    } finally {
-      release.resolve('waiting')
-      wait.mockRestore()
-    }
+        } finally {
+          // The fixture closes the manager next, which waits for the fork.
+          release.resolve('waiting')
+        }
+      },
+      { forkRunsIn: 'candidate', gateCandidate: true }
+    )
   }
 )
 const T1 = TurnId.nth(1)

@@ -102,16 +102,17 @@ const countOf = (value: unknown): number | null =>
     : null
 
 const send = (
-  actionId: string,
+  id: string,
   method: string,
-  params?: unknown
+  params?: unknown,
+  actionId = id
 ): FoldOutput<Body> => ({
   type: 'send',
   actionId,
   connection: stdio,
   bytes: bytes({
     jsonrpc: '2.0',
-    id: actionId,
+    id,
     method,
     ...(params === undefined ? {} : { params })
   })
@@ -163,11 +164,22 @@ const safePlan = (settings: unknown): StartPlan | null => {
   }
 }
 
-/** `session/new` or `session/load`: the consumer's servers and the appended prompt, sent again every time. */
+/**
+ * The request that opens agy's session: a new one, a fork, or a saved one by
+ * `session/resume` or `session/load`. The consumer's servers and the appended
+ * prompt are sent again every time.
+ */
 const sessionRequest = (
   plan: StartPlan,
   folder: string,
-  opened: { resume: string } | { fork: string } | null,
+  opened:
+    | {
+        reopen: string
+        by: 'session/resume' | 'session/load'
+        actionId: string
+      }
+    | { fork: string }
+    | null,
   servers: readonly JsonValue[]
 ): FoldOutput<Body> => {
   const meta = metaOf(plan)
@@ -182,10 +194,40 @@ const sessionRequest = (
       sessionId: opened.fork,
       ...shared
     })
-  return send('session/load', 'session/load', {
-    sessionId: opened.resume,
-    ...shared
-  })
+  return send(
+    opened.by,
+    opened.by,
+    { sessionId: opened.reopen, ...shared },
+    opened.actionId
+  )
+}
+
+/**
+ * The first reopen of a saved session is one action, whichever method it
+ * uses. Builds before `session/resume` recorded it under this id, so a host
+ * that takes over from one finds its load already sent and sends no other.
+ */
+const reopenAction = 'session/load'
+/** The load that follows a refused resume: a second, separate send. */
+const reopenFallbackAction = 'session/load/after-resume'
+
+/**
+ * How a saved session is reopened. `session/load` replays the whole
+ * conversation, which the session's record already has; `session/resume`
+ * replays nothing, where agy's `initialize` answer offers it.
+ */
+const reopenBy = (
+  initialized: JsonValue | undefined
+): 'session/resume' | 'session/load' => {
+  const offered = (
+    initialized as
+      | { agentCapabilities?: { sessionCapabilities?: { resume?: unknown } } }
+      | null
+      | undefined
+  )?.agentCapabilities?.sessionCapabilities?.resume
+  return offered === undefined || offered === null || offered === false
+    ? 'session/load'
+    : 'session/resume'
 }
 
 /** The steps after a session opens: its model, then its mode when the permission level needs one. */
@@ -1600,7 +1642,11 @@ export const createFold = (
             state.plan,
             state.folder,
             state.startup === 'resume' && state.vendorSessionId !== null
-              ? { resume: state.vendorSessionId }
+              ? {
+                  reopen: state.vendorSessionId,
+                  by: reopenBy(frame.result),
+                  actionId: reopenAction
+                }
               : state.startup === 'fork' && state.forkSource !== null
                 ? { fork: state.forkSource }
                 : null,
@@ -1612,10 +1658,32 @@ export const createFold = (
       if (
         isReply(frame) &&
         (frame.id === 'session/new' ||
+          frame.id === 'session/resume' ||
           frame.id === 'session/load' ||
           frame.id === 'session/fork')
       ) {
         if (frame.error !== undefined) {
+          // Only load's error says whether the conversation is gone, so any
+          // refused resume is asked again as a load, once.
+          if (
+            frame.id === 'session/resume' &&
+            state.plan !== null &&
+            state.vendorSessionId !== null
+          ) {
+            out.push(
+              sessionRequest(
+                state.plan,
+                state.folder,
+                {
+                  reopen: state.vendorSessionId,
+                  by: 'session/load',
+                  actionId: reopenFallbackAction
+                },
+                state.servers
+              )
+            )
+            continue
+          }
           if (frame.id === 'session/load' && missingSession(frame.error)) {
             out.push({
               type: 'resume-status',
