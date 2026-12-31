@@ -1,6 +1,12 @@
 import { expect, test, vi } from 'vitest'
 import { TurnId } from '../../events/turn-id.js'
-import type { JsonValue, ProviderId, SessionId } from '../../events/values.js'
+import type {
+  HistoryVersion,
+  JsonValue,
+  ProviderId,
+  SessionId
+} from '../../events/values.js'
+import { unchangedSince } from '../../host/change/unchanged.js'
 import type {
   CreateSessionInput,
   HistoryEntry
@@ -128,4 +134,41 @@ test('forkSession seeds a distinct child through the exact display offset', asyn
     })
   )
   expect(history.batch.display).toHaveLength(12)
+})
+
+test('an unseeded fork fences a rewrite or a wide append before reading history', () => {
+  const incarnation = 'source' as Incarnation
+  const sessionId = 'parent' as SessionId
+  const never = () => {
+    throw new Error('Unexpected source history read.')
+  }
+  const head = {
+    epoch: 'source-epoch',
+    tail: { incarnation, position: 10, entry: 10 },
+    version: '1' as HistoryVersion
+  }
+  const history = {
+    sequenceHead: () => head,
+    snapshot: never,
+    boundedForkHistory: never,
+    epoch: never,
+    read: never
+  }
+  const request = {
+    history,
+    sessionId,
+    incarnation,
+    expected: {
+      incarnation,
+      epoch: 'source-epoch',
+      historyRevision: 10,
+      bounded: true as const
+    }
+  }
+  expect(unchangedSince(request)).toBe(true)
+  head.epoch = 'rewritten'
+  expect(unchangedSince(request)).toBe(false)
+  head.epoch = 'source-epoch'
+  head.tail.entry += 65
+  expect(unchangedSince(request)).toBe(false)
 })

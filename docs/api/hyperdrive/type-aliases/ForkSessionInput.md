@@ -12,6 +12,14 @@ What `forkSession()` takes.
 
 ## Properties
 
+### copyHistory?
+
+> `optional` **copyHistory?**: `boolean`
+
+Defaults to true. False starts the child log at the fork marker.
+
+***
+
 ### ephemeral?
 
 > `optional` **ephemeral?**: `boolean`

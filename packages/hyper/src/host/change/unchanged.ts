@@ -11,7 +11,10 @@ export const unchangedSince = ({
   incarnation,
   expected
 }: {
-  history: SessionHistory
+  history: Pick<
+    SessionHistory,
+    'sequenceHead' | 'snapshot' | 'boundedForkHistory' | 'epoch' | 'read'
+  >
   sessionId: SessionId
   incarnation: Incarnation
   expected: ConversationExpectation

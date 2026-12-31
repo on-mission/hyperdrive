@@ -93,7 +93,7 @@ Absent when the harness named none.
 
 ##### refusal?
 
-> `optional` **refusal?**: `"already-on-provider"` \| `"command-id-conflict"` \| `"restart-required"` \| `"stale-handoff"` \| `"turn-running"`
+> `optional` **refusal?**: `"already-on-provider"` \| `"command-id-conflict"` \| `"restart-required"` \| `"stale-handoff"` \| `"fork-index-not-ready"` \| `"turn-running"`
 
 ##### resetsAt?
 
@@ -179,7 +179,7 @@ Absent when the harness named none.
 
 ##### refusal?
 
-> `optional` **refusal?**: `"already-on-provider"` \| `"command-id-conflict"` \| `"restart-required"` \| `"stale-handoff"` \| `"turn-running"`
+> `optional` **refusal?**: `"already-on-provider"` \| `"command-id-conflict"` \| `"restart-required"` \| `"stale-handoff"` \| `"fork-index-not-ready"` \| `"turn-running"`
 
 ##### resetsAt?
 
