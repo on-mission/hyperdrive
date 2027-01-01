@@ -99,7 +99,8 @@ const connect = (path: string, timeout: number): DatabaseSync => {
 const reopen = (
   path: string,
   source: string,
-  timeout: number
+  timeout: number,
+  report?: (message: string) => void
 ): DatabaseSync | undefined => {
   if (!exists(path)) return undefined
   let db: DatabaseSync | undefined
@@ -113,11 +114,18 @@ const reopen = (
       mark.source === source
     )
       return db
+    report?.(
+      'The derived file is from another boot or session; it is built again.'
+    )
   } catch (error) {
     if (passing.has(sqliteCode(error) ?? -1)) {
       db?.close()
       throw error
     }
+    // Not a sign of damage: the file is built again, and the cause is reported.
+    report?.(
+      `The derived file could not be read; it is built again: ${String(error)}`
+    )
   }
   db?.close()
   return undefined
@@ -302,7 +310,7 @@ export const prepareDerivedFile = (
   const path = join(directory, derivedFileName)
   const running = preparing.get(path)
   if (running !== undefined) return running
-  const file = openDerivedFile(directory, timeout)
+  const file = openDerivedFile(directory, timeout, report)
   if (file !== undefined) {
     file.close()
     return undefined
@@ -365,13 +373,14 @@ export type DerivedFile = {
  */
 export const openDerivedFile = (
   directory: string,
-  timeout: number
+  timeout: number,
+  report?: (message: string) => void
 ): DerivedFile | undefined => {
   const path = join(directory, derivedFileName)
   if (preparing.has(path) || suspect.has(path) || damaged.has(path))
     return undefined
   const source = identity(join(directory, 'session.sqlite'))
-  let db = reopen(path, source, timeout)
+  let db = reopen(path, source, timeout, report)
   if (db === undefined) {
     if (exists(path) || exists(join(directory, savedCopyName))) return undefined
     // A crash while removing a file can leave its journal.

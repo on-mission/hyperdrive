@@ -383,3 +383,17 @@ test('a whole file that was suspect and is from another boot is built again', as
   ready?.close()
   expect(reports).toHaveLength(1)
 })
+
+test('a file from another boot is reported when it is built again', async () => {
+  const { directory, path } = folder()
+  await open(directory).then(file => file.close())
+  restart(path)
+  const reports: string[] = []
+  await prepareDerivedFile(directory, 1_000, message => reports.push(message))
+  expect(reports).toEqual([
+    'The derived file is from another boot or session; it is built again.'
+  ])
+  const ready = openReady(directory, 1_000)
+  expect(ready).toBeDefined()
+  ready?.close()
+})
