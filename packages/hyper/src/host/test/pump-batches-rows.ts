@@ -7,12 +7,19 @@ import { pump } from '../pump.js'
 import type { DurableSessionStore } from '../session-store.js'
 
 const text = 'x'.repeat(200)
-/** One turn of `count` output rows, with its completion as a display row. */
-export const rows = (count: number) => {
+/**
+ * One turn of `count` output rows, then its end and its completion as a display
+ * row. `settled: false` is a turn that ends while its background work goes on.
+ */
+export const rows = (count: number, settled = true) => {
   const out: string[] = [line({ type: 'start', turn: 'one' })]
   for (let i = 0; i < count; i++)
     out.push(line({ type: 'event', item: `item-${i}`, text }))
-  out.push(line({ type: 'end', turn: 'one', settled: true }))
+  out.push(
+    settled
+      ? line({ type: 'end', turn: 'one', settled: true })
+      : line({ type: 'end', turn: 'one' })
+  )
   out.push(
     line({
       type: 'event',
@@ -24,9 +31,9 @@ export const rows = (count: number) => {
   return out
 }
 
-export const keeperWith = (count: number) => {
+export const keeperWith = (count: number, settled = true) => {
   const keeper = new FakeKeeper()
-  for (const row of rows(count)) keeper.inbound(row)
+  for (const row of rows(count, settled)) keeper.inbound(row)
   return keeper
 }
 

@@ -25,11 +25,11 @@ const freshDirectory = () => {
   return directory
 }
 /** Keys the restarted catch-up saves, once the final commit is written. */
-const finish = async (directory: string) => {
+const finish = async (directory: string, settled: boolean) => {
   const store = DurableSessionStore.open<JsonValue>(directory)
   const saved: string[] = []
   let done = false
-  const { result, controller } = runCatchUp(store, keeperWith(3000), {
+  const { result, controller } = runCatchUp(store, keeperWith(3000, settled), {
     saved: batch => {
       for (const { key } of batch.display) saved.push(String(key))
     },
@@ -64,7 +64,7 @@ test.each([
   const wholeStore = DurableSessionStore.open<JsonValue>(whole)
   const wholeKeys: string[] = []
   let wholeDone = false
-  const run = runCatchUp(wholeStore, keeperWith(3000), {
+  const run = runCatchUp(wholeStore, keeperWith(3000, settled), {
     saved: batch => {
       for (const { key } of batch.display) wholeKeys.push(String(key))
     },
@@ -80,10 +80,14 @@ test.each([
 
   // The killed child: batches it reported as saved are the ones on disk.
   const directory = freshDirectory()
-  const child = fork(fixture, [directory, String(killAt), phase], {
-    execArgv: [],
-    stdio: ['ignore', 'ignore', 'pipe', 'ipc']
-  })
+  const child = fork(
+    fixture,
+    [directory, String(killAt), phase, settled ? 'settled' : 'unsettled'],
+    {
+      execArgv: [],
+      stdio: ['ignore', 'ignore', 'pipe', 'ipc']
+    }
+  )
   const reported: { type: string; savedSeq?: number; keys?: string[] }[] = []
   child.on('message', message => reported.push(message as never))
   const [code, signal] = await once(child, 'exit')
@@ -100,7 +104,7 @@ test.each([
   const beforeKeys = savedBefore.flatMap(message => message.keys ?? [])
 
   // The restart saves the rest. Nothing it saves repeats what was saved.
-  const after = await finish(directory)
+  const after = await finish(directory, settled)
   expect(after.saved.filter(key => beforeKeys.includes(key))).toEqual([])
   // Together, what was saved is exactly what an uninterrupted catch-up saves.
   expect([...beforeKeys, ...after.saved].sort()).toEqual([...wholeKeys].sort())

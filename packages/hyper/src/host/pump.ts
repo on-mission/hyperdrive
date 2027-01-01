@@ -1190,6 +1190,9 @@ export const pump = async <
     const storeSettlementPending = (): boolean =>
       ends.length > 0 ||
       unsettledTurns.length > 0 ||
+      // Any turn completion, settled or not: its completion is saved only by
+      // the final commit, which settles it and keeps its IDs.
+      display.some(event => event.event.type === 'turn.completed') ||
       starts.some(start => start.commandId !== undefined) ||
       settingsResults.length > 0 ||
       hostToolsResults.length > 0 ||

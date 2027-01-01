@@ -193,3 +193,26 @@ test('a crash in the middle of a batched catch-up resumes from the last batch wi
   expect(new Set(keys).size).toBe(keys.length)
   expect([...keys].sort()).toEqual([...wholeKeys].sort())
 })
+
+test('a turn completion that is not settled stops batching, and nothing is saved before it', async () => {
+  // Output, then a turn that ends while its background work goes on, then more output.
+  const keeper = new FakeKeeper()
+  keeper.inbound(line({ type: 'start', turn: 'one' }))
+  for (let i = 0; i < 3000; i++)
+    keeper.inbound(line({ type: 'event', item: `item-${i}`, text }))
+  keeper.inbound(line({ type: 'end', turn: 'one' }))
+  keeper.inbound(completion())
+  for (let i = 0; i < 500; i++)
+    keeper.inbound(line({ type: 'event', item: `late-${i}`, text }))
+  const got = emptyRun()
+  await catchUp(keeper, got, freshStore())
+  // Batches come from the output before the completion, never with it.
+  expect(got.batches.length).toBeGreaterThanOrEqual(3)
+  for (const batch of got.batches)
+    expect(
+      batch.display.some(event => event.event.type === 'turn.completed')
+    ).toBe(false)
+  expect(got.commits).toHaveLength(1)
+  expect(got.commits[0]!.completedTurns).toEqual(['one'])
+  expect(got.settlements).toEqual([])
+})

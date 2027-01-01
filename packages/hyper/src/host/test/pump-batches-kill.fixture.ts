@@ -17,10 +17,11 @@ registerHooks({
 const { DurableSessionStore } = await import('../session-store.js')
 const { keeperWith, runCatchUp } = await import('./pump-batches-rows.js')
 
-const [directory, killAt, phase] = process.argv.slice(2) as [
+const [directory, killAt, phase, settled] = process.argv.slice(2) as [
   string,
   string,
-  'before' | 'after'
+  'before' | 'after',
+  'settled' | 'unsettled'
 ]
 const store = DurableSessionStore.open<never>(directory)
 type KeyedBatch = { display: readonly { key: unknown }[] }
@@ -29,7 +30,7 @@ const kill = (): void => {
   process.kill(process.pid, 'SIGKILL')
 }
 let batches = 0
-await runCatchUp(store, keeperWith(3000), {
+await runCatchUp(store, keeperWith(3000, settled === 'settled'), {
   batch: async () => {
     batches++
     // Dying before the write: this batch is not saved. The message must arrive
