@@ -119,9 +119,10 @@ export const createScratch = (
     if (
       outcome !== undefined &&
       'unknown' in outcome &&
-      roster.get(source) === undefined
+      roster.get(source)?.ready !== true
     ) {
-      // Connects to an agent still running from before, and starts none.
+      // Startup can register the source before its Keeper replays the fork
+      // reply. Join that attach or connect to the old agent, starting none.
       const attached = await attach.attachOne(source, lifecycle.hostSignal())
       if (attached.state === 'failed')
         return { refused: attached.detail.failure }
