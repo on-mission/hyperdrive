@@ -202,7 +202,9 @@ test('a turn completion that is not settled stops batching, and nothing is saved
     keeper.inbound(line({ type: 'event', item: `item-${i}`, text }))
   keeper.inbound(line({ type: 'end', turn: 'one' }))
   keeper.inbound(completion())
-  for (let i = 0; i < 500; i++)
+  // More than a batch of rows after the completion: a batch cut would land here
+  // on code that does not hold batches for a completion.
+  for (let i = 0; i < 1500; i++)
     keeper.inbound(line({ type: 'event', item: `late-${i}`, text }))
   const got = emptyRun()
   await catchUp(keeper, got, freshStore())

@@ -487,6 +487,9 @@ export const pump = async <
     const confirmedPrompts = new Set<string>()
     const finals = new Set<string>()
     const display: Display<Body>[] = []
+    // Whether `display` holds a turn completion. Kept with `display`, so a
+    // batch check does not scan the whole list.
+    let displayCompleted = false
     const steerResults: Extract<
       FoldOutput<Body>,
       {
@@ -674,6 +677,8 @@ export const pump = async <
                   break
                 confirmedPrompts.add(id)
               }
+              if (output.event.type === 'turn.completed')
+                displayCompleted = true
               display.push({
                 ...output,
                 event: {
@@ -1192,7 +1197,7 @@ export const pump = async <
       unsettledTurns.length > 0 ||
       // Any turn completion, settled or not: its completion is saved only by
       // the final commit, which settles it and keeps its IDs.
-      display.some(event => event.event.type === 'turn.completed') ||
+      displayCompleted ||
       starts.some(start => start.commandId !== undefined) ||
       settingsResults.length > 0 ||
       hostToolsResults.length > 0 ||
@@ -1232,6 +1237,7 @@ export const pump = async <
         rawKeys.clear()
       }
       display.length = 0
+      displayCompleted = false
       batchRows = 0
       batchBytes = 0
     }
@@ -1311,6 +1317,7 @@ export const pump = async <
       promptsNotStarted.clear()
       promptRejections.clear()
       display.length = 0
+      displayCompleted = false
       for (const fork of forkResults.splice(0))
         effects.forkResult?.(fork.commandId, fork.result)
       for (const list of commandsResults.splice(0))
