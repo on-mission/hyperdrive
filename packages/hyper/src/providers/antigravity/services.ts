@@ -715,7 +715,7 @@ export const createAntigravityServices = (
   }) => {
     if (!scratchIdPattern.test(vendorSessionId))
       throw new Error('Antigravity did not identify the scratch conversation.')
-    return oneCleanup(async () => {
+    return oneCleanup<'skipped' | 'deleted'>(async () => {
       const path = getExecutable()
       const profile = captureProfile()
       if (!(await cleanIsSupported(path, profile.env))) return 'skipped'
@@ -727,7 +727,7 @@ export const createAntigravityServices = (
         await scratchUsage(vendorSessionId, profile.env, profile.home)
       )
       await finishClean(path, profile.env, vendorSessionId)
-      return 'deleted' as const
+      return 'deleted'
     })
   }
 
