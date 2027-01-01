@@ -2,6 +2,10 @@
 
 All notable changes to `@on-mission/hyperdrive` and its Keeper packages. The project follows [Semantic Versioning](https://semver.org); while on 0.x, a breaking change raises the minor version.
 
+## Unreleased
+
+- `vendorTools.questions: 'off'` on Grok starts Grok with `GROK_ASK_USER_QUESTION=0`, which removes its question tool. Checked without a model turn: the tool list Grok reports no longer has `ask_user_question`. Not verified with a live model turn, and not checked in helpers.
+
 ## 0.2.2
 
 - `forkSession({ copyHistory: false })` makes a fork whose saved conversation starts at the fork: nothing of the source's history is read or copied, so it costs the same however long the source is. The harness still gets its own full copy. Reads, handoffs, switches and restores of such a fork see only its own turns. Through an older Hyper server the call is refused, never sent without the option. Without `copyHistory`, a fork copies the history as before.
