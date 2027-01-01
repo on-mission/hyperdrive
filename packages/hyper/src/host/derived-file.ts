@@ -64,6 +64,32 @@ const handles = new Map<string, number>()
 const suspect = new Set<string>()
 const damaged = new Set<string>()
 const preparing = new Map<string, Promise<void>>()
+/** The state each file last announced, so a state is reported once, not on every open. */
+const announced = new Map<string, string>()
+
+/** A report helps a diagnosis and must never change what happens here. */
+const tell = (
+  report: ((message: string) => void) | undefined,
+  message: string
+): void => {
+  try {
+    report?.(message)
+  } catch {
+    // A report observer cannot change the index.
+  }
+}
+
+/** Reports a state of the file the first time it is seen, until the file opens. */
+const announce = (
+  path: string,
+  state: string,
+  report: ((message: string) => void) | undefined,
+  message: string
+): void => {
+  if (announced.get(path) === state) return
+  announced.set(path, state)
+  tell(report, message)
+}
 
 /** The derived file cannot be used until it has been prepared. */
 export class DerivedFilePending extends UnreadableMessageTail {}
@@ -114,8 +140,9 @@ const reopen = (
       mark.source === source
     )
       return db
-    report?.(
-      'The derived file is from another boot or session; it is built again.'
+    tell(
+      report,
+      "The derived file's mark did not validate for this boot or session; it is built again."
     )
   } catch (error) {
     if (passing.has(sqliteCode(error) ?? -1)) {
@@ -123,7 +150,8 @@ const reopen = (
       throw error
     }
     // Not a sign of damage: the file is built again, and the cause is reported.
-    report?.(
+    tell(
+      report,
       `The derived file could not be read; it is built again: ${String(error)}`
     )
   }
@@ -171,14 +199,7 @@ const promote = async (
   timeout: number,
   report?: (message: string) => void
 ): Promise<void> => {
-  // A report helps a diagnosis and must never change what happens here.
-  const say = (message: string) => {
-    try {
-      report?.(message)
-    } catch {
-      // A report observer cannot change the index.
-    }
-  }
+  const say = (message: string) => tell(report, message)
   const next = `${path}.tmp`
   await discard(next)
   try {
@@ -271,8 +292,9 @@ const prepare = async (
         usable.close()
         return
       }
-      report?.(
-        'The derived file is whole but not from this boot; it is built again.'
+      tell(
+        report,
+        'The derived file is whole, but its mark did not validate for this boot or session; it is built again.'
       )
     } else damaged.add(path)
   }
@@ -377,8 +399,33 @@ export const openDerivedFile = (
   report?: (message: string) => void
 ): DerivedFile | undefined => {
   const path = join(directory, derivedFileName)
-  if (preparing.has(path) || suspect.has(path) || damaged.has(path))
+  if (preparing.has(path)) {
+    announce(
+      path,
+      'preparing',
+      report,
+      'The derived file is being prepared; reads wait for it.'
+    )
     return undefined
+  }
+  if (suspect.has(path)) {
+    announce(
+      path,
+      'suspect',
+      report,
+      'The derived file may be damaged; it is checked before use.'
+    )
+    return undefined
+  }
+  if (damaged.has(path)) {
+    announce(
+      path,
+      'damaged',
+      report,
+      'The derived file is damaged; it is built again.'
+    )
+    return undefined
+  }
   const source = identity(join(directory, 'session.sqlite'))
   let db = reopen(path, source, timeout, report)
   if (db === undefined) {
@@ -388,6 +435,7 @@ export const openDerivedFile = (
     db = create(path, source, timeout)
   }
   const opened = db
+  announced.delete(path)
   handles.set(path, (handles.get(path) ?? 0) + 1)
   let closed = false
   return {
@@ -450,6 +498,12 @@ export const openDerivedFile = (
       const code = sqliteCode(error)
       if (code !== corrupt && code !== notDatabase) return error
       suspect.add(path)
+      announce(
+        path,
+        'suspect',
+        report,
+        'The derived file may be damaged; it is checked before use.'
+      )
       return new UnreadableMessageTail(
         `The derived file may be damaged: ${String(error)}`,
         { cause: error }
