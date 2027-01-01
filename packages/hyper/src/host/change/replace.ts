@@ -138,6 +138,7 @@ export const createReplace = ({
       }
     const live = roster.get(input.sessionId)
     const ephemeral = ephemeralResumeRefusal(
+      provider,
       resume,
       live?.ready === true &&
         live.store === activeStore &&

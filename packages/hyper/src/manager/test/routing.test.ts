@@ -6,6 +6,8 @@ import { TurnIndex } from '../../conversation/turn-index.js'
 import { finishWork } from '../../conversation/work.js'
 import { eventId, makeEntry } from '../../events/projection.js'
 import type { LogEntry } from '../../events/schema.js'
+import { ephemeralConversationLost } from '../../host/agent/missing-resume.js'
+import type { AgentResult } from '../../host/failed.js'
 import type { createKeeperHost } from '../../host/host.js'
 import type { CommandEntry, CommandResult } from '../../host/ledger.js'
 import { applyQueueEntry, emptyMessageQueue } from '../../host/message-queue.js'
@@ -238,6 +240,75 @@ const outcomes = (entries: readonly LogEntry[], id: string) =>
       ? [entry.outcome]
       : []
   )
+
+const lostEphemeral = {
+  code: ephemeralConversationLost,
+  kind: 'conversation-missing',
+  message: 'The ephemeral conversation ended with its agent.',
+  provider: 'codex'
+} as const
+
+const expectLostQueue = (entries: LogEntry[]) => {
+  expect(entries.filter(entry => entry.type === 'message.resolved')).toEqual(
+    ['first', 'second'].map(messageId =>
+      expect.objectContaining({
+        messageId,
+        outcome: 'failed',
+        reason: lostEphemeral.message,
+        failure: expect.objectContaining({
+          provider: 'codex',
+          kind: 'conversation-missing',
+          message: lostEphemeral.message
+        })
+      })
+    )
+  )
+  expect(entries.reduce(applyQueueEntry, emptyMessageQueue)).toMatchObject({
+    queued: [],
+    parked: false,
+    stopped: false
+  })
+}
+
+test('a lost ephemeral agent fails every waiting send during admission', async () => {
+  const ready = Promise.withResolvers<AgentResult>()
+  const ensure = vi.fn(() => ready.promise)
+  const { routing, entries, routes } = setup(
+    false,
+    undefined,
+    [],
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    { ensure }
+  )
+  await expect(routing.send(agentMessage('first'))).resolves.toBe('queued')
+  await vi.waitFor(() => expect(ensure).toHaveBeenCalledOnce())
+  await expect(routing.send(agentMessage('second'))).resolves.toBe('queued')
+  ready.resolve({ refused: lostEphemeral })
+  await vi.waitFor(() => expectLostQueue(entries))
+  expect(routes).toEqual([])
+  expect(ensure).toHaveBeenCalledOnce()
+})
+
+test.each([
+  false,
+  true
+])('a lost ephemeral agent fails every waiting send during dispatch (batch: %s)', async batch => {
+  // The agent appears live during admission. The host's second agent
+  // check, after handover, refuses the command before writing it.
+  const { routing, entries, routes, enableBatch, endTurn } = setup(
+    false,
+    async () => ({ delivery: 'not-written', refused: lostEphemeral })
+  )
+    if (batch) enableBatch('content-blocks')
+  for (const id of ['first', 'second'])
+    await expect(routing.send(agentMessage(id))).resolves.toBe('queued')
+  endTurn()
+  await vi.waitFor(() => expectLostQueue(entries))
+  expect(routes).toEqual([batch ? 'prompt-batch' : 'prompt'])
+})
 
 test('a rejected recovery settles the accepted send once', async () => {
   const ensure = vi.fn(async () => {

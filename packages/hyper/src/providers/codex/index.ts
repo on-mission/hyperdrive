@@ -1,3 +1,4 @@
+import { reportedForkEphemeral } from '../../conversation/history.js'
 import type { BuiltInProvider, ProviderAgent } from '../contract.js'
 import type { ProviderOptions } from '../index.js'
 import { providerReport } from '../report.js'
@@ -24,6 +25,7 @@ const createAgent = (
     codexApplied(settings)
   },
   forkRunsIn: 'candidate',
+  isProcessLocalResume: resume => reportedForkEphemeral(resume) === true,
   // Codex takes a goal pause or clear for a thread it has not loaded.
   beforeResume: ['pause-goal', 'clear-goal'],
   steerMayStaySilent: true,

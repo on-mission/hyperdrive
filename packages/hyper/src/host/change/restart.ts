@@ -90,7 +90,9 @@ export const createRestart = ({
           return { refused: input.missingHandoffTarget, resumeMissing: true }
 
         const live = roster.get(input.sessionId)
+        const provider = providerFor(store.definition.providerId)
         const ephemeral = ephemeralResumeRefusal(
+          provider,
           freshHandoff ? undefined : state.resume,
           live?.ready === true && missingResume(live) === undefined
         )
@@ -122,7 +124,6 @@ export const createRestart = ({
               .failure,
             resumeMissing: true
           }
-        const provider = providerFor(store.definition.providerId)
         if (provider === undefined)
           return {
             refused: failure(
