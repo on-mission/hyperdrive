@@ -1,0 +1,55 @@
+// A child that runs a batched catch-up on a real store, and is killed on purpose.
+// Usage: <directory> <killAt batch> <before|after>
+import { registerHooks } from 'node:module'
+
+// The sources import each other with .js names; this runs them as .ts.
+registerHooks({
+  resolve(specifier, context, nextResolve) {
+    if (
+      specifier.startsWith('.') &&
+      specifier.endsWith('.js') &&
+      !context.parentURL?.includes('/node_modules/')
+    )
+      return nextResolve(`${specifier.slice(0, -3)}.ts`, context)
+    return nextResolve(specifier, context)
+  }
+})
+const { DurableSessionStore } = await import('../session-store.js')
+const { keeperWith, runCatchUp } = await import('./pump-batches-rows.js')
+
+const [directory, killAt, phase] = process.argv.slice(2) as [
+  string,
+  string,
+  'before' | 'after'
+]
+const store = DurableSessionStore.open<never>(directory)
+type KeyedBatch = { display: readonly { key: unknown }[] }
+const keys = (batch: KeyedBatch) => batch.display.map(({ key }) => String(key))
+const kill = (): void => {
+  process.kill(process.pid, 'SIGKILL')
+}
+let batches = 0
+await runCatchUp(store, keeperWith(3000), {
+  batch: async () => {
+    batches++
+    // Dying before the write: this batch is not saved. The message must arrive
+    // first, so the kill is made only once everything before it was reported.
+    if (batches === Number(killAt) && phase === 'before') {
+      await new Promise<void>(resolve =>
+        process.send?.({ type: 'dying', before: batches }, () => resolve())
+      )
+      kill()
+    }
+  },
+  saved: batch => {
+    // Reported only once the write is done, so the parent knows what was saved.
+    const message = {
+      type: 'saved',
+      savedSeq: batch.savedSeq,
+      keys: keys(batch)
+    }
+    if (batches === Number(killAt) && phase === 'after')
+      process.send?.(message, kill)
+    else process.send?.(message)
+  }
+}).result.catch(() => undefined)

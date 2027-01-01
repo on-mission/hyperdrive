@@ -136,17 +136,42 @@ export const drive = async (
     handoff: () => store.state().pendingHandoff?.text,
     effects: {
       ...effects,
-      async commit(batch, harnessAdvanced) {
-        const pending = batch.display.some(
-          ({ event }) => event.type === 'turn.completed'
+      async saveBatch(batch) {
+        // History and display only: nothing here settles a steer or a handoff.
+        const { sessionId, incarnation } = store.definition
+        const timing = storeWork(
+          report,
+          'keeper-commit',
+          sessionId,
+          incarnation
         )
-          ? store.state().pendingHandoff
-          : undefined
-        const unconfirmedSteers = live.steers.unconfirmedAt(
-          batch.display.flatMap(({ event }) =>
-            event.type === 'turn.completed' ? [event['turnId']] : []
+        const finishActivity = onCommitActivity?.(sessionId)
+        try {
+          await store.commit(
+            {
+              savedSeq: batch.savedSeq,
+              activeTurnId: batch.activeTurnId,
+              display: batch.display,
+              raw: batch.raw,
+              ...(batch.starts === undefined ? {} : { starts: batch.starts }),
+              ends: [],
+              resume: undefined,
+              unconfirmedSteers: []
+            },
+            agent.turnEnd.bodyVersion,
+            agent.turnEnd.withHostTools,
+            timing
           )
-        )
+        } finally {
+          finishActivity?.()
+          timing?.finish(undefined, undefined, store)
+        }
+      },
+      async commit(batch, harnessAdvanced) {
+        const completed = batch.completedTurns ?? []
+        const pending =
+          completed.length > 0 ? store.state().pendingHandoff : undefined
+        const unconfirmedSteers = live.steers.unconfirmedAt(completed)
         const { sessionId, incarnation } = store.definition
         const timing = storeWork(
           report,

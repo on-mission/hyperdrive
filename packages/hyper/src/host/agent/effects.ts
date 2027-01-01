@@ -45,6 +45,17 @@ export const createEffects = ({
     for (const release of waiters ?? []) release()
   }
   return {
+    notifySaved(batch) {
+      // A batch carries no settlement, so subscribers only learn the history changed.
+      publish(
+        {
+          ...batch,
+          ends: [],
+          resume: undefined
+        },
+        false
+      )
+    },
     async commit(batch, harnessAdvanced) {
       for (const { event } of batch.display) {
         if (event.type === 'turn.completed') {

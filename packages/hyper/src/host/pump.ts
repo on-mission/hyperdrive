@@ -101,6 +101,11 @@ export type PumpCommit<Body extends JsonValue> = {
   readonly raw: readonly Raw<Body>[]
   readonly ends: readonly SettledEnd<Body>[]
   readonly resume: ResumeHandle | undefined
+  /**
+   * Every turn completed since the last settled commit, batched or not. A
+   * turn's steers and handoff are settled from this list, once.
+   */
+  readonly completedTurns?: readonly string[]
   readonly promptsNotStarted?: readonly string[]
   /** The harness's reason for a prompt in `promptsNotStarted`, by command id. */
   readonly promptRejections?: Readonly<Record<string, Failure>>
@@ -112,7 +117,20 @@ export type PumpCommit<Body extends JsonValue> = {
     | 'unknown'
 }
 
+/** What a catch-up batch saves: history and display only, settling nothing. */
+export type PumpBatch<Body extends JsonValue> = Pick<
+  PumpCommit<Body>,
+  'savedSeq' | 'activeTurnId' | 'display' | 'raw' | 'starts'
+>
+
 export interface PumpEffects<Body extends JsonValue> {
+  /**
+   * Saves a catch-up batch: history and display, with no settlement. Optional;
+   * without it a catch-up saves everything in its final commit.
+   */
+  saveBatch?(batch: PumpBatch<Body>): Promise<void>
+  /** Tells subscribers that a saved batch changed history. Settles nothing. */
+  notifySaved?(batch: PumpBatch<Body>): void
   /** Atomically save the cursor and display changes before publishing them. A final replaces by vendorItemId. */
   commit(batch: PumpCommit<Body>, harnessAdvanced?: boolean): Promise<void>
   /** Admit through the request/effect ledger. Dispatch must not wait for the request's eventual answer. */
@@ -260,6 +278,8 @@ export const pump = async <
   }
   readonly start: Start
   readonly effects: PumpEffects<Body>
+  /** How much a catch-up folds before it saves a batch. */
+  readonly catchUpBatch?: { readonly rows: number; readonly bytes: number }
   readonly signal?: AbortSignal
   readonly ledger?: SessionLedger
   readonly commands?: CommandInbox
@@ -436,6 +456,16 @@ export const pump = async <
     let harnessAdvanced = false
     const savedAtAttach = store.savedSeq
     let saved = savedAtAttach
+    // Catch-up saves in batches (saveBatch). Turns they completed wait here
+    // for the final commit, which settles them.
+    const unsettledTurns: string[] = []
+    const batchLimit = input.catchUpBatch ?? { rows: 1000, bytes: 512 * 1024 }
+    let batchRows = 0
+    let batchBytes = 0
+    // What the store last saved for resume, so a batch can tell if it changed.
+    let savedResume: ResumeHandle | undefined
+    let savedResumeStatus: PumpCommit<Body>['resumeStatus']
+    let savedResumeFailure: Failure | undefined
     let latestReplay = store.replayFrom
     let acknowledgement = store.previousReplayFrom
     let ackThrough = head.firstSeq - 1
@@ -813,6 +843,20 @@ export const pump = async <
       while (readIndex < unread.length) {
         const entry = unread[readIndex]
         if (entry === undefined || entry.stamp.seq > target) break
+        // A batch is cut before the next row is folded, so a later final commit
+        // always has rows to save, and only when nothing waits on a final commit.
+        // Rows the store already has are folded again, and batch nothing.
+        if (
+          catchingUp &&
+          effects.saveBatch !== undefined &&
+          (saved === null || entry.stamp.seq > saved) &&
+          (batchRows >= batchLimit.rows || batchBytes >= batchLimit.bytes) &&
+          !storeSettlementPending()
+        ) {
+          await saveBatch()
+          // Other work runs between batches: that is why they are batches.
+          await new Promise<void>(resolve => setImmediate(resolve))
+        }
         const seq = entry.stamp.seq
         if (seq !== folded + 1) throw gap(seq)
         if (
@@ -918,6 +962,10 @@ export const pump = async <
         }
         if (seq === savedAtAttach && activeTurnId !== null)
           activeTurns.add(activeTurnId)
+        if (catchingUp && (saved === null || entry.stamp.seq > saved)) {
+          batchRows += 1
+          batchBytes += 'bytes' in entry ? entry.bytes.length : 0
+        }
         readIndex += 1
       }
       if (readIndex === unread.length || readIndex >= 1024) {
@@ -1109,23 +1157,7 @@ export const pump = async <
         }
       }
     }
-    const commit = async (): Promise<void> => {
-      for (const result of steerResults.splice(0))
-        await effects.steerResult?.(result)
-      // A reply in this batch must be durable before its turn end is visible.
-      await publishDispositions()
-      if (folded < 0 || (saved !== null && folded <= saved)) {
-        for (const fork of forkResults.splice(0))
-          effects.forkResult?.(fork.commandId, fork.result)
-        for (const list of commandsResults.splice(0))
-          effects.commandsResult?.(list.commandId, list.result)
-        for (const goal of goalResults.splice(0))
-          effects.goalResult?.(goal.commandId, goal.result)
-        for (const answer of mcpResults.splice(0)) effects.mcpResult?.(answer)
-        for (const work of workResults.splice(0))
-          effects.workResult?.(work.commandId, work.result)
-        return
-      }
+    const publishable = async (): Promise<Display<Body>[]> => {
       const publish: Display<Body>[] = []
       for (const event of display) {
         if (event.type === 'final') {
@@ -1147,6 +1179,85 @@ export const pump = async <
         shown.add(event.key)
         publish.push(await withAnswerMetadata(event))
       }
+      return publish
+    }
+    /**
+     * Saves what catch-up has folded so far, without settling anything: no
+     * steer, request, result, prompt or turn boundary is acted on here. The
+     * final commit does all of that, from the turns this batch recorded.
+     */
+    /** Whether something waits for a final commit to be stored or settled. */
+    const storeSettlementPending = (): boolean =>
+      ends.length > 0 ||
+      unsettledTurns.length > 0 ||
+      starts.some(start => start.commandId !== undefined) ||
+      settingsResults.length > 0 ||
+      hostToolsResults.length > 0 ||
+      promptsNotStarted.size > 0 ||
+      promptRejections.size > 0 ||
+      resume !== savedResume ||
+      resumeStatus !== savedResumeStatus ||
+      resumeFailure !== savedResumeFailure
+    const saveBatch = async (): Promise<void> => {
+      const publish = await publishable()
+      for (const event of publish)
+        if (event.event.type === 'turn.completed')
+          unsettledTurns.push(String(event.event['turnId']))
+      // Turn starts without a command are history only; the rest wait.
+      const turnStarts = starts.splice(0)
+      const endCommit = catchUp?.commit()
+      try {
+        const batch: PumpBatch<Body> = {
+          savedSeq: folded,
+          activeTurnId,
+          display: publish,
+          raw: raw.splice(0),
+          ...(turnStarts.length === 0 ? {} : { starts: turnStarts })
+        }
+        await effects.saveBatch?.(batch)
+        effects.notifySaved?.(batch)
+      } finally {
+        endCommit?.()
+      }
+      saved = folded
+      savedResume = resume
+      savedResumeStatus = resumeStatus
+      savedResumeFailure = resumeFailure
+      if (store.indexedKeys) {
+        shown.clear()
+        finals.clear()
+        rawKeys.clear()
+      }
+      display.length = 0
+      batchRows = 0
+      batchBytes = 0
+    }
+    const commit = async (): Promise<void> => {
+      for (const result of steerResults.splice(0))
+        await effects.steerResult?.(result)
+      // A reply in this batch must be durable before its turn end is visible.
+      await publishDispositions()
+      if (folded < 0 || (saved !== null && folded <= saved)) {
+        for (const fork of forkResults.splice(0))
+          effects.forkResult?.(fork.commandId, fork.result)
+        for (const list of commandsResults.splice(0))
+          effects.commandsResult?.(list.commandId, list.result)
+        for (const goal of goalResults.splice(0))
+          effects.goalResult?.(goal.commandId, goal.result)
+        for (const answer of mcpResults.splice(0)) effects.mcpResult?.(answer)
+        for (const work of workResults.splice(0))
+          effects.workResult?.(work.commandId, work.result)
+        return
+      }
+      const publish = await publishable()
+      const completedTurns = [
+        ...unsettledTurns.splice(0),
+        ...publish.flatMap(event =>
+          event.event.type === 'turn.completed'
+            ? [String(event.event['turnId'])]
+            : []
+        )
+      ]
       const settled = ends.splice(0)
       const settings = settingsResults.splice(0)
       const hostTools = hostToolsResults.splice(0)
@@ -1160,6 +1271,7 @@ export const pump = async <
             activeTurnId,
             display: publish,
             raw: raw.splice(0),
+            completedTurns,
             ...(starts.length === 0 ? {} : { starts: starts.splice(0) }),
             ends: settled,
             resume,
@@ -1184,6 +1296,9 @@ export const pump = async <
         rawKeys.clear()
       }
       saved = folded
+      savedResume = resume
+      savedResumeStatus = resumeStatus
+      savedResumeFailure = resumeFailure
       for (const report of settings) effects.settingsResult?.(report)
       for (const report of hostTools) effects.hostToolsResult?.(report)
       for (const end of settled) {
