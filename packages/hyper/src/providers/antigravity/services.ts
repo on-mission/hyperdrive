@@ -331,9 +331,13 @@ export const createAntigravityServices = (
     vendorSessionId: string
   ): Promise<'gone' | 'present'> => {
     const result = await runClean(path, env, ['--dry-run', vendorSessionId])
+    // agy's absence message, for this id and nothing else. Any other failure
+    // is not proof the conversation is gone, so it stops the delete.
     if (
       result.status !== 0 &&
-      /not found/.test(`${result.stderr}${result.stdout}`)
+      result.stdout.trim() === '' &&
+      result.stderr.trim() ===
+        `Error: conversation "${vendorSessionId}" not found`
     )
       return 'gone'
     requireExactPreview(result, vendorSessionId)
@@ -619,7 +623,11 @@ export const createAntigravityServices = (
       const onAbort = () => {
         if (!finish()) return
         flight.waiters--
-        if (flight.waiters === 0) flight.controller.abort()
+        if (flight.waiters === 0) {
+          // Unjoinable at once: a caller arriving now starts a new read.
+          if (catalogueFlight === flight) catalogueFlight = undefined
+          flight.controller.abort()
+        }
         reject(cancelled())
       }
       flight.waiters++
@@ -641,7 +649,11 @@ export const createAntigravityServices = (
       return Promise.resolve(catalogueValue)
     // A read already in flight answers a plain read too: two probes at
     // once would make the same scratch conversation twice.
-    if (options.refresh !== true && catalogueFlight !== undefined)
+    if (
+      options.refresh !== true &&
+      catalogueFlight !== undefined &&
+      !catalogueFlight.controller.signal.aborted
+    )
       return joinFlight(catalogueFlight, options.signal)
     const generation = ++catalogueGeneration
     const controller = new AbortController()

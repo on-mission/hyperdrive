@@ -121,6 +121,10 @@ if (process.argv[2] === 'conversations' && process.argv[3] === 'clean') {
     console.log(['Matched 2 conversation(s) to delete (832.0 KB on disk):', columns, row(id), row('22222222-2222-4222-8222-222222222222'), '', 'Dry run only; no changes made.'].join('\\n'));
     process.exit(0);
   }
+  if (process.argv.includes('--dry-run') && mode === 'profile-not-found') {
+    process.stderr.write('Error: profile database not found');
+    process.exit(1);
+  }
   if (process.argv.includes('--dry-run') && mode === 'fail-after-delete' && fs.existsSync(log + '.gone')) {
     process.stderr.write('Error: conversation "' + id + '" not found');
     process.exit(1);
@@ -526,6 +530,33 @@ test('aborting the first caller does not reject a caller still waiting on the sa
   await expect(staying).resolves.toMatchObject({
     models: [expect.objectContaining({ id: 'gemini-4-carbon' })]
   })
+})
+
+test('a read started right after the only caller left does not join the cancelled one', async () => {
+  const { service } = await open('signed-in', false, 4)
+  const leaving = new AbortController()
+  const gone = service.models.catalogue({ signal: leaving.signal })
+  leaving.abort()
+  const retry = service.models.catalogue({ signal: signal() })
+  await expect(gone).rejects.toMatchObject({ kind: 'cancelled' })
+  await expect(retry).resolves.toMatchObject({
+    models: [expect.objectContaining({ id: 'gemini-4-carbon' })]
+  })
+})
+
+test("a not-found error that is not agy's absence message does not delete the scratch", async () => {
+  const { service, lines } = await open('profile-not-found')
+  await expect(
+    service.deleteScratch?.({
+      vendorSessionId: sessionId,
+      preserveUsage: async () => undefined
+    })
+  ).rejects.toThrow(
+    'Antigravity did not confirm that exactly the scratch conversation could be deleted.'
+  )
+  expect(
+    lines().some(line => line.startsWith('conversations clean --yes'))
+  ).toBe(false)
 })
 
 test('when every caller leaves, the shared read is cancelled too', async () => {
