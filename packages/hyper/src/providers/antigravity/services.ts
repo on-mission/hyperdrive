@@ -1,10 +1,7 @@
-import { mkdir, readFile, rename, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
-import { dirname, join } from 'node:path'
 import { tryit } from 'radash'
 import type { AccountLimits } from '../../events/schema.js'
 import { HyperFailure } from '../../failure.js'
-import { dataFolder } from '../../platform/data-folder.js'
 import { findExecutable, runCommand } from '../../platform/index.js'
 import { historyRecordReader } from '../../usage/history.js'
 import { scratchRecords } from '../../usage/history-record-files.js'
@@ -36,6 +33,9 @@ const newInstallRegistry = installRecipe(antigravitySetup)
 
 const antigravityDisplayName = 'Antigravity'
 
+/** What a scratch delete did: nothing to delete, or the conversation is gone. */
+type ScratchDelete = 'skipped' | 'deleted'
+
 /** The outcome of the local install check. */
 type Install =
   | { ok: true; path: string; version: string | undefined }
@@ -44,6 +44,17 @@ type Install =
       status: Extract<AccountEvidence<never>, { kind: 'missing' }>
       missing: HyperFailure
     }
+
+/**
+ * agy's conversation store belongs to the process's profile, so every
+ * cleanup in this process shares one lane, whatever the service instance.
+ */
+let cleanupTurn: Promise<unknown> = Promise.resolve()
+const cleanupLane = <T>(task: () => Promise<T>): Promise<T> => {
+  const turn = cleanupTurn.then(task, task)
+  cleanupTurn = turn.catch(() => undefined)
+  return turn
+}
 
 /** Test seams: the pauses between retried deletes. */
 export type AntigravityServicesTuning = {
@@ -309,31 +320,43 @@ export const createAntigravityServices = (
   const retryDelays = tuning.cleanupRetryDelaysMs ?? [250, 1000, 3000]
   const pause = (ms: number) =>
     new Promise<void>(resolve => setTimeout(resolve, ms))
-  /** Only `not found` counts as gone: any other refusal is still a failure. */
-  const isGone = async (
+  /**
+   * The exact target, read again before each attempt. `gone` only when agy
+   * says this id is not found. Any other preview must be the one conversation
+   * this call named, or nothing is deleted.
+   */
+  const previewTarget = async (
     path: string,
     env: Record<string, string>,
     vendorSessionId: string
-  ) => {
+  ): Promise<'gone' | 'present'> => {
     const result = await runClean(path, env, ['--dry-run', vendorSessionId])
-    return (
+    if (
       result.status !== 0 &&
       /not found/.test(`${result.stderr}${result.stdout}`)
     )
+      return 'gone'
+    requireExactPreview(result, vendorSessionId)
+    return 'present'
   }
   /**
-   * agy can refuse a delete while another agy process is busy in the same
-   * store. A refused delete is retried after a pause. A delete that reports
-   * failure but removed the conversation is success.
+   * Deletes the one conversation this call named. Before every attempt the
+   * target is previewed again and `preserve` checks the facts that keep it,
+   * so a refused delete is retried only while both still hold.
+   * `skipped`: agy had no such conversation. `deleted`: it is gone now.
    */
-  const deleteWithRetries = async (
+  const deleteExactly = async (
     path: string,
     env: Record<string, string>,
-    vendorSessionId: string
-  ) => {
+    vendorSessionId: string,
+    preserve: () => Promise<void>
+  ): Promise<ScratchDelete> => {
     for (let attempt = 0; ; attempt++) {
+      if ((await previewTarget(path, env, vendorSessionId)) === 'gone')
+        return attempt === 0 ? 'skipped' : 'deleted'
+      await preserve()
       const result = await runClean(path, env, ['--yes', vendorSessionId])
-      if (result.status === 0) return
+      if (result.status === 0) return 'deleted'
       const delay = retryDelays[attempt]
       if (delay === undefined) {
         // agy's own output, as it printed it: a failure names its cause here.
@@ -345,61 +368,8 @@ export const createAntigravityServices = (
         throw new Error(output === '' ? head : `${head}\n${output}`)
       }
       await pause(delay)
-      if (await isGone(path, env, vendorSessionId)) return
     }
   }
-  const finishClean = deleteWithRetries
-
-  /**
-   * The scratch conversations whose delete failed after every retry. Only
-   * ids Hyper created, and only ones that passed the exact-match check.
-   */
-  const pendingFile =
-    options.dataDirectory === undefined
-      ? undefined
-      : join(
-          dataFolder.provider(options.dataDirectory, antigravityProviderId),
-          'pending-scratch.json'
-        )
-  let pending: Set<string> | undefined
-  const loadPending = async (): Promise<Set<string>> => {
-    if (pending !== undefined) return pending
-    pending = new Set()
-    if (pendingFile === undefined) return pending
-    let text: string
-    try {
-      text = await readFile(pendingFile, 'utf8')
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return pending
-      throw error
-    }
-    const value: unknown = JSON.parse(text)
-    if (Array.isArray(value))
-      for (const id of value)
-        if (typeof id === 'string' && scratchIdPattern.test(id)) pending.add(id)
-    return pending
-  }
-  const savePending = async (ids: Set<string>) => {
-    if (pendingFile === undefined) return
-    await mkdir(dirname(pendingFile), { recursive: true })
-    const temp = `${pendingFile}.tmp`
-    await writeFile(temp, JSON.stringify([...ids]))
-    await rename(temp, pendingFile)
-  }
-  const rememberScratch = async (vendorSessionId: string) => {
-    const ids = await loadPending()
-    ids.add(vendorSessionId)
-    await savePending(ids)
-  }
-  const forgetScratch = async (vendorSessionId: string) => {
-    const ids = await loadPending()
-    if (ids.delete(vendorSessionId)) await savePending(ids)
-  }
-  /**
-   * `session/new` leaves a conversation file behind. `session/close` does
-   * not remove it. A probe deletes only the id it was just given, and only
-   * after agy confirms that id alone and the scratch has no usage to keep.
-   */
   const discardEmptyProbe = async (
     vendorSessionId: string,
     path: string,
@@ -409,73 +379,17 @@ export const createAntigravityServices = (
     if (!scratchIdPattern.test(vendorSessionId))
       throw new Error('Antigravity did not identify the scratch conversation.')
     if (!(await cleanIsSupported(path, env))) throw new Error(previewRefusal)
-    requireExactPreview(
-      await runClean(path, env, ['--dry-run', vendorSessionId]),
-      vendorSessionId
-    )
-    const records = await scratchUsage(vendorSessionId, env, home)
-    if (records.length > 0) throw new Error(keptMessage)
-    try {
-      await deleteWithRetries(path, env, vendorSessionId)
-    } catch (error) {
-      // Kept for the next probe to delete first. Failing to record it is
-      // reported, and the probe keeps its own answer.
-      await rememberScratch(vendorSessionId).catch(recording =>
-        report(
-          `hyper antigravity: diagnostic: probe cleanup: could not record ${vendorSessionId}: ${textOf(recording)}`
-        )
-      )
-      throw error
-    }
-  }
-  /** Run inside the cleanup lane: deletes scratches left by earlier probes. */
-  const sweepPending = async (
-    path: string,
-    env: Record<string, string>,
-    home: string
-  ) => {
-    let ids: Set<string>
-    try {
-      ids = await loadPending()
-    } catch (error) {
-      report(
-        `hyper antigravity: diagnostic: pending scratch list unreadable: ${textOf(error)}`
-      )
-      return
-    }
-    for (const vendorSessionId of [...ids]) {
-      try {
-        if (await isGone(path, env, vendorSessionId)) {
-          await forgetScratch(vendorSessionId)
-          continue
-        }
-        await discardEmptyProbe(vendorSessionId, path, env, home)
-        await forgetScratch(vendorSessionId)
-      } catch (error) {
-        if (textOf(error) === keptMessage) {
-          await forgetScratch(vendorSessionId)
-          continue
-        }
-        report(
-          `hyper antigravity: diagnostic: pending probe scratch ${vendorSessionId} kept: ${textOf(error)}`
-        )
-      }
-    }
+    await deleteExactly(path, env, vendorSessionId, async () => {
+      const records = await scratchUsage(vendorSessionId, env, home)
+      if (records.length > 0) throw new Error(keptMessage)
+    })
   }
   const textOf = (error: unknown): string =>
     error instanceof Error && error.message.length > 0
       ? error.message
       : 'Antigravity probe failed.'
-  /**
-   * Every cleanup in this process shares one agy store. Each one runs alone,
-   * so two probes never dry-run or delete at the same moment.
-   */
-  let cleanupTurn: Promise<unknown> = Promise.resolve()
-  const oneCleanup = <T>(task: () => Promise<T>): Promise<T> => {
-    const turn = cleanupTurn.then(task, task)
-    cleanupTurn = turn.catch(() => undefined)
-    return turn
-  }
+  /** Each cleanup runs alone, so two probes never dry-run or delete at once. */
+  const oneCleanup = cleanupLane
   /**
    * Cleanup never changes the probe's answer. A failed release or scratch
    * deletion is a diagnostic, and the probe keeps its own result or error.
@@ -531,9 +445,6 @@ export const createAntigravityServices = (
       }
     const found = await readInstall(signal, launch.executable, launch.env)
     if (!found.ok) return { status: found.status, freshLimits: null }
-    await oneCleanup(() =>
-      sweepPending(launch.executable, launch.env, launch.home)
-    )
     const connection = await connections.openProbe(signal, {
       executable: launch.executable,
       env: launch.env
@@ -640,9 +551,6 @@ export const createAntigravityServices = (
     if (!launch.ok) throw launch.missing
     const found = await readInstall(signal, launch.executable, launch.env)
     if (!found.ok) throw found.missing
-    await oneCleanup(() =>
-      sweepPending(launch.executable, launch.env, launch.home)
-    )
     const connection = await connections.openProbe(signal, {
       executable: launch.executable,
       env: launch.env
@@ -683,31 +591,73 @@ export const createAntigravityServices = (
     return finishProbe(connection, sessionId, launch, outcome)
   }
   let catalogueValue: Awaited<ReturnType<typeof readCatalogue>> | undefined
-  let catalogueInFlight:
-    | Promise<Awaited<ReturnType<typeof readCatalogue>>>
-    | undefined
+  type CatalogueRead = Awaited<ReturnType<typeof readCatalogue>>
+  type Flight = {
+    read: Promise<CatalogueRead>
+    controller: AbortController
+    waiters: number
+  }
+  let catalogueFlight: Flight | undefined
+  const cancelled = () =>
+    new HyperFailure(
+      'cancelled',
+      'The Antigravity catalogue read was cancelled.'
+    )
+  /**
+   * A caller waits for the shared read and leaves it on its own signal. The
+   * read itself stops only when every caller has left it.
+   */
+  const joinFlight = (flight: Flight, signal: AbortSignal) =>
+    new Promise<CatalogueRead>((resolve, reject) => {
+      let waiting = true
+      const finish = () => {
+        if (!waiting) return false
+        waiting = false
+        signal.removeEventListener('abort', onAbort)
+        return true
+      }
+      const onAbort = () => {
+        if (!finish()) return
+        flight.waiters--
+        if (flight.waiters === 0) flight.controller.abort()
+        reject(cancelled())
+      }
+      flight.waiters++
+      signal.addEventListener('abort', onAbort, { once: true })
+      flight.read.then(
+        value => {
+          if (finish()) resolve(value)
+        },
+        error => {
+          if (finish()) reject(error)
+        }
+      )
+    })
   let catalogueGeneration = 0
   const catalogue = (options: { refresh?: boolean; signal: AbortSignal }) => {
     if (options.refresh === true) catalogueGeneration++
-    if (options?.refresh !== true && catalogueValue !== undefined)
+    if (options.signal.aborted) return Promise.reject(cancelled())
+    if (options.refresh !== true && catalogueValue !== undefined)
       return Promise.resolve(catalogueValue)
     // A read already in flight answers a plain read too: two probes at
     // once would make the same scratch conversation twice.
-    if (options?.refresh !== true && catalogueInFlight !== undefined)
-      return catalogueInFlight
+    if (options.refresh !== true && catalogueFlight !== undefined)
+      return joinFlight(catalogueFlight, options.signal)
     const generation = ++catalogueGeneration
+    const controller = new AbortController()
     const read = track(
-      readCatalogue(options.signal).then(value => {
+      readCatalogue(controller.signal).then(value => {
         if (generation === catalogueGeneration) catalogueValue = value
         return value
       })
     )
-    catalogueInFlight = read
+    const flight: Flight = { read, controller, waiters: 0 }
+    catalogueFlight = flight
     const clear = () => {
-      if (catalogueInFlight === read) catalogueInFlight = undefined
+      if (catalogueFlight === flight) catalogueFlight = undefined
     }
     read.then(clear, clear)
-    return read
+    return joinFlight(flight, options.signal)
   }
   const deleteScratch: NonNullable<HarnessProvider['deleteScratch']> = async ({
     vendorSessionId,
@@ -715,19 +665,15 @@ export const createAntigravityServices = (
   }) => {
     if (!scratchIdPattern.test(vendorSessionId))
       throw new Error('Antigravity did not identify the scratch conversation.')
-    return oneCleanup<'skipped' | 'deleted'>(async () => {
+    return oneCleanup<ScratchDelete>(async () => {
       const path = getExecutable()
       const profile = captureProfile()
       if (!(await cleanIsSupported(path, profile.env))) return 'skipped'
-      requireExactPreview(
-        await runClean(path, profile.env, ['--dry-run', vendorSessionId]),
-        vendorSessionId
-      )
-      await preserveUsage(
-        await scratchUsage(vendorSessionId, profile.env, profile.home)
-      )
-      await finishClean(path, profile.env, vendorSessionId)
-      return 'deleted'
+      return deleteExactly(path, profile.env, vendorSessionId, async () => {
+        await preserveUsage(
+          await scratchUsage(vendorSessionId, profile.env, profile.home)
+        )
+      })
     })
   }
 

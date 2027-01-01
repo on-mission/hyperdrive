@@ -1,12 +1,10 @@
-import { mkdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs'
+import { readFileSync, writeFileSync } from 'node:fs'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { expect, onTestFinished, test, vi } from 'vitest'
 import { HyperFailure } from '../../../failure.js'
-import { dataFolder } from '../../../platform/data-folder.js'
 import { nodeStandIn } from '../../../test/node-stand-in.js'
-import { antigravityProviderId } from '../provider-id.js'
 import { createAntigravityServices } from '../services.js'
 
 const resolved = vi.hoisted(() => ({
@@ -59,12 +57,18 @@ vi.mock('../history.js', () => ({
     scratchId?: string
     env?: Record<string, string>
   }) => {
+    const { existsSync } = await import('node:fs')
+    const usageFlag = process.env['HYPER_TEST_USAGE']
     history.calls.push(input.scratchId ?? '')
     if (input.env !== undefined) history.envs.push(input.env)
     if (history.swapHome)
       process.env['HOME'] = `/tmp/hyper-agy-profile-${history.envs.length}`
+    const records =
+      usageFlag !== undefined && existsSync(usageFlag)
+        ? [{ vendorSessionId: input.scratchId ?? '' }]
+        : history.records
     return {
-      records: history.records,
+      records,
       sources: [
         {
           provider: 'antigravity',
@@ -76,7 +80,7 @@ vi.mock('../history.js', () => ({
           filesFromCache: 0,
           unreadableFiles: 0,
           failedFiles: 0,
-          records: history.records.length,
+          records: records.length,
           duplicates: 0,
           malformed: 0,
           pending: 0,
@@ -109,6 +113,12 @@ if (process.argv[2] === 'conversations' && process.argv[3] === 'clean') {
   const id = process.argv.at(-1);
   if (process.argv.includes('--help')) {
     console.log('Usage: conversations clean [id...]');
+    process.exit(0);
+  }
+  if (process.argv.includes('--dry-run') && mode === 'preview-changes-after-refusal' && fs.existsSync(log + '.yes')) {
+    const columns = '  ID                                    SIZE      MODIFIED    ROLE  TITLE';
+    const row = (value) => '  ' + value + '  416.0 KB  2026-12-29  main  (untitled)';
+    console.log(['Matched 2 conversation(s) to delete (832.0 KB on disk):', columns, row(id), row('22222222-2222-4222-8222-222222222222'), '', 'Dry run only; no changes made.'].join('\\n'));
     process.exit(0);
   }
   if (process.argv.includes('--dry-run') && mode === 'fail-after-delete' && fs.existsSync(log + '.gone')) {
@@ -158,9 +168,20 @@ if (process.argv[2] === 'conversations' && process.argv[3] === 'clean') {
     process.stderr.write('1 error(s) occurred during delete');
     process.exit(1);
   }
-  if (process.argv.includes('--yes') && mode === 'refuse-while-flagged') {
-    const flag = process.env.HYPER_TEST_REFUSE;
-    if (flag && fs.existsSync(flag)) {
+  if (process.argv.includes('--yes') && mode === 'preview-changes-after-refusal') {
+    const refused = fs.existsSync(log + '.yes');
+    fs.writeFileSync(log + '.yes', '1');
+    if (!refused) {
+      process.stderr.write('1 error(s) occurred during delete');
+      process.exit(1);
+    }
+    process.exit(0);
+  }
+  if (process.argv.includes('--yes') && mode === 'usage-after-refusal') {
+    const refused = fs.existsSync(log + '.yes');
+    fs.writeFileSync(log + '.yes', '1');
+    if (!refused) {
+      fs.writeFileSync(process.env.HYPER_TEST_USAGE, '');
       process.stderr.write('1 error(s) occurred during delete');
       process.exit(1);
     }
@@ -188,8 +209,7 @@ readline.createInterface({ input: process.stdin }).on('line', line => {
   const { id, method } = JSON.parse(line);
   if (method === 'initialize') send(id, { authMethods: [{ id: 'oauth-personal' }] });
   if (method === 'session/new') {
-    const sid = mode === 'refuse-while-flagged' ? require('node:crypto').randomUUID() : ${JSON.stringify(sessionId)};
-    fs.appendFileSync(log, 'session ' + sid + '\\n');
+    const sid = ${JSON.stringify(sessionId)};
     if (mode === 'signed-out') {
       console.log(JSON.stringify({ jsonrpc: '2.0', id, error: { code: -32000, message: 'Authentication required' } }));
       return;
@@ -445,75 +465,79 @@ test('a delete that is never accepted is tried four times, and agy output is kep
   ])
 })
 
-const pendingFileIn = (dataDirectory: string) =>
-  join(
-    dataFolder.provider(dataDirectory, antigravityProviderId),
-    'pending-scratch.json'
+test('a refused delete is retried only while the target is still the one conversation', async () => {
+  const { service, lines, reports } = await open(
+    'preview-changes-after-refusal'
   )
-const sessionOf = (lines: () => string[]) => {
-  const line = lines().find(entry => entry.startsWith('session '))
-  if (line === undefined) throw new Error('no session line')
-  return line.slice('session '.length)
-}
-
-test('a scratch left after every retry is deleted first by the next probe', async () => {
-  const dataDirectory = await mkdtemp(join(tmpdir(), 'hyper-agy-data-'))
-  onTestFinished(() =>
-    rm(dataDirectory, { recursive: true, force: true, maxRetries: 5 })
-  )
-  const flag = join(dataDirectory, 'refuse')
-  process.env['HYPER_TEST_REFUSE'] = flag
-  onTestFinished(() => {
-    delete process.env['HYPER_TEST_REFUSE']
+  await expect(service.account.read(signal())).resolves.toMatchObject({
+    kind: 'installed',
+    signIn: { kind: 'signed-in' }
   })
-  writeFileSync(flag, '')
-
-  const first = await open('refuse-while-flagged', false, 4, { dataDirectory })
-  await expect(first.service.account.read(signal())).resolves.toMatchObject({
-    kind: 'installed'
-  })
-  const leftover = sessionOf(first.lines)
   expect(
-    first.lines().filter(line => line.startsWith('conversations clean --yes'))
-  ).toHaveLength(4)
-  expect(
-    JSON.parse(readFileSync(pendingFileIn(dataDirectory), 'utf8'))
-  ).toEqual([leftover])
-
-  unlinkSync(flag)
-  const second = await open('refuse-while-flagged', false, 4, { dataDirectory })
-  await expect(second.service.account.read(signal())).resolves.toMatchObject({
-    kind: 'installed'
-  })
-  const own = sessionOf(second.lines)
-  expect(
-    second
-      .lines()
-      .filter(line => line.startsWith('conversations clean --yes'))
-      .map(line => line.split(' ').at(-1))
-  ).toEqual([leftover, own])
-  expect(
-    JSON.parse(readFileSync(pendingFileIn(dataDirectory), 'utf8'))
-  ).toEqual([])
+    lines().filter(line => line.startsWith('conversations clean --yes'))
+  ).toHaveLength(1)
+  expect(reports).toEqual([
+    expect.stringContaining(
+      'Antigravity did not confirm that exactly the scratch conversation could be deleted.'
+    )
+  ])
 })
 
-test('the next probe ignores pending entries that are not scratch ids', async () => {
-  const dataDirectory = await mkdtemp(join(tmpdir(), 'hyper-agy-data-'))
-  onTestFinished(() =>
-    rm(dataDirectory, { recursive: true, force: true, maxRetries: 5 })
-  )
-  mkdirSync(join(dataFolder.provider(dataDirectory, antigravityProviderId)), {
-    recursive: true
+test('usage that appears after a refusal keeps the conversation, with no further delete', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'hyper-agy-usage-'))
+  onTestFinished(() => rm(dir, { recursive: true, force: true, maxRetries: 5 }))
+  const flag = join(dir, 'usage')
+  process.env['HYPER_TEST_USAGE'] = flag
+  onTestFinished(() => {
+    delete process.env['HYPER_TEST_USAGE']
   })
-  writeFileSync(
-    pendingFileIn(dataDirectory),
-    JSON.stringify(['not-a-scratch-id'])
-  )
-  const { service, lines } = await open('signed-in', false, 4, {
-    dataDirectory
+  const { service, lines, reports } = await open('usage-after-refusal')
+  await expect(service.account.read(signal())).resolves.toMatchObject({
+    kind: 'installed',
+    signIn: { kind: 'signed-in' }
   })
-  await service.account.read(signal())
-  expect(lines().some(line => line.includes('not-a-scratch-id'))).toBe(false)
+  expect(
+    lines().filter(line => line.startsWith('conversations clean --yes'))
+  ).toHaveLength(1)
+  expect(reports).toEqual([expect.stringContaining(keptMessageText)])
+})
+
+const keptMessageText =
+  'Antigravity probe session has usage to preserve. Its conversation was kept.'
+
+test('a caller that is already aborted is refused, and no probe starts for it', async () => {
+  const { service, lines } = await open('signed-in')
+  const aborted = new AbortController()
+  aborted.abort()
+  await expect(
+    service.models.catalogue({ signal: aborted.signal })
+  ).rejects.toMatchObject({ kind: 'cancelled' })
+  expect(lines().some(line => line.startsWith('acp'))).toBe(false)
+})
+
+test('aborting the first caller does not reject a caller still waiting on the same read', async () => {
+  const { service } = await open('signed-in', false, 4)
+  const first = new AbortController()
+  const second = new AbortController()
+  const leaving = service.models.catalogue({ signal: first.signal })
+  const staying = service.models.catalogue({ signal: second.signal })
+  first.abort()
+  await expect(leaving).rejects.toMatchObject({ kind: 'cancelled' })
+  await expect(staying).resolves.toMatchObject({
+    models: [expect.objectContaining({ id: 'gemini-4-carbon' })]
+  })
+})
+
+test('when every caller leaves, the shared read is cancelled too', async () => {
+  const { service } = await open('signed-in', false, 4)
+  const first = new AbortController()
+  const second = new AbortController()
+  const one = service.models.catalogue({ signal: first.signal })
+  const two = service.models.catalogue({ signal: second.signal })
+  first.abort()
+  second.abort()
+  await expect(one).rejects.toMatchObject({ kind: 'cancelled' })
+  await expect(two).rejects.toMatchObject({ kind: 'cancelled' })
 })
 
 test('a limits failure is kept when cleanup also fails', async () => {
