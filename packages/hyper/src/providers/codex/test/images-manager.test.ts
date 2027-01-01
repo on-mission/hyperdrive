@@ -239,12 +239,9 @@ test.skipIf(keeperBinary === null)(
           expect((await manager.getSession(session)).activeTurnId).toBeNull(),
         { timeout: 10000 }
       )
-      await manager.send({
-        queue: false,
-        ...session,
-        prompt: 'wake',
-        commandId: 'wake'
-      })
+      await expect(
+        manager.releaseQueue({ ...session, commandId: 'release-image' })
+      ).resolves.toBe('released')
       await vi.waitFor(
         async () =>
           expect(
