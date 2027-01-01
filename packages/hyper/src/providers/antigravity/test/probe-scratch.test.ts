@@ -549,6 +549,8 @@ test("a not-found error that is not agy's absence message does not delete the sc
   await expect(
     service.deleteScratch?.({
       vendorSessionId: sessionId,
+      settings: { permission: 'supervised', effort: 'low' },
+      nodeBinary: process.execPath,
       preserveUsage: async () => undefined
     })
   ).rejects.toThrow(
