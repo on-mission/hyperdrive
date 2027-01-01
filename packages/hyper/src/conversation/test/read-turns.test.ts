@@ -607,6 +607,76 @@ test('the default handoff uses every incoming message and the final answer only'
   )
 })
 
+test('recent tool details are opt-in and the formatter selects and clips the latest calls', async () => {
+  const { formatHandoff } = await import('../format-handoff.js')
+  const history = turns(['message'])
+  const calls = Array.from({ length: 11 }, (_, i) => [
+    entry(`start-tool-${i}`, {
+      type: 'tool.started',
+      turnId: 'vendor-1',
+      toolCallId: `call-${i}`,
+      name: `tool-${i}`,
+      kind: 'command',
+      input: 'a'.repeat(2100)
+    }),
+    entry(`end-tool-${i}`, {
+      type: 'tool.completed',
+      turnId: 'vendor-1',
+      toolCallId: `call-${i}`,
+      status: 'completed',
+      output: '',
+      structured: { text: 'r'.repeat(600) }
+    })
+  ])
+  history.splice(2, 0, ...calls.flat())
+  const ordinary = await read(history)
+  expect(ordinary[0]).toMatchObject({
+    tools: [
+      { name: 'tool-0' },
+      ...calls.slice(1).map((_, i) => ({ name: `tool-${i + 1}` }))
+    ]
+  })
+  expect(formatHandoff(ordinary).text).not.toContain('Recent tool calls')
+  const parts = (await read(history, { toolDetails: true })).map(part =>
+    conversationPartSchema.parse(part)
+  )
+  const text = formatHandoff(parts).text
+  expect(text).not.toContain('\ntool-0\n')
+  expect(text.indexOf('\ntool-1\n')).toBeLessThan(text.indexOf('\ntool-10\n'))
+  expect(text).toContain(
+    `Arguments: ${'a'.repeat(2000)}… [100 characters truncated]`
+  )
+  expect(text).toContain(
+    `Result: {"text":"${'r'.repeat(491)}… [111 characters truncated]`
+  )
+  expect(
+    formatHandoff(parts, {
+      limits: { recentToolCalls: 1, toolArgsChars: 13, toolResultChars: 13 }
+    }).text
+  ).toContain(
+    'tool-10\nArguments: aaaaaaaaaaaaa… [2,087 characters truncated]\nResult: {"text":"rrrr… [598 characters truncated]'
+  )
+  const unlimited = formatHandoff(parts, { limits: false }).text
+  expect(unlimited).toContain('\ntool-0\n')
+  expect(unlimited).toContain('a'.repeat(2100))
+  expect(unlimited).toContain('r'.repeat(600))
+  expect(unlimited).not.toContain('characters truncated')
+  const exact = formatHandoff(parts, {
+    limits: {
+      recentToolCalls: 1,
+      messageChars: 7,
+      answerChars: 8,
+      toolArgsChars: 2100,
+      toolResultChars: 611
+    }
+  }).text
+  expect(exact).toContain('T1 user: message\n   agent: answer 1')
+  expect(exact).toContain(
+    `Arguments: ${'a'.repeat(2100)}\nResult: ${JSON.stringify({ text: 'r'.repeat(600) })}\n`
+  )
+  expect(exact).not.toContain('characters truncated')
+})
+
 test('a handoff keeps 60 turns by default, marks the ones it leaves out, and is whole when asked', async () => {
   const { formatHandoff } = await import('../format-handoff.js')
   const parts = await read(
@@ -657,7 +727,7 @@ test('the formatter keeps saved and harness summaries whole and cuts characters 
   ).text
   expect(output).toContain('[Summary of T1 to T1, made earlier]\nsaved context')
   expect(output).toContain('[Summary by the harness]\nharness context')
-  expect(output).toContain('T1 user: A😀 …')
+  expect(output).toContain('T1 user: A😀BC… [1 characters truncated]')
 })
 
 test('huge messages and answers are cut, images are named, and a turn cut off mid-way keeps its message', async () => {
@@ -683,8 +753,8 @@ test('huge messages and answers are cut, images are named, and a turn cut off mi
   expect(formatHandoff(parts).text).toBe(
     [
       '[Turns]',
-      `T1 user: ${'😀'.repeat(1498)} … [image: /work/photo.png] [1 image]`,
-      `   agent: ${'😀'.repeat(2998)} …`,
+      `T1 user: ${'😀'.repeat(1500)}… [1,998,500 characters truncated] [image: /work/photo.png] [1 image]`,
+      `   agent: ${'😀'.repeat(3000)}… [1,997,000 characters truncated]`,
       'T2 user: Unanswered',
       '[End of the earlier conversation. The next message follows.]'
     ].join('\n')

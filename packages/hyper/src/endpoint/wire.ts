@@ -319,6 +319,9 @@ export const serveRequestSchema = z.discriminatedUnion('operation', [
         z.literal(false),
         z.object({
           messageChars: z.number().optional(),
+          recentToolCalls: z.number().nonnegative().int().optional(),
+          toolArgsChars: z.number().nonnegative().int().optional(),
+          toolResultChars: z.number().nonnegative().int().optional(),
           answerChars: z.number().optional(),
           firstTurns: z.number().optional(),
           middleTurns: z.number().optional(),
@@ -346,6 +349,7 @@ export const serveRequestSchema = z.discriminatedUnion('operation', [
     below: z.object({ messageId: identifierSchema }).optional(),
     after: identifierSchema.optional(),
     original: z.boolean().optional(),
+    toolDetails: z.boolean().optional(),
     fromTurn: TurnId.schema.optional(),
     toTurn: TurnId.schema.optional()
   }),

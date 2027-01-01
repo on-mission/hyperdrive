@@ -1,5 +1,5 @@
 import { serialize } from 'node:v8'
-import { expect, test } from 'vitest'
+import { expect, test, vi } from 'vitest'
 import type { LogEntry } from '../../events/schema.js'
 import { TurnId } from '../../events/turn-id.js'
 import { advancePointers, emptyPointers } from '../../host/active-pointers.js'
@@ -108,6 +108,113 @@ const handedOver = async (
   )
   return built
 }
+
+test('active tool handoffs use the same rows and history all keeps the tool cap', async () => {
+  const withCalls = (old: number) => {
+    const count = old + 2
+    let log = inTurn(
+      turns(messages(count)),
+      old + 1,
+      finish('active-tool-mark', old + 1)
+    )
+    for (let turn = count; turn > 0; turn--) {
+      for (const tool of [
+        entry(`tool-end-${turn}`, {
+          type: 'tool.completed',
+          turnId: `vendor-${turn}`,
+          toolCallId: `call-${turn}`,
+          status: 'completed',
+          output: `result-${turn}`
+        }),
+        entry(`tool-start-${turn}`, {
+          type: 'tool.started',
+          turnId: `vendor-${turn}`,
+          toolCallId: `call-${turn}`,
+          name: `tool-${turn}`,
+          kind: 'command',
+          input: `args-${turn}`
+        })
+      ])
+        log = inTurn(log, turn, tool)
+    }
+    return log
+  }
+  const short = await session(withCalls(16))
+  const long = await session(withCalls(144))
+  const shortText = (await handoff(short.host, target, options)).text
+  const longText = (await handoff(long.host, target, options)).text
+  expect(long.read.rows).toBeLessThanOrEqual(short.read.rows + 16)
+  expect(shortText).toContain('Recent tool calls')
+  expect(longText).toContain(
+    'tool-146\nArguments: args-146\nResult: result-146'
+  )
+  expect(longText).not.toContain('tool-144\n')
+  const all = await handoff(short.host, { ...target, history: 'all' }, options)
+  expect(all.text.match(/^Arguments: /gm)).toHaveLength(10)
+  const unlimited = await handoff(
+    short.host,
+    { ...target, history: 'all', limits: false },
+    options
+  )
+  expect(unlimited.text.match(/^Arguments: /gm)).toHaveLength(18)
+})
+
+test('manager handoffs yield inside large Unicode answers and structured tool results', async () => {
+  const large = '😀'.repeat(2 * 1024 * 1024)
+  let now = performance.now()
+  const ticks = async (answer: string, result: string) => {
+    const log = inTurn(
+      inTurn(
+        turns(messages(2)).map(item =>
+          item.type === 'text.completed' && item.turnId === 'vendor-2'
+            ? { ...item, text: answer }
+            : item
+        ),
+        2,
+        entry('large-tool-end', {
+          type: 'tool.completed',
+          turnId: 'vendor-2',
+          toolCallId: 'large-tool',
+          status: 'completed',
+          output: '',
+          structured: { text: result }
+        })
+      ),
+      2,
+      entry('large-tool-start', {
+        type: 'tool.started',
+        turnId: 'vendor-2',
+        toolCallId: 'large-tool',
+        name: 'inspect',
+        kind: 'command',
+        input: '{}'
+      })
+    )
+    const { host } = await session(log)
+    // Force each completed work slice onto the event loop without a
+    // machine-dependent threshold for how long a slice takes.
+    now = Math.max(now, performance.now())
+    const time = vi.spyOn(performance, 'now').mockImplementation(() => {
+      now += 20
+      return now
+    })
+    const immediate = vi.spyOn(globalThis, 'setImmediate')
+    try {
+      const { text } = await handoff(host, target, options)
+      return { turns: immediate.mock.calls.length, text }
+    } finally {
+      immediate.mockRestore()
+      time.mockRestore()
+    }
+  }
+  const small = await ticks('short', 'short')
+  const answer = await ticks(large, 'short')
+  const result = await ticks('short', large)
+  expect(answer.turns).toBeGreaterThanOrEqual(small.turns + 4)
+  expect(result.turns).toBeGreaterThanOrEqual(small.turns + 4)
+  expect(answer.text).toContain('… [2,094,152 characters truncated]')
+  expect(result.text).toContain('… [2,096,663 characters truncated]')
+})
 
 test.each([
   [

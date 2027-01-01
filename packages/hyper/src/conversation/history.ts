@@ -458,7 +458,8 @@ export function* projectHistoryRows(
   sessionId: string,
   history: HostHistory,
   projection = createHistoryProjection(),
-  report?: (message: string, entryId: string) => void
+  report?: (message: string, entryId: string) => void,
+  toolCursors?: WeakMap<LogEntry, HistoryCursor>
 ) {
   const entries: LogEntry[] = []
   const cursors = new Map<string, HistoryCursor>()
@@ -511,6 +512,8 @@ export function* projectHistoryRows(
     }
     entries.push(entry)
     cursors.set(entry.id, cursor)
+    if (entry.type === 'tool.started' || entry.type === 'tool.completed')
+      toolCursors?.set(entry, cursor)
   }
   const rejected = (
     item: HistoryEntry<JsonValue>,
@@ -875,7 +878,8 @@ export async function* projectedPages(
   pages: ReturnType<KeeperHost['historyPages']>,
   report?: (message: string, entryId: string) => void,
   signal?: AbortSignal,
-  check?: () => void
+  check?: () => void,
+  toolCursors?: WeakMap<LogEntry, HistoryCursor>
 ): AsyncGenerator<
   ReturnType<typeof projectHistory> & {
     rows: readonly HistoryEntry<JsonValue>[]
@@ -898,7 +902,8 @@ export async function* projectedPages(
             resume: view.resume
           },
           projection,
-          report
+          report,
+          toolCursors
         )
       }
     await slice()

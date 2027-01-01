@@ -234,7 +234,7 @@ export const planRestore = (
                     log,
                     initialBindingId,
                     handoffDefinition,
-                    { sessionId: input.sessionId },
+                    { sessionId: input.sessionId, toolDetails: true },
                     nameHandoffModel,
                     false,
                     { above: cut.pivotTurn }

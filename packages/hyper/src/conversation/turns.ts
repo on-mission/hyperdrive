@@ -1,5 +1,6 @@
 import { z } from 'zod'
 import { identifierSchema } from '../events/id.js'
+import { jsonValueSchema } from '../events/json.js'
 import { type NamedModel, namedModelSchema } from '../events/model-name.js'
 import {
   instantSchema,
@@ -52,6 +53,8 @@ export type ReadTurnsInput = {
   below?: { messageId: string } | undefined
   after?: string | undefined
   original?: boolean | undefined
+  /** Include the saved arguments and result on tool summaries. */
+  toolDetails?: boolean | undefined
   /** The parts from this turn on; with `original`, a turn before any summary. */
   fromTurn?: TurnId | undefined
   /** The parts through this turn; with `original`, a turn before any summary. */
@@ -97,7 +100,14 @@ const turnPartSchema = z.object({
       name: z.string(),
       status: z.union([toolStatusSchema, z.literal('running')]),
       exitCode: z.number().optional(),
-      files: z.array(z.string())
+      files: z.array(z.string()),
+      details: z
+        .object({
+          arguments: z.string(),
+          result: jsonValueSchema.optional(),
+          position: z.number().int().nonnegative()
+        })
+        .optional()
     })
   ),
   harnessSummary: z.string().nullable(),
@@ -738,7 +748,9 @@ export function* turnsFromEntriesInSteps(
           }
         }
         const tools: z.infer<typeof turnPartSchema>['tools'] = []
-        for (const tool of cooperative ? [] : turn.tools) {
+        for (const tool of cooperative && !input.toolDetails
+          ? []
+          : turn.tools) {
           if (cooperative) yield
           if (
             input.after !== undefined &&
@@ -761,7 +773,24 @@ export function* turnsFromEntriesInSteps(
             ended.exitCode !== undefined
               ? { exitCode: ended.exitCode }
               : {}),
-            files: TurnIndex.toolFiles(opened, ended)
+            files: cooperative ? [] : TurnIndex.toolFiles(opened, ended),
+            ...(input.toolDetails && opened?.type === 'tool.started'
+              ? {
+                  details: {
+                    arguments: opened.input,
+                    position: positions.get(tool.started) ?? turnPosition,
+                    ...(ended?.type === 'tool.completed'
+                      ? {
+                          result:
+                            ended.output === '' &&
+                            ended.structured !== undefined
+                              ? ended.structured
+                              : ended.output
+                        }
+                      : {})
+                  }
+                }
+              : {})
           })
         }
         return {
