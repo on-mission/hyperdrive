@@ -1,10 +1,12 @@
-import { readFileSync, writeFileSync } from 'node:fs'
+import { mkdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { expect, onTestFinished, test, vi } from 'vitest'
 import { HyperFailure } from '../../../failure.js'
+import { dataFolder } from '../../../platform/data-folder.js'
 import { nodeStandIn } from '../../../test/node-stand-in.js'
+import { antigravityProviderId } from '../provider-id.js'
 import { createAntigravityServices } from '../services.js'
 
 const resolved = vi.hoisted(() => ({
@@ -109,6 +111,10 @@ if (process.argv[2] === 'conversations' && process.argv[3] === 'clean') {
     console.log('Usage: conversations clean [id...]');
     process.exit(0);
   }
+  if (process.argv.includes('--dry-run') && mode === 'fail-after-delete' && fs.existsSync(log + '.gone')) {
+    process.stderr.write('Error: conversation "' + id + '" not found');
+    process.exit(1);
+  }
   if (process.argv.includes('--dry-run')) {
     const header = 'Matched 1 conversation(s) to delete (416.0 KB on disk):';
     const columns = '  ID                                    SIZE      MODIFIED    ROLE  TITLE';
@@ -138,6 +144,28 @@ if (process.argv[2] === 'conversations' && process.argv[3] === 'clean') {
     document([header, columns, row(id), '', footer]);
     process.exit(0);
   }
+  if (process.argv.includes('--yes') && mode === 'flaky-delete') {
+    const count = Number(fs.existsSync(log + '.yes') ? fs.readFileSync(log + '.yes', 'utf8') : '0') + 1;
+    fs.writeFileSync(log + '.yes', String(count));
+    if (count < 3) {
+      process.stderr.write('1 error(s) occurred during delete');
+      process.exit(1);
+    }
+    process.exit(0);
+  }
+  if (process.argv.includes('--yes') && mode === 'fail-after-delete') {
+    fs.writeFileSync(log + '.gone', '');
+    process.stderr.write('1 error(s) occurred during delete');
+    process.exit(1);
+  }
+  if (process.argv.includes('--yes') && mode === 'refuse-while-flagged') {
+    const flag = process.env.HYPER_TEST_REFUSE;
+    if (flag && fs.existsSync(flag)) {
+      process.stderr.write('1 error(s) occurred during delete');
+      process.exit(1);
+    }
+    process.exit(0);
+  }
   if (process.argv.includes('--yes') && mode === 'slow-delete') {
     require('node:child_process').execFileSync('/bin/sleep', ['0.2']);
     fs.appendFileSync(log, 'deleted ' + id + '\\n');
@@ -160,16 +188,18 @@ readline.createInterface({ input: process.stdin }).on('line', line => {
   const { id, method } = JSON.parse(line);
   if (method === 'initialize') send(id, { authMethods: [{ id: 'oauth-personal' }] });
   if (method === 'session/new') {
+    const sid = mode === 'refuse-while-flagged' ? require('node:crypto').randomUUID() : ${JSON.stringify(sessionId)};
+    fs.appendFileSync(log, 'session ' + sid + '\\n');
     if (mode === 'signed-out') {
       console.log(JSON.stringify({ jsonrpc: '2.0', id, error: { code: -32000, message: 'Authentication required' } }));
       return;
     }
     if (mode === 'catalogue-and-cleanup') {
-      send(id, { sessionId: ${JSON.stringify(sessionId)} });
+      send(id, { sessionId: sid });
       return;
     }
     send(id, {
-      sessionId: ${JSON.stringify(sessionId)},
+      sessionId: sid,
       models: { availableModels: [{ modelId: 'gemini-4-carbon', name: 'Carbon' }], currentModelId: 'gemini-4-carbon' },
       modes: { availableModes: [{ id: 'default' }], currentModeId: 'default' }
     });
@@ -180,7 +210,8 @@ readline.createInterface({ input: process.stdin }).on('line', line => {
 const open = async (
   mode: string,
   versionFailsOnce = false,
-  resolutions = 1
+  resolutions = 1,
+  extra: { dataDirectory?: string } = {}
 ) => {
   const reports: string[] = []
   history.records = []
@@ -204,8 +235,9 @@ const open = async (
   })
   resolved.path = executable
   service = createAntigravityServices(
-    { clientName: 'test', executable },
-    line => reports.push(line)
+    { clientName: 'test', executable, ...extra },
+    line => reports.push(line),
+    { cleanupRetryDelaysMs: [1, 1, 1] }
   )
   const lines = () =>
     readFileSync(log, 'utf8')
@@ -371,6 +403,117 @@ test('cleanups in one process run one at a time', async () => {
   expect(
     steps.map(line => (line.startsWith('deleted ') ? 'deleted' : 'clean'))
   ).toEqual(['clean', 'deleted', 'clean', 'deleted'])
+})
+
+test('a refused delete is retried until agy accepts it', async () => {
+  const { service, lines, reports } = await open('flaky-delete')
+  await expect(service.account.read(signal())).resolves.toMatchObject({
+    kind: 'installed',
+    signIn: { kind: 'signed-in' }
+  })
+  expect(
+    lines().filter(line => line.startsWith('conversations clean --yes'))
+  ).toHaveLength(3)
+  expect(reports).toEqual([])
+})
+
+test('a delete that reports failure but removed the scratch is a success', async () => {
+  const { service, lines, reports } = await open('fail-after-delete')
+  await expect(service.account.read(signal())).resolves.toMatchObject({
+    kind: 'installed',
+    signIn: { kind: 'signed-in' }
+  })
+  expect(
+    lines().filter(line => line.startsWith('conversations clean --yes'))
+  ).toHaveLength(1)
+  expect(reports).toEqual([])
+})
+
+test('a delete that is never accepted is tried four times, and agy output is kept', async () => {
+  const { service, lines, reports } = await open('delete-fails')
+  await expect(service.account.read(signal())).resolves.toMatchObject({
+    kind: 'installed',
+    signIn: { kind: 'signed-in' }
+  })
+  expect(
+    lines().filter(line => line.startsWith('conversations clean --yes'))
+  ).toHaveLength(4)
+  expect(reports).toEqual([
+    expect.stringContaining(
+      'after 4 attempts (exit 1).\n1 error(s) occurred during delete'
+    )
+  ])
+})
+
+const pendingFileIn = (dataDirectory: string) =>
+  join(
+    dataFolder.provider(dataDirectory, antigravityProviderId),
+    'pending-scratch.json'
+  )
+const sessionOf = (lines: () => string[]) => {
+  const line = lines().find(entry => entry.startsWith('session '))
+  if (line === undefined) throw new Error('no session line')
+  return line.slice('session '.length)
+}
+
+test('a scratch left after every retry is deleted first by the next probe', async () => {
+  const dataDirectory = await mkdtemp(join(tmpdir(), 'hyper-agy-data-'))
+  onTestFinished(() =>
+    rm(dataDirectory, { recursive: true, force: true, maxRetries: 5 })
+  )
+  const flag = join(dataDirectory, 'refuse')
+  process.env['HYPER_TEST_REFUSE'] = flag
+  onTestFinished(() => {
+    delete process.env['HYPER_TEST_REFUSE']
+  })
+  writeFileSync(flag, '')
+
+  const first = await open('refuse-while-flagged', false, 4, { dataDirectory })
+  await expect(first.service.account.read(signal())).resolves.toMatchObject({
+    kind: 'installed'
+  })
+  const leftover = sessionOf(first.lines)
+  expect(
+    first.lines().filter(line => line.startsWith('conversations clean --yes'))
+  ).toHaveLength(4)
+  expect(
+    JSON.parse(readFileSync(pendingFileIn(dataDirectory), 'utf8'))
+  ).toEqual([leftover])
+
+  unlinkSync(flag)
+  const second = await open('refuse-while-flagged', false, 4, { dataDirectory })
+  await expect(second.service.account.read(signal())).resolves.toMatchObject({
+    kind: 'installed'
+  })
+  const own = sessionOf(second.lines)
+  expect(
+    second
+      .lines()
+      .filter(line => line.startsWith('conversations clean --yes'))
+      .map(line => line.split(' ').at(-1))
+  ).toEqual([leftover, own])
+  expect(
+    JSON.parse(readFileSync(pendingFileIn(dataDirectory), 'utf8'))
+  ).toEqual([])
+})
+
+test('the next probe ignores pending entries that are not scratch ids', async () => {
+  const dataDirectory = await mkdtemp(join(tmpdir(), 'hyper-agy-data-'))
+  onTestFinished(() =>
+    rm(dataDirectory, { recursive: true, force: true, maxRetries: 5 })
+  )
+  mkdirSync(join(dataFolder.provider(dataDirectory, antigravityProviderId)), {
+    recursive: true
+  })
+  writeFileSync(
+    pendingFileIn(dataDirectory),
+    JSON.stringify(['not-a-scratch-id'])
+  )
+  const { service, lines } = await open('signed-in', false, 4, {
+    dataDirectory
+  })
+  await service.account.read(signal())
+  expect(lines().some(line => line.includes('not-a-scratch-id'))).toBe(false)
 })
 
 test('a limits failure is kept when cleanup also fails', async () => {

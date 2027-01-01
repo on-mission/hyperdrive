@@ -1,7 +1,10 @@
+import { readFile, rename, mkdir, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
+import { dirname, join } from 'node:path'
 import { tryit } from 'radash'
 import type { AccountLimits } from '../../events/schema.js'
 import { HyperFailure } from '../../failure.js'
+import { dataFolder } from '../../platform/data-folder.js'
 import { findExecutable, runCommand } from '../../platform/index.js'
 import { historyRecordReader } from '../../usage/history.js'
 import { scratchRecords } from '../../usage/history-record-files.js'
@@ -42,9 +45,15 @@ type Install =
       missing: HyperFailure
     }
 
+/** Test seams: the pauses between retried deletes. */
+export type AntigravityServicesTuning = {
+  cleanupRetryDelaysMs?: readonly number[]
+}
+
 export const createAntigravityServices = (
   options: ProviderOptions,
-  report: ReportLine = silent
+  report: ReportLine = silent,
+  tuning: AntigravityServicesTuning = {}
 ) => {
   const installs = newInstallRegistry(antigravityProviderId, report)
   if (options.clientName.length === 0)
@@ -295,21 +304,96 @@ export const createAntigravityServices = (
       found: read.sources.some(report => report.files > 0)
     })
   }
-  const finishClean = async (
+  const keptMessage =
+    'Antigravity probe session has usage to preserve. Its conversation was kept.'
+  const retryDelays = tuning.cleanupRetryDelaysMs ?? [250, 1000, 3000]
+  const pause = (ms: number) =>
+    new Promise<void>(resolve => setTimeout(resolve, ms))
+  /** Only `not found` counts as gone: any other refusal is still a failure. */
+  const isGone = async (
     path: string,
     env: Record<string, string>,
     vendorSessionId: string
   ) => {
-    const result = await runClean(path, env, ['--yes', vendorSessionId])
-    if (result.status !== 0) {
-      // agy's own output, as it printed it: a failure names its cause here.
-      const output = [result.stderr, result.stdout]
-        .map(text => text.trimEnd())
-        .filter(text => text !== '')
-        .join('\n')
-      const head = `Antigravity did not delete the scratch conversation (exit ${result.status ?? 'none'}).`
-      throw new Error(output === '' ? head : `${head}\n${output}`)
+    const result = await runClean(path, env, ['--dry-run', vendorSessionId])
+    return (
+      result.status !== 0 &&
+      /not found/.test(`${result.stderr}${result.stdout}`)
+    )
+  }
+  /**
+   * agy can refuse a delete while another agy process is busy in the same
+   * store. A refused delete is retried after a pause. A delete that reports
+   * failure but removed the conversation is success.
+   */
+  const deleteWithRetries = async (
+    path: string,
+    env: Record<string, string>,
+    vendorSessionId: string
+  ) => {
+    for (let attempt = 0; ; attempt++) {
+      const result = await runClean(path, env, ['--yes', vendorSessionId])
+      if (result.status === 0) return
+      const delay = retryDelays[attempt]
+      if (delay === undefined) {
+        // agy's own output, as it printed it: a failure names its cause here.
+        const output = [result.stderr, result.stdout]
+          .map(text => text.trimEnd())
+          .filter(text => text !== '')
+          .join('\n')
+        const head = `Antigravity did not delete the scratch conversation after ${attempt + 1} attempts (exit ${result.status ?? 'none'}).`
+        throw new Error(output === '' ? head : `${head}\n${output}`)
+      }
+      await pause(delay)
+      if (await isGone(path, env, vendorSessionId)) return
     }
+  }
+  const finishClean = deleteWithRetries
+
+  /**
+   * The scratch conversations whose delete failed after every retry. Only
+   * ids Hyper created, and only ones that passed the exact-match check.
+   */
+  const pendingFile =
+    options.dataDirectory === undefined
+      ? undefined
+      : join(
+          dataFolder.provider(options.dataDirectory, antigravityProviderId),
+          'pending-scratch.json'
+        )
+  let pending: Set<string> | undefined
+  const loadPending = async (): Promise<Set<string>> => {
+    if (pending !== undefined) return pending
+    pending = new Set()
+    if (pendingFile === undefined) return pending
+    let text: string
+    try {
+      text = await readFile(pendingFile, 'utf8')
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return pending
+      throw error
+    }
+    const value: unknown = JSON.parse(text)
+    if (Array.isArray(value))
+      for (const id of value)
+        if (typeof id === 'string' && scratchIdPattern.test(id)) pending.add(id)
+    return pending
+  }
+  const savePending = async (ids: Set<string>) => {
+    if (pendingFile === undefined) return
+    await mkdir(dirname(pendingFile), { recursive: true })
+    const temp = `${pendingFile}.tmp`
+    await writeFile(temp, JSON.stringify([...ids]))
+    await rename(temp, pendingFile)
+  }
+  const rememberScratch = async (vendorSessionId: string) => {
+    const ids = await loadPending()
+    ids.add(vendorSessionId)
+    await savePending(ids)
+  }
+  const forgetScratch = async (vendorSessionId: string) => {
+    const ids = await loadPending()
+    if (ids.delete(vendorSessionId)) await savePending(ids)
   }
   /**
    * `session/new` leaves a conversation file behind. `session/close` does
@@ -330,11 +414,53 @@ export const createAntigravityServices = (
       vendorSessionId
     )
     const records = await scratchUsage(vendorSessionId, env, home)
-    if (records.length > 0)
-      throw new Error(
-        'Antigravity probe session has usage to preserve. Its conversation was kept.'
+    if (records.length > 0) throw new Error(keptMessage)
+    try {
+      await deleteWithRetries(path, env, vendorSessionId)
+    } catch (error) {
+      // Kept for the next probe to delete first. Failing to record it is
+      // reported, and the probe keeps its own answer.
+      await rememberScratch(vendorSessionId).catch(recording =>
+        report(
+          `hyper antigravity: diagnostic: probe cleanup: could not record ${vendorSessionId}: ${textOf(recording)}`
+        )
       )
-    await finishClean(path, env, vendorSessionId)
+      throw error
+    }
+  }
+  /** Run inside the cleanup lane: deletes scratches left by earlier probes. */
+  const sweepPending = async (
+    path: string,
+    env: Record<string, string>,
+    home: string
+  ) => {
+    let ids: Set<string>
+    try {
+      ids = await loadPending()
+    } catch (error) {
+      report(
+        `hyper antigravity: diagnostic: pending scratch list unreadable: ${textOf(error)}`
+      )
+      return
+    }
+    for (const vendorSessionId of [...ids]) {
+      try {
+        if (await isGone(path, env, vendorSessionId)) {
+          await forgetScratch(vendorSessionId)
+          continue
+        }
+        await discardEmptyProbe(vendorSessionId, path, env, home)
+        await forgetScratch(vendorSessionId)
+      } catch (error) {
+        if (textOf(error) === keptMessage) {
+          await forgetScratch(vendorSessionId)
+          continue
+        }
+        report(
+          `hyper antigravity: diagnostic: pending probe scratch ${vendorSessionId} kept: ${textOf(error)}`
+        )
+      }
+    }
   }
   const textOf = (error: unknown): string =>
     error instanceof Error && error.message.length > 0
@@ -405,6 +531,9 @@ export const createAntigravityServices = (
       }
     const found = await readInstall(signal, launch.executable, launch.env)
     if (!found.ok) return { status: found.status, freshLimits: null }
+    await oneCleanup(() =>
+      sweepPending(launch.executable, launch.env, launch.home)
+    )
     const connection = await connections.openProbe(signal, {
       executable: launch.executable,
       env: launch.env
@@ -511,6 +640,9 @@ export const createAntigravityServices = (
     if (!launch.ok) throw launch.missing
     const found = await readInstall(signal, launch.executable, launch.env)
     if (!found.ok) throw found.missing
+    await oneCleanup(() =>
+      sweepPending(launch.executable, launch.env, launch.home)
+    )
     const connection = await connections.openProbe(signal, {
       executable: launch.executable,
       env: launch.env
