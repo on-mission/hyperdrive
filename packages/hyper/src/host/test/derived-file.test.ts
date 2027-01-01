@@ -455,5 +455,7 @@ test('a state seen without a reporter is still reported to a later one', async (
   expect(reports).toContain(
     'The derived file may be damaged; it is checked before use.'
   )
-  expect(openReady(directory, 1_000)).toBeDefined()
+  const ready = openReady(directory, 1_000)
+  expect(ready).toBeDefined()
+  ready?.close()
 })
