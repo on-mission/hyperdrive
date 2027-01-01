@@ -4,6 +4,7 @@ All notable changes to `@on-mission/hyperdrive` and its Keeper packages. The pro
 
 ## Unreleased
 
+- Antigravity's status and catalogue reads keep their answer when deleting their temporary conversation fails; the failure is reported as a diagnostic with agy's full output. A refused delete is retried a few times, each attempt checking again that exactly that conversation is the target, and concurrent catalogue reads share one probe. It used to fail the whole read at startup when two probes ran at once.
 - The getting-started guide explains which Node.js and Electron runtimes can read a saved Hyper data folder and how a runtime downgrade affects saved values.
 
 - A session's derived message file that was flagged as possibly damaged, but whose check passes, is kept only if its mark is valid for this boot; otherwise it is built again and reported. It could be left unusable, silently, after a crash on Windows. Hyper also reports why it set a derived file aside.
