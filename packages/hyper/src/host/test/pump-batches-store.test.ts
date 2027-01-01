@@ -24,7 +24,15 @@ const freshDirectory = () => {
   ).close()
   return directory
 }
-/** Keys the restarted catch-up saves, once the final commit is written. */
+
+// Polls until the condition holds.
+const waitFor = async (condition: () => boolean) => {
+  for (let i = 0; i < 2000 && !condition(); i++)
+    await new Promise(resolve => setTimeout(resolve, 5))
+  expect(condition()).toBe(true)
+}
+
+/** Keys the restarted catch-up saves, once its final commit is written. */
 const finish = async (directory: string, settled: boolean) => {
   const store = DurableSessionStore.open<JsonValue>(directory)
   const saved: string[] = []
@@ -45,19 +53,16 @@ const finish = async (directory: string, settled: boolean) => {
   return { saved }
 }
 
-// Polls until the condition holds.
-const waitFor = async (condition: () => boolean) => {
-  for (let i = 0; i < 2000 && !condition(); i++)
-    await new Promise(resolve => setTimeout(resolve, 5))
-  expect(condition()).toBe(true)
-}
-
 test.each([
-  { killAt: 2, phase: 'after' as const },
-  { killAt: 3, phase: 'before' as const }
-])('a real store killed at batch $killAt ($phase its write) resumes with nothing doubled', async ({
+  { killAt: 2, phase: 'after' as const, settled: true },
+  { killAt: 3, phase: 'before' as const, settled: true },
+  // A turn that ends while its background work goes on: its completion is
+  // kept for the final commit, so batches stop before it.
+  { killAt: 2, phase: 'after' as const, settled: false }
+])('a real store killed at batch $killAt ($phase its write, settled $settled) resumes with nothing doubled', async ({
   killAt,
-  phase
+  phase,
+  settled
 }) => {
   // A whole catch-up, in its own store, for comparison.
   const whole = freshDirectory()
@@ -78,15 +83,12 @@ test.each([
   await run.result
   wholeStore.close()
 
-  // The killed child: batches it reported as saved are the ones on disk.
+  // The killed child: the batches it reported as saved are the ones on disk.
   const directory = freshDirectory()
   const child = fork(
     fixture,
     [directory, String(killAt), phase, settled ? 'settled' : 'unsettled'],
-    {
-      execArgv: [],
-      stdio: ['ignore', 'ignore', 'pipe', 'ipc']
-    }
+    { execArgv: [], stdio: ['ignore', 'ignore', 'pipe', 'ipc'] }
   )
   const reported: { type: string; savedSeq?: number; keys?: string[] }[] = []
   child.on('message', message => reported.push(message as never))
@@ -95,18 +97,17 @@ test.each([
   const savedBefore = reported.filter(message => message.type === 'saved')
   expect(savedBefore.length).toBe(phase === 'after' ? killAt : killAt - 1)
 
-  // Reopened: the store's saved position is the last batch it reported.
+  // Reopened: the saved position is the last batch the child reported.
   const reopened = DurableSessionStore.open<JsonValue>(directory)
   const savedSeq = reopened.state().savedSeq
   reopened.close()
-  const lastSaved = savedBefore.at(-1)
-  expect(savedSeq).toBe(lastSaved?.savedSeq ?? null)
+  expect(savedSeq).toBe(savedBefore.at(-1)?.savedSeq ?? null)
   const beforeKeys = savedBefore.flatMap(message => message.keys ?? [])
 
   // The restart saves the rest. Nothing it saves repeats what was saved.
   const after = await finish(directory, settled)
   expect(after.saved.filter(key => beforeKeys.includes(key))).toEqual([])
-  // Together, what was saved is exactly what an uninterrupted catch-up saves.
+  // Together, what was saved is what an uninterrupted catch-up saves.
   expect([...beforeKeys, ...after.saved].sort()).toEqual([...wholeKeys].sort())
   expect(new Set([...beforeKeys, ...after.saved]).size).toBe(
     beforeKeys.length + after.saved.length
