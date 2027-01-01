@@ -23,6 +23,7 @@ export const drive = async (
     epoch,
     effects,
     onCommitActivity,
+    onAcquired,
     onReady,
     canDispatchTool,
     notifyStopWaiters,
@@ -36,6 +37,7 @@ export const drive = async (
     epoch: number
     effects: PumpEffects<JsonValue>
     onCommitActivity?: ((sessionId: SessionId) => () => void) | undefined
+    onAcquired?: PumpInput['onAcquired']
     onReady: NonNullable<PumpInput['onReady']>
     canDispatchTool: () => boolean
     notifyStopWaiters: () => void
@@ -108,6 +110,7 @@ export const drive = async (
     },
     hasPendingHostOperations: () =>
       live.tools.any() || store.hasPendingDeferredCommands(),
+    onAcquired,
     onReady,
     onReplayedPromptStart: (commandId, turnId, seq) => {
       if (

@@ -71,6 +71,7 @@ import { versionsInUse } from './versions-in-use.js'
 
 export type { AttachResult } from './all-sessions.js'
 export type KeeperHostOptions = HostHooks & {
+  readonly startupRecovery?: (sessionId: SessionId) => Promise<void> | undefined
   readonly directory: string
   readonly socketRoot: string
   readonly keeperBinary: string
@@ -301,6 +302,7 @@ export const createKeeperHost = (options: KeeperHostOptions) => {
   // Unlike ensureAgent, this only connects to a Keeper that was left
   // running during startup. The same attach attempt serves concurrent calls.
   const reattachDeferred = (sessionId: SessionId) =>
+    options.startupRecovery?.(sessionId) ??
     attachDeferred(sessionId)?.then(result => {
       if (result.state === 'failed')
         throw operationFailure(result.detail.failure, {
@@ -338,6 +340,10 @@ export const createKeeperHost = (options: KeeperHostOptions) => {
     /** Runs a call that may stop agents of one session, or of every session (null), under the caller's signal. */
     whileStopping: stopSignals.during,
     attach: allSessions.attachAll,
+    finishStartupRecovery(sessionId: SessionId) {
+      gates.finishRecovery(sessionId)
+      roster.get(sessionId)?.commands.notify()
+    },
     retrySession: allSessions.retry,
     release: (beforeClose?: Parameters<typeof allSessions.release>[0]) => {
       exitRetries.cancelAll()
@@ -368,6 +374,10 @@ export const createKeeperHost = (options: KeeperHostOptions) => {
     },
     recheckWaits,
     async releaseQueue(sessionId: SessionId): Promise<void> {
+      if (gates.isRecovering(sessionId)) {
+        releaseHeldQueue(sessionId)
+        return
+      }
       const available = await ensureAgent(sessionId, true)
       if ('refused' in available)
         throw new Error(available.refused.message, { cause: available.refused })
@@ -893,7 +903,9 @@ export const createKeeperHost = (options: KeeperHostOptions) => {
         live.store.definition.incarnation === saved.definition.incarnation
           ? { child: live.child }
           : {}),
-        agentGone: live?.ready !== true,
+        agentGone:
+          live === undefined ||
+          (!live.ready && !gates.isRecovering(input.sessionId)),
         idle:
           !gates.isChanging(input.sessionId) &&
           saved.activeTurnId === null &&

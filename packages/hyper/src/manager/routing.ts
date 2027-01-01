@@ -175,6 +175,8 @@ export const createRouting = (options: {
   /** The provider's own rule: this text alone would run a harness command. */
   startsCommand?(sessionId: SessionId, text: string): boolean
   imageSteer(sessionId: SessionId): boolean
+  catchingUp?(sessionId: string): boolean
+  waitForCatchUp?(sessionId: string): Promise<void> | undefined
   phase(): 'open' | 'releasing' | 'detached' | 'closed'
   report?: (diagnostic: import('./public.js').Diagnostic) => void
 }) => {
@@ -293,8 +295,13 @@ export const createRouting = (options: {
       )
     }
   }
+  const queueFacts = (sessionId: string) =>
+    options.catchingUp?.(sessionId)
+      ? options.host.sessionSnapshot({ sessionId: sessionId as SessionId })
+          .summary.observedQueue
+      : observed.get(sessionId)
   const queue = (sessionId: string) => {
-    const current = observed.get(sessionId)?.queue ?? emptyMessageQueue
+    const current = queueFacts(sessionId)?.queue ?? emptyMessageQueue
     return {
       ...current,
       parked: current.parked || options.host.queueHeld(sessionId as SessionId)
@@ -772,7 +779,7 @@ export const createRouting = (options: {
         continue
       const turnId = handover.turnId
       const id = privateCommandId(messageId, `steer/${turnId}`)
-      const echo = observed.get(sessionId)?.echoes.has(messageId)
+      const echo = queueFacts(sessionId)?.echoes.has(messageId)
       const handoverResult = echo
         ? ({ outcome: 'delivered', gone: false, failure: undefined } as const)
         : await options.host.steerHandover(session, id)
@@ -1051,7 +1058,12 @@ export const createRouting = (options: {
   }
 
   const drain = async (sessionId: string): Promise<void> => {
-    if (options.phase() !== 'open' || inFlight.has(sessionId)) return
+    if (
+      options.phase() !== 'open' ||
+      inFlight.has(sessionId) ||
+      options.catchingUp?.(sessionId)
+    )
+      return
     await settleSteers(sessionId)
     const session = sessionId as SessionId
     settleBatchMembers(session)
@@ -1361,7 +1373,7 @@ export const createRouting = (options: {
     })
   }
   const wake = (sessionId: string): void => {
-    if (options.phase() !== 'open') return
+    if (options.phase() !== 'open' || options.catchingUp?.(sessionId)) return
     if (workers.has(sessionId)) {
       wakeAgain.add(sessionId)
       return
@@ -1465,12 +1477,15 @@ export const createRouting = (options: {
       const queueSend = input.queue ?? true
       const admittedWhileReleasing = options.phase() === 'releasing'
       const session = sessionId as SessionId
+      const startupPending = options.catchingUp?.(sessionId) === true
       let recoveryPending = false
       if (!waitForRecovery && !queueSend && options.phase() === 'open') {
         const before = measured ? performance.now() : 0
-        recoveryPending = options.host.sessionSnapshot({
-          sessionId: session
-        }).agentGone
+        recoveryPending =
+          startupPending ||
+          options.host.sessionSnapshot({
+            sessionId: session
+          }).agentGone
         if (measured) recoverySnapshotMs += performance.now() - before
       }
       const text = { ...outgoingTextOf(input), queue: queueSend }
@@ -1548,10 +1563,18 @@ export const createRouting = (options: {
           phaseStart = measured ? performance.now() : 0
           recovering =
             recoveryPending ||
+            options.catchingUp?.(sessionId) === true ||
             options.host.sessionSnapshot({ sessionId: session }).agentGone
           if (measured && !recoveryPending)
             recoverySnapshotMs += performance.now() - phaseStart
         }
+        if (
+          startupPending &&
+          !queueSend &&
+          previous !== undefined &&
+          !queuedInLog
+        )
+          await options.waitForCatchUp?.(sessionId)
         // A retry must consult the earlier delivery before it can enter the queue.
         const durableQueue =
           queueSend ||
@@ -1603,6 +1626,7 @@ export const createRouting = (options: {
         // An act-now send answers an open question: refuse before recording.
         if (
           previous === undefined &&
+          !startupPending &&
           !queueSend &&
           options.question(sessionId as SessionId) !== undefined
         ) {
@@ -1648,7 +1672,7 @@ export const createRouting = (options: {
                 type: 'message.queued',
                 messageId: id,
                 ...outgoingTextOf(input),
-                ...(queueSend ? {} : { actNow: true })
+                ...(queueSend || startupPending ? {} : { actNow: true })
               },
               eventId(`queued/${sessionId}/${id}`)
             )
@@ -2442,10 +2466,13 @@ export const createRouting = (options: {
       wakeAgain.delete(sessionId)
       sendGeneration.delete(sessionId)
     },
+    parkAtOpen(sessionId: string) {
+      if (queue(sessionId).queued.length > 0)
+        options.host.holdQueue(sessionId as SessionId)
+    },
     async reopen(sessionId: string) {
       const current = queue(sessionId)
       const session = sessionId as SessionId
-      if (current.queued.length > 0) options.host.holdQueue(session)
       await settleSteers(sessionId)
       const recoveredBatches = new Set<string>()
       for (const pending of current.queued) {

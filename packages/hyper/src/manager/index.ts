@@ -162,6 +162,7 @@ export type KeeperInterfaceOptions = {
    */
   startupReport?: (diagnostic: Diagnostic) => void
   holdShell?: () => { firstRead(): Promise<void>; release(): void }
+  onCaughtUp?: (event: { sessionId: string }) => void
   /** Progress while older session stores are brought up to date at open. */
   onStoreMigration?: (progress: StoreMigrationProgress) => void
 }
@@ -2058,8 +2059,13 @@ const openSessionManager = async (
       error: 'error' in context ? context.error : failure
     })
   }
+  const startupRecovery = new Map<SessionId, Promise<void>>()
+  const recoveryReady = Promise.withResolvers<void>()
+  const waitForStartupRecovery = (sessionId: SessionId) =>
+    startupRecovery.get(sessionId)
   const host: KeeperHost = createKeeperHost({
     directory: dataDirectory,
+    startupRecovery: waitForStartupRecovery,
     socketRoot: options.socketRoot,
     keeperBinary: options.keeperBinary,
     nodeBinary,
@@ -2444,6 +2450,13 @@ const openSessionManager = async (
     const provider = snapshot.definition.providerId
     const requests = [...(pending.get(sessionId)?.values() ?? [])]
     const question = requests.find(request => request.what.kind === 'question')
+    const catchingUp = startupRecovery.has(id)
+    const pendingQuestionId =
+      question !== undefined
+        ? publicQuestionId(question)
+        : catchingUp
+          ? (snapshot.savedQuestionId ?? null)
+          : null
     const { openApprovalIds, openNonBlockingApprovalIds } = approvalLists(
       snapshot.summary.openApprovals
     )
@@ -2497,14 +2510,14 @@ const openSessionManager = async (
         ? {}
         : { forkedFrom: snapshot.forkedFrom }),
       activeTurnId: snapshot.activeTurnId,
-      pendingQuestionId:
-        question === undefined ? null : publicQuestionId(question),
+      pendingQuestionId,
       openApprovalIds,
       openNonBlockingApprovalIds,
       queueHold: snapshot.queueHold,
+      ...(catchingUp ? { catchingUp: true as const } : {}),
       state: failed.has(asId(sessionId))
         ? 'failed'
-        : question !== undefined || openApprovalIds.length > 0
+        : pendingQuestionId !== null || openApprovalIds.length > 0
           ? 'waiting'
           : snapshot.activeTurnId === null
             ? 'idle'
@@ -2555,6 +2568,8 @@ const openSessionManager = async (
     viewOf(sessionId)
 
   const routing = createRouting({
+    catchingUp: id => startupRecovery.has(asId(id)),
+    waitForCatchUp: id => waitForStartupRecovery(asId(id)),
     host,
     queuedPromptFormat: sessionId => {
       const { definition } = host.sessionSnapshot({ sessionId })
@@ -2657,11 +2672,61 @@ const openSessionManager = async (
     ...(options.report === undefined ? {} : { report: options.report })
   })
   let listSeedFailure: { error: unknown } | undefined
+  const cancelStartupRecovery = async () => {
+    if (startupRecovery.size === 0) return
+    phase = 'releasing'
+    recoveryReady.resolve()
+    await host
+      .release(async () => {
+        await Promise.allSettled(startupRecovery.values())
+      })
+      .catch(() => {})
+  }
   let startupAttachFinished = false
   let scratchSessions: Awaited<ReturnType<typeof host.attach>>['scratches'] = []
   try {
     const opened = await host.attach({
       lockTimeoutMs: options.lockTimeoutMs ?? 5_000,
+      onAcquired(id, completion) {
+        const recovery = (async () => {
+          await recoveryReady.promise
+          const result = await completion
+          if (phase !== 'open' || stoppingAll !== undefined)
+            throw releasedFolder()
+          try {
+            if (result.state === 'failed') {
+              host.holdQueue(id)
+              if (failed.get(id)?.failure !== result.detail.failure)
+                recordFailure(id, result.detail.failure, result.detail)
+            } else {
+              if (result.state === 'attached') await recoverApprovals(id)
+              await routing.reopen(id)
+              routing.restoreObserved(
+                id,
+                host.sessionSnapshot({ sessionId: id }).summary.observedQueue
+              )
+            }
+          } catch (error) {
+            const detail = storeOpenFailure(error)
+            host.holdQueue(id)
+            recordFailure(id, detail.failure, detail)
+          }
+        })().finally(() => {
+          startupRecovery.delete(id)
+          host.finishStartupRecovery(id)
+          if (phase === 'open' && stoppingAll === undefined) {
+            publishLater(id)
+            try {
+              options.onCaughtUp?.({ sessionId: id })
+            } catch {
+              // A consumer callback cannot change recovery's outcome.
+            }
+            if (!failed.has(id)) routing.wake(id)
+          }
+        })
+        startupRecovery.set(id, recovery)
+        void recovery.catch(() => {})
+      },
       ...(options.onStoreMigration === undefined
         ? {}
         : { onStoreMigration: options.onStoreMigration })
@@ -2704,7 +2769,10 @@ const openSessionManager = async (
   } finally {
     // A thrown attach still reports. The success path reports once the
     // manager is about to be returned, after the opening session pass.
-    if (!startupAttachFinished) reportStartup()
+    if (!startupAttachFinished) {
+      await cancelStartupRecovery()
+      reportStartup()
+    }
   }
   let retryListSeed: Promise<void> | undefined
   const scheduleListSeed = () => {
@@ -2799,7 +2867,8 @@ const openSessionManager = async (
           continue
         }
         routing.restoreObserved(sessionId, summary.observedQueue)
-        await routing.reopen(sessionId)
+        routing.parkAtOpen(sessionId)
+        if (!startupRecovery.has(sessionId)) await routing.reopen(sessionId)
         atOpen.remember(sessionId, summary.leftAtOpen)
         // A stopped session can be replaced without its own agent going live.
         known.add(sessionId)
@@ -2812,6 +2881,7 @@ const openSessionManager = async (
       }
     }
   } catch (error) {
+    await cancelStartupRecovery()
     reportStartup()
     throw error
   }
@@ -2858,7 +2928,8 @@ const openSessionManager = async (
     validate(sessionId) {
       if (!hasSession(asId(sessionId))) history(sessionId)
     },
-    serialize(sessionId, action) {
+    async serialize(sessionId, action) {
+      await waitForStartupRecovery(asId(sessionId))
       if (phase !== 'open') throw releasedFolder()
       return routing.serializeSession(sessionId, action)
     },
@@ -2905,6 +2976,7 @@ const openSessionManager = async (
     const task = (async () => {
       await host.release(async () => {
         await tailClosed
+        await Promise.allSettled(startupRecovery.values())
         await Promise.allSettled(liveCatchUps.values())
         for (const sessionId of changedReaderSessions) {
           const current = liveReads.get(sessionId)
@@ -3249,6 +3321,8 @@ const openSessionManager = async (
         return sessionId
       }
       return host.duringWork(async signal => {
+        const catchingUp = waitForStartupRecovery(id)
+        if (catchingUp !== undefined) await catchingUp
         const sessionId = await routing.serializeSession(id, () =>
           start(signal)
         )
@@ -3323,6 +3397,8 @@ const openSessionManager = async (
       if (phase !== 'open') throw releasedFolder()
       const sessionId = asId(input.sessionId)
       if (!hasSession(sessionId)) history(input.sessionId)
+      await waitForStartupRecovery(sessionId)
+      if (phase !== 'open') throw releasedFolder()
       const already = restarting.get(sessionId)
       if (already !== undefined)
         return host.whileStopping(sessionId, input.signal, () => already)
@@ -3548,6 +3624,8 @@ const openSessionManager = async (
       const { sessionId } = input
       asId(sessionId)
       if (phase !== 'open') throw releasedFolder()
+      const catchingUp = waitForStartupRecovery(asId(sessionId))
+      if (catchingUp !== undefined) await catchingUp
       const diagnostic = changeDiagnostic(
         options.report,
         'deleteSession',
@@ -4791,6 +4869,7 @@ const openSessionManager = async (
     },
     async compact(input) {
       if (phase !== 'open') throw releasedFolder()
+      await waitForStartupRecovery(asId(input.sessionId))
       if (input.commandId !== undefined)
         assertIdentifier(input.commandId, 'The command id is not valid.')
       const sessionId = asId(input.sessionId)
@@ -5117,7 +5196,8 @@ const openSessionManager = async (
       const session = asId(sessionId)
       const heldRecovery =
         routing.hasWaitingRecoverySend(sessionId) ||
-        (host.sessionSnapshot({ sessionId: session }).agentGone &&
+        ((startupRecovery.has(session) ||
+          host.sessionSnapshot({ sessionId: session }).agentGone) &&
           routing.hasWaitingMessages(sessionId))
       if (heldRecovery) {
         routing.cancelWaitingSends(sessionId)
@@ -5125,6 +5205,7 @@ const openSessionManager = async (
       }
       const attaching = host.reattachDeferred(session)
       if (attaching !== undefined) await attaching
+      if (stoppingAll !== undefined || phase !== 'open') throw releasedFolder()
       const joined = stops.get(key)
       if (joined !== undefined) return joined
       const priorIntent = entries.some(
@@ -5365,5 +5446,6 @@ const openSessionManager = async (
     }
   }
   reportStartup()
+  setImmediate(() => recoveryReady.resolve())
   return manager
 }

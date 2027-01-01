@@ -370,6 +370,7 @@ test('a recovered send queued for the next host settles from its eventual receip
   await vi.waitFor(() => expect(state.routes).toEqual(['prompt']))
   expect(outcomes(state.entries, 'recover')).toEqual([])
   state.quit('open')
+  state.routing.parkAtOpen('s')
   await state.routing.reopen('s')
   expect(outcomes(state.entries, 'recover')).toEqual([])
   receipt = { delivery: 'written' }
@@ -546,6 +547,7 @@ test('3.12 A start whose reply could not be read survives reopening as unknown',
     })
   )
   routing.observe('s', entries, true)
+  routing.parkAtOpen('s')
   await routing.reopen('s')
   await routing.send({
     queue: false,
@@ -772,6 +774,7 @@ test('reopening and releasing a saved miss still backs off', async () => {
   ])
   const tick = () => new Promise<void>(resolve => setImmediate(resolve))
   try {
+    fixture.routing.parkAtOpen('s')
     await fixture.routing.reopen('s')
     fixture.endTurn()
     await fixture.routing.releaseQueue({ sessionId: 's', commandId: 'release' })
@@ -879,6 +882,7 @@ test('3.7 A queued send kept across a host replacement stays parked until the co
   const send = { sessionId: 's', commandId: 'kept', text: 'later' }
   await expect(routing.send(send)).resolves.toBe('queued')
   // The host is replaced while the turn is live.
+  routing.parkAtOpen('s')
   await routing.reopen('s')
   endTurn()
   await new Promise(resolve => setTimeout(resolve, 50))
@@ -933,6 +937,7 @@ test('3.7c A queued send that never settled before a crash is released by its re
   const send = { sessionId: 's', commandId: 'kept', text: 'later' }
   await routing.send(send)
   dropSettled(entries, 'kept')
+  routing.parkAtOpen('s')
   await routing.reopen('s')
   endTurn()
   await new Promise(resolve => setTimeout(resolve, 50))
@@ -951,6 +956,7 @@ test('3.7d A retry after a crash does not lift a Stop that came after the send',
   const send = { sessionId: 's', commandId: 'kept', text: 'later' }
   await routing.send(send)
   dropSettled(entries, 'kept')
+  routing.parkAtOpen('s')
   await routing.reopen('s')
   routing.hold('s', 'stop')
   const released = entries.filter(
@@ -973,6 +979,7 @@ test('3.7e Retrying a delivered send does not release a park that holds another 
     expect(outcomes(entries, 'first')).toEqual(['delivered'])
   )
   await routing.send({ sessionId: 's', commandId: 'second', text: 'two' })
+  routing.parkAtOpen('s')
   await routing.reopen('s')
   const before = routes.length
   await expect(routing.send(first)).resolves.toBe('queued')
@@ -986,6 +993,7 @@ test('3.12 One send releases a Stop, and after a reopen its retry releases the p
   routing.hold('s', 'stop')
   const send = { sessionId: 's', commandId: 'kept', text: 'later' }
   await expect(routing.send(send)).resolves.toBe('queued')
+  routing.parkAtOpen('s')
   await routing.reopen('s')
   await expect(routing.send(send)).resolves.toBe('queued')
   const released = entries.filter(entry => entry.type === 'message.released')
@@ -1024,6 +1032,7 @@ test('3.13 Two overlapping same-id sends under a Stop return the same result, qu
 test('3.8 The next send of any kind releases a queue a host replacement parked', async () => {
   const { routing, entries, routes, endTurn } = setup()
   await routing.send({ sessionId: 's', commandId: 'kept', text: 'later' })
+  routing.parkAtOpen('s')
   await routing.reopen('s')
   endTurn()
   await routing.send({ sessionId: 's', commandId: 'next', text: 'now' })
@@ -1185,6 +1194,7 @@ test.each([
   const fixture = setup(false, undefined, entries, new Map(), receipts)
   fixture.enableBatch('content-blocks')
   if (evidence === 'confirmed') fixture.batchTurns.set(id, 'batch-turn')
+  fixture.routing.parkAtOpen('s')
   await fixture.routing.reopen('s')
   const expected =
     evidence === 'unwritten'

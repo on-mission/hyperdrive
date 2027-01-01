@@ -185,6 +185,15 @@ detach(): Promise<void>
 
 ## 3. Opening never starts work
 
+`createSessionManager()` returns after taking control of the running agents' Keepers. Each session can finish catching up in the background.
+
+- `getSession()` and `listSessions()` include `catchingUp: true` on a session with startup catch-up pending. The field is absent otherwise. The existing `state` still describes the session from the record available so far.
+- Reads and subscriptions work during catch-up. Subscriptions receive committed entries once and in order as replay makes them available.
+- A send is saved in arrival order and returns `queued` while the session is catching up, including a send with `queue: false`. Use the answer methods to respond to a question or approval during catch-up. Delivery waits for Hyper to reconcile what the agent already received. Messages keep their queue order. The startup hold on older waiting messages is already in place when the manager opens, so a send or `releaseQueue()` can release it immediately.
+- Stop holds waiting messages immediately and stops the turn after catch-up if it is still running. Answers wait for catch-up before Hyper checks whether the question or approval is still open. Operations such as switch, fork, restart and tool changes also wait for the session.
+- The optional `onCaughtUp: (event: { sessionId: string }) => void` fires once per completed startup catch-up, including failure or agent exit. The field has cleared by then. Read the session for its current state and any failure. This callback has no conversation entry.
+- Closing or detaching cancels pending catch-up and ends calls waiting for it. Detaching leaves the Keeper's record available to the next manager.
+
 **Creating a manager, or reattaching to running agents, never makes an agent do work.** It starts no turn and launches no agent process. This holds after `close()`, after `detach()` and after a crash.
 
 What does continue:

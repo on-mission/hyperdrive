@@ -7,8 +7,9 @@ import {
   stat,
   writeFile
 } from 'node:fs/promises'
-import { join } from 'node:path'
+import { basename, join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
+import { setTimeout as delay } from 'node:timers/promises'
 import { deserialize } from 'node:v8'
 import { expect, inject, onTestFinished, test, vi } from 'vitest'
 import { z } from 'zod'
@@ -21,6 +22,7 @@ import * as keeperHost from '../../host/host.js'
 import { decodeSavedValue, encodeSavedValue } from '../../host/saved-value.js'
 import { DurableSessionStore } from '../../host/session-store.js'
 import { deferHistoryRepair } from '../../host/store-migrations/deferred-repair.js'
+import * as keeperClient from '../../keeper/client.js'
 import { connectKeeper } from '../../keeper/client.js'
 import {
   type MessageAnchor,
@@ -1212,17 +1214,40 @@ test.skipIf(keeperBinary === null)(
       } finally {
         keeper.close()
       }
-      manager = await createSessionManager(options)
-      const entries: PublicEntry[] = []
-      await manager.read(input, entry => {
-        entries.push(entry)
-      })
-      expect(entries).toContainEqual(
-        expect.objectContaining({
-          type: 'text.completed',
-          text: 'final detached output'
+      const pause = pauseStartupReplay(input.sessionId)
+      const caughtUp = vi.fn()
+      try {
+        manager = await createSessionManager({
+          ...options,
+          onCaughtUp: caughtUp
         })
-      )
+        await pause.entered
+        expect(await manager.getSession(input)).toMatchObject({
+          catchingUp: true
+        })
+        const stopping = manager.stop({
+          ...input,
+          commandId: 'stop-after-detached-exit'
+        })
+        const stopped = expect(stopping).resolves.toBe('idle')
+        pause.finish('resume')
+        await stopped
+        expect(caughtUp).toHaveBeenCalledExactlyOnceWith(input)
+        expect((await manager.getSession(input)).catchingUp).toBeUndefined()
+        const entries: PublicEntry[] = []
+        await manager.read(input, entry => {
+          entries.push(entry)
+        })
+        expect(entries).toContainEqual(
+          expect.objectContaining({
+            type: 'text.completed',
+            text: 'final detached output'
+          })
+        )
+      } finally {
+        pause.finish('resume')
+        pause.restore()
+      }
       await vi.waitFor(async () =>
         expect(stat(socket)).rejects.toMatchObject({ code: 'ENOENT' })
       )
@@ -5423,4 +5448,398 @@ test.skipIf(keeperBinary === null)(
     }
   },
   30000
+)
+
+/** Pause a real Keeper's first replay watch after its lease has been taken. */
+const pauseStartupReplay = (sessionId: string) => {
+  const entered = Promise.withResolvers<void>()
+  const gate = Promise.withResolvers<'resume' | 'fail' | 'closed'>()
+  let intercepted = false
+  const connect = keeperClient.connectKeeper
+  const spy = vi
+    .spyOn(keeperClient, 'connectKeeper')
+    .mockImplementation(async (...args) => {
+      const keeper = await connect(...args)
+      if (keeper === null || intercepted || basename(args[0]) !== sessionId)
+        return keeper
+      intercepted = true
+      const { watch, close } = keeper
+      return Object.assign(keeper, {
+        async *watch(from: Parameters<typeof watch>[0]) {
+          entered.resolve()
+          const action = await gate.promise
+          if (action === 'fail') throw new Error('Paused replay failed.')
+          if (action === 'resume') yield* watch(from)
+        },
+        close(reason?: unknown) {
+          gate.resolve('closed')
+          close(reason)
+        }
+      })
+    })
+  return {
+    entered: entered.promise,
+    finish: gate.resolve,
+    restore: () => spy.mockRestore()
+  }
+}
+
+test.skipIf(keeperBinary === null)(
+  'opens while replay is paused, keeps old messages held, and sends and stops in order',
+  async () => {
+    const { base, options, bundle } = await fixture()
+    let manager = await createSessionManager(options)
+    const quit = { sessionId: 'slow-replay' }
+    let pause: ReturnType<typeof pauseStartupReplay> | undefined
+    try {
+      await manager.startSession({
+        ...quit,
+        provider: bundle.id,
+        model: 'fake-model',
+        folder: base,
+        prompt: 'gated opening',
+        commandId: 'first'
+      })
+      const fast = await manager.startSession({
+        sessionId: 'fast-replay',
+        provider: bundle.id,
+        model: 'fake-model',
+        folder: base,
+        prompt: '',
+        commandId: 'fast-start'
+      })
+      await vi.waitFor(() => stat(join(base, 'agent-opening')))
+      await manager.send({
+        ...quit,
+        prompt: 'queue report older',
+        commandId: 'older'
+      })
+      await manager.detach()
+      const keeper = await connectKeeper(
+        join(options.dataDirectory, 'sessions', quit.sessionId)
+      )
+      if (keeper === null) throw new Error('Missing replay Keeper.')
+      try {
+        const before = (await keeper.identify()).durableSeq ?? -1
+        await writeFile(join(base, 'finish-opening'), '')
+        await vi.waitFor(async () =>
+          expect((await keeper.identify()).durableSeq).toBeGreaterThan(before)
+        )
+      } finally {
+        keeper.close()
+      }
+
+      pause = pauseStartupReplay(quit.sessionId)
+      const caughtUp = vi.fn()
+      manager = await createSessionManager({ ...options, onCaughtUp: caughtUp })
+      await pause.entered
+      expect(await manager.getSession(quit)).toMatchObject({
+        catchingUp: true,
+        state: 'idle',
+        queueHold: 'opened'
+      })
+      expect(await manager.listSessions()).toContainEqual(
+        expect.objectContaining({
+          ...quit,
+          catchingUp: true
+        })
+      )
+      const entries: PublicEntry[] = []
+      await manager.subscribe({ ...quit, after: null }, entry => {
+        entries.push(entry)
+      })
+      await vi.waitFor(async () =>
+        expect((await manager.getSession(fast)).catchingUp).toBeUndefined()
+      )
+      await expect(
+        manager.releaseQueue({ ...quit, commandId: 'early-release' })
+      ).resolves.toBe('released')
+      const newSend = {
+        ...quit,
+        prompt: 'queue report newer',
+        commandId: 'newer',
+        queue: false
+      }
+      await expect(manager.send(newSend)).resolves.toBe('queued')
+      await expect(manager.send(newSend)).resolves.toBe('queued')
+      const stopped = manager.stop({ ...quit, commandId: 'stop-during-replay' })
+      void stopped.catch(() => {})
+      expect(await manager.getSession(quit)).toMatchObject({
+        queueHold: 'stopped'
+      })
+      expect(await readFile(join(base, 'prompt-writes'), 'utf8')).toBe(
+        'first\n'
+      )
+      pause.finish('resume')
+      await expect(stopped).resolves.toBe('stopped')
+      expect(
+        caughtUp.mock.calls.filter(
+          ([event]) => event.sessionId === quit.sessionId
+        )
+      ).toHaveLength(1)
+      expect((await manager.getSession(quit)).catchingUp).toBeUndefined()
+      expect(await readFile(join(base, 'prompt-writes'), 'utf8')).toBe(
+        'first\n'
+      )
+      await expect(
+        manager.releaseQueue({ ...quit, commandId: 'after-stop' })
+      ).resolves.toBe('released')
+      await vi.waitFor(async () =>
+        expect(await readFile(join(base, 'prompt-writes'), 'utf8')).toBe(
+          'first\nolder\nnewer\n'
+        )
+      )
+      await vi.waitFor(() => {
+        const users = entries.flatMap(entry =>
+          entry.type === 'message.user' ? [entry.messageId] : []
+        )
+        expect(users).toEqual(['first', 'older', 'newer'])
+      })
+    } finally {
+      pause?.finish('resume')
+      pause?.restore()
+      await manager.close()
+    }
+  },
+  30_000
+)
+
+test.skipIf(keeperBinary === null)(
+  'an answer sent during startup replay reaches the harness once without a catch-up observer',
+  async () => {
+    const { base, options, bundle } = await fixture()
+    const configured = {
+      ...options,
+      providers: [
+        { ...bundle, support: { ...bundle.support, questions: askingSupport } }
+      ]
+    }
+    let manager = await createSessionManager(configured)
+    const session = { sessionId: 'replay-question' }
+    let pause: ReturnType<typeof pauseStartupReplay> | undefined
+    try {
+      await manager.startSession({
+        ...session,
+        provider: bundle.id,
+        model: 'fake-model',
+        folder: base,
+        prompt: 'ask three',
+        commandId: 'ask'
+      })
+      await vi.waitFor(async () =>
+        expect((await manager.getSession(session)).pendingQuestionId).toBe(
+          'three-question'
+        )
+      )
+      await manager.detach()
+
+      pause = pauseStartupReplay(session.sessionId)
+      manager = await createSessionManager(configured)
+      await pause.entered
+      const answer = {
+        ...session,
+        questionId: 'three-question',
+        commandId: 'answer-on-open',
+        answers: {
+          fruit: { options: ['Pear'] as [string] },
+          days: { options: ['Mon', 'Wed'] as [string, string] },
+          name: { text: 'Ada' }
+        }
+      }
+      const answering = manager.answerQuestion(answer)
+      void answering.catch(() => {})
+      const send = {
+        ...session,
+        commandId: 'after-answer',
+        prompt: 'queue report after answer'
+      }
+      await expect(manager.send(send)).resolves.toBe('queued')
+      await expect(stat(join(base, 'question-replies'))).rejects.toMatchObject({
+        code: 'ENOENT'
+      })
+      pause.finish('resume')
+      await expect(answering).resolves.toEqual({ outcome: 'answered' })
+      await expect(manager.answerQuestion(answer)).resolves.toEqual({
+        outcome: 'answered'
+      })
+      await vi.waitFor(async () =>
+        expect(await readFile(join(base, 'prompt-writes'), 'utf8')).toBe(
+          'ask\nafter-answer\n'
+        )
+      )
+      expect(
+        (await readFile(join(base, 'question-replies'), 'utf8'))
+          .trim()
+          .split('\n')
+      ).toHaveLength(1)
+    } finally {
+      pause?.finish('resume')
+      pause?.restore()
+      await manager.close()
+    }
+  },
+  30_000
+)
+
+test.skipIf(keeperBinary === null).each(['fail', 'close', 'detach'] as const)(
+  'startup replay can %s after the manager opens',
+  async action => {
+    const { base, options, bundle } = await fixture()
+    const session = { sessionId: 'interrupted-replay' }
+    const first = await createSessionManager(options)
+    await first.startSession({
+      ...session,
+      provider: bundle.id,
+      model: 'fake-model',
+      folder: base,
+      prompt: 'working',
+      commandId: 'opening'
+    })
+    await vi.waitFor(async () =>
+      expect((await first.getSession(session)).activeTurnId).toBe('opening')
+    )
+    await first.detach()
+
+    const pause = pauseStartupReplay(session.sessionId)
+    const caughtUp = vi.fn()
+    const manager = await createSessionManager({
+      ...options,
+      onCaughtUp: caughtUp
+    })
+    try {
+      await pause.entered
+      const send = {
+        ...session,
+        commandId: 'still-queued',
+        prompt: 'queue report pending'
+      }
+      await expect(manager.send(send)).resolves.toBe('queued')
+      if (action === 'fail') {
+        pause.finish('fail')
+        await vi.waitFor(() =>
+          expect(caughtUp).toHaveBeenCalledExactlyOnceWith(session)
+        )
+        expect(await manager.getSession(session)).toMatchObject({
+          state: 'failed',
+          failure: expect.any(Object)
+        })
+        expect((await manager.getSession(session)).catchingUp).toBeUndefined()
+      } else {
+        const stop = manager.stop({ ...session, commandId: 'waiting-stop' })
+        const rejected = expect(stop).rejects.toMatchObject({
+          kind: 'hyper-unavailable'
+        })
+        await manager[action]()
+        await rejected
+        expect(caughtUp).not.toHaveBeenCalled()
+        if (action === 'detach') {
+          pause.restore()
+          const reopened = await createSessionManager(options)
+          try {
+            await reopened.stop(session)
+            await expect(
+              reopened.releaseQueue({
+                ...session,
+                commandId: 'release-on-reopen'
+              })
+            ).resolves.toBe('released')
+            await vi.waitFor(async () =>
+              expect(await readFile(join(base, 'prompt-writes'), 'utf8')).toBe(
+                'opening\nstill-queued\n'
+              )
+            )
+          } finally {
+            await reopened.close()
+          }
+        }
+      }
+      if (action !== 'detach')
+        expect(await readFile(join(base, 'prompt-writes'), 'utf8')).toBe(
+          'opening\n'
+        )
+    } finally {
+      pause.finish('resume')
+      pause.restore()
+      await manager.close()
+    }
+  },
+  30_000
+)
+
+test.skipIf(keeperBinary === null)(
+  'opening waits for the lease rather than a 250 ms replay stall',
+  async () => {
+    const { base, options, bundle } = await fixture()
+    const session = { sessionId: 'startup-timing' }
+    let manager = await createSessionManager(options)
+    try {
+      await manager.startSession({
+        ...session,
+        provider: bundle.id,
+        model: 'fake-model',
+        folder: base,
+        prompt: 'working',
+        commandId: 'opening'
+      })
+      await vi.waitFor(async () =>
+        expect((await manager.getSession(session)).activeTurnId).toBe('opening')
+      )
+      const elapsed: number[] = []
+      for (const waitForReplay of [false, true]) {
+        await manager.detach()
+        const pause = pauseStartupReplay(session.sessionId)
+        const create = keeperHost.createKeeperHost
+        // The prior startup boundary used the host's full attach result.
+        const baseline = waitForReplay
+          ? vi
+              .spyOn(keeperHost, 'createKeeperHost')
+              .mockImplementation(input => {
+                const host = create(input)
+                const attach = host.attach
+                return Object.assign(host, {
+                  attach: ({
+                    onAcquired: _onAcquired,
+                    ...rest
+                  }: Parameters<typeof attach>[0]) => attach(rest)
+                })
+              })
+          : undefined
+        try {
+          let opened = false
+          const started = performance.now()
+          const opening = createSessionManager(options).then(value => {
+            elapsed.push(performance.now() - started)
+            opened = true
+            manager = value
+          })
+          await pause.entered
+          await delay(250)
+          const openedWhilePaused = opened
+          pause.finish('resume')
+          await opening
+          expect(openedWhilePaused).toBe(!waitForReplay)
+          await vi.waitFor(async () =>
+            expect(
+              (await manager.getSession(session)).catchingUp
+            ).toBeUndefined()
+          )
+        } finally {
+          pause.finish('resume')
+          pause.restore()
+          baseline?.mockRestore()
+        }
+      }
+      const [current, previous] = elapsed
+      if (current === undefined || previous === undefined)
+        throw new Error('Both startup timings must be recorded.')
+      console.info(
+        'Startup with 250 ms paused Keeper replay: %d ms at lease acquisition, %d ms at full attach.',
+        Math.round(current),
+        Math.round(previous)
+      )
+    } finally {
+      await manager.close()
+    }
+  },
+  30_000
 )

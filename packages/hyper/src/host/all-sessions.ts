@@ -5,7 +5,7 @@ import type { SessionId } from '../events/values.js'
 import { HyperFailure } from '../failure.js'
 import type { AgentRunner, LiveAgent } from './agent/live.js'
 import type { KeeperProcesses } from './agent/process.js'
-import type { Attach, AttachFailure } from './change/attach.js'
+import type { Attach, AttachFailure, AttachOne } from './change/attach.js'
 import type { TakeAway } from './change/take-away.js'
 import type { SessionFiles } from './files/session-files.js'
 import type { Gates } from './gates.js'
@@ -54,6 +54,7 @@ export const createAllSessions = ({
   gone: AgentRunner['gone']
 }) => {
   const { attachOne } = attach
+  const startup = new AbortController()
   async function stopAll(): Promise<void> {
     return lifecycle.whileCancelled(
       new HyperFailure(
@@ -61,6 +62,7 @@ export const createAllSessions = ({
         'The session manager is stopping its agents.'
       ),
       async () => {
+        startup.abort()
         await processes.launchesSettled()
         await attach.settled()
         const folders = await readdir(sessionsRoot, { withFileTypes: true })
@@ -125,6 +127,7 @@ export const createAllSessions = ({
 
   async function attachAll(input: {
     lockTimeoutMs: number
+    onAcquired?: (sessionId: SessionId, completion: Promise<AttachOne>) => void
     onStoreMigration?: (progress: StoreMigrationProgress) => void
   }): Promise<AttachResult> {
     const result = await lifecycle.open(input.lockTimeoutMs, async signal => {
@@ -186,7 +189,23 @@ export const createAllSessions = ({
             } finally {
               endStat?.()
             }
-            return { sessionId, result: await attachOne(sessionId, signal) }
+            const onAcquired = input.onAcquired
+            if (onAcquired === undefined)
+              return { sessionId, result: await attachOne(sessionId, signal) }
+
+            const acquired = Promise.withResolvers<{ state: 'catching-up' }>()
+            const completion = attachOne(
+              sessionId,
+              AbortSignal.any([signal, startup.signal]),
+              () => {
+                gates.startRecovery(sessionId)
+                acquired.resolve({ state: 'catching-up' })
+              }
+            )
+            const result = await Promise.race([completion, acquired.promise])
+            if (result.state === 'catching-up')
+              onAcquired(sessionId, completion)
+            return { sessionId, result }
           })
       )
       endAttach?.()

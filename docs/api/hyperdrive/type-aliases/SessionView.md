@@ -24,6 +24,12 @@ A session's current state.
 
 ***
 
+### catchingUp?
+
+> `optional` **catchingUp?**: `true`
+
+***
+
 ### failure
 
 > **failure**: \{ `code`: `string`; `message`: `string`; `options`: `"restart-agent"`[]; \} \| `null`

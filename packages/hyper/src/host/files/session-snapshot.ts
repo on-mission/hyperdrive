@@ -295,6 +295,7 @@ export const savedViewSnapshot = (
         ((queue?.queued.length ?? 0) > 0 ||
           timed('heldDeferred', () => store.hasHeldDeferredCommands(requests)))
       return {
+        savedQuestionId: current.projection?.state.record.pendingQuestionId,
         queueHold: hasQueuedWork
           ? stopped
             ? ('stopped' as const)

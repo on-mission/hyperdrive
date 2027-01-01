@@ -61,6 +61,26 @@ The Node that runs workers and relays. Default: this process's executable when i
 
 ***
 
+### onCaughtUp?
+
+> `optional` **onCaughtUp?**: (`event`) => `void`
+
+Called once when startup catch-up finishes for a session, including failure or agent exit.
+
+#### Parameters
+
+##### event
+
+###### sessionId
+
+`string`
+
+#### Returns
+
+`void`
+
+***
+
 ### onStoreMigration?
 
 > `optional` **onStoreMigration?**: (`progress`) => `void`

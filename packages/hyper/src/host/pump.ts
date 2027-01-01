@@ -283,6 +283,7 @@ export const pump = async <
     turnId: string,
     seq: Seq
   ) => void
+  readonly onAcquired?: ((child: KeeperIdentity['child']) => void) | undefined
   readonly onReady?: (
     foldedDurableSeq: Seq | null,
     child: KeeperIdentity['child']
@@ -353,6 +354,7 @@ export const pump = async <
   } finally {
     endLease?.()
   }
+  input.onAcquired?.(before.child)
   let watch: AsyncIterator<WatchItem> | undefined
   let onEof: (() => Promise<void>) | undefined
   /** The agent has exited and Keeper may hold rows this pump has not read. */

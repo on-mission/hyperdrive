@@ -45,6 +45,8 @@ export type SessionManagerOptions<Tools extends readonly HostTool[]> = {
   keeperBinary?: string
   /** The Node that runs workers and relays. Default: this process's executable when it is Node; throws under Electron, Bun or Deno. */
   nodeBinary?: string
+  /** Called once when startup catch-up finishes for a session, including failure or agent exit. */
+  onCaughtUp?: (event: { sessionId: string }) => void
   /**
    * Called while the session stores this build must bring up to date are
    * migrated at open: first with nothing done, then after each store.
@@ -84,6 +86,9 @@ export const createSessionManager = async <
     ...(options.hostTools === undefined
       ? {}
       : { hostTools: options.hostTools }),
+    ...(options.onCaughtUp === undefined
+      ? {}
+      : { onCaughtUp: options.onCaughtUp }),
     ...(options.onStoreMigration === undefined
       ? {}
       : { onStoreMigration: options.onStoreMigration }),

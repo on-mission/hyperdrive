@@ -60,6 +60,7 @@ export const sessionStateNameSchema = z.enum([
 ])
 
 export const sessionViewSchema = z.object({
+  catchingUp: z.literal(true).optional(),
   sessionId: identifierSchema,
   lastEntryId: identifierSchema.nullable().optional(),
   forkedFrom: forkOriginSchema.optional(),

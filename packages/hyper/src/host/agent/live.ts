@@ -219,7 +219,10 @@ export const createAgentRunner = ({
       keeper,
       dispose,
       commands: new CommandInbox(),
-      queueHeld: () => !live.visible || gates.isHeld(sessionId),
+      queueHeld: () =>
+        !live.visible ||
+        gates.isHeld(sessionId) ||
+        gates.isRecovering(sessionId),
       promptBlocked: () =>
         !live.visible ? 'hidden' : gates.isStopped(sessionId) ? 'held' : null,
       controller: new AbortController(),
@@ -289,7 +292,8 @@ export const createAgentRunner = ({
       registered: () => void
     },
     publish: boolean,
-    attachSignal: AbortSignal = lifecycle.signal()
+    attachSignal: AbortSignal = lifecycle.signal(),
+    onAcquired?: () => void
   ): Promise<Failed | null> => {
     const { sessionId } = store.definition
     if (lifecycle.phase() === 'releasing')
@@ -338,6 +342,11 @@ export const createAgentRunner = ({
       report: hooks.report,
       epoch: lifecycle.epoch(),
       onCommitActivity: hooks.onCommitActivity,
+      onAcquired: child => {
+        if (onAcquired === undefined) return
+        live.child = child
+        onAcquired()
+      },
       onReady: (foldedDurableSeq, child) => {
         live.child = child
         live.ready = true
@@ -506,7 +515,8 @@ export const createAgentRunner = ({
     keeper: KeeperClient,
     provider: Provider,
     publish = true,
-    attachSignal?: AbortSignal
+    attachSignal?: AbortSignal,
+    onAcquired?: () => void
   ): Promise<Failed | null> => {
     let keeperClosed = false
     const closeKeeper = (reason?: unknown) => {
@@ -538,7 +548,8 @@ export const createAgentRunner = ({
           }
         },
         publish,
-        attachSignal
+        attachSignal,
+        onAcquired
       )
     } finally {
       if (!registered) dispose()

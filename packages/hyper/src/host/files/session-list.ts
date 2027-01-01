@@ -20,6 +20,7 @@ type Entry = Pick<
   'base' | 'definition' | 'deferred' | 'resume' | 'activeTurnId'
 > & {
   summary: Summary
+  savedQuestionId: string | null | undefined
   since: number | undefined
   queue: QueueFacts
   deferredDirty: boolean
@@ -38,6 +39,7 @@ const factsFrom = (summary: Seed['summary']) => {
       start: summary.start,
       forkedFrom: summary.forkedFrom
     },
+    savedQuestionId: summary.projection?.state.record.pendingQuestionId,
     since: summary.projection?.since,
     queue: {
       stopped: queue?.stopped === true,
@@ -272,6 +274,7 @@ export const createSessionList = (
           settings: summary.settings ?? definition.settings
         },
         summary,
+        savedQuestionId: entry.savedQuestionId,
         start: base.rootStart ?? summary.start ?? base.start,
         forkedFrom:
           base.forkedFrom ?? summary.forkedFrom ?? base.rootForkedFrom,

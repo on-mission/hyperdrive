@@ -2,10 +2,14 @@ import type { SessionId } from '../events/values.js'
 
 /** Whether a session may take work now. Waking its agent is up to the caller. */
 export const createGates = () => {
+  const recovering = new Set<SessionId>()
   const changing = new Set<SessionId>()
   const held = new Set<SessionId>()
   const stopped = new Set<SessionId>()
   return {
+    startRecovery: (id: SessionId) => recovering.add(id),
+    finishRecovery: (id: SessionId) => recovering.delete(id),
+    isRecovering: (id: SessionId) => recovering.has(id),
     startChange: (id: SessionId) => {
       changing.add(id)
     },

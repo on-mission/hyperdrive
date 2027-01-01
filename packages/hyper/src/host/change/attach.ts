@@ -48,7 +48,8 @@ export const createAttach = (
   const open = async (
     directory: string,
     store: DurableSessionStore<JsonValue>,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    onAcquired?: () => void
   ): Promise<AttachFailure | null> => {
     let handedOff = false
     let providerId: string | undefined
@@ -92,7 +93,7 @@ export const createAttach = (
         definition.sessionId,
         () =>
           withCatchUpScope(catchUp, () =>
-            run(store, keeper, provider, true, signal)
+            run(store, keeper, provider, true, signal, onAcquired)
           ),
         undefined,
         catchUp === undefined
@@ -113,7 +114,8 @@ export const createAttach = (
 
   const attachOne = (
     sessionId: SessionId,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    onAcquired?: () => void
   ): Promise<AttachOne> => {
     const pending = attaching.get(sessionId)
     if (pending !== undefined) return pending
@@ -198,7 +200,7 @@ export const createAttach = (
       }
       if (state.restart !== undefined || state.stopped) {
         if (state.restart !== undefined && !state.stopped) {
-          const detail = await open(active, store, signal)
+          const detail = await open(active, store, signal, onAcquired)
           if (detail === null) return { state: 'attached' }
           if (detail.failure.code === 'keeper-exited')
             return { state: 'skipped' }
@@ -214,7 +216,7 @@ export const createAttach = (
         await takeAway(active, sessionId)
         return { state: 'skipped' }
       }
-      const detail = await open(active, store, signal)
+      const detail = await open(active, store, signal, onAcquired)
       return detail === null
         ? { state: 'attached' }
         : detail.failure.code === 'keeper-exited'
