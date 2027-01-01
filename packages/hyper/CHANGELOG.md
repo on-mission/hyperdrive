@@ -4,7 +4,9 @@ All notable changes to `@on-mission/hyperdrive` and its Keeper packages. The pro
 
 ## Unreleased
 
+- Claude usage is priced for `claude-opus-5-6` and `claude-sonnet-5-6`, at the same rates as the 5.5 models. It used to report no cost for them.
 - The manager opens once it has reconnected to every running agent, without waiting for each one to read what it recorded while the app was closed. A session still doing that has `catchingUp: true` in `getSession()` and `listSessions()`; its saved history reads and subscriptions work, and messages sent to it are saved at once and delivered in order once it has caught up. `createSessionManager({ onCaughtUp })` is called once per session when it is done, also when it failed or the agent had exited. Calls that need the agent, such as a switch or fork, wait for it. The `Startup phases` report adds a histogram of how long sessions took to catch up.
+- Hyper refuses changes that would restart an ephemeral Codex fork, so its running agent can still take prompts. If that agent exits, a queued send reports `message.resolved` with `outcome: 'failed'` and `conversation-missing`.
 - A default handoff ends with the conversation's recent tool calls: the newest 10, each with its arguments (up to 2,000 characters) and result (up to 500). `recentToolCalls`, `toolArgsChars` and `toolResultChars` change these limits, and `limits: false` lifts them. `readTurns({ toolDetails: true })` includes tool arguments and results in its parts.
 - Text a handoff shortens ends with how much was cut, such as `… [2,273 characters truncated]`. It used to end with `…`.
 - `vendorTools.questions: 'off'` on Grok starts Grok with `GROK_ASK_USER_QUESTION=0`, which removes its question tool. Checked without a model turn: the tool list Grok reports no longer has `ask_user_question`. Not verified with a live model turn, and not checked in helpers.

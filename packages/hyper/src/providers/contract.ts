@@ -259,6 +259,8 @@ export interface ProviderAgent<State, Body extends JsonValue> {
   readonly asksCommands?: 'always' | 'when-running'
   /** Where the native fork command must run, when the harness offers it. */
   readonly forkRunsIn?: 'source' | 'candidate'
+  /** Whether a saved handle is usable only in the process that created it. */
+  isProcessLocalResume?(resume: ResumeHandle): boolean
   /**
    * Goal calls the harness takes for a stopped conversation before it
    * resumes it (`StartInput.beforeResume`). Such a call on a stopped agent
