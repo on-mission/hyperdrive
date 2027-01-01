@@ -370,14 +370,11 @@ export const createKeeperHost = (options: KeeperHostOptions) => {
     recheckWaits,
     async releaseQueue(sessionId: SessionId): Promise<Failure | undefined> {
       const available = await ensureAgent(sessionId, true)
-      if ('refused' in available) {
-        if (available.refused.code === ephemeralConversationLost) {
-          releaseHeldQueue(sessionId)
-          return available.refused
-        }
-        throw new Error(available.refused.message, { cause: available.refused })
-      }
+      const refused = 'refused' in available ? available.refused : undefined
+      if (refused !== undefined && refused.code !== ephemeralConversationLost)
+        throw new Error(refused.message, { cause: refused })
       releaseHeldQueue(sessionId)
+      return refused
     },
     releaseHeldQueue,
     versionsInUse: () =>
