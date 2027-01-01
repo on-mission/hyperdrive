@@ -1,9 +1,22 @@
-import { expect, onTestFinished, test } from 'vitest'
-import { backgroundTurn, foregroundRead, timeSlice } from '../time-slice.js'
+import { afterEach, beforeEach, expect, onTestFinished, test } from 'vitest'
+import {
+  backgroundTurn,
+  foregroundRead,
+  setClock,
+  timeSlice
+} from '../time-slice.js'
+
+// A fake clock: work advances it instead of spinning the CPU, so the budgets
+// are the same on every run and under any machine load.
+let virtual = 0
+beforeEach(() => {
+  virtual = 0
+  setClock(() => virtual)
+})
+afterEach(() => setClock())
 
 const work = (ms: number) => {
-  const from = performance.now()
-  while (performance.now() - from < ms);
+  virtual += ms
 }
 
 /** Runs until the test ends, counting what it finished. */
@@ -99,7 +112,11 @@ test('waiting for someone else does not use up the priority of a read', async ()
   const { turn, away } = foregroundRead()
   const before = job.units
   const back = away()
-  await new Promise(resolve => setTimeout(resolve, 250))
+  // 250 ms of waiting, in small steps while background work runs.
+  for (let step = 0; step < 50; step++) {
+    virtual += 5
+    await new Promise(resolve => setImmediate(resolve))
+  }
   // The wait itself holds nothing up.
   expect(job.units - before).toBeGreaterThan(20)
   back()
@@ -116,10 +133,10 @@ test('overlapping and back-to-back reads cannot hold up background work for good
   const walk = endless(1, timeSlice())
   await backgroundTurn()
   const before = { job: job.units, walk: walk.units }
-  const until = performance.now() + 1000
+  const until = virtual + 1000
   // Every read stays well inside its own priority; together they never stop.
   const reader = async () => {
-    while (performance.now() < until) {
+    while (virtual < until) {
       const { turn } = foregroundRead()
       for (let step = 0; step < 20; step++) {
         work(1)
