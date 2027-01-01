@@ -253,6 +253,7 @@ const fixture = async (
     gateCandidate?: boolean
     memoryProviders?: string[]
     memoryOff?: boolean
+    questionsAndHelpersOff?: boolean
     captureLaunch?: (provider: string, settings: unknown, mode: string) => void
     deleteScratch?: (vendorSessionId: string) => Promise<'deleted'>
   } = {}
@@ -555,6 +556,18 @@ const fixture = async (
         ...service.support,
         vendorTools: {
           ...service.support.vendorTools,
+          ...(options.questionsAndHelpersOff
+            ? {
+                helpers:
+                  id === 'fake'
+                    ? (['leave', 'off'] as const)
+                    : (['leave'] as const),
+                questions:
+                  id === 'fake'
+                    ? (['leave', 'off'] as const)
+                    : (['leave'] as const)
+              }
+            : {}),
           ...(options.memoryProviders?.includes(id)
             ? { memory: ['leave', 'off'] as const }
             : {})
@@ -661,6 +674,11 @@ const fixture = async (
       model: 'fake-model',
       prompt: '',
       ...(options.memoryOff ? { vendorTools: { memory: 'off' as const } } : {}),
+      ...(options.questionsAndHelpersOff
+        ? {
+            vendorTools: { questions: 'off' as const, helpers: 'off' as const }
+          }
+        : {}),
       ...(options.holdTool
         ? { hostTools: ['test'] }
         : options.variants
@@ -3379,6 +3397,35 @@ contractTest.each([false, true])(
       {
         memoryOff: true,
         memoryProviders: supported ? ['fake', 'other'] : ['fake']
+      }
+    )
+  }
+)
+
+contractTest(
+  'switch launches a leave-only target with inherited question and helper settings',
+  async () => {
+    const launches: unknown[] = []
+    await fixture(
+      async ({ manager, turn }) => {
+        await turn('first')
+        await move(manager, 'other')
+        expect(await manager.getSession(parent)).toMatchObject({
+          provider: 'other',
+          vendorTools: { questions: 'off', helpers: 'off' }
+        })
+        expect(launches).toContainEqual(
+          expect.objectContaining({
+            vendorTools: { questions: 'off', helpers: 'off' }
+          })
+        )
+        await turn('after switch')
+      },
+      {
+        questionsAndHelpersOff: true,
+        captureLaunch: (provider, settings) => {
+          if (provider === 'other') launches.push(settings)
+        }
       }
     )
   }

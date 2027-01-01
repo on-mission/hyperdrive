@@ -161,3 +161,24 @@ test.each([
   })
   expect(workerEnvironment()).toMatchObject({ PATH: process.env['PATH'] })
 })
+
+test('inherited question and helper settings leave Cursor startup unchanged', () => {
+  const provider = cursor({ clientName: 'Caller', dataDirectory: '/tmp/x' })
+  const input = {
+    nodeBinary: process.execPath,
+    folder: '/work',
+    sessionId: 'session' as SessionId,
+    incarnation,
+    settings,
+    tools,
+    mode: 'new' as const
+  }
+  const inherited = {
+    ...input,
+    settings: { ...settings, vendorTools: { questions: 'off', helpers: 'off' } }
+  }
+  expect(cursorLaunch(inherited)).toEqual(cursorLaunch(input))
+  expect(provider.agent.fold.initial(inherited).out).toEqual(
+    provider.agent.fold.initial(input).out
+  )
+})
