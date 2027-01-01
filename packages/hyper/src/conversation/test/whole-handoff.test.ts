@@ -321,7 +321,7 @@ test('a long log is not held while its handoff is written', async () => {
   const text = await wholeHandoff(reads, view, name)
   expect(text).toContain(` agent: answer ${turns}\n`)
   expect(text?.match(/^Result: /gm)).toHaveLength(10)
-  expect(text).toContain('[truncated]')
+  expect(text).toContain('… [523,788 characters truncated]')
   // The log is about 300 MB.
   expect(most).toBeLessThan(20 * megabyte)
 })

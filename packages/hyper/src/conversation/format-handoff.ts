@@ -65,6 +65,8 @@ export type HandoffPart =
               arguments: string
               result?: JsonValue | undefined
               position: number
+              argumentsOmitted?: number | undefined
+              resultOmitted?: number | undefined
             }
           | undefined
       }[]
@@ -160,19 +162,8 @@ export const formatHandoffInSteps = function* (
       )
   }
   if (callerSummary === undefined || parts.length > 0) lines.push('[Turns]')
-  const clip = (value: string, limit: number) => {
-    if (value.length <= limit) return value
-    const chars: string[] = []
-    for (const char of value) {
-      chars.push(char)
-      if (chars.length > limit) break
-    }
-    if (chars.length <= limit) return value
-    if (limit < 2) return limit === 1 ? '…' : ''
-    return `${chars.slice(0, limit - 2).join('')} …`
-  }
   const messageText = (message: HandoffText) => {
-    const text = clip(message.text, messageChars)
+    const text = marked(clipText(message.text, messageChars))
     return withImageReferences(text, message.images)
   }
   let index = 0
@@ -206,7 +197,7 @@ export const formatHandoffInSteps = function* (
       }
       if (part.final !== null)
         lines.push(
-          `${first ? part.id : '  '} agent: ${clip(part.final.text, answerChars)}`
+          `${first ? part.id : '  '} agent: ${marked(clipText(part.final.text, answerChars))}`
         )
     } else {
       flush()
@@ -233,12 +224,10 @@ export const formatHandoffInSteps = function* (
   }
   flush()
   const toolCount = limits.recentToolCalls ?? defaults.recentToolCalls
-  const recent: {
-    name: string
-    arguments: string
-    result?: JsonValue | undefined
-    position: number
-  }[] = []
+  type Tool = NonNullable<
+    Extract<HandoffPart, { kind: 'turn' }>['tools']
+  >[number]
+  const recent: ({ name: string } & NonNullable<Tool['details']>)[] = []
   if (toolCount > 0) {
     for (const turn of turns) {
       for (const tool of turn.tools ?? []) {
@@ -265,8 +254,8 @@ export const formatHandoffInSteps = function* (
       lines.push(
         '',
         call.name,
-        `Arguments: ${clipTool(call.arguments, limits.toolArgsChars ?? defaults.toolArgsChars)}`,
-        `Result: ${call.result === undefined ? 'No result recorded.' : clipTool(call.result, limits.toolResultChars ?? defaults.toolResultChars)}`
+        `Arguments: ${marked(clipText(call.arguments, limits.toolArgsChars ?? defaults.toolArgsChars), call.argumentsOmitted)}`,
+        `Result: ${call.result === undefined ? 'No result recorded.' : marked(clipTool(call.result, limits.toolResultChars ?? defaults.toolResultChars), call.resultOmitted)}`
       )
     }
   }
@@ -287,11 +276,24 @@ export const formatHandoff = (
   options?: Parameters<typeof formatHandoffInSteps>[1]
 ) => finishWork(formatHandoffInSteps(parts, options, false))
 
-/** Encode only the prefix that can fit in a tool's result budget. */
+/** Serialize in pieces so counting a clipped JSON result holds only its kept prefix. */
 function* jsonPieces(value: JsonValue): Generator<string> {
   if (typeof value === 'string') {
     yield '"'
-    for (const char of value) yield JSON.stringify(char).slice(1, -1)
+    for (let start = 0; start < value.length; ) {
+      let end = Math.min(start + 4096, value.length)
+      const lead = value.charCodeAt(end - 1)
+      const trail = value.charCodeAt(end)
+      if (
+        lead >= 0xd800 &&
+        lead <= 0xdbff &&
+        trail >= 0xdc00 &&
+        trail <= 0xdfff
+      )
+        end++
+      yield JSON.stringify(value.slice(start, end)).slice(1, -1)
+      start = end
+    }
     yield '"'
   } else if (Array.isArray(value)) {
     yield '['
@@ -315,22 +317,46 @@ function* jsonPieces(value: JsonValue): Generator<string> {
   } else yield JSON.stringify(value)
 }
 
-export const clipTool = (value: JsonValue, limit: number): string => {
-  const marker = '[truncated]'
-  const cut = (text: string) => {
-    let end = Math.max(0, limit - marker.length)
-    const tail = text.charCodeAt(end - 1)
-    if (tail >= 0xd800 && tail <= 0xdbff) end--
-    // Copy the prefix so a small handoff cannot retain a large source string.
-    return Array.from(text.slice(0, end)).join('') + marker
+type Clipped = { text: string; omitted: number }
+
+const clipText = (text: string, limit: number): Clipped => {
+  if (text.length <= limit) return { text, omitted: 0 }
+  const pairs = /[\uD800-\uDBFF][\uDC00-\uDFFF]/g
+  let count = text.length
+  let end = Math.max(0, Math.floor(limit))
+  for (const pair of text.matchAll(pairs)) {
+    count--
+    if (pair.index < end) end++
   }
-  if (typeof value === 'string')
-    return value.length <= limit ? value : cut(value)
-  if (limit === Infinity) return JSON.stringify(value)
-  let text = ''
+  if (count <= limit) return { text, omitted: 0 }
+  // Copy the prefix so a small handoff cannot retain a large source string.
+  return {
+    text: Array.from(text.slice(0, end)).join(''),
+    omitted: count - Math.max(0, Math.floor(limit))
+  }
+}
+
+const marked = ({ text, omitted }: Clipped, alreadyOmitted = 0): string => {
+  const count = omitted + alreadyOmitted
+  return count === 0
+    ? text
+    : `${text}… [${count.toLocaleString('en-US')} characters truncated]`
+}
+
+export const clipTool = (value: JsonValue, limit: number): Clipped => {
+  if (typeof value === 'string') return clipText(value, limit)
+  if (limit === Infinity) return { text: JSON.stringify(value), omitted: 0 }
+  const kept: string[] = []
+  let remaining = limit
+  let omitted = 0
   for (const piece of jsonPieces(value)) {
-    text += piece
-    if (text.length > limit) return cut(text)
+    const clip = clipText(piece, remaining)
+    if (clip.text.length > 0) {
+      kept.push(clip.text)
+      if (clip.omitted > 0) remaining = 0
+      else for (const _char of clip.text) remaining--
+    }
+    omitted += clip.omitted
   }
-  return text
+  return { text: kept.join(''), omitted }
 }

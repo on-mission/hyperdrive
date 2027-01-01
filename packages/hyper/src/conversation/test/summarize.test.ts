@@ -109,7 +109,7 @@ test('a summarizer that has not seen the turns gets them as a handoff would carr
     'binding'
   )
   expect(finishWork(summarizerTextInSteps(plan.collapsedParts))).toBe(
-    `[Turns]\nT1 user: ${user.slice(0, 1498)} …\n   agent: ${assistant.slice(0, 2998)} …`
+    `[Turns]\nT1 user: ${user.slice(0, 1500)}… [88,500 characters truncated]\n   agent: ${assistant.slice(0, 3000)}… [102,000 characters truncated]`
   )
   // A summarizer function still gets every turn whole.
   expect(formatSlice(plan.slice)).toContain(user)

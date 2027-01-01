@@ -470,22 +470,27 @@ const handoffAt = async (
     {
       const opened = await toolAt(started)
       if (opened?.type !== 'tool.started') continue
+      const args = clipTool(opened.input, defaultHandoffLimits.toolArgsChars)
       tool = {
         name: opened.name,
         details: {
-          arguments: clipTool(opened.input, defaultHandoffLimits.toolArgsChars),
+          arguments: args.text,
+          argumentsOmitted: args.omitted,
           position
         }
       }
     }
     const ended = completed === undefined ? undefined : await toolAt(completed)
-    if (ended?.type === 'tool.completed')
-      tool.details.result = clipTool(
+    if (ended?.type === 'tool.completed') {
+      const result = clipTool(
         ended.output === '' && ended.structured !== undefined
           ? ended.structured
           : ended.output,
         defaultHandoffLimits.toolResultChars
       )
+      tool.details.result = result.text
+      tool.details.resultOmitted = result.omitted
+    }
     toolParts.get(turn)?.push(tool)
   }
 
