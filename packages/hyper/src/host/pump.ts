@@ -1717,7 +1717,17 @@ export const pump = async <
             activeTurnId !== null)
         ) {
           const delivery = deliveryOf(entry)
-          if (delivery !== 'not-written') await recordResult(entry, delivery)
+          if (
+            delivery !== 'not-written' ||
+            (recoveringPrompts.has(entry.id) &&
+              entry.unsubmitted === true &&
+              entry.result === undefined &&
+              entry.writes.every((action, index) => {
+                const id = actionId(entry, index, action)
+                return !notes.has(id) && !submitted.has(id)
+              }))
+          )
+            await recordResult(entry, delivery)
           continue
         }
         await writeCommand(entry, true, held)
@@ -2018,7 +2028,15 @@ export const pump = async <
         activeTimers().length > 0 ||
         input.hasPendingHostOperations?.() === true ||
         (await ledger?.commands())?.some(
-          entry => entry.result?.refused === undefined
+          // A standalone prompt with a proven unwritten result can be
+          // retried under its existing ID without preserving a receipt.
+          entry =>
+            entry.result?.refused === undefined &&
+            !(
+              entry.command.type === 'prompt' &&
+              entry.unsubmitted === true &&
+              entry.result?.delivery === 'not-written'
+            )
         ) === true ||
         [...sends].some(
           ([id, send]) =>

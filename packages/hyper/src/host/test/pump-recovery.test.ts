@@ -35,6 +35,7 @@ const host = (
     effects?: Partial<PumpEffects<null>>
     epoch?: number
     queueHeld?: () => boolean
+    recoverPromptReceiptsOnly?: boolean
     onReady?: () => void
     deferredCommands?: NonNullable<
       Parameters<typeof pump>[0]['deferredCommands']
@@ -64,6 +65,7 @@ const host = (
       finalizedItems: new Set()
     },
     keeper: input.port ?? keeper.connect(),
+    recoverPromptReceiptsOnly: input.recoverPromptReceiptsOnly === true,
     epoch: input.epoch ?? 1,
     agent: input.agent ?? {
       ...fakeProvider().agent,
@@ -256,6 +258,53 @@ test('Stop during reattach replay keeps a saved prompt unwritten and retryable',
     )
   } finally {
     resume.resolve()
+    await session.stop()
+  }
+})
+
+test('an unwritten startup prompt remains retryable without retaining later Keeper receipts', async () => {
+  const keeper = new FakeKeeper()
+  const ledger = new MemorySessionLedger()
+  const prompt = {
+    id: 'never-retried',
+    command: { type: 'prompt', text: 'saved prompt' },
+    owningTurnId: null,
+    writes: encoded,
+    unsubmitted: true
+  } as const
+  await ledger.saveCommand(prompt)
+  const ready = Promise.withResolvers<void>()
+  const port = keeper.connect()
+  const ack = vi.fn(port.ack)
+  const session = host(keeper, {
+    ledger,
+    port: { ...port, ack },
+    recoverPromptReceiptsOnly: true,
+    onReady: ready.resolve
+  })
+  const settle = (turn: string) => {
+    keeper.inbound(line({ type: 'start', turn }))
+    keeper.inbound(line({ type: 'end', turn, settled: true }))
+  }
+  const floor = () => ack.mock.calls.at(-1)?.[1].opIdFloor ?? 0
+  try {
+    await ready.promise
+    settle('first')
+    settle('second')
+    await vi.waitFor(() => expect(floor()).toBeGreaterThan(0), {
+      timeout: 2_000
+    })
+    const previous = floor()
+    settle('third')
+    await vi.waitFor(() => expect(floor()).toBeGreaterThan(previous))
+    expect(await ledger.getCommand(prompt.id)).toMatchObject({
+      id: prompt.id,
+      command: prompt.command,
+      unsubmitted: true,
+      result: { delivery: 'not-written' }
+    })
+    expect(keeper.calls.filter(call => call.type === 'write')).toEqual([])
+  } finally {
     await session.stop()
   }
 })
