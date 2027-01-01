@@ -162,8 +162,10 @@ export const formatHandoffInSteps = function* (
       )
   }
   if (callerSummary === undefined || parts.length > 0) lines.push('[Turns]')
-  const messageText = (message: HandoffText) => {
-    const text = marked(clipText(message.text, messageChars))
+  function* messageText(message: HandoffText) {
+    const text = marked(
+      yield* clipText(message.text, messageChars, cooperative)
+    )
     return withImageReferences(text, message.images)
   }
   let index = 0
@@ -192,12 +194,14 @@ export const formatHandoffInSteps = function* (
       let first = true
       for (const message of part.messages) {
         if (cooperative) yield
-        lines.push(`${first ? part.id : '  '} user: ${messageText(message)}`)
+        lines.push(
+          `${first ? part.id : '  '} user: ${yield* messageText(message)}`
+        )
         first = false
       }
       if (part.final !== null)
         lines.push(
-          `${first ? part.id : '  '} agent: ${marked(clipText(part.final.text, answerChars))}`
+          `${first ? part.id : '  '} agent: ${marked(yield* clipText(part.final.text, answerChars, cooperative))}`
         )
     } else {
       flush()
@@ -218,7 +222,8 @@ export const formatHandoffInSteps = function* (
       } else
         for (const item of part.items) {
           if (cooperative) yield
-          if (item.kind === 'message') lines.push(`user: ${messageText(item)}`)
+          if (item.kind === 'message')
+            lines.push(`user: ${yield* messageText(item)}`)
         }
     }
   }
@@ -254,8 +259,8 @@ export const formatHandoffInSteps = function* (
       lines.push(
         '',
         call.name,
-        `Arguments: ${marked(clipText(call.arguments, limits.toolArgsChars ?? defaults.toolArgsChars), call.argumentsOmitted)}`,
-        `Result: ${call.result === undefined ? 'No result recorded.' : marked(clipTool(call.result, limits.toolResultChars ?? defaults.toolResultChars), call.resultOmitted)}`
+        `Arguments: ${marked(yield* clipText(call.arguments, limits.toolArgsChars ?? defaults.toolArgsChars, cooperative), call.argumentsOmitted)}`,
+        `Result: ${call.result === undefined ? 'No result recorded.' : marked(yield* clipToolInSteps(call.result, limits.toolResultChars ?? defaults.toolResultChars, cooperative), call.resultOmitted)}`
       )
     }
   }
@@ -319,14 +324,26 @@ function* jsonPieces(value: JsonValue): Generator<string> {
 
 type Clipped = { text: string; omitted: number }
 
-const clipText = (text: string, limit: number): Clipped => {
+function* clipText(
+  text: string,
+  limit: number,
+  cooperative: boolean
+): Generator<void, Clipped> {
   if (text.length <= limit) return { text, omitted: 0 }
-  const pairs = /[\uD800-\uDBFF][\uDC00-\uDFFF]/g
   let count = text.length
   let end = Math.max(0, Math.floor(limit))
-  for (const pair of text.matchAll(pairs)) {
-    count--
-    if (pair.index < end) end++
+  for (let at = 0; at < text.length; ) {
+    const through = Math.min(at + 4096, text.length)
+    for (; at < through; at++) {
+      const lead = text.charCodeAt(at)
+      if (lead < 0xd800 || lead > 0xdbff) continue
+      const trail = text.charCodeAt(at + 1)
+      if (!(trail >= 0xdc00 && trail <= 0xdfff)) continue
+      count--
+      if (at < end) end++
+      at++
+    }
+    if (cooperative && at < text.length) yield
   }
   if (count <= limit) return { text, omitted: 0 }
   // Copy the prefix so a small handoff cannot retain a large source string.
@@ -343,18 +360,26 @@ const marked = ({ text, omitted }: Clipped, alreadyOmitted = 0): string => {
     : `${text}… [${count.toLocaleString('en-US')} characters truncated]`
 }
 
-export const clipTool = (value: JsonValue, limit: number): Clipped => {
-  if (typeof value === 'string') return clipText(value, limit)
-  if (limit === Infinity) return { text: JSON.stringify(value), omitted: 0 }
+export function* clipToolInSteps(
+  value: JsonValue,
+  limit: number,
+  cooperative = true
+): Generator<void, Clipped> {
+  if (typeof value === 'string')
+    return yield* clipText(value, limit, cooperative)
+  if (limit === Infinity && !cooperative)
+    return { text: JSON.stringify(value), omitted: 0 }
   const kept: string[] = []
   let remaining = limit
   let omitted = 0
   for (const piece of jsonPieces(value)) {
-    const clip = clipText(piece, remaining)
+    if (cooperative) yield
+    const clip = yield* clipText(piece, remaining, cooperative)
     if (clip.text.length > 0) {
       kept.push(clip.text)
       if (clip.omitted > 0) remaining = 0
-      else for (const _char of clip.text) remaining--
+      else if (remaining !== Infinity)
+        for (const _char of clip.text) remaining--
     }
     omitted += clip.omitted
   }

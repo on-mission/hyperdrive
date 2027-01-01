@@ -7,7 +7,7 @@ import type { createKeeperHost } from '../host/host.js'
 import type { HistoryCursor } from '../host/session-store.js'
 import { type ActiveStart, activeParts, lastMark } from './active.js'
 import {
-  clipTool,
+  clipToolInSteps,
   defaultHandoffLimits,
   formatHandoffInSteps,
   type HandoffPart
@@ -470,7 +470,10 @@ const handoffAt = async (
     {
       const opened = await toolAt(started)
       if (opened?.type !== 'tool.started') continue
-      const args = clipTool(opened.input, defaultHandoffLimits.toolArgsChars)
+      const args = await finishWorkInSlices(
+        clipToolInSteps(opened.input, defaultHandoffLimits.toolArgsChars),
+        budget
+      )
       tool = {
         name: opened.name,
         details: {
@@ -482,11 +485,14 @@ const handoffAt = async (
     }
     const ended = completed === undefined ? undefined : await toolAt(completed)
     if (ended?.type === 'tool.completed') {
-      const result = clipTool(
-        ended.output === '' && ended.structured !== undefined
-          ? ended.structured
-          : ended.output,
-        defaultHandoffLimits.toolResultChars
+      const result = await finishWorkInSlices(
+        clipToolInSteps(
+          ended.output === '' && ended.structured !== undefined
+            ? ended.structured
+            : ended.output,
+          defaultHandoffLimits.toolResultChars
+        ),
+        budget
       )
       tool.details.result = result.text
       tool.details.resultOmitted = result.omitted
