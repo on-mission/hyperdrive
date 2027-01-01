@@ -138,6 +138,11 @@ if (process.argv[2] === 'conversations' && process.argv[3] === 'clean') {
     document([header, columns, row(id), '', footer]);
     process.exit(0);
   }
+  if (process.argv.includes('--yes') && mode === 'slow-delete') {
+    require('node:child_process').execFileSync('/bin/sleep', ['0.2']);
+    fs.appendFileSync(log, 'deleted ' + id + '\\n');
+    process.exit(0);
+  }
   if (process.argv.includes('--yes') && mode === 'delete-fails') {
     process.stderr.write('1 error(s) occurred during delete');
     process.exit(1);
@@ -321,11 +326,11 @@ test('a status answer is kept when deleting its probe session fails', async () =
     kind: 'installed',
     signIn: { kind: 'signed-in' }
   })
-  expect(lines().some(line => line.startsWith('conversations clean --yes'))).toBe(
-    true
-  )
+  expect(
+    lines().some(line => line.startsWith('conversations clean --yes'))
+  ).toBe(true)
   expect(reports).toEqual([
-    'hyper antigravity: diagnostic: probe cleanup: 1 error(s) occurred during delete'
+    expect.stringContaining('1 error(s) occurred during delete')
   ])
 })
 
@@ -334,8 +339,38 @@ test('a catalogue answer is kept when deleting its probe session fails', async (
   const catalogue = await service.models.catalogue({ signal: signal() })
   expect(catalogue.models.map(model => model.id)).toEqual(['gemini-4-carbon'])
   expect(reports).toEqual([
-    'hyper antigravity: diagnostic: probe cleanup: 1 error(s) occurred during delete'
+    expect.stringContaining('1 error(s) occurred during delete')
   ])
+})
+
+test('two catalogue reads at once share one probe and one cleanup', async () => {
+  const { service, lines } = await open('signed-in', false, 4)
+  const [first, second] = await Promise.all([
+    service.models.catalogue({ signal: signal(), refresh: true }),
+    service.models.catalogue({ signal: signal() })
+  ])
+  expect(first.models.map(model => model.id)).toEqual(['gemini-4-carbon'])
+  expect(second).toBe(first)
+  expect(lines().filter(line => line.startsWith('acp'))).toHaveLength(1)
+  expect(
+    lines().filter(line => line.startsWith('conversations clean --yes'))
+  ).toHaveLength(1)
+})
+
+test('cleanups in one process run one at a time', async () => {
+  const { service, lines } = await open('slow-delete', false, 4)
+  await Promise.all([
+    service.account.read(signal()),
+    service.models.catalogue({ signal: signal(), refresh: true })
+  ])
+  const steps = lines().filter(
+    line =>
+      line.startsWith('conversations clean --yes') ||
+      line.startsWith('deleted ')
+  )
+  expect(
+    steps.map(line => (line.startsWith('deleted ') ? 'deleted' : 'clean'))
+  ).toEqual(['clean', 'deleted', 'clean', 'deleted'])
 })
 
 test('a limits failure is kept when cleanup also fails', async () => {

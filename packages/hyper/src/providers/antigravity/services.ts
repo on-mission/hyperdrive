@@ -301,10 +301,15 @@ export const createAntigravityServices = (
     vendorSessionId: string
   ) => {
     const result = await runClean(path, env, ['--yes', vendorSessionId])
-    if (result.status !== 0)
-      throw new Error(
-        result.stderr.trim() || 'Antigravity did not confirm scratch deletion.'
-      )
+    if (result.status !== 0) {
+      // agy's own output, as it printed it: a failure names its cause here.
+      const output = [result.stderr, result.stdout]
+        .map(text => text.trimEnd())
+        .filter(text => text !== '')
+        .join('\n')
+      const head = `Antigravity did not delete the scratch conversation (exit ${result.status ?? 'none'}).`
+      throw new Error(output === '' ? head : `${head}\n${output}`)
+    }
   }
   /**
    * `session/new` leaves a conversation file behind. `session/close` does
@@ -336,6 +341,16 @@ export const createAntigravityServices = (
       ? error.message
       : 'Antigravity probe failed.'
   /**
+   * Every cleanup in this process shares one agy store. Each one runs alone,
+   * so two probes never dry-run or delete at the same moment.
+   */
+  let cleanupTurn: Promise<unknown> = Promise.resolve()
+  const oneCleanup = <T>(task: () => Promise<T>): Promise<T> => {
+    const turn = cleanupTurn.then(task, task)
+    cleanupTurn = turn.catch(() => undefined)
+    return turn
+  }
+  /**
    * Cleanup never changes the probe's answer. A failed release or scratch
    * deletion is a diagnostic, and the probe keeps its own result or error.
    */
@@ -357,11 +372,13 @@ export const createAntigravityServices = (
     }
     if (sessionId !== null) {
       try {
-        await discardEmptyProbe(
-          sessionId,
-          launch.executable,
-          launch.env,
-          launch.home
+        await oneCleanup(() =>
+          discardEmptyProbe(
+            sessionId,
+            launch.executable,
+            launch.env,
+            launch.home
+          )
         )
       } catch (error) {
         cleanups.push(error)
@@ -534,18 +551,31 @@ export const createAntigravityServices = (
     return finishProbe(connection, sessionId, launch, outcome)
   }
   let catalogueValue: Awaited<ReturnType<typeof readCatalogue>> | undefined
+  let catalogueInFlight:
+    | Promise<Awaited<ReturnType<typeof readCatalogue>>>
+    | undefined
   let catalogueGeneration = 0
   const catalogue = (options: { refresh?: boolean; signal: AbortSignal }) => {
     if (options.refresh === true) catalogueGeneration++
     if (options?.refresh !== true && catalogueValue !== undefined)
       return Promise.resolve(catalogueValue)
+    // A read already in flight answers a plain read too: two probes at
+    // once would make the same scratch conversation twice.
+    if (options?.refresh !== true && catalogueInFlight !== undefined)
+      return catalogueInFlight
     const generation = ++catalogueGeneration
-    return track(
+    const read = track(
       readCatalogue(options.signal).then(value => {
         if (generation === catalogueGeneration) catalogueValue = value
         return value
       })
     )
+    catalogueInFlight = read
+    const clear = () => {
+      if (catalogueInFlight === read) catalogueInFlight = undefined
+    }
+    read.then(clear, clear)
+    return read
   }
   const deleteScratch: NonNullable<HarnessProvider['deleteScratch']> = async ({
     vendorSessionId,
@@ -553,18 +583,20 @@ export const createAntigravityServices = (
   }) => {
     if (!scratchIdPattern.test(vendorSessionId))
       throw new Error('Antigravity did not identify the scratch conversation.')
-    const path = getExecutable()
-    const profile = captureProfile()
-    if (!(await cleanIsSupported(path, profile.env))) return 'skipped'
-    requireExactPreview(
-      await runClean(path, profile.env, ['--dry-run', vendorSessionId]),
-      vendorSessionId
-    )
-    await preserveUsage(
-      await scratchUsage(vendorSessionId, profile.env, profile.home)
-    )
-    await finishClean(path, profile.env, vendorSessionId)
-    return 'deleted'
+    return oneCleanup(async () => {
+      const path = getExecutable()
+      const profile = captureProfile()
+      if (!(await cleanIsSupported(path, profile.env))) return 'skipped'
+      requireExactPreview(
+        await runClean(path, profile.env, ['--dry-run', vendorSessionId]),
+        vendorSessionId
+      )
+      await preserveUsage(
+        await scratchUsage(vendorSessionId, profile.env, profile.home)
+      )
+      await finishClean(path, profile.env, vendorSessionId)
+      return 'deleted' as const
+    })
   }
 
   const signIn = createAntigravitySignIn({
