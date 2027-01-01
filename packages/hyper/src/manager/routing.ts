@@ -1946,7 +1946,14 @@ export const createRouting = (options: {
       const result = (await releaseStopHold(
         sessionId,
         commandId,
-        options.host.releaseQueue
+        async session => {
+          const lost = await options.host.releaseQueue(session)
+          if (lost !== undefined)
+            failEphemeralQueue(
+              session,
+              failureFields(operationFailure(lost, { sessionId }))
+            )
+        }
       ))
         ? 'released'
         : 'idle'

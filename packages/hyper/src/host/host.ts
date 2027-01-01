@@ -24,6 +24,7 @@ import {
   type HostHooks,
   type LiveAgent
 } from './agent/live.js'
+import { ephemeralConversationLost } from './agent/missing-resume.js'
 import { createKeeperProcesses } from './agent/process.js'
 import { createAllSessions } from './all-sessions.js'
 import { createAbandonReplacement } from './change/abandon-replacement.js'
@@ -367,10 +368,15 @@ export const createKeeperHost = (options: KeeperHostOptions) => {
       recheckWaits(sessionId)
     },
     recheckWaits,
-    async releaseQueue(sessionId: SessionId): Promise<void> {
+    async releaseQueue(sessionId: SessionId): Promise<Failure | undefined> {
       const available = await ensureAgent(sessionId, true)
-      if ('refused' in available)
+      if ('refused' in available) {
+        if (available.refused.code === ephemeralConversationLost) {
+          releaseHeldQueue(sessionId)
+          return available.refused
+        }
         throw new Error(available.refused.message, { cause: available.refused })
+      }
       releaseHeldQueue(sessionId)
     },
     releaseHeldQueue,
