@@ -806,19 +806,23 @@ test
         })
         return rows
       }
-      expect(await readCompactions()).toEqual(
-        scenario === 'dead-agent'
-          ? [expect.stringMatching(/^event-/), 'interrupted']
-          : [expect.stringMatching(/^event-/)]
-      )
       if (scenario === 'dead-agent') {
-        expect(problems()).toEqual([])
-        expect(await manager.getSession(input)).toMatchObject({
-          state: 'idle',
-          activeTurnId: null
+        await vi.waitFor(async () => {
+          expect(await manager?.getSession(input)).toMatchObject({
+            state: 'idle',
+            activeTurnId: null
+          })
+          expect(await readCompactions()).toEqual([
+            expect.stringMatching(/^event-/),
+            'interrupted'
+          ])
         })
+        expect(problems()).toEqual([])
         return
       }
+      expect(await readCompactions()).toEqual([
+        expect.stringMatching(/^event-/)
+      ])
 
       const reopened = manager
       const released = Promise.withResolvers<string>()
