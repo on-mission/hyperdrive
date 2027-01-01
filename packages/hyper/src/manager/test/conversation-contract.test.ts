@@ -2365,15 +2365,18 @@ contractTest('4.12 restoreTo', async () => {
           ...parent,
           prompt: 'after restart'
         })
-        const handoffs = (await entries()).filter(
-          entry => entry.type === 'session.handoff'
-        )
-        expect(handoffs).toHaveLength(0)
-        const messages = (await entries()).filter(
-          entry => entry.type === 'message.user'
-        )
-        expect(messages.at(-1)).toMatchObject({ text: 'after restart' })
-        expect(messages.some(entry => entry.kind === 'system')).toBe(false)
+        await vi.waitFor(async () => {
+          const history = await entries()
+          const handoffs = history.filter(
+            entry => entry.type === 'session.handoff'
+          )
+          expect(handoffs).toHaveLength(0)
+          const messages = history.filter(
+            entry => entry.type === 'message.user'
+          )
+          expect(messages.at(-1)).toMatchObject({ text: 'after restart' })
+          expect(messages.some(entry => entry.kind === 'system')).toBe(false)
+        })
         await vi.waitFor(async () => {
           const delivered = (await audit()).at(-1)?.command
           if (fork) expect(delivered?.text).toBe('after restart')
