@@ -254,8 +254,19 @@ const prepare = async (
     // The session store was open too, and the damage may be there.
     const whole = await isWhole(path, timeout)
     suspect.delete(path)
-    if (whole) return
-    damaged.add(path)
+    if (whole) {
+      // Whole is not enough: the file must also be this boot's. Otherwise it is
+      // built again below, and the skip is reported, not silent.
+      const source = identity(join(directory, 'session.sqlite'))
+      const usable = reopen(path, source, timeout)
+      if (usable !== undefined) {
+        usable.close()
+        return
+      }
+      report?.(
+        'The derived file is whole but not from this boot; it is built again.'
+      )
+    } else damaged.add(path)
   }
   // Windows cannot remove an open file, and elsewhere its readers would keep
   // the old one. The last of them to close clears the way.

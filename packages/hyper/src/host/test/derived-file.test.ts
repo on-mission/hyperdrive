@@ -364,3 +364,22 @@ test('damage that came from the saved copy drops the copy too', async () => {
   })
   expect(existsSync(saved)).toBe(false)
 })
+
+test('a whole file that was suspect and is from another boot is built again', async () => {
+  const { directory, path } = folder()
+  const file = await open(directory)
+  // A damage error marks the file suspect, though the file itself is whole.
+  file.failure(
+    Object.assign(new Error('database disk image is malformed'), {
+      errcode: 11
+    })
+  )
+  file.close()
+  restart(path)
+  const reports: string[] = []
+  await prepareDerivedFile(directory, 1_000, message => reports.push(message))
+  const ready = openReady(directory, 1_000)
+  expect(ready).toBeDefined()
+  ready?.close()
+  expect(reports).toHaveLength(1)
+})
