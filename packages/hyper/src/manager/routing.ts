@@ -2505,7 +2505,7 @@ export const createRouting = (options: {
     },
     parkAtOpen(sessionId: string) {
       if (queue(sessionId).queued.length > 0) {
-        if (options.catchingUp?.(sessionId)) recoveryQueues.add(sessionId)
+        recoveryQueues.add(sessionId)
         options.host.holdQueue(sessionId as SessionId)
       }
     },

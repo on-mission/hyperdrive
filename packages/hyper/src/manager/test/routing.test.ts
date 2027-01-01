@@ -8,7 +8,12 @@ import { eventId, makeEntry } from '../../events/projection.js'
 import type { LogEntry } from '../../events/schema.js'
 import type { createKeeperHost } from '../../host/host.js'
 import type { CommandEntry, CommandResult } from '../../host/ledger.js'
-import { applyQueueEntry, emptyMessageQueue } from '../../host/message-queue.js'
+import {
+  applyQueueEntry,
+  emptyMessageQueue,
+  initialObservedQueue,
+  observeQueueEntry
+} from '../../host/message-queue.js'
 import type { RequestId } from '../../keeper/record.js'
 import type { QueuedPromptFormat } from '../../providers/contract.js'
 import {
@@ -98,12 +103,17 @@ const setup = (
     releaseQueue: async () => {
       held = false
     },
-    sessionSnapshot: () => ({
-      activeTurnId,
-      agentGone,
-      savedSeq: historyRevision,
-      expected: { historyRevision }
-    }),
+    sessionSnapshot: () => {
+      const observedQueue = initialObservedQueue()
+      for (const entry of entries) observeQueueEntry(observedQueue, entry)
+      return {
+        activeTurnId,
+        agentGone,
+        savedSeq: historyRevision,
+        expected: { historyRevision },
+        summary: { observedQueue }
+      }
+    },
     questionConfirmsAnswers: () => false,
     async send(
       input: Parameters<ReturnType<typeof createKeeperHost>['send']>[0]

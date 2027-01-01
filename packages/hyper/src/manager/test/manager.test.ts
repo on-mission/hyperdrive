@@ -5878,7 +5878,9 @@ test.skipIf(keeperBinary === null)(
   30_000
 )
 
-test.skipIf(keeperBinary === null).each(['callback', 'read'] as const)(
+test
+  .skipIf(keeperBinary === null)
+  .each(['callback', 'read', 'reopen'] as const)(
   'a direct send from the catch-up %s waits behind the startup FIFO',
   async from => {
     const { base, options, bundle } = await fixture()
@@ -5892,7 +5894,7 @@ test.skipIf(keeperBinary === null).each(['callback', 'read'] as const)(
         folder: base,
         model: 'fake-model',
         prompt: 'queue report initial',
-        commandId: 'initial'
+        commandId: 'opening'
       })
       await vi.waitFor(async () =>
         expect(
@@ -5928,7 +5930,14 @@ test.skipIf(keeperBinary === null).each(['callback', 'read'] as const)(
           queue: false
         })
       ).resolves.toBe('queued')
-      pause.finish('resume')
+      if (from === 'reopen') {
+        await manager.close()
+        pause.restore()
+        manager = await createSessionManager(options)
+        void manager.send(second).then(sent.resolve, sent.reject)
+      } else {
+        pause.finish('resume')
+      }
       if (from === 'read') {
         await ready.promise
         expect((await manager.getSession(session)).catchingUp).toBeUndefined()
@@ -5937,7 +5946,7 @@ test.skipIf(keeperBinary === null).each(['callback', 'read'] as const)(
       await sent.promise
       await vi.waitFor(async () =>
         expect(await readFile(join(base, 'prompt-writes'), 'utf8')).toBe(
-          'initial\nA\nB\n'
+          'opening\nA\nB\n'
         )
       )
     } finally {
