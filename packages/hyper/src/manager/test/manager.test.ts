@@ -15,7 +15,6 @@ import { expect, inject, onTestFinished, test, vi } from 'vitest'
 import { z } from 'zod'
 import { connectSessionManager } from '../../endpoint/client.js'
 import { serveSessionManager } from '../../endpoint/server.js'
-import { makeEntry } from '../../events/projection.js'
 import type { AskEvent } from '../../events/question-answers.js'
 import type { PublicEntry } from '../../events/schema.js'
 import { TurnId } from '../../events/turn-id.js'
@@ -6239,14 +6238,18 @@ test.skipIf(keeperBinary === null)(
       const command = { type: 'prompt', text: 'queue report B' } as const
       try {
         store.appendHistory('direct-intent-B', [
-          makeEntry(session.sessionId, {
+          {
+            id: 'direct-intent-B',
+            formatVersion: 1,
+            sessionId: session.sessionId,
+            at: Date.now(),
             type: 'command',
             command: 'send',
             state: 'intent',
             commandId: 'B',
             text: command.text,
             queue: false
-          })
+          }
         ])
         await store.ledger.saveCommand({
           id: 'B',

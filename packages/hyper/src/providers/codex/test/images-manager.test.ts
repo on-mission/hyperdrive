@@ -235,8 +235,11 @@ test.skipIf(keeperBinary === null)(
       await writeFile(join(root, 'finish-first'), '')
       await writeFile(join(root, 'release-first'), '')
       await vi.waitFor(
-        async () =>
-          expect((await manager.getSession(session)).activeTurnId).toBeNull(),
+        async () => {
+          const view = await manager.getSession(session)
+          expect(view.catchingUp).toBeUndefined()
+          expect(view.activeTurnId).toBeNull()
+        },
         { timeout: 10000 }
       )
       await expect(
