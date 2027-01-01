@@ -15,6 +15,7 @@ import { expect, inject, onTestFinished, test, vi } from 'vitest'
 import { z } from 'zod'
 import { connectSessionManager } from '../../endpoint/client.js'
 import { serveSessionManager } from '../../endpoint/server.js'
+import { makeEntry } from '../../events/projection.js'
 import type { AskEvent } from '../../events/question-answers.js'
 import type { PublicEntry } from '../../events/schema.js'
 import { TurnId } from '../../events/turn-id.js'
@@ -273,6 +274,8 @@ const agent = `
         writeFileSync('answer-entered', id);
         return;
       }
+      if (command.request === 'in-turn-question')
+        appendFileSync('text-question-replies', JSON.stringify(command.reply) + '\\n');
       if (command.request === 'three-question') {
         appendFileSync('question-replies', JSON.stringify(command.reply) + '\\n');
         say({ type: 'raw', text: 'answered-three' });
@@ -6104,6 +6107,195 @@ test.skipIf(keeperBinary === null)(
       await applied
       expect(await readFile(join(base, 'goal-writes'), 'utf8')).toBe(
         'set-after-replay\n'
+      )
+    } finally {
+      pause?.finish('resume')
+      pause?.restore()
+      await manager.close()
+    }
+  },
+  30_000
+)
+
+test
+  .skipIf(keeperBinary === null)
+  .each(['during replay', 'before detach'] as const)(
+  'a ready text reply bypasses prompts queued %s',
+  async queuedWhen => {
+    const { base, options, bundle } = await fixture()
+    const configured = {
+      ...options,
+      providers: [
+        { ...bundle, support: { ...bundle.support, questions: askingSupport } }
+      ]
+    }
+    const session = { sessionId: 'replay-text-reply' }
+    const prompt = {
+      ...session,
+      commandId: 'waiting',
+      prompt: 'queue report waiting'
+    }
+    let manager = await createSessionManager(configured)
+    let pause: ReturnType<typeof pauseStartupReplay> | undefined
+    try {
+      await manager.startSession({
+        ...session,
+        provider: bundle.id,
+        folder: base,
+        model: 'fake-model',
+        prompt: 'ask in turn',
+        commandId: 'opening'
+      })
+      await vi.waitFor(async () =>
+        expect((await manager.getSession(session)).pendingQuestionId).toBe(
+          'in-turn-question'
+        )
+      )
+      if (queuedWhen === 'before detach')
+        await expect(manager.send(prompt)).resolves.toBe('queued')
+      await manager.detach()
+      pause = pauseStartupReplay(session.sessionId)
+      const ready = Promise.withResolvers<void>()
+      manager = await createSessionManager({
+        ...configured,
+        onCaughtUp: () => ready.resolve()
+      })
+      await pause.entered
+      if (queuedWhen === 'during replay')
+        await expect(manager.send({ ...prompt, queue: false })).resolves.toBe(
+          'queued'
+        )
+      pause.finish('resume')
+      await ready.promise
+      expect(await manager.getSession(session)).toMatchObject({
+        pendingQuestionId: 'in-turn-question'
+      })
+      expect((await manager.getSession(session)).catchingUp).toBeUndefined()
+      expect(await readFile(join(base, 'prompt-writes'), 'utf8')).toBe(
+        'opening\n'
+      )
+      const reply = {
+        ...session,
+        commandId: 'text-reply',
+        prompt: 'yes',
+        queue: false
+      }
+      await expect(manager.send(reply)).resolves.toBe('answered')
+      await expect(manager.send(reply)).resolves.toBe('answered')
+      await vi.waitFor(async () =>
+        expect(await readFile(join(base, 'prompt-writes'), 'utf8')).toBe(
+          'opening\nwaiting\n'
+        )
+      )
+      expect(
+        (await readFile(join(base, 'text-question-replies'), 'utf8'))
+          .trim()
+          .split('\n')
+      ).toHaveLength(1)
+    } finally {
+      pause?.finish('resume')
+      pause?.restore()
+      await manager.close()
+    }
+  },
+  30_000
+)
+
+test.skipIf(keeperBinary === null)(
+  'a saved unsubmitted prompt joins the startup FIFO under its original Keeper command',
+  async () => {
+    const { base, options, bundle } = await fixture()
+    const configured = {
+      ...options,
+      providers: [
+        {
+          ...bundle,
+          support: {
+            ...bundle.support,
+            queuedPromptFormat: 'content-blocks' as const
+          }
+        }
+      ]
+    }
+    const session = { sessionId: 'replay-retry-owner' }
+    let manager = await createSessionManager(configured)
+    let pause: ReturnType<typeof pauseStartupReplay> | undefined
+    try {
+      await manager.startSession({
+        ...session,
+        provider: bundle.id,
+        folder: base,
+        model: 'fake-model',
+        prompt: 'finishes on its own',
+        commandId: 'opening'
+      })
+      await vi.waitFor(async () =>
+        expect((await manager.getSession(session)).activeTurnId).toBe('opening')
+      )
+      await manager.detach()
+      const store = DurableSessionStore.open(
+        join(options.dataDirectory, 'sessions', session.sessionId)
+      )
+      const command = { type: 'prompt', text: 'queue report B' } as const
+      try {
+        store.appendHistory('direct-intent-B', [
+          makeEntry(session.sessionId, {
+            type: 'command',
+            command: 'send',
+            state: 'intent',
+            commandId: 'B',
+            text: command.text,
+            queue: false
+          })
+        ])
+        await store.ledger.saveCommand({
+          id: 'B',
+          command,
+          owningTurnId: null,
+          unsubmitted: true,
+          writes: [
+            {
+              connection: stdio,
+              bytes: Buffer.from(JSON.stringify({ id: 'B', command }) + '\n')
+            }
+          ]
+        })
+      } finally {
+        store.close()
+      }
+      pause = pauseStartupReplay(session.sessionId)
+      manager = await createSessionManager(configured)
+      await pause.entered
+      await expect(
+        manager.send({
+          ...session,
+          commandId: 'A',
+          prompt: 'queue report A',
+          queue: false
+        })
+      ).resolves.toBe('queued')
+      const retry = {
+        ...session,
+        commandId: 'B',
+        prompt: command.text,
+        queue: false
+      }
+      const sent = manager.send(retry)
+      void sent.catch(() => {})
+      pause.finish('resume')
+      await expect(sent).resolves.toBe('queued')
+      expect(await readFile(join(base, 'prompt-writes'), 'utf8')).toBe(
+        'opening\n'
+      )
+      await writeFile(join(base, 'finish-autonomous'), '')
+      await vi.waitFor(async () =>
+        expect(await readFile(join(base, 'prompt-writes'), 'utf8')).toBe(
+          'opening\nA\nB\n'
+        )
+      )
+      await manager.send(retry)
+      expect(await readFile(join(base, 'prompt-writes'), 'utf8')).toBe(
+        'opening\nA\nB\n'
       )
     } finally {
       pause?.finish('resume')

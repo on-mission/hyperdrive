@@ -79,6 +79,10 @@ const setup = (
       }
     },
     queueHeld: () => held,
+    savedPrompt: (_session: string, id: string) => {
+      const entry = receipts.get(id)
+      return entry?.command.type === 'prompt' ? entry : undefined
+    },
     readCommand: async (_session: string, id: string) => ({
       entry: receipts.get(id) ?? null,
       deferred: recovery?.deferred?.(id)

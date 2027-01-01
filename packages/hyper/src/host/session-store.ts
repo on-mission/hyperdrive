@@ -681,6 +681,7 @@ export class DurableSessionStore<Body extends JsonValue> {
   private typeTable?: boolean
   private readerCacheWrite?: StatementSync
   private dataVersionStatement?: StatementSync
+  private readonly readCommandEntry: (key: string) => CommandEntry | undefined
   private readonly writeCommandEntry: (key: string, entry: CommandEntry) => void
 
   private constructor(
@@ -698,6 +699,7 @@ export class DurableSessionStore<Body extends JsonValue> {
       this.encode,
       this.write
     )
+    this.readCommandEntry = commands.get
     const openCommands = db.prepare(
       'SELECT value FROM commands WHERE is_open = 1 ORDER BY rowid'
     )
@@ -1537,6 +1539,13 @@ export class DurableSessionStore<Body extends JsonValue> {
     return this.indexedChanges('command', id)
   }
 
+  queueOwnsPrompt(id: string): boolean {
+    // Queue admission is durable, including after its message is resolved.
+    return this.commandEvents(id).some(
+      event => fieldsOf(event)?.['type'] === 'message.queued'
+    )
+  }
+
   turnRows(turnId: string): readonly HistoryEntry<Body>[] {
     const found = this.db
       .prepare(`
@@ -1904,6 +1913,11 @@ export class DurableSessionStore<Body extends JsonValue> {
         prompts.push(input)
     }
     return prompts
+  }
+
+  savedPrompt(id: string): CommandEntry | undefined {
+    const entry = this.readCommandEntry(id)
+    return entry?.command.type === 'prompt' ? entry : undefined
   }
 
   hasPendingDeferredCommands(): boolean {

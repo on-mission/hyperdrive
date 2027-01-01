@@ -363,6 +363,9 @@ export const createKeeperHost = (options: KeeperHostOptions) => {
     queueHeld(sessionId: SessionId): boolean {
       return gates.isHeld(sessionId)
     },
+    savedPrompt(sessionId: SessionId, id: string) {
+      return withReaderStore(sessionId, store => store.savedPrompt(id))
+    },
     hasHeldDeferredCommands(sessionId: SessionId): boolean {
       const live = roster.get(sessionId)
       return files.withActive(sessionId, store =>

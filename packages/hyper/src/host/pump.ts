@@ -276,6 +276,7 @@ export const pump = async <
     finish(id: string, result: CommandResult, dispatchedAt: Seq): void
   }
   readonly queueHeld?: () => boolean
+  readonly queueOwnsPrompt?: (id: string) => boolean
   readonly promptBlocked?: () => 'held' | 'hidden' | null
   readonly onState?: (state: State) => void
   readonly onReplayedPromptStart?: (
@@ -1691,8 +1692,12 @@ export const pump = async <
           await writeCommand(entry, true)
           continue
         }
-        if (
+        const held = () =>
           heldByQueue(entry.command) ||
+          (entry.command.type === 'prompt' &&
+            input.queueOwnsPrompt?.(entry.id) === true)
+        if (
+          held() ||
           (isPrompt(entry.command) &&
             entry.owningTurnId === null &&
             activeTurnId !== null)
@@ -1701,7 +1706,7 @@ export const pump = async <
           if (delivery !== 'not-written') await recordResult(entry, delivery)
           continue
         }
-        await writeCommand(entry, true, () => heldByQueue(entry.command))
+        await writeCommand(entry, true, held)
       }
       for (;;) {
         if (ended || signal?.aborted) return

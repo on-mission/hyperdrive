@@ -87,6 +87,7 @@ export const drive = async (
     writeCommandBytes: (id, write) =>
       slowWork(report, 'keeper-write', store.definition.sessionId, write, id),
     queueHeld: live.queueHeld,
+    queueOwnsPrompt: id => store.queueOwnsPrompt(id),
     promptBlocked: live.promptBlocked,
     deferredCommands: {
       next: (idle, seq, admit) =>

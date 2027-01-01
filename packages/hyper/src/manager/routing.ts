@@ -522,7 +522,7 @@ export const createRouting = (options: {
     retry: boolean,
     settledPrompt = false,
     timing?: InFlightSend,
-    deferPrompt?: () => boolean
+    deferPrompt?: (saved?: boolean) => boolean
   ): Promise<SendRoute> => {
     const directStarted =
       settledPrompt && timing !== undefined ? performance.now() : undefined
@@ -588,12 +588,17 @@ export const createRouting = (options: {
             else requireDelivery(sent, sessionId)
           } else {
             checkSendGeneration(sessionId, generation)
-            if (command.type === 'prompt' && deferPrompt?.()) return 'queued'
+            if (command.type === 'prompt' && deferPrompt?.(true))
+              return 'queued'
             requireDelivery(
               await options.host.send({
                 sessionId,
                 id,
                 command,
+                ...(entry.messageId === undefined
+                  ? {}
+                  : { messageId: entry.messageId }),
+                ...(entry.queued === undefined ? {} : { queued: entry.queued }),
                 stopRequested
               }),
               sessionId
@@ -632,7 +637,8 @@ export const createRouting = (options: {
           steerMissed = true
         }
       }
-      if (deferPrompt?.()) return 'queued'
+      if (options.question(sessionId) === undefined && deferPrompt?.())
+        return 'queued'
       if (options.phase() === 'releasing') {
         requireDelivery(
           await options.host.send({
@@ -1225,10 +1231,22 @@ export const createRouting = (options: {
         await deliverRecoveredSend(session, message, generation)
         return
       }
-      const format = options.queuedPromptFormat?.(session)
-      const index = waiting.queued.findIndex(
-        item => item.actNow || item.handover.state === 'handed-over'
-      )
+      // A saved prompt has its own Keeper operation and receipt. Reuse it
+      // as a single queue item in its turn, even on a batching provider.
+      const savedPrompt = options.host.savedPrompt(session, message.messageId)
+      const format =
+        savedPrompt === undefined
+          ? options.queuedPromptFormat?.(session)
+          : undefined
+      const index =
+        format === undefined
+          ? 0
+          : waiting.queued.findIndex(
+              item =>
+                item.actNow ||
+                item.handover.state === 'handed-over' ||
+                options.host.savedPrompt(session, item.messageId) !== undefined
+            )
       const prefix =
         index === -1 ? waiting.queued : waiting.queued.slice(0, index)
       // A message that runs a harness command goes as a turn of its own, so
@@ -1238,7 +1256,10 @@ export const createRouting = (options: {
       const stop = prefix.findIndex(runsCommand)
       const [first, second, ...rest] =
         stop === -1 ? prefix : prefix.slice(0, stop)
-      let command: HostCommand = { type: 'prompt', ...outgoingTextOf(message) }
+      let command: HostCommand = savedPrompt?.command ?? {
+        type: 'prompt',
+        ...outgoingTextOf(message)
+      }
       let batch: QueuedBatch | undefined
       if (format !== undefined && first !== undefined && second !== undefined) {
         const members = [first, second, ...rest]
@@ -1280,9 +1301,13 @@ export const createRouting = (options: {
           sessionId: session,
           id,
           command,
-          queued: true,
+          ...(savedPrompt === undefined
+            ? { queued: true as const }
+            : savedPrompt.queued === undefined
+              ? {}
+              : { queued: savedPrompt.queued }),
           idleOnly: true,
-          messageId: message.messageId,
+          messageId: savedPrompt?.messageId ?? message.messageId,
           stopRequested: () =>
             generation !== generationForSend(sessionId) ||
             isHeld(queue(sessionId))
@@ -1490,7 +1515,10 @@ export const createRouting = (options: {
       const admittedWhileReleasing = options.phase() === 'releasing'
       const session = sessionId as SessionId
       const startupPending = options.catchingUp?.(sessionId) === true
-      const ordered = startupPending || hasRecoveryQueue(sessionId)
+      const readyReply =
+        !queueSend && !startupPending && options.question(session) !== undefined
+      const ordered =
+        startupPending || (!readyReply && hasRecoveryQueue(sessionId))
       let recoveryPending = false
       if (!waitForRecovery && !queueSend && options.phase() === 'open') {
         const before = measured ? performance.now() : 0
@@ -1588,12 +1616,17 @@ export const createRouting = (options: {
           !queuedInLog
         )
           await options.waitForCatchUp?.(sessionId)
+        const answering =
+          !queueSend &&
+          !startupPending &&
+          options.question(session) !== undefined
         // A retry must consult the earlier delivery before it can enter the queue.
         const durableQueue =
           queueSend ||
           queuedInLog ||
-          (ordered && previous === undefined) ||
+          (ordered && !answering && previous === undefined) ||
           (recovering &&
+            !answering &&
             (previous === undefined ||
               (!startupPending &&
                 settled === undefined &&
@@ -1620,10 +1653,20 @@ export const createRouting = (options: {
             if (measured) queueMs += performance.now() - writing
           }
         }
-        const deferPrompt = (): boolean => {
+        const deferPrompt = (saved = false): boolean => {
           if (options.phase() !== 'open' || !hasRecoveryQueue(sessionId))
             return false
           checkSendGeneration(sessionId, generation)
+          // The pump may have submitted the original after the async
+          // receipt lookup. Check again with no await before enqueueing.
+          const current = options.host.savedPrompt(session, id)
+          if (
+            current === undefined
+              ? saved
+              : current.unsubmitted !== true &&
+                current.result?.delivery !== 'not-written'
+          )
+            return false
           enqueue(false)
           return true
         }
@@ -1672,12 +1715,7 @@ export const createRouting = (options: {
         )
           throw failureFromFields(settled.failure, { sessionId })
         // An act-now send answers an open question: refuse before recording.
-        if (
-          previous === undefined &&
-          !ordered &&
-          !queueSend &&
-          options.question(sessionId as SessionId) !== undefined
-        ) {
+        if (previous === undefined && answering) {
           requireUserAnswer(input)
           textReply(sessionId, input.text)
         }

@@ -240,19 +240,36 @@ test.skipIf(keeperBinary === null)(
         { timeout: 10000 }
       )
       await expect(
-        manager.releaseQueue({ ...session, commandId: 'release-image' })
-      ).resolves.toBe('released')
+        manager.send({
+          ...session,
+          queue: false,
+          prompt: 'wake',
+          commandId: 'wake'
+        })
+      ).resolves.toBe('queued')
+      const image = { type: 'localImage', path }
+      const imageWrites = async () =>
+        (await writes(root)).filter(
+          frame =>
+            frame.method === 'turn/start' &&
+            Array.isArray(frame.params?.input) &&
+            frame.params.input.some(
+              item => item.type === image.type && item.path === path
+            )
+        )
       await vi.waitFor(
-        async () =>
-          expect(
-            (await writes(root)).filter(x => x.id === 'command/agent-image/0')
-          ).toHaveLength(1),
+        async () => {
+          const deliveries = await imageWrites()
+          expect(deliveries).toHaveLength(1)
+          expect(deliveries[0]?.params?.input).toEqual([
+            image,
+            { type: 'text', text: 'wake', text_elements: [] }
+          ])
+        },
         { timeout: 10000 }
       )
       await manager.send(message)
-      expect(
-        (await writes(root)).filter(x => x.id === 'command/agent-image/0')
-      ).toHaveLength(1)
+      expect(await imageWrites()).toHaveLength(1)
       const history: unknown[] = []
       await manager.read(session, e => {
         history.push(e)
