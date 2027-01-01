@@ -1,5 +1,5 @@
-import { FakeKeeper, incarnation, sessionId } from '../../test/fake-keeper.js'
 import type { JsonValue } from '../../events/values.js'
+import { FakeKeeper, incarnation, sessionId } from '../../test/fake-keeper.js'
 import { fakeProvider, line } from '../../test/fake-provider.js'
 import { CommandInbox } from '../commands.js'
 import type { PumpBatch, PumpCommit } from '../pump.js'
