@@ -24,6 +24,7 @@ import {
   withTestServices
 } from '../../test/fake-provider.js'
 import { createTestSessionManager as createSessionManager } from '../../test/session-manager.js'
+import { pauseStartupReplay } from '../../test/startup-replay.js'
 import {
   testAgentEnvironment,
   testSocketRoot,
@@ -2135,15 +2136,36 @@ contractTest.each([
             ? expect((await audit()).at(-1)?.command.type).toBe('fork')
             : expect(await readdir(root)).toContain('fresh-agent-awaiting-id')
         )
-        await reopen(undefined, () => writeFile(join(root, release), ''))
-        await vi.waitFor(async () =>
-          expect(await readdir(join(root, 'data', 'sessions'))).toEqual([
-            'parent'
-          ])
-        )
-        expect(deleted).toEqual([
-          expect.stringMatching(forkRunsIn === 'source' ? /^fork-/ : /^vendor-/)
-        ])
+        const startup: { replay?: ReturnType<typeof pauseStartupReplay> } = {}
+        try {
+          const next = await reopen(undefined, async () => {
+            if (forkRunsIn === 'source')
+              startup.replay = pauseStartupReplay(parent.sessionId)
+            await writeFile(join(root, release), '')
+          })
+          if (startup.replay !== undefined) {
+            // Open has scheduled cleanup even though the source has acquired
+            // its Keeper and still cannot replay the fork reply.
+            await startup.replay.entered
+            expect((await next.getSession(parent)).catchingUp).toBe(true)
+            startup.replay.finish('resume')
+          }
+          await vi.waitFor(() =>
+            expect(deleted).toEqual([
+              expect.stringMatching(
+                forkRunsIn === 'source' ? /^fork-/ : /^vendor-/
+              )
+            ])
+          )
+          await vi.waitFor(async () =>
+            expect(await readdir(join(root, 'data', 'sessions'))).toEqual([
+              'parent'
+            ])
+          )
+        } finally {
+          startup.replay?.finish('resume')
+          startup.replay?.restore()
+        }
       },
       {
         forkRunsIn,
