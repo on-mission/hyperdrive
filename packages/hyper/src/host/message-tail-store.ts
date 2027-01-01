@@ -13,7 +13,7 @@ import {
   UnreadableMessageTail
 } from './message-tail-release.js'
 import { PackedReleases, packedReleaseSchema } from './packed-releases.js'
-import type { SaveTimes } from './save-times.js'
+import type { SaveTimes, SaveWhere } from './save-times.js'
 import { messageTailSchema } from './store-migrations/12-message-tail.js'
 
 export type TailRawSlot = {
@@ -1175,6 +1175,8 @@ export class MessageTailStore {
   private transaction(work: () => void, rawSlots = 0): void {
     const save = this.saveTimes?.start()
     let committedSlots = 0
+    let where: SaveWhere | undefined
+    let pagesBefore: number | undefined
     let phase: 'lock' | 'write' | 'commit' = 'lock'
     try {
       this.db.exec('BEGIN IMMEDIATE')
@@ -1184,15 +1186,37 @@ export class MessageTailStore {
         work()
         save?.phase(phase)
         phase = 'commit'
+        // Timed saves only. The counts are a diagnostic: a failed read never fails the save.
+        pagesBefore = save === undefined ? undefined : this.samplePages(this.db)
         this.db.exec('COMMIT')
         committedSlots = rawSlots
       } catch (error) {
         this.db.exec('ROLLBACK')
         throw error
       }
+      // After COMMIT, outside the rollback: a read that fails here cannot undo a durable save.
+      if (save !== undefined)
+        where = {
+          file: this.db === this.main ? 'session' : 'derived',
+          pagesBefore,
+          pagesAfter: this.samplePages(this.db)
+        }
     } finally {
       save?.phase(phase)
-      save?.end(committedSlots)
+      save?.end(committedSlots, where)
     }
+  }
+
+  /** The page count, or undefined when it cannot be read. Never throws. */
+  private samplePages(db: DatabaseSync): number | undefined {
+    try {
+      return this.pageCount(db)
+    } catch {
+      return undefined
+    }
+  }
+
+  private pageCount(db: DatabaseSync): number {
+    return Number(db.prepare('PRAGMA page_count').get()?.['page_count'] ?? 0)
   }
 }
