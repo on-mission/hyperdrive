@@ -46,7 +46,7 @@ await runCatchUp(store, keeperWith(3000, settled === 'settled'), {
       await waitForKill()
     }
   },
-  saved: batch => {
+  saved: async batch => {
     // Reported only once the write is done, so the parent knows what was saved.
     const message = {
       type: 'saved',
@@ -56,7 +56,7 @@ await runCatchUp(store, keeperWith(3000, settled === 'settled'), {
     if (batches === Number(killAt) && phase === 'after') {
       process.send?.(message, kill)
       // Blocks the catch-up here: no later batch is written before the kill.
-      return waitForKill()
+      await waitForKill()
     }
     process.send?.(message)
   }
