@@ -23,7 +23,7 @@ test('save times add up every save and keep the split of the longest', () => {
     save.end(slots)
   }
   expect(times.writeDiagnostics()).toBe(
-    'indexSaves=2 indexSaveMs=lock:401.0,write:5.0,commit:904.0 longestIndexSaveMs=lock:1.0,write:2.0,commit:900.0 indexSaveRawSlots=12 longestIndexSaveRawSlots=5'
+    'indexSaves=2 indexSaveMs=lock:401.0,write:5.0,commit:904.0 longestIndexSaveMs=lock:1.0,write:2.0,commit:900.0 indexSaveRawSlots=12 longestIndexSaveRawSlots=5 indexSavesDerived=0 indexSavesSession=0 longestIndexSaveFile=none longestIndexSavePages=none'
   )
 })
 
@@ -53,7 +53,7 @@ test('a save that fails on the lock keeps its time but counts no raw slots', () 
   )
   expect(Number(lock?.[1])).toBeGreaterThanOrEqual(50)
   expect(store.saveTimes.writeDiagnostics()).toMatch(
-    / indexSaveRawSlots=0 longestIndexSaveRawSlots=0$/
+    / indexSaveRawSlots=0 longestIndexSaveRawSlots=0 indexSavesDerived=0 indexSavesSession=0 longestIndexSaveFile=none longestIndexSavePages=none$/
   )
   store.stageRawSlots(slots)
   expect(store.saveTimes.writeDiagnostics()).toContain(' indexSaveRawSlots=2 ')
@@ -90,4 +90,23 @@ test('raw slots saved in the main store are timed as their own save', () => {
   store.stageRawSlots([{ position: 1, keys: null }])
   expect(store.saveTimes.writeDiagnostics()).toContain('indexSaves=2 ')
   expect(store.saveTimes.writeDiagnostics()).toContain(' indexSaveRawSlots=1 ')
+})
+
+test('a save reports the file it wrote, and its pages before and after COMMIT', () => {
+  let now = 0
+  const times = createSaveTimes(() => now)
+  const save = times.start()
+  now += 2
+  save.phase('lock')
+  now += 3
+  save.phase('write')
+  now += 40
+  save.phase('commit')
+  save.end(0, { file: 'derived', pagesBefore: 7, pagesAfter: 9 })
+  const small = times.start()
+  small.phase('commit')
+  small.end(0, { file: 'session', pagesBefore: 1, pagesAfter: 1 })
+  expect(times.writeDiagnostics()).toContain(
+    ' indexSavesDerived=1 indexSavesSession=1 longestIndexSaveFile=derived longestIndexSavePages=7->9'
+  )
 })

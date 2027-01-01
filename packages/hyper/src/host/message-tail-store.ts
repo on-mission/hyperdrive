@@ -13,7 +13,7 @@ import {
   UnreadableMessageTail
 } from './message-tail-release.js'
 import { PackedReleases, packedReleaseSchema } from './packed-releases.js'
-import type { SaveTimes } from './save-times.js'
+import type { SaveTimes, SaveWhere } from './save-times.js'
 import { messageTailSchema } from './store-migrations/12-message-tail.js'
 
 export type TailRawSlot = {
@@ -1175,6 +1175,7 @@ export class MessageTailStore {
   private transaction(work: () => void, rawSlots = 0): void {
     const save = this.saveTimes?.start()
     let committedSlots = 0
+    let where: SaveWhere | undefined
     let phase: 'lock' | 'write' | 'commit' = 'lock'
     try {
       this.db.exec('BEGIN IMMEDIATE')
@@ -1184,15 +1185,27 @@ export class MessageTailStore {
         work()
         save?.phase(phase)
         phase = 'commit'
+        // Only timed saves read the page counts: a read of the header, not a write.
+        const pagesBefore = save === undefined ? 0 : this.pageCount(this.db)
         this.db.exec('COMMIT')
         committedSlots = rawSlots
+        if (save !== undefined)
+          where = {
+            file: this.db === this.main ? 'session' : 'derived',
+            pagesBefore,
+            pagesAfter: this.pageCount(this.db)
+          }
       } catch (error) {
         this.db.exec('ROLLBACK')
         throw error
       }
     } finally {
       save?.phase(phase)
-      save?.end(committedSlots)
+      save?.end(committedSlots, where)
     }
+  }
+
+  private pageCount(db: DatabaseSync): number {
+    return Number(db.prepare('PRAGMA page_count').get()?.['page_count'] ?? 0)
   }
 }
