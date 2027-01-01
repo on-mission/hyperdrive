@@ -5,7 +5,10 @@ import {
 } from '../../conversation/history.js'
 import type { Failure, JsonValue, SessionId } from '../../events/values.js'
 import type { Incarnation } from '../../keeper/record.js'
-import { missingResume } from '../agent/missing-resume.js'
+import {
+  ephemeralResumeRefusal,
+  missingResume
+} from '../agent/missing-resume.js'
 import { definitionFor, forkSupportFor } from '../agent/start-input.js'
 import { requestHoldsSession } from '../commands.js'
 import { failure } from '../failed.js'
@@ -133,6 +136,15 @@ export const createReplace = ({
           'The source has no saved resume handle.'
         ).failure
       }
+    const live = roster.get(input.sessionId)
+    const ephemeral = ephemeralResumeRefusal(
+      resume,
+      live?.ready === true &&
+        live.store === activeStore &&
+        sourceResume?.vendorSessionId === resume?.vendorSessionId &&
+        missingResume(live) === undefined
+    )
+    if (ephemeral !== undefined) return { refused: ephemeral }
     const to = randomUUID() as Incarnation
     const plan: ReplacementPlan = {
       input,

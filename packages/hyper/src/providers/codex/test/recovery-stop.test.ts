@@ -1,6 +1,7 @@
 import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { expect, inject, test, vi } from 'vitest'
+import { z } from 'zod'
 import { createSessionManagerForKeeper } from '../../../manager/index.js'
 import {
   testAgentEnvironment,
@@ -86,6 +87,125 @@ const testProvider = (root: string, program = fixture) => {
   }
   return provider
 }
+
+test.skipIf(keeperBinary === null)(
+  'an ephemeral fork survives a refused relaunch and reports a failed send after its agent stops',
+  async () => {
+    const root = await mkdtemp(join(testTempRoot(), 'hx-ephemeral-'))
+    const provider = testProvider(
+      root,
+      `
+const read = require('node:readline').createInterface({input: process.stdin});
+const append = require('node:fs').appendFileSync;
+const say = frame => process.stdout.write(JSON.stringify(frame) + '\\n');
+let threadId = 'root';
+read.on('line', line => {
+  const frame = JSON.parse(line);
+  if (!frame.method) return;
+  append('methods', JSON.stringify(frame.method) + '\\n');
+  const reply = result => say({id: frame.id, result});
+  if (frame.method === 'initialize') reply({});
+  if (frame.method === 'account/rateLimits/read') reply({rateLimits: null});
+  if (frame.method === 'config/read') reply({config: {}});
+  if (frame.method === 'thread/start') reply({thread: {id: threadId}});
+  if (frame.method === 'thread/fork') {
+    threadId = 'fork';
+    reply({thread: {id: threadId, ephemeral: frame.params.ephemeral}});
+  }
+  if (frame.method === 'thread/resume')
+    say({id: frame.id, error: {code: -32600, message: 'no rollout found for thread id fork'}});
+  if (frame.method === 'turn/start') {
+    const turn = {id: 'turn-' + threadId};
+    reply({turn});
+    say({method: 'turn/started', params: {threadId, turn}});
+    say({method: 'turn/completed', params: {threadId, turn: {...turn, status: 'completed', items: []}}});
+  }
+});
+`
+    )
+    const options = {
+      nodeBinary: process.execPath,
+      dataDirectory: join(root, 'data'),
+      socketRoot: testSocketRoot(root),
+      keeperBinary: keeperBinary!,
+      providers: [provider],
+      hostTools: {
+        name: 'test_tools',
+        helpers: 'allow' as const,
+        tools: [
+          {
+            name: 'test',
+            description: 'Returns a test response.',
+            input: z.object({}),
+            permission: 'allow' as const
+          }
+        ],
+        call: async () => ({ text: 'test' })
+      }
+    }
+    let manager = await createSessionManagerForKeeper(options)
+    try {
+      const parent = await manager.startSession({
+        provider: 'codex',
+        model: 'gpt-6.1-terra',
+        settings: { permission: 'supervised' },
+        folder: root,
+        prompt: 'Parent'
+      })
+      await vi.waitFor(async () =>
+        expect((await manager.getSession(parent)).lastTurn?.outcome).toBe(
+          'completed'
+        )
+      )
+      const { sessionId, ephemeral } = await manager.forkSession({
+        sessionId: parent.sessionId,
+        copyHistory: false,
+        ephemeral: true
+      })
+      expect(ephemeral).toBe(true)
+      await expect(
+        manager.setHostTools({ sessionId, hostTools: ['test'] })
+      ).rejects.toMatchObject({
+        kind: 'invalid-request',
+        message: expect.stringContaining('ephemeral conversation')
+      })
+      expect((await manager.getSession({ sessionId })).hostTools).toEqual([])
+
+      await manager.send({ sessionId, commandId: 'working', prompt: 'Child' })
+      await vi.waitFor(async () =>
+        expect(
+          (await manager.getSession({ sessionId })).lastTurn?.outcome
+        ).toBe('completed')
+      )
+      await manager.close()
+      manager = await createSessionManagerForKeeper(options)
+
+      await expect(
+        manager.send({ sessionId, commandId: 'lost', prompt: 'Lost' })
+      ).resolves.toBe('queued')
+      await vi.waitFor(async () => {
+        const resolutions: unknown[] = []
+        await manager.read({ sessionId }, item => {
+          if (item.type === 'message.resolved') resolutions.push(item)
+        })
+        expect(resolutions).toContainEqual(
+          expect.objectContaining({
+            messageId: 'lost',
+            outcome: 'failed',
+            failure: expect.objectContaining({ kind: 'conversation-missing' })
+          })
+        )
+      })
+      expect(await readFile(join(root, 'methods'), 'utf8')).not.toContain(
+        'thread/resume'
+      )
+    } finally {
+      await manager.close()
+      await rm(root, { recursive: true, force: true })
+    }
+  }
+)
+
 test
   .skipIf(keeperBinary === null)
   .each(['success', 'failure', 'ordinary'] as const)(

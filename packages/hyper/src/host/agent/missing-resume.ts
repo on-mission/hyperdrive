@@ -1,6 +1,31 @@
+import { reportedForkEphemeral } from '../../conversation/history.js'
 import type { Failure, JsonValue } from '../../events/values.js'
+import type { ResumeHandle } from '../../providers/contract.js'
 import type { DurableSessionStore } from '../session-store.js'
 import type { LiveAgent } from './live.js'
+
+export const ephemeralConversationLost = 'ephemeral-conversation-lost'
+
+/** An ephemeral fork can only be driven through the agent that created it. */
+export const ephemeralResumeRefusal = (
+  resume: ResumeHandle | undefined,
+  running: boolean
+): Failure | undefined =>
+  reportedForkEphemeral(resume) !== true
+    ? undefined
+    : running
+      ? {
+          code: 'ephemeral-relaunch-unavailable',
+          kind: 'invalid-request',
+          message:
+            'This change requires a restart, but the ephemeral conversation exists only in its running agent.'
+        }
+      : {
+          code: ephemeralConversationLost,
+          kind: 'conversation-missing',
+          message:
+            'The ephemeral conversation ended with its agent and cannot be resumed.'
+        }
 
 /** Describe a saved resume the harness could not confirm. */
 export const unavailableResume = (

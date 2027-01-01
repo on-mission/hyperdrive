@@ -1,6 +1,9 @@
 import type { JsonValue, SessionId } from '../../events/values.js'
 import type { BeforeResume } from '../../providers/contract.js'
-import { missingResume } from '../agent/missing-resume.js'
+import {
+  ephemeralConversationLost,
+  missingResume
+} from '../agent/missing-resume.js'
 import { type AgentResult, failure } from '../failed.js'
 import { DurableSessionStore } from '../session-store.js'
 import type { AbandonReplacement } from './abandon-replacement.js'
@@ -31,7 +34,11 @@ export const createEnsure = ({
       sessionId,
       ...(beforeResume === undefined ? {} : { beforeResume })
     })
-    if ('refused' in result && result.refused.kind === 'conversation-missing')
+    if (
+      'refused' in result &&
+      result.refused.kind === 'conversation-missing' &&
+      result.refused.code !== ephemeralConversationLost
+    )
       return restartAgent({
         sessionId,
         missingHandoffTarget: result.refused

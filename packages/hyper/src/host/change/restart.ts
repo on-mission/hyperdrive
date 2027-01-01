@@ -4,7 +4,10 @@ import type { Failure, JsonValue, SessionId } from '../../events/values.js'
 import type { Incarnation } from '../../keeper/record.js'
 import type { BeforeResume } from '../../providers/contract.js'
 import { endedOrWait } from '../agent/ended-or-wait.js'
-import { missingResume } from '../agent/missing-resume.js'
+import {
+  ephemeralResumeRefusal,
+  missingResume
+} from '../agent/missing-resume.js'
 import {
   definitionFor,
   launchProvider,
@@ -87,6 +90,11 @@ export const createRestart = ({
           return { refused: input.missingHandoffTarget, resumeMissing: true }
 
         const live = roster.get(input.sessionId)
+        const ephemeral = ephemeralResumeRefusal(
+          freshHandoff ? undefined : state.resume,
+          live?.ready === true && missingResume(live) === undefined
+        )
+        if (ephemeral !== undefined) return { refused: ephemeral }
         if (
           !input.force &&
           !state.stopped &&

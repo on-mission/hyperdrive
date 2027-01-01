@@ -35,6 +35,7 @@ import {
   HyperFailure,
   operationFailure
 } from '../failure.js'
+import { ephemeralConversationLost } from '../host/agent/missing-resume.js'
 import type { HostCommand } from '../host/commands.js'
 import type { createKeeperHost } from '../host/host.js'
 import type { CommandResult } from '../host/ledger.js'
@@ -1151,7 +1152,10 @@ export const createRouting = (options: {
             generation !== generationForSend(sessionId)
           )
             return
-          if (message.actNow) {
+          if (
+            message.actNow ||
+            ready.refused.code === ephemeralConversationLost
+          ) {
             record(sessionId, {
               type: 'message.resolved',
               messageId: message.messageId,
