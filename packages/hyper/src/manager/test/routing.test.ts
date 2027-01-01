@@ -302,7 +302,7 @@ test.each([
     false,
     async () => ({ delivery: 'not-written', refused: lostEphemeral })
   )
-    if (batch) enableBatch('content-blocks')
+  if (batch) enableBatch('content-blocks')
   for (const id of ['first', 'second'])
     await expect(routing.send(agentMessage(id))).resolves.toBe('queued')
   endTurn()
