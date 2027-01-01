@@ -29,6 +29,9 @@ const keys = (batch: KeyedBatch) => batch.display.map(({ key }) => String(key))
 const kill = (): void => {
   process.kill(process.pid, 'SIGKILL')
 }
+// Once the kill is requested the child waits, so it can write nothing more: the
+// parent's SIGKILL is the only thing that ends it.
+const waitForKill = (): Promise<never> => new Promise<never>(() => {})
 let batches = 0
 await runCatchUp(store, keeperWith(3000, settled === 'settled'), {
   batch: async () => {
@@ -40,6 +43,7 @@ await runCatchUp(store, keeperWith(3000, settled === 'settled'), {
         process.send?.({ type: 'dying', before: batches }, () => resolve())
       )
       kill()
+      await waitForKill()
     }
   },
   saved: batch => {
@@ -49,8 +53,11 @@ await runCatchUp(store, keeperWith(3000, settled === 'settled'), {
       savedSeq: batch.savedSeq,
       keys: keys(batch)
     }
-    if (batches === Number(killAt) && phase === 'after')
+    if (batches === Number(killAt) && phase === 'after') {
       process.send?.(message, kill)
-    else process.send?.(message)
+      // Blocks the catch-up here: no later batch is written before the kill.
+      return waitForKill()
+    }
+    process.send?.(message)
   }
 }).result.catch(() => undefined)
