@@ -24,6 +24,7 @@ export const drive = async (
     effects,
     onCommitActivity,
     onAcquired,
+    recoverPromptReceiptsOnly,
     onReady,
     canDispatchTool,
     notifyStopWaiters,
@@ -38,6 +39,7 @@ export const drive = async (
     effects: PumpEffects<JsonValue>
     onCommitActivity?: ((sessionId: SessionId) => () => void) | undefined
     onAcquired?: PumpInput['onAcquired']
+    recoverPromptReceiptsOnly?: boolean
     onReady: NonNullable<PumpInput['onReady']>
     canDispatchTool: () => boolean
     notifyStopWaiters: () => void
@@ -88,6 +90,7 @@ export const drive = async (
       slowWork(report, 'keeper-write', store.definition.sessionId, write, id),
     queueHeld: live.queueHeld,
     queueOwnsPrompt: id => store.queueOwnsPrompt(id),
+    recoverPromptReceiptsOnly: recoverPromptReceiptsOnly === true,
     promptBlocked: live.promptBlocked,
     deferredCommands: {
       next: (idle, seq, admit) =>

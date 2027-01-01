@@ -342,6 +342,7 @@ export const createAgentRunner = ({
       report: hooks.report,
       epoch: lifecycle.epoch(),
       onCommitActivity: hooks.onCommitActivity,
+      recoverPromptReceiptsOnly: onAcquired !== undefined,
       onAcquired: child => {
         if (onAcquired === undefined) return
         live.child = child

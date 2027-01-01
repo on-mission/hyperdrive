@@ -6200,9 +6200,9 @@ test
   30_000
 )
 
-test.skipIf(keeperBinary === null)(
-  'a saved unsubmitted prompt joins the startup FIFO under its original Keeper command',
-  async () => {
+test.skipIf(keeperBinary === null).each(['active', 'idle'] as const)(
+  'a saved unsubmitted prompt joins the startup FIFO under its original Keeper command (%s at ready)',
+  async atReady => {
     const { base, options, bundle } = await fixture()
     const configured = {
       ...options,
@@ -6219,6 +6219,9 @@ test.skipIf(keeperBinary === null)(
     const session = { sessionId: 'replay-retry-owner' }
     let manager = await createSessionManager(configured)
     let pause: ReturnType<typeof pauseStartupReplay> | undefined
+    const lookupStarted = Promise.withResolvers<void>()
+    const resumeLookup = Promise.withResolvers<void>()
+    let restoreLookup: (() => void) | undefined
     try {
       await manager.startSession({
         ...session,
@@ -6266,6 +6269,38 @@ test.skipIf(keeperBinary === null)(
       } finally {
         store.close()
       }
+      if (atReady === 'idle') {
+        const keeper = await connectKeeper(
+          join(options.dataDirectory, 'sessions', session.sessionId)
+        )
+        if (keeper === null) throw new Error('Missing replay Keeper.')
+        try {
+          const before = (await keeper.identify()).durableSeq ?? -1
+          await writeFile(join(base, 'finish-autonomous'), '')
+          await vi.waitFor(async () =>
+            expect((await keeper.identify()).durableSeq).toBeGreaterThan(before)
+          )
+        } finally {
+          keeper.close()
+        }
+        const create = keeperHost.createKeeperHost
+        const spy = vi
+          .spyOn(keeperHost, 'createKeeperHost')
+          .mockImplementation(input => {
+            const host = create(input)
+            const read = host.readCommand
+            return Object.assign(host, {
+              async readCommand(...args: Parameters<typeof read>) {
+                if (args[0] === session.sessionId && args[1] === 'B') {
+                  lookupStarted.resolve()
+                  await resumeLookup.promise
+                }
+                return read(...args)
+              }
+            })
+          })
+        restoreLookup = () => spy.mockRestore()
+      }
       pause = pauseStartupReplay(session.sessionId)
       manager = await createSessionManager(configured)
       await pause.entered
@@ -6273,7 +6308,7 @@ test.skipIf(keeperBinary === null)(
         manager.send({
           ...session,
           commandId: 'A',
-          prompt: 'queue report A',
+          prompt: atReady === 'idle' ? 'gated opening' : 'queue report A',
           queue: false
         })
       ).resolves.toBe('queued')
@@ -6286,11 +6321,30 @@ test.skipIf(keeperBinary === null)(
       const sent = manager.send(retry)
       void sent.catch(() => {})
       pause.finish('resume')
-      await expect(sent).resolves.toBe('queued')
-      expect(await readFile(join(base, 'prompt-writes'), 'utf8')).toBe(
-        'opening\n'
-      )
-      await writeFile(join(base, 'finish-autonomous'), '')
+      if (atReady === 'idle') {
+        await lookupStarted.promise
+        // Let the pump and the queue worker run while B still has no queue row.
+        await vi.waitFor(
+          async () =>
+            expect(await readFile(join(base, 'prompt-writes'), 'utf8')).toBe(
+              'opening\nA\n'
+            ),
+          { timeout: 2_000 }
+        )
+        resumeLookup.resolve()
+        await expect(sent).resolves.toBe('queued')
+        expect(await readFile(join(base, 'prompt-writes'), 'utf8')).toBe(
+          'opening\nA\n'
+        )
+        await writeFile(join(base, 'end-after-opening'), '')
+        await writeFile(join(base, 'finish-opening'), '')
+      } else {
+        await expect(sent).resolves.toBe('queued')
+        expect(await readFile(join(base, 'prompt-writes'), 'utf8')).toBe(
+          'opening\n'
+        )
+        await writeFile(join(base, 'finish-autonomous'), '')
+      }
       await vi.waitFor(async () =>
         expect(await readFile(join(base, 'prompt-writes'), 'utf8')).toBe(
           'opening\nA\nB\n'
@@ -6301,6 +6355,8 @@ test.skipIf(keeperBinary === null)(
         'opening\nA\nB\n'
       )
     } finally {
+      resumeLookup.resolve()
+      restoreLookup?.()
       pause?.finish('resume')
       pause?.restore()
       await manager.close()

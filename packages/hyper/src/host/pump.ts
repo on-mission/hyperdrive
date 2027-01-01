@@ -277,6 +277,8 @@ export const pump = async <
   }
   readonly queueHeld?: () => boolean
   readonly queueOwnsPrompt?: (id: string) => boolean
+  /** Already saved prompts need explicit admission after startup replay. */
+  readonly recoverPromptReceiptsOnly?: boolean
   readonly promptBlocked?: () => 'held' | 'hidden' | null
   readonly onState?: (state: State) => void
   readonly onReplayedPromptStart?: (
@@ -513,10 +515,21 @@ export const pump = async <
     const unknown = new Set<OpId>()
     const notes = new Set<OpId>()
     const resentToolChanges = new Set<string>()
+    const savedCommands = (await ledger?.commands()) ?? []
     const recoverableToolChanges = new Set(
-      (await ledger?.commands())
-        ?.filter(entry => entry.command.type === 'set-host-tools')
-        .map(entry => entry.id) ?? []
+      savedCommands
+        .filter(entry => entry.command.type === 'set-host-tools')
+        .map(entry => entry.id)
+    )
+    // A saved prompt is not an instruction to submit it on open. Replay
+    // can settle its receipt. Only the FIFO or an explicit retry can
+    // submit it, even after the pump is ready and the startup hold lifts.
+    const recoveringPrompts = new Set(
+      input.recoverPromptReceiptsOnly
+        ? savedCommands
+            .filter(entry => entry.command.type === 'prompt')
+            .map(entry => entry.id)
+        : []
     )
     const timers = new Map<string, ArmedTimer>()
 
@@ -1695,7 +1708,8 @@ export const pump = async <
         const held = () =>
           heldByQueue(entry.command) ||
           (entry.command.type === 'prompt' &&
-            input.queueOwnsPrompt?.(entry.id) === true)
+            (recoveringPrompts.has(entry.id) ||
+              input.queueOwnsPrompt?.(entry.id) === true))
         if (
           held() ||
           (isPrompt(entry.command) &&
