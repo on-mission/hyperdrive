@@ -295,8 +295,11 @@ export const createRouting = (options: {
       )
     }
   }
+  // Until the startup queue drains, use the committed summary even if a
+  // subscriber is still projecting an older part of the replay.
+  const recoveryQueues = new Set<string>()
   const queueFacts = (sessionId: string) =>
-    options.catchingUp?.(sessionId)
+    options.catchingUp?.(sessionId) || recoveryQueues.has(sessionId)
       ? options.host.sessionSnapshot({ sessionId: sessionId as SessionId })
           .summary.observedQueue
       : observed.get(sessionId)
@@ -306,6 +309,12 @@ export const createRouting = (options: {
       ...current,
       parked: current.parked || options.host.queueHeld(sessionId as SessionId)
     }
+  }
+  const hasRecoveryQueue = (sessionId: string): boolean => {
+    if (!recoveryQueues.has(sessionId)) return false
+    if (queue(sessionId).queued.length > 0) return true
+    recoveryQueues.delete(sessionId)
+    return false
   }
   const record = (sessionId: string, data: object, key?: string): void =>
     options.append(
@@ -512,7 +521,8 @@ export const createRouting = (options: {
     generation: number,
     retry: boolean,
     settledPrompt = false,
-    timing?: InFlightSend
+    timing?: InFlightSend,
+    deferPrompt?: () => boolean
   ): Promise<SendRoute> => {
     const directStarted =
       settledPrompt && timing !== undefined ? performance.now() : undefined
@@ -578,6 +588,7 @@ export const createRouting = (options: {
             else requireDelivery(sent, sessionId)
           } else {
             checkSendGeneration(sessionId, generation)
+            if (command.type === 'prompt' && deferPrompt?.()) return 'queued'
             requireDelivery(
               await options.host.send({
                 sessionId,
@@ -621,6 +632,7 @@ export const createRouting = (options: {
           steerMissed = true
         }
       }
+      if (deferPrompt?.()) return 'queued'
       if (options.phase() === 'releasing') {
         requireDelivery(
           await options.host.send({
@@ -1478,6 +1490,7 @@ export const createRouting = (options: {
       const admittedWhileReleasing = options.phase() === 'releasing'
       const session = sessionId as SessionId
       const startupPending = options.catchingUp?.(sessionId) === true
+      const ordered = startupPending || hasRecoveryQueue(sessionId)
       let recoveryPending = false
       if (!waitForRecovery && !queueSend && options.phase() === 'open') {
         const before = measured ? performance.now() : 0
@@ -1579,14 +1592,41 @@ export const createRouting = (options: {
         const durableQueue =
           queueSend ||
           queuedInLog ||
+          (ordered && previous === undefined) ||
           (recovering &&
             (previous === undefined ||
-              (settled === undefined &&
+              (!startupPending &&
+                settled === undefined &&
                 (await options.host.wasNotSubmitted(session, id)) &&
                 (await options.host.wasNotSubmitted(
                   session,
                   privateCommandId(id, 'steer')
                 )))))
+        const enqueue = (actNow: boolean) => {
+          const entry = makeEntry(
+            sessionId,
+            {
+              type: 'message.queued',
+              messageId: id,
+              ...outgoingTextOf(input),
+              ...(actNow ? { actNow: true } : {})
+            },
+            eventId(`queued/${sessionId}/${id}`)
+          )
+          const writing = measured ? performance.now() : 0
+          try {
+            options.append(sessionId, entry)
+          } finally {
+            if (measured) queueMs += performance.now() - writing
+          }
+        }
+        const deferPrompt = (): boolean => {
+          if (options.phase() !== 'open' || !hasRecoveryQueue(sessionId))
+            return false
+          checkSendGeneration(sessionId, generation)
+          enqueue(false)
+          return true
+        }
         if (
           settled?.type === 'command' &&
           settled.command === 'send' &&
@@ -1600,7 +1640,15 @@ export const createRouting = (options: {
               settled.result === 'handed-over' ||
               settled.result === 'queued')
           ) {
-            return routeActNow(input, id, generation, true, true, timing)
+            return routeActNow(
+              input,
+              id,
+              generation,
+              true,
+              true,
+              timing,
+              deferPrompt
+            )
           }
           // The consumer asking again for its still-waiting message lets go of
           // a hold no Stop has renewed since its intent; the caller wakes the
@@ -1626,7 +1674,7 @@ export const createRouting = (options: {
         // An act-now send answers an open question: refuse before recording.
         if (
           previous === undefined &&
-          !startupPending &&
+          !ordered &&
           !queueSend &&
           options.question(sessionId as SessionId) !== undefined
         ) {
@@ -1666,22 +1714,8 @@ export const createRouting = (options: {
         if (durableQueue) {
           if (release) releaseForQueuedSend(sessionId, id)
           if (!queuedInLog) {
-            const entry = makeEntry(
-              sessionId,
-              {
-                type: 'message.queued',
-                messageId: id,
-                ...outgoingTextOf(input),
-                ...(queueSend || startupPending ? {} : { actNow: true })
-              },
-              eventId(`queued/${sessionId}/${id}`)
-            )
-            phaseStart = measured ? performance.now() : 0
-            try {
-              options.append(sessionId, entry)
-            } finally {
-              if (measured) queueMs += performance.now() - phaseStart
-            }
+            if (ordered) recoveryQueues.add(sessionId)
+            enqueue(!queueSend && !ordered)
           }
 
           result = 'queued'
@@ -1698,7 +1732,8 @@ export const createRouting = (options: {
                 generation,
                 previous !== undefined,
                 false,
-                timing
+                timing,
+                deferPrompt
               )
             } finally {
               if (measured) deliveryMs += performance.now() - phaseStart
@@ -1749,7 +1784,7 @@ export const createRouting = (options: {
       // own handling: an answer whose delivery is pending reports unknown at
       // once, and an act-now retry joins the call in flight.
       const once = () =>
-        queueSend || recoveryPending
+        queueSend || recoveryPending || ordered
           ? oneAtATime(JSON.stringify(['send', sessionId, id]), operation)
           : operation()
       // Durable enqueue is independent of a slow steer or tool in this host.
@@ -1757,6 +1792,7 @@ export const createRouting = (options: {
       if (
         queueSend ||
         recoveryPending ||
+        ordered ||
         options.phase() === 'releasing' ||
         (question !== undefined &&
           options.host.questionConfirmsAnswers(
@@ -2459,6 +2495,7 @@ export const createRouting = (options: {
     },
     forget(sessionId: string) {
       observed.delete(sessionId)
+      recoveryQueues.delete(sessionId)
       stoppingTurns.delete(sessionId)
       continueAwaitingStart.delete(sessionId)
       continueSeen.delete(sessionId)
@@ -2467,8 +2504,10 @@ export const createRouting = (options: {
       sendGeneration.delete(sessionId)
     },
     parkAtOpen(sessionId: string) {
-      if (queue(sessionId).queued.length > 0)
+      if (queue(sessionId).queued.length > 0) {
+        if (options.catchingUp?.(sessionId)) recoveryQueues.add(sessionId)
         options.host.holdQueue(sessionId as SessionId)
+      }
     },
     async reopen(sessionId: string) {
       const current = queue(sessionId)

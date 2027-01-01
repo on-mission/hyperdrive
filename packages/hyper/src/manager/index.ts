@@ -3075,12 +3075,14 @@ const openSessionManager = async (
     const idle =
       goal.action === 'set' ||
       (goal.action === 'clear' && support.setStartsTurn)
-    return host.duringWork(() =>
-      routing.goal(
+    return host.duringWork(async () => {
+      const attaching = host.reattachDeferred(sessionId)
+      if (attaching !== undefined) await attaching
+      return routing.goal(
         { sessionId, commandId: input.commandId ?? createId(), goal },
         idle
       )
-    )
+    })
   }
 
   type ReadEntries = (
@@ -5203,11 +5205,13 @@ const openSessionManager = async (
       const existing = stops.get(key)
       if (existing !== undefined) return existing
       const session = asId(sessionId)
+      const catchingUp = startupRecovery.has(session)
       const heldRecovery =
         routing.hasWaitingRecoverySend(sessionId) ||
-        ((startupRecovery.has(session) ||
+        ((catchingUp ||
           host.sessionSnapshot({ sessionId: session }).agentGone) &&
-          routing.hasWaitingMessages(sessionId))
+          (routing.hasWaitingMessages(sessionId) ||
+            (catchingUp && host.hasHeldDeferredCommands(session))))
       if (heldRecovery) {
         routing.cancelWaitingSends(sessionId)
         routing.hold(sessionId, commandId)

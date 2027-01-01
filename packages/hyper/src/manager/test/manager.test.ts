@@ -282,6 +282,9 @@ const agent = `
       say({ type: 'disposition', request: command.request, status: 'accepted' });
       say({ type: 'event', item: id, text: 'approved' });
       say({ type: 'end', turn, settled: true });
+    } else if (command.type === 'set-goal') {
+      appendFileSync('goal-writes', id + '\\n');
+      say({ type: 'raw', text: 'goal-reply', id });
     } else if (command.type === 'interrupt') {
       appendFileSync('interrupt-writes', turn + '\\n');
       if (prompt.startsWith('gated opening')) writeFileSync('opening-interrupted', turn);
@@ -605,6 +608,15 @@ const fixture = async () => {
               }
             }
           ]
+        if (control === 'goal-reply' && item.type === 'raw') {
+          return [
+            {
+              type: 'goal-result',
+              commandId: (item.frame as { id: string }).id,
+              result: { goal: null, turnId: null }
+            }
+          ]
+        }
         if (control === 'settings-applied' && item.type === 'raw') {
           const frame = item.frame as {
             id: string
@@ -5860,6 +5872,233 @@ test.skipIf(keeperBinary === null)(
         Math.round(previous)
       )
     } finally {
+      await manager.close()
+    }
+  },
+  30_000
+)
+
+test.skipIf(keeperBinary === null).each(['callback', 'read'] as const)(
+  'a direct send from the catch-up %s waits behind the startup FIFO',
+  async from => {
+    const { base, options, bundle } = await fixture()
+    const session = { sessionId: 'replay-fifo' }
+    let manager = await createSessionManager(options)
+    let pause: ReturnType<typeof pauseStartupReplay> | undefined
+    try {
+      await manager.startSession({
+        ...session,
+        provider: bundle.id,
+        folder: base,
+        model: 'fake-model',
+        prompt: 'queue report initial',
+        commandId: 'initial'
+      })
+      await vi.waitFor(async () =>
+        expect(
+          (await manager.readConversation(session)).turns.at(-1)?.outcome
+        ).toBe('completed')
+      )
+      await manager.detach()
+      pause = pauseStartupReplay(session.sessionId)
+      const second = {
+        ...session,
+        prompt: 'queue report B',
+        commandId: 'B',
+        queue: false
+      }
+      const ready = Promise.withResolvers<void>()
+      const sent = Promise.withResolvers<unknown>()
+      void sent.promise.catch(() => {})
+      manager = await createSessionManager({
+        ...options,
+        onCaughtUp() {
+          if (from === 'callback')
+            void manager.send(second).then(sent.resolve, sent.reject)
+          ready.resolve()
+        }
+      })
+      await pause.entered
+      expect((await manager.getSession(session)).catchingUp).toBe(true)
+      await expect(
+        manager.send({
+          ...session,
+          prompt: 'queue report A',
+          commandId: 'A',
+          queue: false
+        })
+      ).resolves.toBe('queued')
+      pause.finish('resume')
+      if (from === 'read') {
+        await ready.promise
+        expect((await manager.getSession(session)).catchingUp).toBeUndefined()
+        void manager.send(second).then(sent.resolve, sent.reject)
+      }
+      await sent.promise
+      await vi.waitFor(async () =>
+        expect(await readFile(join(base, 'prompt-writes'), 'utf8')).toBe(
+          'initial\nA\nB\n'
+        )
+      )
+    } finally {
+      pause?.finish('resume')
+      pause?.restore()
+      await manager.close()
+    }
+  },
+  30_000
+)
+
+test.skipIf(keeperBinary === null)(
+  'Stop during startup replay holds a host-deferred prompt after early release',
+  async () => {
+    const { base, options, bundle } = await fixture()
+    const session = { sessionId: 'replay-deferred-stop' }
+    let manager = await createSessionManager(options)
+    let pause: ReturnType<typeof pauseStartupReplay> | undefined
+    try {
+      await manager.startSession({
+        ...session,
+        provider: bundle.id,
+        folder: base,
+        model: 'fake-model',
+        prompt: 'queue report initial',
+        commandId: 'initial'
+      })
+      await vi.waitFor(async () =>
+        expect(
+          (await manager.readConversation(session)).turns.at(-1)?.outcome
+        ).toBe('completed')
+      )
+      await manager.detach()
+      const store = DurableSessionStore.open(
+        join(options.dataDirectory, 'sessions', session.sessionId)
+      )
+      try {
+        store.queueCommand(
+          {
+            id: 'host-deferred',
+            command: { type: 'prompt', text: 'queue report host-deferred' },
+            owningTurnId: null,
+            queued: undefined
+          },
+          0
+        )
+      } finally {
+        store.close()
+      }
+      pause = pauseStartupReplay(session.sessionId)
+      manager = await createSessionManager(options)
+      await pause.entered
+      expect((await manager.getSession(session)).catchingUp).toBe(true)
+      await expect(
+        manager.releaseQueue({ ...session, commandId: 'early-release' })
+      ).resolves.toBe('released')
+      expect((await manager.getSession(session)).queueHold).toBeNull()
+      const stopping = manager.stop({ ...session, commandId: 'deferred-stop' })
+      void stopping.catch(() => {})
+      expect((await manager.getSession(session)).queueHold).toBe('stopped')
+      pause.finish('resume')
+      await expect(stopping).resolves.toBe('stopped')
+      expect((await manager.getSession(session)).queueHold).toBe('stopped')
+      expect(await readFile(join(base, 'prompt-writes'), 'utf8')).toBe(
+        'initial\n'
+      )
+      await expect(
+        manager.releaseQueue({ ...session, commandId: 'later-release' })
+      ).resolves.toBe('released')
+      await vi.waitFor(async () =>
+        expect(await readFile(join(base, 'prompt-writes'), 'utf8')).toBe(
+          'initial\nhost-deferred\n'
+        )
+      )
+    } finally {
+      pause?.finish('resume')
+      pause?.restore()
+      await manager.close()
+    }
+  },
+  30_000
+)
+
+test.skipIf(keeperBinary === null)(
+  'setGoal waits for startup replay to fold a turn that ended while detached',
+  async () => {
+    const { base, options, bundle } = await fixture()
+    const configured = {
+      ...options,
+      providers: [
+        {
+          ...bundle,
+          support: {
+            ...bundle.support,
+            goals: {
+              setStartsTurn: false,
+              acrossTurns: false,
+              state: false,
+              pause: false,
+              tokenBudget: false
+            }
+          }
+        }
+      ]
+    }
+    const session = { sessionId: 'replay-goal' }
+    let manager = await createSessionManager(configured)
+    let pause: ReturnType<typeof pauseStartupReplay> | undefined
+    try {
+      await manager.startSession({
+        ...session,
+        provider: bundle.id,
+        folder: base,
+        model: 'fake-model',
+        prompt: 'finishes on its own',
+        commandId: 'opening'
+      })
+      await vi.waitFor(async () =>
+        expect((await manager.getSession(session)).activeTurnId).toBe('opening')
+      )
+      await manager.detach()
+      const keeper = await connectKeeper(
+        join(options.dataDirectory, 'sessions', session.sessionId)
+      )
+      if (keeper === null) throw new Error('Missing replay Keeper.')
+      try {
+        const before = (await keeper.identify()).durableSeq ?? -1
+        await writeFile(join(base, 'finish-autonomous'), '')
+        await vi.waitFor(async () =>
+          expect((await keeper.identify()).durableSeq).toBeGreaterThan(before)
+        )
+      } finally {
+        keeper.close()
+      }
+      pause = pauseStartupReplay(session.sessionId)
+      manager = await createSessionManager(configured)
+      await pause.entered
+      expect(await manager.getSession(session)).toMatchObject({
+        catchingUp: true,
+        activeTurnId: 'opening'
+      })
+      const goal = manager.setGoal({
+        ...session,
+        commandId: 'set-after-replay',
+        objective: 'finish the work'
+      })
+      const applied = expect(goal).resolves.toEqual({
+        goal: null,
+        turnId: null
+      })
+      await expect(stat(join(base, 'goal-writes'))).rejects.toMatchObject({
+        code: 'ENOENT'
+      })
+      pause.finish('resume')
+      await applied
+      expect(await readFile(join(base, 'goal-writes'), 'utf8')).toBe(
+        'set-after-replay\n'
+      )
+    } finally {
+      pause?.finish('resume')
+      pause?.restore()
       await manager.close()
     }
   },
