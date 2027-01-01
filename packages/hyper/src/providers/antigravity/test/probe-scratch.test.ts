@@ -138,6 +138,10 @@ if (process.argv[2] === 'conversations' && process.argv[3] === 'clean') {
     document([header, columns, row(id), '', footer]);
     process.exit(0);
   }
+  if (process.argv.includes('--yes') && mode === 'delete-fails') {
+    process.stderr.write('1 error(s) occurred during delete');
+    process.exit(1);
+  }
   if (process.argv.includes('--yes')) process.exit(0);
   process.exit(1);
 }
@@ -173,6 +177,7 @@ const open = async (
   versionFailsOnce = false,
   resolutions = 1
 ) => {
+  const reports: string[] = []
   history.records = []
   history.calls = []
   history.envs = []
@@ -193,12 +198,15 @@ const open = async (
     source: source(mode, log, versionFailsOnce)
   })
   resolved.path = executable
-  service = createAntigravityServices({ clientName: 'test', executable })
+  service = createAntigravityServices(
+    { clientName: 'test', executable },
+    line => reports.push(line)
+  )
   const lines = () =>
     readFileSync(log, 'utf8')
       .split('\n')
       .filter(line => line.length > 0)
-  return { service, lines }
+  return { service, lines, reports }
 }
 
 const signal = () => new AbortController().signal
@@ -272,11 +280,15 @@ test.each([
   ['two-ids', 'two ids under a Matched 1 header'],
   ['conflicting-counts', 'a Matched 2 header and a Matched 1 header'],
   ['truncated', 'output that ends at the probe id']
-])('a dry-run with %s refuses the delete', async mode => {
-  const { service, lines } = await open(mode)
-  await expect(service.account.read(signal())).rejects.toThrow(
-    'Antigravity did not confirm that exactly the scratch conversation could be deleted.'
-  )
+])('a dry-run with %s refuses the delete and keeps the status answer', async mode => {
+  const { service, lines, reports } = await open(mode)
+  await expect(service.account.read(signal())).resolves.toMatchObject({
+    kind: 'installed',
+    signIn: { kind: 'signed-in' }
+  })
+  expect(reports).toEqual([
+    'hyper antigravity: diagnostic: probe cleanup: Antigravity did not confirm that exactly the scratch conversation could be deleted.'
+  ])
   expect(history.calls).toEqual([])
   expect(
     lines().some(line => line.startsWith('conversations clean --dry-run'))
@@ -288,15 +300,42 @@ test.each([
 })
 
 test('a probe session that already has usage is left in place', async () => {
-  const { service, lines } = await open('signed-in')
+  const { service, lines, reports } = await open('signed-in')
   history.records = [{ vendorSessionId: sessionId }]
-  await expect(service.account.read(signal())).rejects.toThrow(
-    'Antigravity probe session has usage to preserve. Its conversation was kept.'
-  )
+  await expect(service.account.read(signal())).resolves.toMatchObject({
+    kind: 'installed',
+    signIn: { kind: 'signed-in' }
+  })
+  expect(reports).toEqual([
+    'hyper antigravity: diagnostic: probe cleanup: Antigravity probe session has usage to preserve. Its conversation was kept.'
+  ])
   expect(history.calls).toEqual([sessionId])
   expect(
     lines().some(line => line.startsWith('conversations clean --yes'))
   ).toBe(false)
+})
+
+test('a status answer is kept when deleting its probe session fails', async () => {
+  const { service, lines, reports } = await open('delete-fails')
+  await expect(service.account.read(signal())).resolves.toMatchObject({
+    kind: 'installed',
+    signIn: { kind: 'signed-in' }
+  })
+  expect(lines().some(line => line.startsWith('conversations clean --yes'))).toBe(
+    true
+  )
+  expect(reports).toEqual([
+    'hyper antigravity: diagnostic: probe cleanup: 1 error(s) occurred during delete'
+  ])
+})
+
+test('a catalogue answer is kept when deleting its probe session fails', async () => {
+  const { service, reports } = await open('delete-fails')
+  const catalogue = await service.models.catalogue({ signal: signal() })
+  expect(catalogue.models.map(model => model.id)).toEqual(['gemini-4-carbon'])
+  expect(reports).toEqual([
+    'hyper antigravity: diagnostic: probe cleanup: 1 error(s) occurred during delete'
+  ])
 })
 
 test('a limits failure is kept when cleanup also fails', async () => {
@@ -312,11 +351,8 @@ test('a limits failure is kept when cleanup also fails', async () => {
     kind: 'provider-unavailable',
     message: expect.stringContaining('usage read failed for the test')
   })
-  expect((error as HyperFailure).message).toContain(
+  expect((error as HyperFailure).message).not.toContain(
     'Antigravity did not confirm that exactly the scratch conversation could be deleted.'
-  )
-  expect((error as { cause?: Error }).cause?.message).toBe(
-    'usage read failed for the test'
   )
   expect(
     lines().some(line => line.startsWith('conversations clean --yes'))
@@ -337,11 +373,8 @@ test('a catalogue failure is kept when cleanup also fails', async () => {
       'Antigravity did not report its models.'
     )
   ).toBe(true)
-  expect((error as HyperFailure).message).toContain(
+  expect((error as HyperFailure).message).not.toContain(
     'Antigravity did not confirm that exactly the scratch conversation could be deleted.'
-  )
-  expect((error as { cause?: Error }).cause?.message).toBe(
-    'Antigravity did not report its models.'
   )
   expect(
     lines().some(line => line.startsWith('conversations clean --yes'))

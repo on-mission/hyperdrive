@@ -335,31 +335,10 @@ export const createAntigravityServices = (
     error instanceof Error && error.message.length > 0
       ? error.message
       : 'Antigravity probe failed.'
-  /** The earlier failure stays first. Cleanup is reported after it. */
-  const withCleanup = (
-    primary: unknown,
-    cleanups: readonly unknown[]
-  ): unknown => {
-    if (cleanups.length === 0) return primary
-    const message = [textOf(primary), ...cleanups.map(textOf)].join('\n')
-    if (primary instanceof HyperFailure)
-      return new HyperFailure(primary.kind, message, {
-        cause: primary,
-        provider: primary.provider,
-        raw: primary.raw,
-        refusal: primary.refusal,
-        sessionId: primary.sessionId,
-        model: primary.model,
-        limit: primary.limit,
-        resetsAt: primary.resetsAt,
-        capability: primary.capability,
-        vendorCode: primary.vendorCode,
-        delivery: primary.delivery,
-        turnId: primary.turnId,
-        host: primary.host
-      })
-    return new Error(message, { cause: primary })
-  }
+  /**
+   * Cleanup never changes the probe's answer. A failed release or scratch
+   * deletion is a diagnostic, and the probe keeps its own result or error.
+   */
   const finishProbe = async <T>(
     connection: Awaited<ReturnType<typeof connections.openProbe>>,
     sessionId: string | null,
@@ -388,9 +367,9 @@ export const createAntigravityServices = (
         cleanups.push(error)
       }
     }
-    if (!outcome.ok) throw withCleanup(outcome.error, cleanups)
-    if (cleanups.length === 1) throw cleanups[0]
-    if (cleanups.length > 1) throw withCleanup(cleanups[0], cleanups.slice(1))
+    for (const error of cleanups)
+      report(`hyper antigravity: diagnostic: probe cleanup: ${textOf(error)}`)
+    if (!outcome.ok) throw outcome.error
     return outcome.value
   }
   const runProbe = async (
