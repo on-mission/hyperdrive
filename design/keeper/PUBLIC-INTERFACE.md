@@ -194,6 +194,8 @@ detach(): Promise<void>
 - The optional `onCaughtUp: (event: { sessionId: string }) => void` fires once per completed startup catch-up, including failure or agent exit. The field has cleared by then. Read the session for its current state and any failure. This callback has no conversation entry.
 - Closing or detaching cancels pending catch-up and ends calls waiting for it. Detaching leaves the Keeper's record available to the next manager.
 
+When startup diagnostics are enabled through `report`, the `Startup phases` line is emitted after the startup replays settle. Its `wallMs` still measures when the manager opened. The `catch-up-histogram` fields count completed sessions in disjoint bands ending at 10 ms, 100 ms, 1 s, 3 s and 10 s, with a final band for 10 s and above. Each duration starts when Hyper acquires the Keeper lease and ends when replay is committed and the pump is ready. `maxMs` is the longest completed duration, or zero when there are none. `incomplete` counts attempts that never reached ready.
+
 **Creating a manager, or reattaching to running agents, never makes an agent do work.** It starts no turn and launches no agent process. This holds after `close()`, after `detach()` and after a crash.
 
 What does continue:

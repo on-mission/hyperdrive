@@ -40,8 +40,10 @@ export type StartupPhases = {
   add(phase: StartupPhase, ms: number, sessionId?: string): void
   /** Marks where attaching the sessions starts; the result marks its end. */
   beginAttach(): () => void
-  /** Keeps the slowest session's catch-up. */
-  addCatchUp(catchUp: CatchUpTotals): void
+  /** Records a catch-up already in progress, even after startup opens. */
+  addCatchUp(catchUp: CatchUpTotals, completed?: boolean): void
+  /** Stops recording startup phases while allowing existing catch-ups to finish. */
+  seal(): void
   format(wallMs: number): string
   /** Drops every sample. Later calls, including from inherited tasks, do nothing. */
   close(): void
@@ -85,11 +87,22 @@ const summarize = (current: PhaseTotals | undefined) => {
 
 export const createStartupPhases = (): StartupPhases => {
   let open = true
+  let collectingCatchUps = true
   let phases = new Map<StartupPhase, PhaseTotals>()
   const began = performance.now()
   let attachStarted: number | undefined
   let attachEnded: number | undefined
   let slowestCatchUp: CatchUpTotals | undefined
+  const catchUpBuckets = [
+    { key: 'lt10ms', upper: 10, count: 0 },
+    { key: 'lt100ms', upper: 100, count: 0 },
+    { key: 'lt1s', upper: 1_000, count: 0 },
+    { key: 'lt3s', upper: 3_000, count: 0 },
+    { key: 'lt10s', upper: 10_000, count: 0 },
+    { key: 'gte10s', upper: Infinity, count: 0 }
+  ]
+  let catchUpMax = 0
+  let incompleteCatchUps = 0
   const bucket = (phase: StartupPhase): PhaseTotals => {
     const existing = phases.get(phase)
     if (existing !== undefined) return existing
@@ -126,10 +139,29 @@ export const createStartupPhases = (): StartupPhases => {
         attachEnded = performance.now()
       }
     },
-    addCatchUp(catchUp) {
-      if (!open) return
-      if (slowestCatchUp === undefined || catchUp.ms > slowestCatchUp.ms)
+    addCatchUp(catchUp, completed = true) {
+      if (!collectingCatchUps) return
+      const { sessionId, ms } = catchUp
+      const totals = bucket('keeper-catch-up')
+      totals.total += ms
+      if (sessionToken.test(sessionId))
+        totals.sessions.set(
+          sessionId,
+          (totals.sessions.get(sessionId) ?? 0) + ms
+        )
+      else totals.sessionlessMax = Math.max(totals.sessionlessMax, ms)
+      if (slowestCatchUp === undefined || ms > slowestCatchUp.ms)
         slowestCatchUp = catchUp
+      if (!completed) {
+        incompleteCatchUps++
+        return
+      }
+      const band = catchUpBuckets.find(band => ms < band.upper)
+      if (band !== undefined) band.count++
+      catchUpMax = Math.max(catchUpMax, ms)
+    },
+    seal() {
+      open = false
     },
     format(wallMs) {
       const within = (at: number | undefined) =>
@@ -143,14 +175,18 @@ export const createStartupPhases = (): StartupPhases => {
         `afterAttachMs=${(wallMs - attachedAt).toFixed(1)}`
       ]
       for (const name of startupPhaseNames) {
-        const { total, max, slowest } = summarize(
-          open ? phases.get(name) : undefined
-        )
+        const { total, max, slowest } = summarize(phases.get(name))
         parts.push(
           `${name} totalMs=${total.toFixed(1)} maxMs=${max.toFixed(1)}` +
             (slowest === undefined ? '' : ` slowest=${slowest}`)
         )
       }
+      parts.push(
+        'catch-up-histogram',
+        ...catchUpBuckets.map(({ key, count }) => `${key}=${count}`),
+        `maxMs=${catchUpMax.toFixed(1)}`,
+        `incomplete=${incompleteCatchUps}`
+      )
       if (slowestCatchUp !== undefined) {
         const { sessionId, ms, rows, bytes, foldMs, commitMs } = slowestCatchUp
         const { slices, longestSliceMs } = slowestCatchUp
@@ -163,8 +199,12 @@ export const createStartupPhases = (): StartupPhases => {
       return parts.join(' ')
     },
     close() {
-      if (!open) return
+      if (!collectingCatchUps) return
       open = false
+      collectingCatchUps = false
+      for (const band of catchUpBuckets) band.count = 0
+      catchUpMax = 0
+      incompleteCatchUps = 0
       for (const totals of phases.values()) totals.sessions.clear()
       phases.clear()
       phases = new Map()
@@ -314,7 +354,7 @@ export const beginStartupCatchUp = (sessionId: string) => {
     },
     fold: timed('foldMs'),
     commit: timed('commitMs'),
-    end() {
+    end(completed = true) {
       const now = performance.now()
       const ms = now - started
       // Making the session ready follows its last commit in the same turn.
@@ -329,8 +369,10 @@ export const beginStartupCatchUp = (sessionId: string) => {
           ...(phases === undefined ? {} : { slices, longestSliceMs })
         }
       if (phases === undefined) return
-      recordStartup('keeper-catch-up', sessionId, ms)
-      phases.addCatchUp({ sessionId, ms, ...totals, slices, longestSliceMs })
+      phases.addCatchUp(
+        { sessionId, ms, ...totals, slices, longestSliceMs },
+        completed
+      )
     }
   }
 }

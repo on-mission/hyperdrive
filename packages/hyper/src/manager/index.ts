@@ -231,17 +231,25 @@ const openSessionManager = async (
 ): Promise<SessionManager> => {
   const startupWall = performance.now()
   let startupReported = false
+  const startupReplays: Promise<unknown>[] = []
   const reportStartup = (): void => {
     if (startupReported || startupPhases === undefined) return
     startupReported = true
-    try {
-      options.startupReport?.({
-        message: startupPhases.format(performance.now() - startupWall)
-      })
-    } catch {
-      // A report observer cannot change startup.
-    } finally {
-      startupPhases.close()
+    const wallMs = performance.now() - startupWall
+    startupPhases.seal()
+    const emit = () => {
+      try {
+        options.startupReport?.({ message: startupPhases.format(wallMs) })
+      } catch {
+        // A report observer cannot change startup.
+      } finally {
+        startupPhases.close()
+      }
+    }
+    if (startupReplays.length === 0) emit()
+    else {
+      void Promise.allSettled(startupReplays).then(emit)
+      startupReplays.length = 0
     }
   }
   const nodeBinary = resolve(options.nodeBinary)
@@ -2688,6 +2696,7 @@ const openSessionManager = async (
     const opened = await host.attach({
       lockTimeoutMs: options.lockTimeoutMs ?? 5_000,
       onAcquired(id, completion) {
+        if (startupPhases !== undefined) startupReplays.push(completion)
         const recovery = (async () => {
           await recoveryReady.promise
           const result = await completion

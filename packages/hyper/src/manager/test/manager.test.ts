@@ -5805,9 +5805,13 @@ test.skipIf(keeperBinary === null)(
               })
           : undefined
         try {
+          const startupReport = vi.fn()
           let opened = false
           const started = performance.now()
-          const opening = createSessionManager(options).then(value => {
+          const opening = createSessionManager({
+            ...options,
+            startupReport
+          }).then(value => {
             elapsed.push(performance.now() - started)
             opened = true
             manager = value
@@ -5815,9 +5819,27 @@ test.skipIf(keeperBinary === null)(
           await pause.entered
           await delay(250)
           const openedWhilePaused = opened
+          expect(startupReport).not.toHaveBeenCalled()
           pause.finish('resume')
           await opening
           expect(openedWhilePaused).toBe(!waitForReplay)
+          if (!waitForReplay) {
+            await vi.waitFor(() =>
+              expect(startupReport).toHaveBeenCalledTimes(1)
+            )
+            const report = String(startupReport.mock.calls[0]?.[0].message)
+            const histogram = report.match(
+              /catch-up-histogram lt10ms=0 lt100ms=0 lt1s=(\d+) lt3s=(\d+) lt10s=(\d+) gte10s=(\d+) maxMs=([\d.]+) incomplete=0/
+            )
+            expect(histogram).not.toBeNull()
+            const [, lt1s, lt3s, lt10s, gte10s, maxMs] = histogram ?? []
+            expect(
+              [lt1s, lt3s, lt10s, gte10s]
+                .map(Number)
+                .reduce((sum, count) => sum + count)
+            ).toBe(1)
+            expect(Number(maxMs)).toBeGreaterThan(240)
+          }
           await vi.waitFor(async () =>
             expect(
               (await manager.getSession(session)).catchingUp

@@ -128,6 +128,35 @@ test('startup is split around the attach, and keeps the slowest catch-up', async
   expect(phases.format(1)).not.toContain('slowest-catch-up')
 })
 
+test('the histogram uses disjoint buckets and accepts in-flight replay after startup seals', () => {
+  const phases = createStartupPhases()
+  const facts = {
+    rows: 0,
+    bytes: 0,
+    foldMs: 0,
+    commitMs: 0,
+    slices: 0,
+    longestSliceMs: 0
+  }
+  phases.addCatchUp({ ...facts, sessionId: 'fast', ms: 9.9 })
+  phases.seal()
+  phases.add('store-open', 1_000, 'late-store')
+  for (const ms of [10, 100, 1_000, 3_000, 10_000, 11_234.5])
+    phases.addCatchUp({ ...facts, sessionId: `session-${ms}`, ms })
+  phases.addCatchUp({ ...facts, sessionId: 'cancelled', ms: 20_000 }, false)
+  const message = phases.format(20)
+  expect(message).toContain(
+    'catch-up-histogram lt10ms=1 lt100ms=1 lt1s=1 lt3s=1 lt10s=1 gte10s=2 maxMs=11234.5 incomplete=1'
+  )
+  expect(message).toContain('store-open totalMs=0.0')
+  expect(message).toContain('Startup phases wallMs=20.0')
+  phases.close()
+  phases.addCatchUp({ ...facts, sessionId: 'after-close', ms: 10 })
+  expect(phases.format(20)).toContain(
+    'catch-up-histogram lt10ms=0 lt100ms=0 lt1s=0 lt3s=0 lt10s=0 gte10s=0 maxMs=0.0 incomplete=0'
+  )
+})
+
 test('a catch-up reports the longest it held the event loop in one go', async () => {
   const phases = createStartupPhases()
   const catchUp = withStartupPhases(phases, () => beginStartupCatchUp('one'))

@@ -354,6 +354,7 @@ export const pump = async <
   } finally {
     endLease?.()
   }
+  let catchUp = beginStartupCatchUp(start.sessionId)
   input.onAcquired?.(before.child)
   let watch: AsyncIterator<WatchItem> | undefined
   let onEof: (() => Promise<void>) | undefined
@@ -365,10 +366,8 @@ export const pump = async <
     id: string
     resolve: (result: CommandResult) => void
   }[] = []
-  /** Set during startup while its report is on, until this pump is ready. */
-  let catchUp: ReturnType<typeof beginStartupCatchUp> | undefined
-  const recordCatchUp = (): void => {
-    catchUp?.end()
+  const recordCatchUp = (completed = false): void => {
+    catchUp?.end(completed)
     catchUp = undefined
   }
   try {
@@ -386,7 +385,6 @@ export const pump = async <
     ) {
       throw gap(head.firstSeq)
     }
-    catchUp = beginStartupCatchUp(start.sessionId)
     watch = keeper.watch(store.replayFrom.seq)[Symbol.asyncIterator]()
     let stream = watch
     let pending: Promise<IteratorResult<WatchItem>> | undefined
@@ -2218,8 +2216,10 @@ export const pump = async <
         // Apply one bounded ordered tail sample before offering requests.
         if (agentExit === undefined) await refresh()
         await act()
-        if (!ended && agentExit === undefined && !signal?.aborted)
+        if (!ended && agentExit === undefined && !signal?.aborted) {
+          recordCatchUp(true)
           input.onReady?.(folded < 0 ? null : folded, head.child)
+        }
       }
       recordCatchUp()
       while (!ended && !signal?.aborted) {
