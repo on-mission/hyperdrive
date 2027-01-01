@@ -364,7 +364,7 @@ export const pump = async <
     resolve: (result: CommandResult) => void
   }[] = []
   /** Set during startup while its report is on, until this pump is ready. */
-  let catchUp: ReturnType<typeof beginStartupCatchUp>
+  let catchUp: ReturnType<typeof beginStartupCatchUp> | undefined
   const recordCatchUp = (): void => {
     catchUp?.end()
     catchUp = undefined

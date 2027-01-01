@@ -144,7 +144,7 @@ test.each([
       undefined,
       () => {
         // After a failed fold this saves the row before it.
-        work(60)
+        work(200)
         if (failing === 'commit') throw new Error('commit failed')
       }
     )
@@ -162,11 +162,12 @@ test.each([
       .format(1)
       .match(/ foldMs=(\S+) commitMs=(\S+) slices=\d+ longestSliceMs=(\S+)$/)
       ?.map(Number) ?? []
-  expect(commitMs).toBeGreaterThanOrEqual(59)
-  expect(longest).toBeGreaterThanOrEqual(59)
+  expect(commitMs).toBeGreaterThanOrEqual(199)
+  expect(longest).toBeGreaterThanOrEqual(199)
   if (failing === 'fold') expect(foldMs).toBeGreaterThanOrEqual(29)
-  // The save after a failed fold is not part of the fold.
-  expect(foldMs).toBeLessThan(55)
+  // The save after a failed fold is not part of the fold. If it were, the fold
+  // would take longer than the save however busy the machine is.
+  expect(foldMs).toBeLessThan(commitMs!)
 })
 
 test('replay rebuilds relay sends but Keeper receipts decide whether they are written again', async () => {

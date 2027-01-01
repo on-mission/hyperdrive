@@ -28,11 +28,29 @@ export const createMessageTailSaver = () => {
   worker.on('exit', () =>
     fail(new Error('The message checkpoint worker exited.'))
   )
+  // Some buffers can't move to another thread: Electron's SQLite BLOBs live
+  // outside its memory cage, and Node marks some untransferable. After the
+  // first refusal every request sends a copy, without trying again.
+  let copyBuffers = false
+  const post = (message: unknown, transfer: ArrayBuffer[]) => {
+    if (copyBuffers || transfer.length === 0) {
+      worker.postMessage(message)
+      return
+    }
+    try {
+      worker.postMessage(message, transfer)
+    } catch (error) {
+      if (!(error instanceof Error) || error.name !== 'DataCloneError')
+        throw error
+      copyBuffers = true
+      worker.postMessage(message)
+    }
+  }
   const request = async (message: unknown, transfer: ArrayBuffer[] = []) => {
     if (failure !== undefined) throw failure
     pending = Promise.withResolvers<Uint8Array | DecodeBatch>()
-    worker.postMessage(message, transfer)
     try {
+      post(message, transfer)
       return await pending.promise
     } finally {
       pending = undefined

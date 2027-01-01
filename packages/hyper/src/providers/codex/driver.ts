@@ -188,6 +188,15 @@ export const createDriver = (): ProviderAgent<State, Body>['driver'] => ({
           Object.hasOwn(answer, 'response')
         ) {
           result = answer['response']
+        } else if (
+          typeof answer === 'object' &&
+          answer !== null &&
+          answer.content !== undefined &&
+          request.method === 'mcpServer/elicitation/request' &&
+          answer.choiceId === 'accept' &&
+          request.choices?.[answer.choiceId] !== undefined
+        ) {
+          result = { action: 'accept', content: answer.content }
         } else {
           const choice = typeof answer === 'string' ? answer : null
           if (choice === null || request.choices?.[choice] === undefined)

@@ -246,35 +246,58 @@ export const beginStartupAttach = (): (() => void) | undefined =>
   currentStartup()?.beginAttach()
 
 /**
- * Measures one session's catch-up with its Keeper. Returns undefined when
- * startup is not being recorded, so nothing is counted or timed.
+ * What a reported run-ready measures of its catch-up. Made per run, only when
+ * the run is reported, and held by that run alone: nothing outlives the run.
+ */
+export type CatchUpScope = { span?: CatchUpSpan }
+
+type CatchUpSpan = {
+  startedAt: number
+  endedAt: number
+  ms: number
+  rows: number
+  bytes: number
+  foldMs: number
+  commitMs: number
+  /** Only measured during startup, where turns of the event loop are counted. */
+  slices?: number
+  longestSliceMs?: number
+}
+
+const catchUpScopes = new AsyncLocalStorage<CatchUpScope>()
+
+/** Runs `work` with `scope` inherited by its catch-up; no scope just runs it. */
+export const withCatchUpScope = <T>(
+  scope: CatchUpScope | undefined,
+  work: () => T
+): T => (scope === undefined ? work() : catchUpScopes.run(scope, work))
+
+/**
+ * Measures one session's catch-up with its Keeper. Returns undefined outside
+ * startup and outside a reported run, so nothing is timed there.
  */
 export const beginStartupCatchUp = (sessionId: string) => {
   const phases = currentStartup()
-  if (phases === undefined) return undefined
+  const scope = catchUpScopes.getStore()
+  if (phases === undefined && scope === undefined) return undefined
   const started = performance.now()
-  const totals = {
-    rows: 0,
-    bytes: 0,
-    foldMs: 0,
-    commitMs: 0,
-    slices: 0,
-    longestSliceMs: 0
-  }
-  /** Runs from the first work in one turn of the event loop to the last. */
+  const totals = { rows: 0, bytes: 0, foldMs: 0, commitMs: 0 }
+  /**
+   * Runs from the first work in one turn of the event loop to the last. Only
+   * startup counts turns: outside it no timer is scheduled.
+   */
   let slice: { from: number; to: number } | undefined
+  let slices = 0
+  let longestSliceMs = 0
   const endSlice = () => {
     if (slice === undefined) return
-    totals.slices++
-    totals.longestSliceMs = Math.max(
-      totals.longestSliceMs,
-      slice.to - slice.from
-    )
+    slices++
+    longestSliceMs = Math.max(longestSliceMs, slice.to - slice.from)
     slice = undefined
   }
   const timed = (part: 'foldMs' | 'commitMs') => () => {
     const from = performance.now()
-    if (slice === undefined) {
+    if (phases !== undefined && slice === undefined) {
       slice = { from, to: from }
       setImmediate(endSlice)
     }
@@ -297,10 +320,46 @@ export const beginStartupCatchUp = (sessionId: string) => {
       // Making the session ready follows its last commit in the same turn.
       if (slice !== undefined) slice.to = now
       endSlice()
+      if (scope !== undefined)
+        scope.span = {
+          ...totals,
+          startedAt: started,
+          endedAt: now,
+          ms,
+          ...(phases === undefined ? {} : { slices, longestSliceMs })
+        }
+      if (phases === undefined) return
       recordStartup('keeper-catch-up', sessionId, ms)
-      phases.addCatchUp({ sessionId, ms, ...totals })
+      phases.addCatchUp({ sessionId, ms, ...totals, slices, longestSliceMs })
     }
   }
+}
+
+/**
+ * Describes the catch-up that ran inside a reported run which began at
+ * `began` and ended at `ended`, with the time before and after it. Slices are
+ * named only when they were counted.
+ */
+export const describeCatchUp = (
+  scope: CatchUpScope,
+  began: number,
+  ended: number
+): string => {
+  const span = scope.span
+  if (span === undefined) return ' catchUp=none'
+  const f = (ms: number) => ms.toFixed(1)
+  const slices =
+    span.slices === undefined
+      ? ''
+      : ` catchUpSlices=${span.slices} longestCatchUpSliceMs=${f(span.longestSliceMs ?? 0)}`
+  return (
+    ` beforeCatchUpMs=${f(span.startedAt - began)} catchUpMs=${f(span.ms)}` +
+    ` foldMs=${f(span.foldMs)} commitMs=${f(span.commitMs)}` +
+    ` otherCatchUpMs=${f(span.ms - span.foldMs - span.commitMs)}` +
+    ` afterCatchUpMs=${f(ended - span.endedAt)}` +
+    ` catchUpRows=${span.rows} catchUpBytes=${span.bytes}` +
+    slices
+  )
 }
 
 /** The session that owns `path`, when `path` is inside the sessions root. */

@@ -11,19 +11,49 @@ export const unchangedSince = ({
   incarnation,
   expected
 }: {
-  history: SessionHistory
+  history: Pick<
+    SessionHistory,
+    'sequenceHead' | 'boundedForkSuffix' | 'epoch' | 'read'
+  >
   sessionId: SessionId
   incarnation: Incarnation
   expected: ConversationExpectation
-}) =>
-  incarnation === expected.incarnation &&
-  (expected.epoch === undefined ||
-    history.epoch(sessionId) === expected.epoch) &&
-  !conversationChangedSince(
-    history.read({
+}) => {
+  if (expected.bounded === true) {
+    const head = history.sequenceHead(sessionId)
+    if (
+      incarnation !== expected.incarnation ||
+      head.tail.incarnation !== incarnation ||
+      expected.epoch !== head.epoch ||
+      head.tail.entry < expected.historyRevision
+    )
+      return false
+    if (head.tail.entry === expected.historyRevision) return true
+    if (head.tail.entry - expected.historyRevision > 64) return false
+    const entries = history.boundedForkSuffix(
       sessionId,
-      raw: false,
-      after: { entry: expected.historyRevision, eventIndex: null }
-    }),
-    expected.historyRevision
+      head,
+      expected.historyRevision
+    )
+    return (
+      entries !== undefined &&
+      !conversationChangedSince(
+        { historyRevision: head.tail.entry, entries },
+        expected.historyRevision
+      )
+    )
+  }
+  return (
+    incarnation === expected.incarnation &&
+    (expected.epoch === undefined ||
+      history.epoch(sessionId) === expected.epoch) &&
+    !conversationChangedSince(
+      history.read({
+        sessionId,
+        raw: false,
+        after: { entry: expected.historyRevision, eventIndex: null }
+      }),
+      expected.historyRevision
+    )
   )
+}

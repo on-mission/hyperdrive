@@ -134,3 +134,66 @@ test('a preferred session that is always ready again leaves turns for the others
     await jobs.close()
   }
 })
+
+test('a rest ends as soon as another job is requested, so queued work is not delayed', async () => {
+  const jobs = createHistoryJobScheduler({
+    assertOpen() {},
+    run: vi.fn(async () => {}),
+    report: vi.fn()
+  })
+  const resting = jobs.rest(60_000)
+  const started = performance.now()
+  jobs.request('other-session' as SessionId)
+  await resting
+  expect(performance.now() - started).toBeLessThan(1_000)
+  await jobs.close()
+})
+
+test('a rest is only taken when no other job is queued', async () => {
+  const jobs = createHistoryJobScheduler({
+    assertOpen() {},
+    run: vi.fn(async () => {}),
+    report: vi.fn()
+  })
+  const mine = sessionId
+  const other = 'queued-session' as SessionId
+  expect(jobs.isAlone(mine)).toBe(true)
+  jobs.request(other)
+  expect(jobs.isAlone(mine)).toBe(false)
+  await jobs.close()
+
+  // Its own request does not count against its rest.
+  const alone = createHistoryJobScheduler({
+    assertOpen() {},
+    run: vi.fn(async () => {}),
+    report: vi.fn()
+  })
+  alone.request(mine)
+  expect(alone.isAlone(mine)).toBe(true)
+  await alone.close()
+})
+
+test('a rest that starts after close takes no timer', async () => {
+  const jobs = createHistoryJobScheduler({
+    assertOpen() {},
+    run: vi.fn(async () => {}),
+    report: vi.fn()
+  })
+  await jobs.close()
+  const started = performance.now()
+  await jobs.rest(60_000)
+  expect(performance.now() - started).toBeLessThan(1_000)
+})
+
+test('closing wakes a rest that is in progress', async () => {
+  const jobs = createHistoryJobScheduler({
+    assertOpen() {},
+    run: vi.fn(async () => {}),
+    report: vi.fn()
+  })
+  const resting = jobs.rest(60_000)
+  const started = performance.now()
+  await jobs.close()
+  await resting
+  expect(performance.now() - started).toBeLessThan(1_000)
+})

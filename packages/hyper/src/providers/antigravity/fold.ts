@@ -2248,7 +2248,17 @@ export const createFold = (
       }
 
       // agy's ask_question as a form: a question, answered with the form's values.
-      if (frame.method === 'elicitation/create' && frame.id !== undefined) {
+      // Only a form of a call agy named ask_question is one: a form from an
+      // MCP server is that server's own request, whatever its fields are named.
+      const askCall = (
+        frame.params as { toolCallId?: unknown } | null | undefined
+      )?.toolCallId
+      if (
+        frame.method === 'elicitation/create' &&
+        frame.id !== undefined &&
+        typeof askCall === 'string' &&
+        state.askIds[askCall] === true
+      ) {
         const questions = formQuestions(frame.params)
         if (questions !== null) {
           const key = requestId({

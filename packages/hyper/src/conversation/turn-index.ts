@@ -160,6 +160,8 @@ export type TurnIndexCheckpoint = {
   /** Batch messages already bound to a turn: a later resolution of one changes nothing. */
   readonly settledBatches: readonly string[]
   readonly requests: readonly (readonly [string, Request])[]
+  /** Set when older turns or messages than the ones here were left out. */
+  readonly trimmed?: { readonly turns: boolean; readonly messages: boolean }
 }
 
 /**
@@ -179,6 +181,8 @@ export type TurnIndexBuilder = {
   finishInSteps: () => Generator<void, TurnIndexResult>
   finish: () => TurnIndexResult
   checkpoint: () => TurnIndexCheckpoint
+  /** Whether an entry may name a turn or message its checkpoint left out. */
+  reachesTrimmed: () => boolean
   /** Where a message or item this builder holds was logged, if it holds it. */
   positionOf: (id: string) => number | undefined
   /** The messages it tracks, carried ones included: their turn, position and rebinding. */
@@ -243,8 +247,14 @@ const builder = (
     const turn = turnNamed(id)
     if (turn !== null) vendorTurns.set(vendorId, turn)
   }
+  const trimmed = { turns: false, messages: false, ...carried?.trimmed }
+  let reached = false
   const reboundPositions = new Set<number>()
   let position = carried?.position ?? 0
+  const forgetVendorTurns = () => {
+    vendorTurns.clear()
+    trimmed.turns = false
+  }
   const byId = new Map<TurnRef, string[]>()
   const messages = new Map<string, MessageRef>(
     (carried?.messages ?? []).map(([id, message]) => [id, carry(message)])
@@ -344,6 +354,23 @@ const builder = (
       }
     }
     const content = itemOf(entry, requests)
+    if (
+      trimmed.turns &&
+      entry.turnId != null &&
+      entry.type !== 'turn.started' &&
+      !vendorTurns.has(entry.turnId) &&
+      (content !== undefined ||
+        state.active?.vendorTurnId === null ||
+        (entry.type === 'notice' && entry.kind === 'turn-summary'))
+    )
+      reached = true
+    if (
+      trimmed.messages &&
+      entry.type === 'message.resolved' &&
+      entry.outcome === 'delivered' &&
+      !messages.has(entry.messageId)
+    )
+      reached = true
     const batch = entry.type === 'message.user' && entry.batchId !== undefined
     const turn = batch
       ? entry.turnId === undefined
@@ -393,7 +420,7 @@ const builder = (
           )
           observe?.cut?.(at, removed.flatMap(positionsOf))
         }
-        vendorTurns.clear()
+        forgetVendorTurns()
         state.bindingId = change.toBindingId
       }
       const work = apply()
@@ -403,17 +430,17 @@ const builder = (
     }
     if (current !== null) shown.push(current)
     if (entry.type === 'session.forked') {
-      vendorTurns.clear()
+      forgetVendorTurns()
       state.bindingId = entry.sessionId
       return
     }
     if (entry.type === 'session.switched') {
-      vendorTurns.clear()
+      forgetVendorTurns()
       state.bindingId = entry.to.bindingId
       return
     }
     if (entry.type === 'session.rebound') {
-      vendorTurns.clear()
+      forgetVendorTurns()
       state.bindingId = entry.toBindingId
       return
     }
@@ -713,6 +740,7 @@ const builder = (
     finish,
     finishInSteps,
     checkpoint,
+    reachesTrimmed: () => reached,
     positionOf,
     messageRefs,
     boundUserMessages
@@ -803,14 +831,16 @@ const activeItems = (
 const selectInSteps = function* (
   entries: readonly LogEntry[],
   index: TurnIndexResult,
-  seenThrough: string | null
+  seenThrough: string | null,
+  /** Where `entries` begin in the log. */
+  offset = 0
 ): Generator<void, readonly IndexedConversationItem[]> {
   if (seenThrough === null) return index.items
   // The first entry with that id: a log can repeat one.
   let position = -1
   for (const [at, entry] of entries.entries()) {
     if (entry.id === seenThrough) {
-      position = at
+      position = offset + at
       break
     }
     yield

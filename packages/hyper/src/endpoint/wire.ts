@@ -32,6 +32,7 @@ import {
   turnCompletedEntrySchema
 } from '../events/schema.js'
 import {
+  activeFromSchema,
   conversationCursorSchema,
   sequenceNumberSchema,
   sequencePositionSchema
@@ -135,6 +136,7 @@ export const streamEndSchema = z.object({
   newer: z.boolean(),
   ready: z.boolean().exactOptional(),
   /** Absent from a server that predates it. */
+  activeFrom: activeFromSchema.exactOptional(),
   historyVersion: historyVersionSchema.exactOptional(),
   epoch: z.string().exactOptional(),
   through: sequenceNumberSchema.exactOptional(),
@@ -154,6 +156,34 @@ const typedEntryWindowSchema = z.object({
   raw: z.boolean().optional(),
   types: z.tuple([z.string().min(1)]).rest(z.string().min(1))
 })
+
+// The manager decides which of these go together, served as local.
+const approvalAnswerFields = {
+  sessionId: identifierSchema,
+  approvalId: z.string().min(1),
+  commandId: identifierSchema.optional(),
+  choiceId: z.string().min(1).optional(),
+  note: z.string().optional(),
+  response: jsonValueSchema.optional()
+}
+
+// A separate operation prevents an old parser from stripping copyHistory: false.
+export const forkSessionWithoutHistorySchema = forkSessionInputSchema
+  .omit({ copyHistory: true })
+  .extend({ operation: z.literal('forkSessionWithoutHistory') })
+
+/**
+ * Its own operation, because an older server strips a field it doesn't know
+ * and would send the choice without the content. It refuses this instead.
+ */
+export const answerApprovalWithContentSchema = z.object({
+  operation: z.literal('answerApprovalWithContent'),
+  ...approvalAnswerFields,
+  content: jsonObjectSchema
+})
+
+/** What a server says of a request it can't read, an unknown operation too. */
+export const unreadableRequest = 'The request could not be read.'
 
 export const serveRequestSchema = z.discriminatedUnion('operation', [
   z.object({
@@ -228,9 +258,11 @@ export const serveRequestSchema = z.discriminatedUnion('operation', [
   startSessionInputSchema.extend({
     operation: z.literal('startSession')
   }),
-  forkSessionInputSchema.extend({
-    operation: z.literal('forkSession')
+  forkSessionInputSchema.omit({ copyHistory: true }).extend({
+    operation: z.literal('forkSession'),
+    copyHistory: z.literal(true).optional()
   }),
+  forkSessionWithoutHistorySchema,
   z.object({
     operation: z.literal('summarize'),
     sessionId: identifierSchema,
@@ -281,6 +313,19 @@ export const serveRequestSchema = z.discriminatedUnion('operation', [
     provider: identifierSchema,
     model: z.string().min(1).optional(),
     template: Handoff.schema.template.optional(),
+    history: z.enum(['active', 'all']).optional(),
+    limits: z
+      .union([
+        z.literal(false),
+        z.object({
+          messageChars: z.number().optional(),
+          answerChars: z.number().optional(),
+          firstTurns: z.number().optional(),
+          middleTurns: z.number().optional(),
+          lastTurns: z.number().optional()
+        })
+      ])
+      .optional(),
     summary: z
       .union([z.literal(true), z.object({ words: z.number().optional() })])
       .optional()
@@ -371,20 +416,11 @@ export const serveRequestSchema = z.discriminatedUnion('operation', [
     operation: z.literal('restartAgent'),
     sessionId: identifierSchema
   }),
-  z
-    .object({
-      operation: z.literal('answerApproval'),
-      sessionId: identifierSchema,
-      approvalId: z.string().min(1),
-      commandId: identifierSchema.optional(),
-      choiceId: z.string().min(1).optional(),
-      note: z.string().optional(),
-      response: jsonValueSchema.optional()
-    })
-    .refine(
-      input => (input.choiceId === undefined) !== (input.response === undefined)
-    )
-    .refine(input => input.note === undefined || input.choiceId !== undefined),
+  z.object({
+    operation: z.literal('answerApproval'),
+    ...approvalAnswerFields
+  }),
+  answerApprovalWithContentSchema,
   z.object({
     operation: z.literal('declineQuestion'),
     sessionId: identifierSchema,
@@ -487,6 +523,7 @@ export const serveResponseSchemas = {
     sessionId: identifierSchema
   }),
   forkSession: forkSessionResultSchema,
+  forkSessionWithoutHistory: forkSessionResultSchema,
   summarize: summarizeResultSchema,
   summarizeRange: summarizeRangeResultSchema,
   restoreTo: restoreResultSchema,
@@ -496,6 +533,7 @@ export const serveResponseSchemas = {
   readConversation: z.object({
     turns: z.array(TurnIndex.conversationTurnSchema),
     items: z.array(conversationItemSchema),
+    activeFrom: activeFromSchema.exactOptional(),
     historyVersion: historyVersionSchema.exactOptional()
   }),
   ask: z.object({ text: z.string(), usage: summaryUsageSchema.optional() }),
@@ -512,11 +550,13 @@ export const serveResponseSchemas = {
   clearGoal: goalResultSchema,
   restartAgent: z.object({ restarted: z.literal(true) }),
   answerApproval: z.object({ outcome: approvalOutcomeSchema }),
+  answerApprovalWithContent: z.object({ outcome: approvalOutcomeSchema }),
   answerQuestion: answerResultSchema,
   declineQuestion: answerResultSchema,
   compact: compactResultSchema,
   getSession: z.union([
     sessionViewSchema.extend({
+      activeFrom: activeFromSchema.exactOptional(),
       historyVersion: historyVersionSchema.exactOptional(),
       epoch: z.string().exactOptional(),
       lastSeq: sequenceNumberSchema.nullable().exactOptional(),

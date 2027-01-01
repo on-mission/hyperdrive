@@ -64,4 +64,4 @@ Asked in place of Hyper's own request for a summary.
 
 > `optional` **words?**: `number`
 
-Ask for at most this many words. No length is asked for without it.
+Ask for at most this many words: 300 by default. A `prompt` is asked as given.

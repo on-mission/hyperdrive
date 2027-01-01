@@ -5,6 +5,7 @@ import { hostToolContent, hostToolImages } from '../mcp-result.js'
 import { promptItems } from '../prompt-items.js'
 import { answerClaudeApproval } from './approval.js'
 import { ClaudeCatalogue } from './catalogue.js'
+import { answerElicitation } from './elicitation.js'
 import type { Body, State } from './state.js'
 import {
   bytes,
@@ -201,6 +202,19 @@ export const createDriver = (): ProviderAgent<State, Body>['driver'] => ({
             id: pending.id,
             name: pending.name === 'question' ? 'permission' : pending.name,
             result: given.response
+          }
+          return [{ connection: stdio, bytes: bytes(frame) }]
+        }
+        if (pending.name === 'elicitation') {
+          const answer = answerElicitation(
+            typeof given === 'string' ? { choiceId: given } : given
+          )
+          if (answer === null) return fail('Unsupported approval choice.')
+          frame = {
+            kind: 'callback-result',
+            id: pending.id,
+            name: pending.name,
+            result: answer
           }
           return [{ connection: stdio, bytes: bytes(frame) }]
         }

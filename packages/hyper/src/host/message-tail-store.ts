@@ -1,16 +1,19 @@
 import { existsSync } from 'node:fs'
-import type { DatabaseSync } from 'node:sqlite'
+import type { DatabaseSync, SQLOutputValue } from 'node:sqlite'
 import { deserialize, serialize } from 'node:v8'
 import type { SharedProjectionCheckpoint } from '../events/projection.js'
 import { rowEndSequence } from '../events/sequence.js'
 import type { SequencedProjectionCheckpoint } from '../events/sequenced-projection.js'
+import { DerivedFilePending } from './derived-file.js'
 import {
   MessageTailReleases,
+  type ReleasePayload,
   type ReleasePublication,
   type TailRelease,
   UnreadableMessageTail
 } from './message-tail-release.js'
 import { PackedReleases, packedReleaseSchema } from './packed-releases.js'
+import type { SaveTimes } from './save-times.js'
 import { messageTailSchema } from './store-migrations/12-message-tail.js'
 
 export type TailRawSlot = {
@@ -97,6 +100,14 @@ const prefixes = {
 const prefix = (slot: MessageTailSlot) => prefixes[slot]
 const trimRows = 128
 const retirementSqlMs = 14
+// One batch of an older index copied into the derived file.
+const copyRows = 1024
+const copyBytes = 512 * 1024
+
+const tableExists = (db: DatabaseSync, name: string): boolean =>
+  db
+    .prepare('SELECT 1 FROM sqlite_master WHERE type = ? AND name = ?')
+    .get('table', name) !== undefined
 
 type PayloadPointer = { readonly messageTailPayload: string }
 const payloadPointer = (value: unknown): value is PayloadPointer =>
@@ -104,29 +115,57 @@ const payloadPointer = (value: unknown): value is PayloadPointer =>
   typeof value === 'object' &&
   typeof (value as Partial<PayloadPointer>).messageTailPayload === 'string'
 
-/** The session-wide message index lives beside the turn index in the root store. */
+/**
+ * The session-wide message index. The two message slots live in `tail`, the
+ * session's derived file. Typed coverage lives in `main`, the root store,
+ * beside the message slots an older Hyper used.
+ */
 export class MessageTailStore {
-  private readonly db: DatabaseSync
-  readonly slot: MessageTailSlot
+  private readonly main: DatabaseSync
+  /** The derived file, opened only when a message slot is used. */
+  private readonly source: DatabaseSync | (() => DatabaseSync)
+  private chosen: MessageTailSlot | undefined
+  /** Set by a build that is timed. */
+  saveTimes: SaveTimes | undefined
 
-  constructor(db: DatabaseSync, slot?: MessageTailSlot) {
-    this.db = db
-    this.slot = slot ?? (this.slots()?.['active'] === 1 ? 1 : 0)
+  constructor(
+    main: DatabaseSync,
+    slot?: MessageTailSlot,
+    tail: DatabaseSync | (() => DatabaseSync) = main
+  ) {
+    this.main = main
+    this.source = tail
+    this.chosen = slot
+  }
+
+  get slot(): MessageTailSlot {
+    this.chosen ??= this.slots()?.['active'] === 1 ? 1 : 0
+    return this.chosen
+  }
+
+  private get tail(): DatabaseSync {
+    return typeof this.source === 'function' ? this.source() : this.source
+  }
+
+  /** The file of this slot. */
+  private get db(): DatabaseSync {
+    return this.slot === 0 || this.slot === 1 ? this.tail : this.main
+  }
+
+  /** Whether the message slots are those of an older Hyper. */
+  get old(): boolean {
+    return this.source === this.main
   }
 
   private slots(): Record<string, unknown> | undefined {
-    if (!this.exists('message_tail_slot')) return undefined
-    return this.db
+    if (!tableExists(this.tail, 'message_tail_slot')) return undefined
+    return this.tail
       .prepare('SELECT active, retired FROM message_tail_slot WHERE id = 1')
       .get()
   }
 
   private exists(name: string): boolean {
-    return (
-      this.db
-        .prepare('SELECT 1 FROM sqlite_master WHERE type = ? AND name = ?')
-        .get('table', name) !== undefined
-    )
+    return tableExists(this.db, name)
   }
 
   private sql(statement: string): string {
@@ -138,7 +177,117 @@ export class MessageTailStore {
   }
 
   at(slot: MessageTailSlot): MessageTailStore {
-    return this.slot === slot ? this : new MessageTailStore(this.db, slot)
+    if (this.chosen === slot) return this
+    const store = new MessageTailStore(this.main, slot, this.source)
+    store.saveTimes = this.saveTimes
+    return store
+  }
+
+  /**
+   * The slot to read message pages from. The tables of an older Hyper answer
+   * until the derived file has an index, or while it is being prepared.
+   */
+  readable(): MessageTailStore {
+    if (this.old) return this
+    const old = this.inMain()
+    try {
+      return this.hasHead() || !old.hasHead() ? this : old
+    } catch (error) {
+      if (error instanceof DerivedFilePending) return old
+      throw error
+    }
+  }
+
+  /**
+   * Copies one batch of an older Hyper's index into this empty slot and
+   * returns whether there is more. The head goes last, with the other rows
+   * that make the index visible, so a partial copy is never read. A later
+   * call goes on after the rows already here.
+   */
+  copyFromMain(): boolean {
+    const old = this.inMain()
+    const tables = [
+      ['message', 'number'],
+      ['checkpoint', 'cursor'],
+      ['payload', 'rowid'],
+      ['payload_ref', 'cursor'],
+      ['seek_metadata', 'key']
+    ] as const
+    let more = false
+    let bytes = 0
+    let count = 0
+    this.transaction(() => {
+      const insert = (
+        target: string,
+        row: Record<string, SQLOutputValue>
+      ): void => {
+        const names = Object.keys(row)
+        this.db
+          .prepare(
+            `INSERT OR REPLACE INTO ${target} (${names.join(', ')}) VALUES (${names.map(() => '?').join(', ')})`
+          )
+          .run(...Object.values(row))
+      }
+      const copy = (table: string, key: string, first: number): boolean => {
+        const source = prefix(old.slot) + table
+        const target = prefix(this.slot) + table
+        if (!tableExists(this.main, source)) return false
+        if (!this.exists(target))
+          for (const { sql } of this.main
+            .prepare(
+              'SELECT sql FROM sqlite_master WHERE tbl_name = ? AND sql IS NOT NULL ORDER BY type DESC'
+            )
+            .all(source))
+            this.db.exec(
+              String(sql).replaceAll(prefix(old.slot), prefix(this.slot))
+            )
+        const last = this.db
+          .prepare(
+            `SELECT max(${key}) AS last FROM ${target} WHERE ${key} >= ?`
+          )
+          .get(first)?.['last']
+        const rows = this.main
+          .prepare(
+            `SELECT ${key === 'rowid' ? 'rowid AS rowid, ' : ''}* FROM ${source} WHERE ${key} > ? ORDER BY ${key} LIMIT ${copyRows}`
+          )
+          .iterate(last == null ? first - 1 : Number(last))
+        for (const row of rows) {
+          const values = Object.values(row)
+          insert(target, row)
+          for (const value of values)
+            if (value instanceof Uint8Array) bytes += value.byteLength
+          if (++count >= copyRows || bytes >= copyBytes) return true
+        }
+        return false
+      }
+      for (const [table, key] of tables) {
+        // Key 0 of the metadata says the index is current.
+        const first = table === 'seek_metadata' ? 1 : -2
+        if (!copy(table, key, first)) continue
+        more = true
+        return
+      }
+      for (const [table, key, value] of [
+        ['seek_metadata', 'key', 0],
+        ['open', 'id', 1],
+        ['head', 'id', 1]
+      ] as const) {
+        const source = prefix(old.slot) + table
+        if (!tableExists(this.main, source)) continue
+        const row = this.main
+          .prepare(`SELECT * FROM ${source} WHERE ${key} = ?`)
+          .get(value)
+        if (row !== undefined) insert(prefix(this.slot) + table, row)
+      }
+    })
+    return more
+  }
+
+  /** The tables in the root store, message slots of an older Hyper included. */
+  inMain(slot?: MessageTailSlot): MessageTailStore {
+    const store = new MessageTailStore(this.main, slot)
+    store.saveTimes = this.saveTimes
+    return store
   }
 
   other(): MessageTailStore {
@@ -561,7 +710,17 @@ export class MessageTailStore {
     })
   }
 
+  /** Joins the caller's transaction on the root store. */
   invalidateForRepair(): void {
+    if (this.tail !== this.main) {
+      // First, so a crash in between cannot leave it looking current.
+      this.transaction(() => {
+        this.invalidateHead()
+        this.other().invalidateHead()
+      })
+      this.inMain().invalidateForRepair()
+      return
+    }
     this.invalidateHead()
     this.other().invalidateHead()
     this.at(legacyReleaseCoverageSlot).invalidateHead()
@@ -627,12 +786,22 @@ export class MessageTailStore {
     return undefined
   }
 
-  trimUnpublishedReleases(): boolean {
+  trimUnpublishedReleases(keepPayloads = false): boolean {
     let more = false
     this.transaction(() => {
-      more = this.releases().trimUnpublished()
+      more = this.releases().trimUnpublished(keepPayloads)
     })
     return more
+  }
+
+  /** Stage chunks that a later save publishes with their entries. */
+  stageReleasePayloads(payloads: readonly ReleasePayload[]): void {
+    if (payloads.length === 0) return
+    this.transaction(() => {
+      const releases = this.releases()
+      for (const { seq, offset, bytes } of payloads)
+        releases.stagePayload(seq, offset, bytes)
+    })
   }
 
   /** Remove at most one batch from each retired or abandoned table. */
@@ -947,6 +1116,13 @@ export class MessageTailStore {
       this.transaction(write)
       return
     }
+    if (this.db !== this.main) {
+      // Layouts belong to the history, so they go to its store, and first:
+      // a checkpoint promises that the rows before it have theirs.
+      this.inMain().publish(slots, () => {})
+      this.transaction(write)
+      return
+    }
     const sources = new Map<string | undefined, string>([[undefined, 'main']])
     const attached: string[] = []
     try {
@@ -978,7 +1154,7 @@ export class MessageTailStore {
         // The checkpoint cursor is the durable layout progress. When a large
         // batch stages layouts early, it still resumes at the previous point.
         write()
-      })
+      }, slots.length)
     } finally {
       for (const schema of attached) this.db.exec(`DETACH DATABASE ${schema}`)
     }
@@ -996,14 +1172,27 @@ export class MessageTailStore {
       save.run(row.number, row.id, row.type, row.page, row.entry)
   }
 
-  private transaction(work: () => void): void {
-    this.db.exec('BEGIN IMMEDIATE')
+  private transaction(work: () => void, rawSlots = 0): void {
+    const save = this.saveTimes?.start()
+    let committedSlots = 0
+    let phase: 'lock' | 'write' | 'commit' = 'lock'
     try {
-      work()
-      this.db.exec('COMMIT')
-    } catch (error) {
-      this.db.exec('ROLLBACK')
-      throw error
+      this.db.exec('BEGIN IMMEDIATE')
+      save?.phase(phase)
+      phase = 'write'
+      try {
+        work()
+        save?.phase(phase)
+        phase = 'commit'
+        this.db.exec('COMMIT')
+        committedSlots = rawSlots
+      } catch (error) {
+        this.db.exec('ROLLBACK')
+        throw error
+      }
+    } finally {
+      save?.phase(phase)
+      save?.end(committedSlots)
     }
   }
 }

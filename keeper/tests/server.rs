@@ -143,14 +143,16 @@ fn bootstrap_starts_an_agent_with_a_200_kb_environment_value() {
     );
     let proof = run.root.join(proof);
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    // The shell creates the file before printf fills it, so an early read can
+    // see it empty or partly written. Wait for the whole value.
     let contents = loop {
-        if let Ok(contents) = fs::read_to_string(&proof) {
+        let contents = fs::read_to_string(&proof).unwrap_or_default();
+        if contents.len() >= value.len() || std::time::Instant::now() >= deadline {
             break contents;
         }
-        assert!(std::time::Instant::now() < deadline, "agent did not write its environment");
         std::thread::sleep(Duration::from_millis(10));
     };
-    assert_eq!(contents, value);
+    assert_eq!(contents, value, "agent did not write its whole environment");
     drop(run);
 }
 fn connect(run: &Running) -> UnixStream {

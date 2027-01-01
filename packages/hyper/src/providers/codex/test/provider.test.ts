@@ -872,6 +872,82 @@ test('all offered approval decisions return the exact vendor value', () => {
   }
 })
 
+test('a Codex MCP form offers its schema and encodes each elicitation reply', () => {
+  const { driver, fold } = codex({ clientName: 'Hyper' }).agent
+  const initial = fold.initial({
+    nodeBinary: process.execPath,
+    mode: 'continue',
+    folder: '/',
+    settings: {},
+    tools: { hash: '', tools: [] },
+    sessionId: testSessionId,
+    incarnation,
+    body: { thread: 'root', settings: {} }
+  })
+  // MCP request captured on 0.177.4, with shortened thread and turn ids.
+  const requestedSchema = {
+    type: 'object',
+    properties: {
+      color: { type: 'string', enum: ['red', 'blue'] },
+      count: { type: 'integer', minimum: 1, maximum: 5 },
+      name: { type: 'string', title: 'Your name', description: 'Any name' },
+      sure: { type: 'boolean', default: false },
+      tags: { type: 'array', items: { type: 'string', enum: ['x', 'y'] } }
+    },
+    required: ['name', 'count']
+  }
+  const frame = {
+    method: 'mcpServer/elicitation/request',
+    id: 0,
+    params: {
+      threadId: 'root',
+      turnId: 'turn',
+      serverName: 'elicitprobe',
+      environmentId: null,
+      mode: 'form',
+      _meta: null,
+      message: 'case accept',
+      requestedSchema
+    }
+  }
+  const { entry, ctx } = input(frame, 1)
+  const { state, out } = fold.apply(initial.state, entry, ctx)
+  const opened = out.find(x => x.type === 'request-opened')
+  if (opened?.type !== 'request-opened' || opened.what.kind !== 'approval')
+    throw new Error('approval missing')
+  expect(opened.what.subject).toMatchObject({
+    request: frame,
+    choices: [
+      { id: 'accept', effect: 'approve', contentSchema: requestedSchema },
+      { id: 'decision-1', effect: 'decline' },
+      { id: 'decision-2', effect: 'cancel' }
+    ]
+  })
+
+  // The provider forwards the content even when it differs from the schema.
+  const content = { name: 'Ada', count: 'three', sure: false, tags: ['y'] }
+  const replies = [
+    [
+      { choiceId: 'accept', content },
+      { action: 'accept', content }
+    ],
+    ['accept', { action: 'accept' }],
+    ['decision-1', { action: 'decline' }],
+    ['decision-2', { action: 'cancel' }]
+  ] as const
+  for (const [answer, result] of replies) {
+    const encoded = driver.encode(
+      state,
+      { type: 'answer', request: opened.request, answer },
+      'answer'
+    )
+    if (!Array.isArray(encoded)) throw new Error('answer refused')
+    expect(
+      encoded.map(x => JSON.parse(Buffer.from(x.bytes).toString()))
+    ).toEqual([{ id: 0, result }])
+  }
+})
+
 test('plan setting reaches turn/start as Codex collaborationMode', () => {
   const provider = codex({ clientName: 'Hyper' })
   const { state } = provider.agent.fold.initial({

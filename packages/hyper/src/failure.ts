@@ -83,6 +83,7 @@ export const hyperRefusalSchema = z.enum([
   'command-id-conflict',
   'restart-required',
   'stale-handoff',
+  'fork-index-not-ready',
   'turn-running'
 ])
 

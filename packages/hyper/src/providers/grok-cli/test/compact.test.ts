@@ -183,6 +183,9 @@ test('idle, compact() sends compact_conversation and is a turn of its own', () =
   expect(
     grok.shown().find(item => item['type'] === 'compaction.finished')
   ).toMatchObject({ tokensBefore: 23872, tokensAfter: 23000 })
+  expect(grok.shown().some(item => item['unreported'] !== undefined)).toBe(
+    false
+  )
   expect(grok.state().turn).toBe(null)
 })
 
@@ -209,6 +212,15 @@ test('during a turn, the compaction joins that turn and the turn goes on', () =>
     ['compaction.finished', 'c1', 'k2', 'completed'],
     ['turn.completed', 'c1', null, 'completed']
   ])
+})
+
+test('an answer with no compaction shown says so', () => {
+  const grok = session()
+  grok.compact('k9')
+  grok.feed('in', { jsonrpc: '2.0', id: 'command/k9/0', result: {} })
+  expect(
+    grok.shown().find(item => item['type'] === 'compaction.finished')
+  ).toMatchObject({ turnId: 'k9', outcome: 'completed', unreported: true })
 })
 
 test('a refused compaction ends with Grok’s words', () => {

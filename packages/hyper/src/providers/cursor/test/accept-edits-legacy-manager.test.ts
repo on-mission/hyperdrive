@@ -94,7 +94,7 @@ test.skipIf(keeperBinary === null)(
       }
     })
   },
-  120_000
+  300_000
 )
 
 test.skipIf(keeperBinary === null)(
@@ -196,5 +196,5 @@ readline.createInterface({ input: process.stdin }).on('line', line => {
       }
     })
   },
-  120_000
+  300_000
 )

@@ -4,6 +4,7 @@ import { join, resolve } from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
 import { tryit } from 'radash'
 import { compact } from '../conversation/compact.js'
+import { prepareForkIndex } from '../conversation/fork-index.js'
 import { Handoff } from '../conversation/handoff.js'
 import {
   createHistoryProjection,
@@ -16,7 +17,7 @@ import {
 import { cleanupScratch } from '../conversation/scratch.js'
 import { extendTurnIndex } from '../conversation/turn-index-cache.js'
 import { assertIdentifier, createId, identifierSchema } from '../events/id.js'
-import { jsonValueSchema } from '../events/json.js'
+import { type JsonObject, jsonValueSchema } from '../events/json.js'
 import type { NamedModel } from '../events/model-name.js'
 import { resolveModelName } from '../events/model-name.js'
 import type {
@@ -83,6 +84,7 @@ import {
   sweepDeletedSessions
 } from '../host/deleted-sessions.js'
 import {
+  activeFromOf,
   HistoryRewritten,
   pageRows,
   wholePages
@@ -183,6 +185,7 @@ type ApprovalAttempt = {
   sessionId: string
   choice?: ApprovalRequested['choices'][number]
   note?: string
+  content?: JsonObject
   response: boolean
   failure?: HyperFailure
   result: ReturnType<typeof Promise.withResolvers<ApprovalResolved['outcome']>>
@@ -924,6 +927,7 @@ const openSessionManager = async (
         older: part.older,
         newer: part.newer,
         historyVersion: view.version,
+        activeFrom: activeFromOf(view.compactions),
         epoch: view.epoch,
         ...(part.through === undefined ? {} : { through: part.through })
       }
@@ -992,7 +996,9 @@ const openSessionManager = async (
     if ((candidate?.row ?? 0) === through) return candidate
     const { turn } = view.reading ?? foregroundRead()
     try {
-      const point = await host.withRecentReader(view.sessionId, async store => {
+      await messageTail.awaitFile(view.sessionId)
+      const point = await host.withRecentReader(view.sessionId, async index => {
+        const store = index.readable()
         if (!store.hasHead()) return undefined
         let head: ReturnType<typeof store.head>
         try {
@@ -1913,6 +1919,13 @@ const openSessionManager = async (
       intent.state === 'intent'
         ? intent.note
         : undefined)
+    const content =
+      attempt?.content ??
+      (intent?.type === 'command' &&
+      intent.command === 'approve' &&
+      intent.state === 'intent'
+        ? intent.content
+        : undefined)
     const response =
       attempt?.response ??
       (intent?.type === 'command' &&
@@ -1938,7 +1951,11 @@ const openSessionManager = async (
                   choiceId: choice.id,
                   ...(note === undefined ? {} : { note })
                 }
-              : { outcome: 'approved', choiceId: choice.id }
+              : {
+                  outcome: 'approved',
+                  choiceId: choice.id,
+                  ...(content === undefined ? {} : { content })
+                }
           : how === 'turn-ended' || how === 'stop'
             ? { outcome: 'cancelled', by: how === 'stop' ? 'stop' : 'turn-end' }
             : how === 'not-delivered'
@@ -2198,13 +2215,17 @@ const openSessionManager = async (
       if (pending?.epoch === epoch && canResume(pending.through))
         positionContinuations.delete(id)
     },
-    async (id, rebuild, checkBackground) => {
-      await extendTurnIndex(host, id, {
-        name: nameModel,
-        rebuild,
-        checkBackground,
-        repairRestoreIndex: true
-      })
+    async (id, rebuild, checkBackground, checkpoint, forkCuts, ordinary) => {
+      if (forkCuts.size > 0)
+        await prepareForkIndex(host, id, checkBackground, forkCuts)
+      if (ordinary)
+        await extendTurnIndex(host, id, {
+          name: nameModel,
+          rebuild,
+          checkBackground,
+          repairRestoreIndex: true,
+          checkpoint
+        })
     }
   )
   const savedSettings = (sessionId: string, value: unknown) => {
@@ -3910,6 +3931,7 @@ const openSessionManager = async (
       }
       return {
         ...view,
+        activeFrom: host.activeFrom(id),
         historyVersion,
         epoch,
         ...(position !== undefined
@@ -4010,6 +4032,7 @@ const openSessionManager = async (
           older: false,
           newer: false,
           historyVersion: view.version,
+          activeFrom: activeFromOf(view.compactions),
           epoch: view.epoch,
           through
         }
@@ -4091,6 +4114,7 @@ const openSessionManager = async (
             older: false,
             newer: false,
             historyVersion: head.version,
+            activeFrom: host.activeFrom(id),
             epoch: head.epoch,
             through,
             reset: true as const
@@ -4143,13 +4167,19 @@ const openSessionManager = async (
             'That event id is not in this session.',
             { sessionId: input.sessionId }
           )
-        return { older: after !== null, newer: false, historyVersion }
+        return {
+          older: after !== null,
+          newer: false,
+          historyVersion,
+          activeFrom: activeFromOf(view.compactions)
+        }
       }
       const view = host.historySnapshot(id)
       const entryBound = input.entries
       if (view.historyRevision > pageRows || entryBound !== undefined)
         messageTail.firstUse(id)
       const historyVersion = view.version
+      const activeFrom = activeFromOf(view.compactions)
       const epoch = view.epoch
       const pending = positionContinuations.get(id)
       const compatible =
@@ -4164,6 +4194,7 @@ const openSessionManager = async (
           older: false,
           newer: false,
           historyVersion,
+          activeFrom,
           epoch,
           through: head,
           reset: true as const
@@ -4342,6 +4373,7 @@ const openSessionManager = async (
                     older: (cursor?.seq ?? 0) > 0,
                     newer: true,
                     historyVersion,
+                    activeFrom,
                     epoch,
                     through: lastDelivered
                   }
@@ -4418,6 +4450,7 @@ const openSessionManager = async (
             older: part.older || (cursor?.seq ?? 0) > 0,
             newer: part.newer,
             historyVersion,
+            activeFrom,
             epoch,
             through: part.newer ? (pageThrough ?? cursor?.seq ?? 0) : through
           }
@@ -4426,6 +4459,7 @@ const openSessionManager = async (
           older: (cursor?.seq ?? 0) > 0,
           newer: false,
           historyVersion,
+          activeFrom,
           epoch,
           through: lastDelivered ?? through
         }
@@ -4815,6 +4849,12 @@ const openSessionManager = async (
             : 'A note cannot be empty.',
           { sessionId }
         )
+      if (input.content !== undefined && response)
+        throw new HyperFailure(
+          'invalid-request',
+          'Content goes with a choice, not with a JSON response.',
+          { sessionId }
+        )
       const attaching = host.reattachDeferred(sessionId)
       if (attaching !== undefined) await attaching
       const id = input.approvalId as RequestId
@@ -4840,6 +4880,7 @@ const openSessionManager = async (
         (intent.approvalId !== input.approvalId ||
           intent.choiceId !== input.choiceId ||
           intent.note !== input.note ||
+          !isDeepStrictEqual(intent.content, input.content) ||
           !isDeepStrictEqual(intent.response, input.response))
       )
         throw new HyperFailure(
@@ -4915,11 +4956,21 @@ const openSessionManager = async (
           'That choice does not take a note.',
           { sessionId }
         )
+      if (
+        input.content !== undefined &&
+        !(choice?.effect === 'approve' && choice.contentSchema !== undefined)
+      )
+        throw new HyperFailure(
+          'invalid-request',
+          'That choice does not take content.',
+          { sessionId }
+        )
       const attempt: ApprovalAttempt = {
         commandId,
         sessionId,
         ...(choice === undefined ? {} : { choice }),
         ...(input.note === undefined ? {} : { note: input.note }),
+        ...(input.content === undefined ? {} : { content: input.content }),
         response,
         result: Promise.withResolvers()
       }
@@ -4940,7 +4991,10 @@ const openSessionManager = async (
                 ...(input.response === undefined
                   ? {
                       choiceId: input.choiceId,
-                      ...(input.note === undefined ? {} : { note: input.note })
+                      ...(input.note === undefined ? {} : { note: input.note }),
+                      ...(input.content === undefined
+                        ? {}
+                        : { content: input.content })
                     }
                   : { response: input.response })
               },
@@ -4956,9 +5010,11 @@ const openSessionManager = async (
             answer:
               input.response !== undefined
                 ? { response: input.response }
-                : input.note === undefined
-                  ? input.choiceId
-                  : { choiceId: input.choiceId, note: input.note }
+                : input.note !== undefined
+                  ? { choiceId: input.choiceId, note: input.note }
+                  : input.content !== undefined
+                    ? { choiceId: input.choiceId, content: input.content }
+                    : input.choiceId
           }
         })
         if (

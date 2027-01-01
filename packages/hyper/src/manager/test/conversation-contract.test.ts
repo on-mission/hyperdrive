@@ -173,6 +173,8 @@ const agent = String.raw`
       say({type:'start', turn, commandId:id});
       if (is('already answered')) { say({type:'event',item:'auto-q',event:{type:'question',questionId:'auto-q',text:'Already answered?'}}); say({type:'event',item:'auto-a',event:{type:'question.answered',questionId:'auto-q',text:'Yes'}}); }
       if (is('already approved')) { say({type:'event',item:'auto-approval',event:{type:'approval.requested',approvalId:'auto-approval',subject:{kind:'other',title:'Already approved?'},choices:[]}}); say({type:'event',item:'auto-resolution',event:{type:'approval.resolved',approvalId:'auto-approval',outcome:'withdrawn'}}); }
+      if (is('compact here')) { say({type:'event',item:'compaction',event:{type:'compaction.finished',turnId:turn,attemptId:'attempt',outcome:'completed',message:null}}); }
+      if (is('compact but keep one')) { say({type:'event',item:'compaction',event:{type:'compaction.finished',turnId:turn,attemptId:'attempt',outcome:'completed',message:null,keptTurns:1}}); }
       if (is('hold this turn')) return;
       if (is('request permission') && handle.startsWith('fork-')) { say({type:'approval',id:61,subject:{subject:{kind:'other',title:'Permission'},choices:[]}}); return; }
       if (is('ask a question') && handle.startsWith('fork-')) { say({type:'raw',text:'question-after-turn'}); return; }
@@ -1023,7 +1025,7 @@ contractTest('4.1 forkSession results', () =>
     const started = (await entries()).find(
       entry => entry.type === 'turn.started'
     )
-    const latest = await manager.forkSession(parent)
+    const latest = await manager.forkSession({ ...parent, copyHistory: true })
     expect(latest.ephemeral).toBe(false)
     expect(
       (await manager.getSession({ sessionId: latest.sessionId })).lastTurn
@@ -1055,6 +1057,166 @@ contractTest('4.1 forkSession results', () =>
       ephemeral: false
     })
   })
+)
+
+contractTest.each(['latest', 'through'] as const)(
+  'a %s fork can keep only its own log through the served API',
+  mode =>
+    fixture(async ({ manager, turn, audit, entries, reopen, root }) => {
+      await turn('parent-only text')
+      const starts = await entries()
+      const started = starts.find(entry => entry.type === 'turn.started')
+      const served = await serveSessionManager(manager)
+      let child: { sessionId: string }
+      try {
+        const remote = await connectSessionManager({
+          dataDirectory: manager.dataDirectory
+        })
+        child = await remote.forkSession({
+          ...parent,
+          copyHistory: false,
+          ...(mode === 'through' ? { throughTurn: T1 } : { ephemeral: true })
+        })
+        if (mode === 'latest') expect(child).toMatchObject({ ephemeral: true })
+        expect(
+          (await audit()).find(row => row.command.type === 'fork')?.command
+            .point
+        ).toEqual(
+          mode === 'through'
+            ? { kind: 'through-turn', turnId: started?.turnId }
+            : { kind: 'latest' }
+        )
+        const db = new DatabaseSync(
+          join(root, 'data', 'sessions', child.sessionId, 'session.sqlite'),
+          { readOnly: true }
+        )
+        try {
+          expect(
+            db
+              .prepare(
+                "SELECT count(*) AS rows FROM history WHERE source = 'seed'"
+              )
+              .get()?.['rows']
+          ).toBe(1)
+        } finally {
+          db.close()
+        }
+        const raw: PublicEntry[] = []
+        await remote.read({ ...child, raw: true }, entry => {
+          raw.push(entry)
+        })
+        expect(raw[0]).toMatchObject({
+          type: 'session.forked',
+          sessionId: child.sessionId
+        })
+        expect(raw.some(entry => entry.type === 'message.user')).toBe(false)
+        const parts = []
+        for await (const part of remote.readTurns(child)) parts.push(part)
+        expect(parts.some(part => part.kind === 'turn')).toBe(false)
+        expect(
+          (await remote.handoff({ ...child, provider: 'other' })).text
+        ).not.toContain('parent-only text')
+        expect((await remote.getSession(child)).forkedFrom).toMatchObject(
+          mode === 'through'
+            ? { sessionId: parent.sessionId, throughTurn: T1 }
+            : {
+                sessionId: parent.sessionId,
+                throughTurn: null,
+                epoch: expect.any(String),
+                through: expect.any(Number)
+              }
+        )
+        // An ephemeral candidate cannot survive restart. Exercise deletion and
+        // reopening with the durable through-turn child.
+        if (mode === 'through') await remote.deleteSession(parent)
+      } finally {
+        await served.close()
+      }
+      if (mode === 'through') {
+        const next = await reopen()
+        const rows: PublicEntry[] = []
+        await next.read(child, entry => {
+          rows.push(entry)
+        })
+        expect(rows[0]).toMatchObject({ type: 'session.forked' })
+        expect((await next.getSession(child)).forkedFrom).toMatchObject({
+          sessionId: parent.sessionId,
+          throughTurn: T1
+        })
+      }
+    })
+)
+
+contractTest(
+  'a cold or damaged unseeded turn cut waits for indexing before a native fork',
+  () =>
+    fixture(async ({ manager, turn, audit, root, reopen }) => {
+      await turn('parent')
+      const store = DurableSessionStore.open(
+        join(root, 'data', 'sessions', parent.sessionId)
+      )
+      try {
+        store.appendHistory(
+          'fork-budget-fixture',
+          Array.from({ length: 80 }, (_, index) => ({
+            id: `fork-note-${index}`,
+            type: 'notice',
+            formatVersion: 1,
+            sessionId: parent.sessionId,
+            at: index,
+            message: 'fixture'
+          }))
+        )
+      } finally {
+        store.close()
+      }
+      const input = { ...parent, copyHistory: false, throughTurn: T1 }
+      await expect(manager.forkSession(input)).rejects.toMatchObject({
+        refusal: 'fork-index-not-ready'
+      })
+      expect(
+        (await audit()).filter(row => row.command.type === 'fork')
+      ).toHaveLength(0)
+      const child = await vi.waitFor(async () => manager.forkSession(input), {
+        timeout: 10_000
+      })
+      expect(
+        (await audit()).filter(row => row.command.type === 'fork')
+      ).toHaveLength(1)
+      expect((await manager.getSession(child)).forkedFrom).toMatchObject({
+        throughTurn: T1
+      })
+      // Windows refuses a second connection's write while the manager holds
+      // the store, so the row is damaged with the manager closed.
+      const reopened = await reopen(undefined, () => {
+        const index = new DatabaseSync(
+          join(root, 'data', 'sessions', parent.sessionId, 'session.sqlite')
+        )
+        try {
+          expect(
+            index.prepare('DELETE FROM fork_index_v1 WHERE id = 1').run()
+              .changes
+          ).toBe(1)
+        } finally {
+          index.close()
+        }
+      })
+      await expect(reopened.forkSession(input)).rejects.toMatchObject({
+        refusal: 'fork-index-not-ready'
+      })
+      const repairedChild = await vi.waitFor(
+        () => reopened.forkSession(input),
+        { timeout: 10_000 }
+      )
+      expect(
+        (await reopened.getSession(repairedChild)).forkedFrom
+      ).toMatchObject({
+        throughTurn: T1
+      })
+      expect(
+        (await audit()).filter(row => row.command.type === 'fork')
+      ).toHaveLength(2)
+    })
 )
 
 contractTest('4.4 Fork after a restart, and an ephemeral fork', () =>
@@ -2064,6 +2226,118 @@ contractTest('4.11 summarize', async () => {
     ).toEqual(['first', 'second'])
   })
 })
+
+contractTest('a session says where its active conversation begins', () =>
+  fixture(
+    async ({ manager, turn, reopen, entries }) => {
+      type Manager = Pick<
+        typeof manager,
+        'getSession' | 'read' | 'readConversation' | 'readTurns'
+      >
+      /** What every read says, and what a read from there on begins with. */
+      const active = async (from: Manager, sessionId = 'parent') => {
+        const session = await from.getSession({ sessionId })
+        if (!('epoch' in session)) throw new Error('Unreadable session.')
+        const { activeFrom, epoch } = session
+        expect(await from.read({ sessionId }, () => {})).toMatchObject({
+          activeFrom
+        })
+        expect(await from.readConversation({ sessionId })).toMatchObject({
+          activeFrom
+        })
+        const parts = from.readTurns({ sessionId })
+        let part = await parts.next()
+        while (part.done !== true) part = await parts.next()
+        expect(part.value).toMatchObject({ activeFrom })
+        if (activeFrom === undefined || activeFrom === 'unknown')
+          return activeFrom
+        const read: PublicEntry[] = []
+        await from.read(
+          { sessionId, after: { epoch: epoch ?? '', seq: activeFrom.seq } },
+          entry => {
+            read.push(entry)
+          }
+        )
+        expect(read[0]).toMatchObject({
+          id: activeFrom.entryId,
+          type: 'message.user',
+          text: 'compact here'
+        })
+        expect(
+          read.some(entry => entry.id === activeFrom.evidence.entryId)
+        ).toBe(true)
+        return activeFrom
+      }
+      await turn('first')
+      expect(await active(manager)).toBe('unknown')
+      await turn('compact here')
+      await turn('third')
+      const start = await active(manager)
+      expect(start).toMatchObject({ turn: 'T2' })
+
+      const served = await serveSessionManager(manager)
+      try {
+        const remote = await connectSessionManager({
+          dataDirectory: manager.dataDirectory
+        })
+        expect(await active(remote)).toEqual(start)
+      } finally {
+        await served.close()
+      }
+
+      const fork = await manager.forkSession(parent)
+      expect(await active(manager, fork.sessionId)).toMatchObject({
+        turn: 'T2'
+      })
+      const earlier = await manager.forkSession({ ...parent, throughTurn: T1 })
+      expect(await active(manager, earlier.sessionId)).toBe('unknown')
+
+      // A switch carries the active conversation over: it begins where it did.
+      const { throughEventId, text } = await manager.handoff(other)
+      await manager.switchSession({ ...other, throughEventId, handoff: text })
+      const reopened = await reopen()
+      expect(await active(reopened)).toEqual(start)
+      await reopened.restoreTo({ ...parent, at: { turnId: T3 } })
+      expect(await active(reopened)).toEqual(start)
+      await reopened.restoreTo({ ...parent, at: { turnId: T2 } })
+      expect(await active(reopened)).toBe('unknown')
+      expect(
+        (await entries()).filter(entry => entry.type === 'compaction.finished')
+      ).toHaveLength(1)
+    },
+    { fork: true }
+  )
+)
+
+contractTest(
+  'a turn the harness kept begins the active conversation only with its compaction',
+  () =>
+    fixture(
+      async ({ manager, turn }) => {
+        for (const text of [
+          'first',
+          'second',
+          'compact but keep one',
+          'fourth'
+        ])
+          await turn(text)
+        const active = async (sessionId = 'parent') => {
+          const session = await manager.getSession({ sessionId })
+          return 'activeFrom' in session ? session.activeFrom : undefined
+        }
+        expect(await active()).toMatchObject({ turn: 'T2' })
+        const through = async (throughTurn: typeof T1) =>
+          active(
+            (await manager.forkSession({ ...parent, throughTurn })).sessionId
+          )
+        expect(await through(T3)).toMatchObject({ turn: 'T2' })
+        expect(await through(T2)).toBe('unknown')
+        await manager.restoreTo({ ...parent, at: { turnId: T3 } })
+        expect(await active()).toBe('unknown')
+      },
+      { fork: true }
+    )
+)
 
 contractTest('4.12 restoreTo', async () => {
   for (const fork of [true, false])

@@ -1,9 +1,15 @@
 import { createHash } from 'node:crypto'
 import { existsSync } from 'node:fs'
 import { join } from 'node:path'
+import { tryit } from 'radash'
 import { TURN_INDEX_LOGIC } from '../../conversation/turn-index-cache.js'
-import { projectionVersion } from '../../events/projection.js'
 import {
+  fitsProjectionBytes,
+  projectionVersion
+} from '../../events/projection.js'
+import {
+  type ActiveFrom,
+  rowEndSequence,
   sequenceProjectionVersion,
   sequenceStride
 } from '../../events/sequence.js'
@@ -16,6 +22,7 @@ import { HyperFailure } from '../../failure.js'
 import type { Incarnation } from '../../keeper/record.js'
 import type { Diagnostic } from '../../manager/public.js'
 import type { ResumeHandle } from '../../providers/contract.js'
+import { type CompactionMark, moveMarks } from '../active-pointers.js'
 import type {
   DurableSessionStore,
   HistoryCursor,
@@ -107,6 +114,11 @@ export type HistorySnapshot = {
   tail: HistoryTail & { entry: number }
   /** The history version of what this view reads. */
   version: HistoryVersion
+  /**
+   * The compactions the saved summary has at the view's end, by history row.
+   * Empty for a view that leaves later entries out.
+   */
+  compactions: readonly CompactionMark[]
   epoch: string
   activeRewrite: string | null
   /** Per-store versions for extending a write-side snapshot on the same active store. */
@@ -117,6 +129,31 @@ export type HistorySnapshot = {
   ) => IteratorResult<HistoryEntry<JsonValue>[]>
   /** The turns of the read this view was taken for; its steps share them. */
   reading?: ForegroundRead
+}
+
+const marksOf = (
+  store: DurableSessionStore<JsonValue>,
+  base: number
+): readonly CompactionMark[] =>
+  // Marks that can't be read say nothing. The log still can.
+  moveMarks(tryit(() => store.compactionMarks())()[1] ?? [], base)
+
+/** Where the active conversation begins, from a view's compactions. */
+export const activeFromOf = (
+  compactions: readonly CompactionMark[]
+): ActiveFrom => {
+  const start = compactions.at(-1)
+  const seq =
+    start !== undefined && start.row > 0
+      ? rowEndSequence(start.row - 1)
+      : undefined
+  if (start === undefined || seq === undefined) return 'unknown'
+  return {
+    entryId: start.entryId,
+    seq,
+    ...(start.turn === undefined ? {} : { turn: start.turn }),
+    evidence: { type: 'compaction', entryId: start.by }
+  }
 }
 
 const historyVersion = (
@@ -312,7 +349,8 @@ export const createSessionHistory = (
   /** A fixed view of the bounded history stores and the active tail. */
   const snapshot = (
     sessionId: SessionId,
-    through?: number
+    through?: number,
+    forkFacts = false
   ): HistorySnapshot => {
     const { index, store, promotion, close } = files.openActive(sessionId)
     try {
@@ -332,7 +370,7 @@ export const createSessionHistory = (
             last,
             rewrite: segment.historyGeneration().rewrite,
             bindings: segment.savedBindings(),
-            seeds: segment.seedResumes(),
+            seeds: forkFacts ? new Map() : segment.seedResumes(),
             ...(plan === undefined
               ? {}
               : {
@@ -368,7 +406,9 @@ export const createSessionHistory = (
         counters,
         epoch,
         activeRewrite: store.historyGeneration().rewrite,
-        version: historyVersion(counters, revision, tail.incarnation)
+        version: historyVersion(counters, revision, tail.incarnation),
+        compactions:
+          through === undefined && !forkFacts ? marksOf(store, base) : []
       }
     } finally {
       close()
@@ -381,6 +421,7 @@ export const createSessionHistory = (
     epoch: string
     base: number
     prefix: string[]
+    replacementBinding?: string
   }
   const epochs = new Map<SessionId, CachedSequenceChain>()
   const forgetEpoch = (sessionId: SessionId): void => {
@@ -408,30 +449,62 @@ export const createSessionHistory = (
     if (token !== undefined && cached?.key === key && cached.token === token)
       return cached
     const prefix: string[] = []
+    let replacementBinding: string | undefined
     const { epoch, base } = boundedChain(
       sessionId,
       index,
       store,
       promotion,
       (segment, _start, _last, plan) => {
-        if (plan !== undefined) prefix.push(plan.result.to)
+        if (plan !== undefined) {
+          prefix.push(plan.result.to)
+          const row = plan.input.historyChange
+          if (row !== null && typeof row === 'object' && !Array.isArray(row)) {
+            const event = row['event'] ?? row
+            if (
+              event !== null &&
+              typeof event === 'object' &&
+              !Array.isArray(event)
+            ) {
+              const to = event['to']
+              if (
+                event['type'] === 'session.switched' &&
+                to !== null &&
+                typeof to === 'object' &&
+                !Array.isArray(to) &&
+                typeof to['bindingId'] === 'string'
+              )
+                replacementBinding = to['bindingId']
+              if (
+                [
+                  'session.compacted',
+                  'session.restored',
+                  'session.rebound'
+                ].some(type => type === event['type']) &&
+                typeof event['toBindingId'] === 'string'
+              )
+                replacementBinding = event['toBindingId']
+            }
+          }
+        }
         if (segment !== store) prefix.push(segment.historyVersion())
       }
     )
-    const chain = { key, token: token ?? null, epoch, base, prefix }
+    const chain = {
+      key,
+      token: token ?? null,
+      epoch,
+      base,
+      prefix,
+      ...(replacementBinding === undefined ? {} : { replacementBinding })
+    }
     if (token !== undefined) epochs.set(sessionId, chain)
     else forgetEpoch(sessionId)
     return chain
   }
 
   /** Check the mutable stores and reuse the effective base of their archive chain. */
-  const sequenceHead = (
-    sessionId: SessionId
-  ): {
-    epoch: string
-    tail: HistorySnapshot['tail']
-    version: HistoryVersion
-  } => {
+  const readHead = (sessionId: SessionId, forked?: boolean) => {
     const { index, store, promotion, close } = files.openActive(sessionId)
     try {
       const chain = rememberedChain(sessionId, index, store, promotion)
@@ -440,6 +513,13 @@ export const createSessionHistory = (
       return {
         epoch: chain.epoch,
         tail,
+        ...(forked === undefined
+          ? {}
+          : {
+              bindingId:
+                chain.replacementBinding ??
+                (forked ? sessionId : index.initialBindingId())
+            }),
         version: historyVersion(
           [...chain.prefix, store.historyVersion()],
           tail.entry,
@@ -450,7 +530,23 @@ export const createSessionHistory = (
       close()
     }
   }
+  const sequenceHead = (sessionId: SessionId) => readHead(sessionId)
+  const forkHead = (sessionId: SessionId, forked: boolean) => {
+    const head = readHead(sessionId, forked)
+    return { ...head, bindingId: head.bindingId ?? head.tail.incarnation }
+  }
   const epoch = (sessionId: SessionId): string => sequenceHead(sessionId).epoch
+
+  /** Where the active conversation begins, as the saved summary has it. Reads no history. */
+  const activeFrom = (sessionId: SessionId): ActiveFrom => {
+    const { index, store, promotion, close } = files.openActive(sessionId)
+    try {
+      const { base } = rememberedChain(sessionId, index, store, promotion)
+      return activeFromOf(marksOf(store, base))
+    } finally {
+      close()
+    }
+  }
 
   /**
    * Watch one epoch. Checks keep the stores they open, so a read or a
@@ -664,6 +760,7 @@ export const createSessionHistory = (
         tail: { ...local, entry: revision },
         counters,
         version,
+        compactions: marksOf(store, last.base),
         segments: [
           ...previous.segments.slice(0, -1),
           {
@@ -710,6 +807,84 @@ export const createSessionHistory = (
    * versions never meet in one read. `maxRawBytes` leaves larger raw frames
    * undecoded in a `parts` read that prepares slots.
    */
+  /** Read an appended fork suffix out of the active store alone. */
+  const boundedForkSuffix = (
+    sessionId: SessionId,
+    head: ReturnType<typeof sequenceHead>,
+    after: number
+  ): HistoryEntry<JsonValue>[] | undefined => {
+    const count = head.tail.entry - after
+    const from = head.tail.position - count
+    if (count < 0 || count > 64 || from < 0) return undefined
+    const { store, close } = files.openActive(sessionId)
+    try {
+      const tail = store.historyTail()
+      if (
+        tail.incarnation !== head.tail.incarnation ||
+        tail.position !== head.tail.position ||
+        store.displayHistoryBytes(from, tail.position) > 256 * 1024
+      )
+        return undefined
+      const [error, rows] = tryit(() =>
+        store.historyRange(from, tail.position, false, [
+          { definition: store.definition, resume: undefined }
+        ])
+      )()
+      if (error !== undefined || rows.some(row => row.decodeIssues?.length))
+        return undefined
+      const base = head.tail.entry - tail.position
+      return rows.map(row => ({
+        ...row,
+        cursor: { entry: base + row.cursor.entry, eventIndex: null }
+      }))
+    } finally {
+      close()
+    }
+  }
+
+  /** Bounded display-only proof for small cold cuts. */
+  const boundedForkHistory = (view: HistorySnapshot, after: number) => {
+    if (after < 0 || view.historyRevision - after > 64) return undefined
+    const entries: HistoryEntry<JsonValue>[] = []
+    let remaining = 256 * 1024
+    for (const segment of view.segments) {
+      if (segment.base > after && segment.change !== undefined) {
+        if (!fitsProjectionBytes(segment.change, remaining)) return undefined
+        // Reserve the whole remaining payload budget for a replacement row.
+        remaining = 0
+        entries.push(segment.change)
+      }
+      const from = Math.max(0, after - segment.base)
+      if (from >= segment.last) continue
+      const store = files.open(view.sessionId, segment.incarnation)
+      try {
+        const bytes = store.displayHistoryBytes(from, segment.last)
+        if (bytes > remaining) return undefined
+        remaining -= bytes
+        const rows = store.historyRange(
+          from,
+          segment.last,
+          false,
+          segment.bindings
+        )
+        assertUnchanged(view.sessionId, segment, store)
+        for (const row of rows) {
+          const position = row.cursor.entry
+          entries.push({
+            ...row,
+            ...(segment.seeds.has(position)
+              ? { resume: segment.seeds.get(position) }
+              : {}),
+            cursor: { entry: segment.base + position, eventIndex: null }
+          })
+        }
+      } finally {
+        store.close()
+      }
+    }
+    return entries
+  }
+
   function* historyPages(
     view: HistorySnapshot,
     options: {
@@ -1132,10 +1307,14 @@ export const createSessionHistory = (
     epoch,
     guardEpoch,
     sequenceHead,
+    forkHead,
+    activeFrom,
     forgetEpoch,
     clearEpochs,
     extendSnapshot,
     pages,
+    boundedForkHistory,
+    boundedForkSuffix,
     typedPages,
     append,
     confirmedMessage

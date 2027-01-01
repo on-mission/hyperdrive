@@ -9,10 +9,12 @@ import type {
   SessionDefinition
 } from '../../host/session-store.js'
 import type { Incarnation, SourceKey } from '../../keeper/record.js'
-import { projectHistory } from '../history.js'
+import { indexedForkTurn, prepareForkIndex } from '../fork-index.js'
+import { eventId, projectHistory } from '../history.js'
 import { TurnIndex } from '../turn-index.js'
 import { extendTurnIndex, type TurnIndexHead } from '../turn-index-cache.js'
 import { turnFacts } from '../turns.js'
+import { turns } from './history-fixture.js'
 import {
   definition,
   fakeHost,
@@ -102,6 +104,111 @@ const expectHolds = (
     expect(span?.last).toBeGreaterThanOrEqual(turn.last)
   }
 }
+
+test('fork cuts are keyed to the exact source version and survive an incremental completion', async () => {
+  const events = turns(['first', 'second'])
+  const { host, state } = fakeHost(events)
+  const snapshot = host.historySnapshot
+  host.historySnapshot = () => ({
+    ...snapshot(sessionId),
+    epoch: 'fork-epoch',
+    version: String(state.through) as ReturnType<typeof snapshot>['version']
+  })
+  const rows = new Map<number, unknown>()
+  const cutHost = {
+    ...host,
+    readForkIndexRow: (_session: SessionId, id: number) => rows.get(id),
+    saveForkIndexRows: (
+      _session: SessionId,
+      batch: readonly { id: number; value: unknown }[]
+    ) => {
+      for (const { id, value } of batch) rows.set(id, structuredClone(value))
+    }
+  }
+  const id = TurnId.nth(2)
+  const lookup = () =>
+    indexedForkTurn(cutHost, host.historySnapshot(sessionId), id)
+  state.through = events.length - 1
+  expect(lookup()).toBeUndefined()
+  await prepareForkIndex(cutHost, sessionId, () => {})
+  expect(lookup()).toMatchObject({ completed: null })
+  state.through = events.length
+  expect(lookup()).toBeUndefined()
+  await prepareForkIndex(cutHost, sessionId, () => {})
+  expect(lookup()).toMatchObject({
+    completed: eventId(definition.incarnation, events.at(-1)!.id),
+    vendorTurnId: 'vendor-2',
+    cursor: { entry: events.length, eventIndex: 0 }
+  })
+})
+
+test('a parked fork index resumes inside a release row from its committed facts', async () => {
+  const { host, rows } = fakeHost(
+    turns(Array.from({ length: 80 }, () => 'answer'))
+  )
+  const first = rows[0]!
+  if (first.type !== 'batch') throw new Error('Expected a batch')
+  const release = {
+    ...first,
+    batch: {
+      ...first.batch,
+      display: rows.flatMap(row =>
+        row.type === 'batch' ? row.batch.display : []
+      )
+    }
+  }
+  const snapshot = host.historySnapshot
+  host.historySnapshot = () => ({
+    ...snapshot(sessionId),
+    historyRevision: 1,
+    epoch: 'fork-epoch',
+    version: 'release' as ReturnType<typeof snapshot>['version']
+  })
+  const saved = new Map<number, unknown>()
+  const batches: number[] = []
+  const starts: number[] = []
+  const cutHost = {
+    ...host,
+    *historyPages(
+      _view: ReturnType<typeof snapshot>,
+      options: { after?: { entry: number } } = {}
+    ) {
+      starts.push(options.after?.entry ?? 0)
+      yield [release]
+    },
+    readForkIndexRow: (_id: SessionId, id: number) => saved.get(id),
+    saveForkIndexRows: (
+      _id: SessionId,
+      batch: readonly { id: number; value: unknown }[]
+    ) => {
+      batches.push(batch.length - 1)
+      for (const { id, value } of batch) saved.set(id, structuredClone(value))
+    }
+  }
+  const id = TurnId.nth(80)
+  await expect(
+    prepareForkIndex(cutHost, sessionId, () => {
+      if (batches.length === 1) throw new Error('parked')
+    })
+  ).rejects.toThrow('parked')
+  expect(saved.get(0)).toMatchObject({
+    row: 1,
+    offset: expect.any(Number),
+    turns: 64
+  })
+  expect(
+    indexedForkTurn(cutHost, host.historySnapshot(sessionId), id)
+  ).toBeUndefined()
+  await prepareForkIndex(cutHost, sessionId, () => {})
+  expect(starts).toEqual([0, 0])
+  expect(batches).toEqual([128, 32])
+  expect(
+    indexedForkTurn(cutHost, host.historySnapshot(sessionId), id)
+  ).toMatchObject({
+    vendorTurnId: 'vendor-80',
+    completed: eventId(definition.incarnation, 'e793')
+  })
+})
 
 const seeds = Array.from(
   { length: Number(process.env['SEEDS'] ?? 12) },

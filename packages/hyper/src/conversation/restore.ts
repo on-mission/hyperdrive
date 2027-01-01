@@ -15,7 +15,8 @@ import {
 } from '../host/change/diagnostic.js'
 import type { createKeeperHost } from '../host/host.js'
 import { timeSlice } from '../host/time-slice.js'
-import { formatHandoff, formatHandoffInSteps } from './format-handoff.js'
+import { activeHandoff, activeParts, activeStartInSteps } from './active.js'
+import { formatHandoffInSteps } from './format-handoff.js'
 import { Handoff } from './handoff.js'
 import {
   conversationChange,
@@ -34,7 +35,7 @@ import {
   readTurnWindow,
   turnOfMessage
 } from './turn-index-cache.js'
-import { type PreparedTurns, turnsFromEntries } from './turns.js'
+import { type PreparedTurns, turnsFromEntriesInSteps } from './turns.js'
 import { finishWork, finishWorkInSlices, sliceWork } from './work.js'
 
 /**
@@ -225,17 +226,30 @@ export const planRestore = (
     handoff:
       cut.keptLastItem === undefined
         ? null
-        : formatHandoff([
-            ...turnsFromEntries(
-              log,
-              initialBindingId,
-              handoffDefinition,
-              { sessionId: input.sessionId },
-              nameHandoffModel,
-              false,
-              { above: cut.pivotTurn }
+        : finishWork(
+            formatHandoffInSteps(
+              activeParts(
+                [
+                  ...turnsFromEntriesInSteps(
+                    log,
+                    initialBindingId,
+                    handoffDefinition,
+                    { sessionId: input.sessionId },
+                    nameHandoffModel,
+                    false,
+                    { above: cut.pivotTurn }
+                  )
+                ].filter(part => part !== undefined),
+                finishWork(
+                  activeStartInSteps(
+                    { entries: log, unconfirmed: new Set() },
+                    prepared,
+                    { above: cut.pivotTurn }
+                  )
+                )
+              )
             )
-          ]).text
+          ).text
   }
 }
 
@@ -256,11 +270,27 @@ export type RestoreHost = Pick<
     >
   >
 
-const indexedHost = (host: RestoreHost) => {
+type RequestTurnIndex = (
+  sessionId: SessionId,
+  rebuild?: boolean,
+  checkpoint?: number
+) => void
+
+const indexedHost = (
+  host: RestoreHost,
+  requestTurnIndex?: RequestTurnIndex
+) => {
   const { readTurnIndexRow, saveTurnIndex, hasRestorePrefixIds } = host
   if (readTurnIndexRow === undefined || saveTurnIndex === undefined)
     return undefined
-  return { ...host, readTurnIndexRow, saveTurnIndex, hasRestorePrefixIds }
+  return {
+    ...host,
+    readTurnIndexRow,
+    saveTurnIndex,
+    hasRestorePrefixIds,
+    requestTurnIndex: (...args: Parameters<RequestTurnIndex>) =>
+      requestTurnIndex?.(...args)
+  }
 }
 
 const indexedRestore = async (
@@ -449,6 +479,12 @@ const indexedRestore = async (
     bindingId: head.tailBindingId ?? window.bindingId,
     plan,
     handoff: async (pinned: SnapshotRead) => {
+      const active = await activeHandoff(host, pinned, {
+        name: nameHandoffModel,
+        above: pivot,
+        signal
+      })
+      if (active !== undefined) return active
       const retained = await readTurnWindow(
         host,
         input.sessionId,
@@ -456,6 +492,13 @@ const indexedRestore = async (
         { ...options, at: pinned }
       )
       if (retained === undefined) return undefined
+      const range = { above: pivot }
+      const prepared = await prepareTurns(
+        retained.entries,
+        retained.initialBindingId,
+        budget,
+        retained
+      )
       const parts = await handoffParts(
         budget,
         retained.entries,
@@ -464,18 +507,21 @@ const indexedRestore = async (
         { sessionId: input.sessionId },
         nameHandoffModel,
         false,
-        { above: pivot },
+        range,
         retained,
-        await prepareTurns(
-          retained.entries,
-          retained.initialBindingId,
-          budget,
-          retained
-        )
+        prepared
+      )
+      const start = await finishWorkInSlices(
+        activeStartInSteps(retained, prepared, range),
+        budget
       )
       pinned.check()
-      return (await finishWorkInSlices(formatHandoffInSteps(parts), budget))
-        .text
+      return (
+        await finishWorkInSlices(
+          formatHandoffInSteps(activeParts(parts, start)),
+          budget
+        )
+      ).text
     }
   }
 }
@@ -485,7 +531,7 @@ export const restoreTo = async (
   input: RestoreInput,
   options: {
     canDeliverHandoff?: (providerId: string) => boolean
-    requestTurnIndex?: (sessionId: SessionId, rebuild?: boolean) => void
+    requestTurnIndex?: RequestTurnIndex
     diagnostic?: ChangeDiagnostic | undefined
     signal?: AbortSignal | undefined
   } = {}
@@ -519,6 +565,7 @@ export const restoreTo = async (
     const {
       source,
       log,
+      unconfirmed,
       byId,
       positions,
       projection,
@@ -532,6 +579,7 @@ export const restoreTo = async (
         const { view: source, check } = at
         const slice = timeSlice()
         const log: LogEntry[] = []
+        const unconfirmed = new Set<string>()
         const byId = new Map<string, LogEntry>()
         const positions = new Map<string, number>()
         const projection = createHistoryProjection()
@@ -550,6 +598,7 @@ export const restoreTo = async (
             initialBindingId = part.initialBindingId
             builder = TurnIndex.builder(initialBindingId)
           }
+          for (const id of part.unconfirmed) unconfirmed.add(id)
           for (const entry of part.entries) {
             byId.set(entry.id, entry)
             positions.set(entry.id, log.length)
@@ -565,6 +614,7 @@ export const restoreTo = async (
         return {
           source,
           log,
+          unconfirmed,
           byId,
           positions,
           projection,
@@ -599,6 +649,7 @@ export const restoreTo = async (
       bindingId: projection.bindingId ?? initialBindingId,
       plan,
       handoff: async () => {
+        const range = { above: plan.pivotTurn }
         const parts = await handoffParts(
           budget,
           log,
@@ -607,16 +658,24 @@ export const restoreTo = async (
           { sessionId: input.sessionId },
           nameHandoffModel,
           false,
-          { above: plan.pivotTurn },
+          range,
           undefined,
           prepared
         )
-        return (await finishWorkInSlices(formatHandoffInSteps(parts), budget))
-          .text
+        const start = await finishWorkInSlices(
+          activeStartInSteps({ entries: log, unconfirmed }, prepared, range),
+          budget
+        )
+        return (
+          await finishWorkInSlices(
+            formatHandoffInSteps(activeParts(parts, start)),
+            budget
+          )
+        ).text
       }
     }
   }
-  const indexed = indexedHost(host)
+  const indexed = indexedHost(host, options.requestTurnIndex)
   const planAt = async (at: SnapshotRead) => {
     if (indexed !== undefined) {
       let rebuild = false

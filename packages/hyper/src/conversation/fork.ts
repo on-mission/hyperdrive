@@ -2,10 +2,12 @@ import { randomUUID } from 'node:crypto'
 import { z } from 'zod'
 import { createId, identifierSchema } from '../events/id.js'
 import type { LogEntry } from '../events/schema.js'
+import { rowEndSequence } from '../events/sequence.js'
 import { TurnId } from '../events/turn-id.js'
 import type { SessionId } from '../events/values.js'
 import { HyperFailure, unsupportedByProvider } from '../failure.js'
 import type { createKeeperHost } from '../host/host.js'
+import { indexedForkTurn } from './fork-index.js'
 import {
   conversationChange,
   historyChange,
@@ -17,7 +19,8 @@ import { TurnIndex } from './turn-index.js'
 export const forkSessionInputSchema = z.object({
   sessionId: identifierSchema,
   throughTurn: TurnId.schema.optional(),
-  ephemeral: z.boolean().optional()
+  ephemeral: z.boolean().optional(),
+  copyHistory: z.boolean().optional()
 })
 
 export type ForkSessionInput = z.infer<typeof forkSessionInputSchema>
@@ -194,5 +197,175 @@ export const forkSession = async (
   return {
     sessionId: childSessionId,
     ephemeral: reportedForkEphemeral(record?.resume) ?? ephemeral
+  }
+}
+
+type UnseededForkHost = Pick<
+  ReturnType<typeof createKeeperHost>,
+  | 'historySnapshot'
+  | 'forkHead'
+  | 'sessionSnapshot'
+  | 'boundedForkHistory'
+  | 'readForkIndexRow'
+  | 'createSession'
+  | 'unseededForkResume'
+> & { requestForkIndex?(id: SessionId, turn: TurnId): void }
+
+export const forkWithoutHistory = async (
+  host: UnseededForkHost,
+  input: ForkSessionInput
+): Promise<ForkSessionResult> => {
+  const sessionId = input.sessionId as SessionId
+  const source = host.sessionSnapshot({ sessionId })
+  if (!source.idle)
+    throw new HyperFailure(
+      'invalid-request',
+      'A running turn cannot be forked.',
+      { sessionId }
+    )
+  const head = host.forkHead(sessionId, source.forkedFrom !== undefined)
+  const { epoch, bindingId } = head
+  const { incarnation, entry: historyRevision } = head.tail
+  const vendorSessionId = source.resume?.vendorSessionId ?? null
+  if (vendorSessionId === null)
+    throw new HyperFailure(
+      'invalid-request',
+      'This binding has no vendor session to fork.',
+      { sessionId }
+    )
+
+  let point: ForkPoint = { kind: 'latest' }
+  if (input.throughTurn !== undefined) {
+    const target = indexedForkTurn(
+      host,
+      { sessionId, version: head.version, epoch },
+      input.throughTurn
+    )
+    if (
+      target === undefined ||
+      (target !== null &&
+        (target.ambiguous ||
+          (target.completed !== null && target.cursor === null)))
+    ) {
+      const view =
+        historyRevision <= 64 ? host.historySnapshot(sessionId) : undefined
+      const entries =
+        view?.version === head.version
+          ? host.boundedForkHistory(view, 0)
+          : undefined
+      if (view === undefined || entries === undefined) {
+        if (target?.ambiguous)
+          throw new HyperFailure(
+            'invalid-request',
+            'The turn has no confirmed vendor id in the fork index.',
+            { sessionId }
+          )
+        host.requestForkIndex?.(sessionId, input.throughTurn)
+        throw new HyperFailure(
+          'other',
+          'The turn index is warming. Retry the fork when it is ready.',
+          {
+            refusal: 'fork-index-not-ready',
+            sessionId
+          }
+        )
+      }
+      const projected = projectHistory(sessionId, { ...view, entries })
+      const plan = planFork(input, {
+        log: projected.entries,
+        bindingId: projected.bindingId,
+        initialBindingId: projected.initialBindingId,
+        vendorSessionId,
+        running: false,
+        supportsLatest: true,
+        supportsThroughTurn: true
+      })
+      if (
+        plan.throughEventId === null ||
+        !projected.cursors.has(plan.throughEventId)
+      )
+        throw new HyperFailure(
+          'other',
+          'The fork history boundary is missing.',
+          { sessionId }
+        )
+      point = plan.point
+    } else {
+      if (target === null)
+        throw new HyperFailure('invalid-request', 'That turn does not exist.', {
+          sessionId
+        })
+      if (target.completed === null)
+        throw new HyperFailure(
+          'invalid-request',
+          'A running turn cannot be forked.',
+          { sessionId }
+        )
+      if (target.vendorTurnId === null)
+        throw new HyperFailure(
+          'invalid-request',
+          'That turn has no vendor turn id.',
+          { sessionId }
+        )
+      if (target.bindingId !== bindingId)
+        throw new HyperFailure(
+          'invalid-request',
+          'That turn belongs to another provider binding.',
+          { sessionId }
+        )
+      point = { kind: 'through-turn', turnId: target.vendorTurnId }
+    }
+  }
+
+  const through =
+    point.kind === 'latest' ? rowEndSequence(historyRevision) : undefined
+  if (point.kind === 'latest' && through === undefined)
+    throw new HyperFailure(
+      'sequence-capacity',
+      'The source has exceeded its sequence capacity.',
+      { sessionId }
+    )
+  const operationId = createId()
+  const child = randomUUID() as SessionId
+  const ephemeral = input.ephemeral === true
+  const marker: Extract<LogEntry, { type: 'session.forked' }> = {
+    formatVersion: 1,
+    id: createId(),
+    sessionId: child,
+    at: Date.now(),
+    type: 'session.forked',
+    from: {
+      sessionId,
+      bindingId,
+      throughTurn: input.throughTurn ?? null,
+      ephemeral,
+      ...(through === undefined ? {} : { epoch, through })
+    }
+  }
+  const { providerId, settings, declaredTools } = source.definition
+  const childSessionId = await host
+    .createSession({
+      providerId,
+      settings,
+      declaredTools,
+      sessionId: child,
+      operationId,
+      start: {
+        kind: 'fork',
+        sourceSessionId: sessionId,
+        point,
+        expected: { epoch, historyRevision, incarnation, bounded: true },
+        ...(ephemeral ? { ephemeral } : {})
+      },
+      forkMarker: conversationChange(operationId, operationId, marker)
+    })
+    .catch((error: unknown) => {
+      throw forkFailure(error, providerId, sessionId)
+    })
+  return {
+    sessionId: childSessionId,
+    ephemeral:
+      reportedForkEphemeral(host.unseededForkResume(childSessionId)) ??
+      ephemeral
   }
 }

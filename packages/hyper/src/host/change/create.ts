@@ -145,6 +145,9 @@ export const createSessionFactory = ({
       )
       const seed = seedEntries({
         seedHistory: input.seedHistory,
+        ...(input.forkMarker === undefined
+          ? {}
+          : { forkMarker: input.forkMarker }),
         sourceHistory,
         definition,
         incarnation,

@@ -6,8 +6,8 @@
 
 # Type Alias: ApprovalChoice
 
-> **ApprovalChoice** = `NoNote`\<`z.infer`\<*typeof* `approvalChoiceShape`\>\>
+> **ApprovalChoice** = `NoContent`\<`NoNote`\<`z.infer`\<*typeof* `approvalChoiceShape`\>\>\>
 
-An approve or cancel choice cannot be written with `takesNote`, also when
-built by spread. Reading is lenient: a stray `takesNote` on one is dropped,
-so a request never fails to parse over it.
+Only a decline can be written with `takesNote`, and only an approve with
+`contentSchema`, also when built by spread. Reading is lenient: a stray one
+is dropped, so a request never fails to parse over it.

@@ -105,7 +105,7 @@ test("a decline's note is the denial's message, unchanged", () => {
 test.each([
   'elicitation',
   'future-callback'
-])('%s is exposed without invented choices and receives the raw reply', async name => {
+])('%s receives the raw reply', async name => {
   const { claude } = await import('../index.js')
   const { FakeKeeper, incarnation, stdio } = await import(
     '../../../test/fake-keeper.js'
@@ -150,12 +150,14 @@ test.each([
     throw new Error('elicitation missing')
   expect(opened.what.subject).toMatchObject({
     request: input,
-    choices: [],
     subject: {
       kind: 'other',
       title: name === 'elicitation' ? 'Enter a value' : name
     }
   })
+  // Hyper invents no choices for a callback it does not know.
+  if (name === 'future-callback')
+    expect(opened.what.subject).toMatchObject({ choices: [] })
   const response = { action: 'accept', content: { value: '雪' } }
   const encoded = bundle.agent.driver.encode(
     state,
@@ -272,5 +274,115 @@ test('fold forwards suggestions, unknown requests and raw SDK responses', async 
     request: request.request,
     status: 'rejected',
     failure
+  })
+})
+
+// The requests Claude Code 2.1.358 passed on, and the replies it took.
+const form = {
+  type: 'object',
+  properties: {
+    name: { type: 'string', title: 'Your name' },
+    count: { type: 'integer', minimum: 1, maximum: 5 }
+  },
+  required: ['name', 'count']
+}
+const content = { name: 'Ada', count: 2 }
+test.each([
+  [
+    'a form',
+    { mode: 'form', requestedSchema: form },
+    form,
+    { choiceId: 'accept', content },
+    { action: 'accept', content }
+  ],
+  [
+    'a form with no fields',
+    { mode: 'form', requestedSchema: { type: 'object', properties: {} } },
+    undefined,
+    'accept',
+    { action: 'accept' }
+  ],
+  [
+    'a link',
+    { mode: 'url', url: 'http://127.0.0.1:9/probe', elicitationId: 'el-1' },
+    undefined,
+    'accept',
+    { action: 'accept' }
+  ],
+  [
+    'a declined form',
+    { mode: 'form', requestedSchema: form },
+    form,
+    'decline',
+    { action: 'decline' }
+  ],
+  [
+    'a cancelled form',
+    { mode: 'form', requestedSchema: form },
+    form,
+    'cancel',
+    { action: 'cancel' }
+  ]
+])('an MCP server asking for input: %s', async (_what, asked, contentSchema, answer, result) => {
+  const { claude } = await import('../index.js')
+  const { FakeKeeper, incarnation, stdio } = await import(
+    '../../../test/fake-keeper.js'
+  )
+  const bundle = claude({ clientName: 'Hyper' })
+  const keeper = new FakeKeeper()
+  const { state } = bundle.agent.fold.initial({
+    nodeBinary: process.execPath,
+    mode: 'new',
+    folder: '/',
+    sessionId: 'session' as never,
+    incarnation,
+    settings: {},
+    tools: { hash: '', tools: [] }
+  })
+  const request = { serverName: 'probe', message: 'Fill this in', ...asked }
+  keeper.inbound(
+    `${JSON.stringify({ kind: 'callback', id: 'elicit', name: 'elicitation', input: { request, options: { requestId: 'r' } } })}\n`
+  )
+  const entry = keeper.record.at(-1)
+  if (entry?.kind !== 'bytes') throw new Error('missing entry')
+  const opened = bundle.agent.fold
+    .apply(state, entry, {
+      incarnation,
+      startByte: 0,
+      anchorAt: byteOffset => ({
+        incarnation,
+        connection: stdio,
+        dir: 'in',
+        seq: entry.stamp.seq,
+        byteOffset
+      })
+    })
+    .out.find(item => item.type === 'request-opened')
+  if (opened?.type !== 'request-opened' || opened.what.kind !== 'approval')
+    throw new Error('elicitation missing')
+  expect(opened.what.subject).toMatchObject({
+    choices: [
+      { id: 'accept', effect: 'approve', scope: 'once' },
+      { id: 'decline', effect: 'decline', scope: 'once' },
+      { id: 'cancel', effect: 'cancel', scope: 'once' }
+    ]
+  })
+  expect(
+    (opened.what.subject as { choices: { contentSchema?: unknown }[] })
+      .choices[0]?.contentSchema
+  ).toEqual(contentSchema)
+  const encoded = bundle.agent.driver.encode(
+    state,
+    { type: 'answer', request: opened.request, answer },
+    'answer'
+  )
+  if (!Array.isArray(encoded)) throw new Error('answer refused')
+  expect(
+    JSON.parse(Buffer.from(required(encoded[0]).bytes).toString())
+  ).toEqual({
+    kind: 'callback-result',
+    id: 'elicit',
+    name: 'elicitation',
+    result
   })
 })

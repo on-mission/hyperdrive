@@ -2,7 +2,6 @@ import { unreadModelName } from '../../events/model-name.js'
 import type { LogEntry } from '../../events/schema.js'
 import {
   type CompactionSlice,
-  formatSliceInSteps,
   planSummaryInSteps,
   type SummarizeRequest,
   summaryHandoffInSteps
@@ -60,5 +59,6 @@ export const summaryHandoff = (
   ...args: Parameters<typeof summaryHandoffInSteps>
 ) => finishWork(summaryHandoffInSteps(...args))
 
-export const formatSliceForPrompt = (slice: CompactionSlice) =>
-  finishWork(formatSliceInSteps(slice))
+/** A slice as text, to check which turns and items it holds. */
+export const formatSlice = (slice: CompactionSlice): string =>
+  JSON.stringify(slice)

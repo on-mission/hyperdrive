@@ -5,7 +5,7 @@ import {
   type TurnIndexResult
 } from './turn-index.js'
 import {
-  type ConversationPart,
+  type PlacedPart,
   type PreparedTurns,
   turnsFromEntriesInSteps
 } from './turns.js'
@@ -50,8 +50,8 @@ export const prepareTurns = async (
 export const handoffParts = async (
   budget: Budget,
   ...args: Parameters<typeof turnsFromEntriesInSteps>
-): Promise<ConversationPart[]> => {
-  const parts: ConversationPart[] = []
+): Promise<PlacedPart[]> => {
+  const parts: PlacedPart[] = []
   for (const part of turnsFromEntriesInSteps(...args)) {
     if (part !== undefined) parts.push(part)
     const pause = budget()

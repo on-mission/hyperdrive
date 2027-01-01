@@ -128,13 +128,10 @@ jobs:
     defaults:
       run:
         shell: bash
-    # Hang cap, not a measured budget. The number to record on the first green
-    # run is this job's wall clock and which step dominates it. No dependency
-    # cache until that number exists: a cache key that misses an input ships
-    # a stale tree, and --frozen-lockfile on a cold install cannot.
-    # Verify adds the Keeper's cargo test and a release build to what
-    # `pnpm run check` ran, so the cap is above the old 20.
-    timeout-minutes: 30
+    # Windows runners are far slower on the heavy suites: the last full
+    # run took 25.5 min, and with Windows test budgets raised it runs 35-40.
+    # 60 is the hang cap. No dependency cache, for the reason `checks` gives.
+    timeout-minutes: 60
     permissions:
       contents: read
     steps:

@@ -1,6 +1,6 @@
 {
   "name": "@on-mission/hyperdrive-keeper-darwin-arm64",
-  "version": "0.1.1",
+  "version": "0.2.2",
   "description": "The Keeper executable for @on-mission/hyperdrive on macOS arm64.",
   "homepage": "https://github.com/on-mission/hyperdrive#readme",
   "repository": {

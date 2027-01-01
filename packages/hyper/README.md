@@ -265,6 +265,14 @@ Requests arrive as `approval.requested` and `question` entries, with the agent's
 await hyper.answerApproval({ sessionId, approvalId, choiceId, commandId })
 // → { outcome }
 
+// A choice with a `contentSchema` also takes the values its form asks for.
+await hyper.answerApproval({
+  sessionId,
+  approvalId,
+  choiceId,
+  content: { name: 'Ada', count: 2 }
+})
+
 // Answer everything the agent asked, in one go, by question id.
 await hyper.answerQuestion({
   sessionId,
@@ -318,7 +326,8 @@ import { formatHandoff } from '@on-mission/hyperdrive'
 await hyper.planSwitch({ sessionId, provider: 'claude' })
 // → { mode, fromTurn, toTurn, … }
 
-// Write that text, with every turn whole. Changes nothing.
+// Write that text: the turns since the agent last compacted, long ones cut.
+// `history: 'all', limits: false` gives the whole conversation. Changes nothing.
 const handoff = await hyper.handoff({ sessionId, provider: 'claude' })
 // → { text, throughEventId, … }
 

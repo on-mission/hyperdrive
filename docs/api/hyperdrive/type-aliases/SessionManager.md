@@ -23,13 +23,16 @@ It resolves when the request closes, with no deadline or timer; if the
 vendor never reports a sent answer's result, Stop, turn end, or process
 loss closes it as `unknown`. `note` is text for the model: it goes, as
 given, into the harness's own field for it, and only with a choice that
-`takesNote`; otherwise it is refused with `invalid-request`.
+`takesNote`; otherwise it is refused with `invalid-request`. `content`
+is what the person filled in: it goes, as given and unchecked, with a
+choice that has a `contentSchema`, and is refused the same way with any
+other.
 
 #### Parameters
 
 ##### input
 
-`object` & (\{ `choiceId`: `string`; `note?`: `string`; `response?`: `never`; \} \| \{ `choiceId?`: `never`; `note?`: `never`; `response`: `JsonValue`; \})
+`object` & (\{ `choiceId`: `string`; `content?`: `JsonObject`; `note?`: `string`; `response?`: `never`; \} \| \{ `choiceId?`: `never`; `content?`: `never`; `note?`: `never`; `response`: `JsonValue`; \})
 
 #### Returns
 
@@ -480,6 +483,21 @@ Changes nothing.
 
 ##### input
 
+###### history?
+
+`"active"` \| `"all"`
+
+`active`, the default, begins at the turn the harness last compacted
+in, after its own summary when it gave one. `all` is everything the
+conversation shows.
+
+###### limits?
+
+[`HandoffLimits`](HandoffLimits.md) \| `false`
+
+How the text is shortened. What is left out has its default; `false`
+leaves no turn out and cuts nothing.
+
 ###### model?
 
 `string`
@@ -741,7 +759,7 @@ filtered to that list: same snapshot, order, ids, and anchors.
 
 ### readConversation
 
-> **readConversation**: (`input`) => `Promise`\<\{ `historyVersion?`: [`HistoryVersion`](HistoryVersion.md); `items`: [`ConversationItem`](ConversationItem.md)[]; `turns`: [`ConversationTurn`](ConversationTurn.md)[]; \}\>
+> **readConversation**: (`input`) => `Promise`\<\{ `activeFrom?`: [`ActiveFrom`](ActiveFrom.md); `historyVersion?`: [`HistoryVersion`](HistoryVersion.md); `items`: [`ConversationItem`](ConversationItem.md)[]; `turns`: [`ConversationTurn`](ConversationTurn.md)[]; \}\>
 
 Reads a conversation, or the turns from `fromTurn` to `toTurn`, into
 memory. For a long conversation use `read()` with `messages`, or
@@ -765,7 +783,7 @@ memory. For a long conversation use `read()` with `messages`, or
 
 #### Returns
 
-`Promise`\<\{ `historyVersion?`: [`HistoryVersion`](HistoryVersion.md); `items`: [`ConversationItem`](ConversationItem.md)[]; `turns`: [`ConversationTurn`](ConversationTurn.md)[]; \}\>
+`Promise`\<\{ `activeFrom?`: [`ActiveFrom`](ActiveFrom.md); `historyVersion?`: [`HistoryVersion`](HistoryVersion.md); `items`: [`ConversationItem`](ConversationItem.md)[]; `turns`: [`ConversationTurn`](ConversationTurn.md)[]; \}\>
 
 ***
 
@@ -794,7 +812,7 @@ when the provider has no such call.
 
 ### readTurns
 
-> **readTurns**: (`input`) => `AsyncGenerator`\<[`ConversationPart`](ConversationPart.md), \{ `historyVersion?`: [`HistoryVersion`](HistoryVersion.md); \}, `undefined`\>
+> **readTurns**: (`input`) => `AsyncGenerator`\<[`ConversationPart`](ConversationPart.md), \{ `activeFrom?`: [`ActiveFrom`](ActiveFrom.md); `historyVersion?`: [`HistoryVersion`](HistoryVersion.md); \}, `undefined`\>
 
 Its return value carries the history version taken when the read began;
 absent through an endpoint whose server predates it: not cacheable.
@@ -807,7 +825,7 @@ absent through an endpoint whose server predates it: not cacheable.
 
 #### Returns
 
-`AsyncGenerator`\<[`ConversationPart`](ConversationPart.md), \{ `historyVersion?`: [`HistoryVersion`](HistoryVersion.md); \}, `undefined`\>
+`AsyncGenerator`\<[`ConversationPart`](ConversationPart.md), \{ `activeFrom?`: [`ActiveFrom`](ActiveFrom.md); `historyVersion?`: [`HistoryVersion`](HistoryVersion.md); \}, `undefined`\>
 
 ***
 

@@ -35,7 +35,7 @@ export const readConversation = async (
 ): Promise<
   Omit<
     Awaited<ReturnType<SessionManager['readConversation']>>,
-    'historyVersion'
+    'historyVersion' | 'activeFrom'
   >
 > => {
   // A turn range reads only the part of the log it needs, from the turn
@@ -86,7 +86,7 @@ const conversationOf = (
   initial: NamedModel | undefined
 ): Omit<
   Awaited<ReturnType<SessionManager['readConversation']>>,
-  'historyVersion'
+  'historyVersion' | 'activeFrom'
 > => {
   const { model } = definition.settings
   const turns = TurnIndex.read(

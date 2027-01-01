@@ -102,7 +102,12 @@ export const createPromoteCandidate = (
           ? predecessor.state().pendingHandoff
           : null
       measureChange(diagnostic, 'candidate-head', () =>
-        candidate.store.preparePromotion(summary, plan, inheritedHandoff)
+        candidate.store.preparePromotion(
+          summary,
+          predecessor.historyRevision(),
+          plan,
+          inheritedHandoff
+        )
       )
       measureChange(diagnostic, 'root-promotion', () =>
         files.promoteReplacement(

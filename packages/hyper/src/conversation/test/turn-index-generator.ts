@@ -3,8 +3,15 @@ import type { LogEntry } from '../../events/schema.js'
 import { TurnId } from '../../events/turn-id.js'
 import { entry } from './history-fixture.js'
 
-/** A seeded log mixing everything the builder attributes across turns. */
-export const generated = (seed: number, steps = 140): LogEntry[] => {
+/**
+ * A seeded log mixing everything the builder attributes across turns. A late
+ * entry names one of the newest `reach` turns or messages.
+ */
+export const generated = (
+  seed: number,
+  steps = 140,
+  reach = Infinity
+): LogEntry[] => {
   let state = seed
   const random = () => {
     state = (state + 0x6d2b79f5) | 0
@@ -45,7 +52,7 @@ export const generated = (seed: number, steps = 140): LogEntry[] => {
                 batchId: `b${n}`,
                 // A batch message written with its turn binds at once.
                 ...(vendorIds.length > 0 && random() < 0.5
-                  ? { turnId: pick(vendorIds) }
+                  ? { turnId: pick(vendorIds.slice(-reach)) }
                   : {})
               }
             : {})
@@ -63,14 +70,18 @@ export const generated = (seed: number, steps = 140): LogEntry[] => {
       } else if (roll < 0.8 && messageIds.length > 0)
         add({
           type: 'message.resolved',
-          messageId: pick(messageIds),
+          messageId: pick(messageIds.slice(-reach)),
           outcome: 'delivered',
           ...(vendorIds.length > 0 && random() < 0.5
-            ? { turnId: pick(vendorIds) }
+            ? { turnId: pick(vendorIds.slice(-reach)) }
             : {})
         })
       else if (roll < 0.88 && vendorIds.length > 0)
-        add({ type: 'text.completed', turnId: pick(vendorIds), text: 'late' })
+        add({
+          type: 'text.completed',
+          turnId: pick(vendorIds.slice(-reach)),
+          text: 'late'
+        })
       else if (roll < 0.94)
         add({
           type: 'notice',
@@ -215,7 +226,7 @@ export const generated = (seed: number, steps = 140): LogEntry[] => {
     } else if (roll < 0.53 && messageIds.length > 0)
       add({
         type: 'message.resolved',
-        messageId: pick(messageIds),
+        messageId: pick(messageIds.slice(-reach)),
         outcome: 'delivered',
         ...turnTag()
       })
@@ -263,7 +274,11 @@ export const generated = (seed: number, steps = 140): LogEntry[] => {
         choiceId: 'yes'
       })
     else if (roll < 0.76 && vendorIds.length > 1)
-      add({ type: 'text.completed', turnId: pick(vendorIds), text: 'late' })
+      add({
+        type: 'text.completed',
+        turnId: pick(vendorIds.slice(-reach)),
+        text: 'late'
+      })
     else if (roll < 0.9) {
       add({ type: 'turn.completed', ...turnTag(), outcome: 'completed' })
       active = null

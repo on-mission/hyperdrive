@@ -1,4 +1,5 @@
 import type { AskInput, AskResult } from '../conversation/ask.js'
+import type { HandoffLimits } from '../conversation/format-handoff.js'
 import type {
   HandoffResult,
   SwitchPlan,
@@ -15,7 +16,7 @@ import type {
 import type { ConversationTurn } from '../conversation/turn-index.js'
 import type { ConversationPart, ReadTurnsInput } from '../conversation/turns.js'
 import type { CommandList, ListCommandsInput } from '../events/commands.js'
-import type { JsonValue } from '../events/json.js'
+import type { JsonObject, JsonValue } from '../events/json.js'
 import type {
   AccountLimits,
   AnswerResult,
@@ -37,6 +38,7 @@ import type {
   SendInput
 } from '../events/send-input.js'
 import type {
+  ActiveFrom,
   ConversationCursor,
   SequencePosition,
   SubscriptionStop
@@ -285,6 +287,17 @@ export type SessionManager = {
     sessionId: string
     provider: string
     model?: string
+    /**
+     * `active`, the default, begins at the turn the harness last compacted
+     * in, after its own summary when it gave one. `all` is everything the
+     * conversation shows.
+     */
+    history?: 'active' | 'all'
+    /**
+     * How the text is shortened. What is left out has its default; `false`
+     * leaves no turn out and cuts nothing.
+     */
+    limits?: HandoffLimits | false
     summary?: true | { words?: number | undefined }
   }) => Promise<HandoffResult>
   /**
@@ -295,7 +308,7 @@ export type SessionManager = {
     input: ReadTurnsInput
   ) => AsyncGenerator<
     ConversationPart,
-    { historyVersion?: HistoryVersion },
+    { historyVersion?: HistoryVersion; activeFrom?: ActiveFrom },
     undefined
   >
   /**
@@ -313,6 +326,8 @@ export type SessionManager = {
     items: ConversationItem[]
     /** The history version taken when the read began (see readTurns). */
     historyVersion?: HistoryVersion
+    /** Where the active conversation begins. Absent through an endpoint whose server predates it. */
+    activeFrom?: ActiveFrom
   }>
   /**
    * Asks a side question: with the conversation's context, and without
@@ -476,7 +491,10 @@ export type SessionManager = {
    * vendor never reports a sent answer's result, Stop, turn end, or process
    * loss closes it as `unknown`. `note` is text for the model: it goes, as
    * given, into the harness's own field for it, and only with a choice that
-   * `takesNote`; otherwise it is refused with `invalid-request`.
+   * `takesNote`; otherwise it is refused with `invalid-request`. `content`
+   * is what the person filled in: it goes, as given and unchecked, with a
+   * choice that has a `contentSchema`, and is refused the same way with any
+   * other.
    */
   answerApproval: (
     input: {
@@ -484,8 +502,18 @@ export type SessionManager = {
       approvalId: string
       commandId?: string
     } & (
-      | { choiceId: string; note?: string; response?: never }
-      | { response: JsonValue; choiceId?: never; note?: never }
+      | {
+          choiceId: string
+          note?: string
+          content?: JsonObject
+          response?: never
+        }
+      | {
+          response: JsonValue
+          choiceId?: never
+          note?: never
+          content?: never
+        }
     )
   ) => Promise<{ outcome: ApprovalResolved['outcome'] }>
   /**
@@ -522,6 +550,8 @@ export type SessionManager = {
     | (SessionView & {
         /** The session's history version now (see readTurns). */
         historyVersion?: HistoryVersion
+        /** Where the active conversation begins. Absent through an endpoint whose server predates it. */
+        activeFrom?: ActiveFrom
         lastSeq?: number | null
         epoch?: string
         lastEntryId: string | null
@@ -580,6 +610,8 @@ export type SessionManager = {
       ready?: boolean
       /** The history version taken when the read began (see readTurns). */
       historyVersion?: HistoryVersion
+      /** Where the active conversation begins. Absent through an endpoint whose server predates it. */
+      activeFrom?: ActiveFrom
     } & Partial<SequencePosition>
   >
   /**

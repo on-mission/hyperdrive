@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto'
-import { mkdirSync, statSync } from 'node:fs'
+import { existsSync, mkdirSync, statSync } from 'node:fs'
 import { join } from 'node:path'
 import {
   DatabaseSync,
@@ -62,8 +62,21 @@ import type {
   SteerOutcome
 } from '../providers/contract.js'
 import { grokProviderId } from '../providers/grok-cli/provider-id.js'
+import {
+  type ActivePointers,
+  advancePointers,
+  type CompactionMark,
+  emptyPointers,
+  movePointers
+} from './active-pointers.js'
 import type { DeferredCommand } from './commands.js'
 import { carriesMessage, isHeldQueueCommand, isPrompt } from './commands.js'
+import {
+  type DerivedFile,
+  DerivedFilePending,
+  derivedFileName,
+  openDerivedFile
+} from './derived-file.js'
 import {
   type DeferredViewFact,
   type DeferredViewFacts,
@@ -144,6 +157,8 @@ export type ConversationExpectation = {
   historyRevision: number
   /** The history epoch planned from. Checked at admission and never saved. */
   epoch?: string | undefined
+  /** Fence a fork without history without walking a long concurrent suffix. */
+  bounded?: true
 }
 export type ConversationTarget = Pick<
   SessionDefinition,
@@ -205,6 +220,8 @@ export type CreateSessionInput = ConversationTarget & {
   scratch?: { sourceSessionId: SessionId; operationId: string }
   /** Text that goes with the first prompt. */
   handoff?: string
+  /** A fork marker without a translated prefix. */
+  forkMarker?: JsonValue
   seedHistory?: {
     sourceSessionId: SessionId
     through: HistoryCursor | 'latest'
@@ -393,6 +410,8 @@ export type HistorySummary = {
    * summary saved before goals, where none was ever reported.
    */
   goal?: Goal | null
+  /** Where the active conversation begins. Absent in a summary saved before it was kept. */
+  active?: ActivePointers
 }
 
 const summaryEvent = (type: unknown): boolean =>
@@ -568,7 +587,7 @@ const table = <Entry>(
 
 // Serialize brief contention with readers in other processes. There is one
 // host writer, and store transactions never span an await.
-const storeBusyTimeoutMs = 1_000
+export const storeBusyTimeoutMs = 1_000
 // Keep the rollback journal between commits instead of creating and
 // deleting it each time: the same durability, without a file create and
 // unlink per commit, which file indexers on macOS watch and can stall.
@@ -653,6 +672,7 @@ export class DurableSessionStore<Body extends JsonValue> {
   readonly directory: string
 
   private readonly db: DatabaseSync
+  private derived?: DerivedFile
   private insertLookup?: StatementSync
   private insertHistory?: StatementSync
   private rawHistoryCodec?: RawHistoryCodec
@@ -1467,7 +1487,15 @@ export class DurableSessionStore<Body extends JsonValue> {
       )
       for (const [binding, resume] of seedResumes)
         saveResume.run(this.encode(resume), binding)
-      this.advanceHistory(seed.length, seed, { seed: true })
+      this.advanceHistory(
+        seed.length,
+        // A seed row's cursor is where it lay in the source.
+        seed.map((row, index) => ({
+          ...row,
+          cursor: { ...row.cursor, entry: index + 1 }
+        })),
+        { seed: true }
+      )
       // Before the view is refreshed: a scratch session is never listed.
       if (scratch !== undefined)
         this.db
@@ -2074,6 +2102,7 @@ export class DurableSessionStore<Body extends JsonValue> {
 
   preparePromotion(
     predecessor: HistorySummary,
+    predecessorRows: number,
     plan: ReplacementPlan,
     inheritedHandoff?: SavedState<Body>['pendingHandoff']
   ): void {
@@ -2100,7 +2129,14 @@ export class DurableSessionStore<Body extends JsonValue> {
         ...this.history(false)
       ]
       this.advanceHistory(entries.length, entries, {
-        predecessor,
+        predecessor: {
+          ...predecessor,
+          ...(predecessor.active === undefined
+            ? {}
+            : {
+                active: movePointers(predecessor.active, predecessorRows + 1)
+              })
+        },
         resetSettings: true
       })
     })
@@ -2124,8 +2160,36 @@ export class DurableSessionStore<Body extends JsonValue> {
     }
   }
 
+  private derivedFile(): DerivedFile | undefined {
+    if (this.derived !== undefined) return this.derived
+    const file = openDerivedFile(this.directory, storeBusyTimeoutMs)
+    if (file !== undefined) this.derived = file
+    return file
+  }
+
+  /** The derived file is opened by the first use of a message slot. */
   messageTailIndex(): MessageTailStore {
-    return new MessageTailStore(this.db)
+    return new MessageTailStore(this.db, undefined, () => {
+      const file = this.derivedFile()
+      if (file === undefined)
+        throw new DerivedFilePending('The derived file is being prepared.')
+      return file.db
+    })
+  }
+
+  /** Saves a copy of the derived file when its last one has fallen behind. */
+  saveIndexCopy(): Promise<void> | undefined {
+    if (!existsSync(join(this.directory, derivedFileName))) return undefined
+    if (this.derivedFile() === undefined) return undefined
+    const head = this.messageTailIndex().seekMetadata(0)
+    return head === undefined
+      ? undefined
+      : this.derived?.saveCopy(`${head.logic} ${head.epoch}`, head.cursor)
+  }
+
+  /** What to throw for an error met while reading or writing the index. */
+  indexFailure(error: unknown): unknown {
+    return this.derived === undefined ? error : this.derived.failure(error)
   }
 
   pendingHistoryRepairs(): readonly HistoryRepair[] {
@@ -2155,7 +2219,13 @@ export class DurableSessionStore<Body extends JsonValue> {
         if (exists(this.db, cache)) this.db.exec(`DELETE FROM ${cache}`)
       if (grok && exists(this.db, 'turn_index_v1'))
         this.db.exec('DELETE FROM turn_index_v1')
-      const tail = this.messageTailIndex()
+      // A replaced store has no derived file, and none is made for it here.
+      // The repair's new epoch refuses what a file still to be prepared holds.
+      const tail =
+        existsSync(join(this.directory, derivedFileName)) &&
+        this.derivedFile() !== undefined
+          ? this.messageTailIndex()
+          : new MessageTailStore(this.db)
       tail.invalidateForRepair()
     })
   }
@@ -2182,6 +2252,33 @@ export class DurableSessionStore<Body extends JsonValue> {
     } catch {
       return undefined
     }
+  }
+
+  forkIndexRow(id: number): unknown {
+    try {
+      if (!exists(this.db, 'fork_index_v1')) return undefined
+      const row = this.db
+        .prepare('SELECT value FROM fork_index_v1 WHERE id = ?')
+        .get(id)
+      return row === undefined
+        ? undefined
+        : deserialize(row['value'] as Uint8Array)
+    } catch {
+      return undefined
+    }
+  }
+
+  saveForkIndexRows(rows: readonly { id: number; value: unknown }[]): void {
+    const values = rows.map(({ id, value }) => [id, serialize(value)] as const)
+    this.db.exec(
+      'CREATE TABLE IF NOT EXISTS fork_index_v1 (id INTEGER PRIMARY KEY, value BLOB NOT NULL)'
+    )
+    const upsert = this.db.prepare(
+      'INSERT OR REPLACE INTO fork_index_v1 VALUES (?, ?)'
+    )
+    this.transaction(() => {
+      for (const [id, value] of values) upsert.run(id, value)
+    })
   }
 
   /** Writes turn index rows; `fresh` drops every earlier row first. */
@@ -2493,6 +2590,10 @@ export class DurableSessionStore<Body extends JsonValue> {
       for (const turn of quits) summary.quitTurns.add(turn)
     }
     if (hasUserMessages) summary.hasUserMessages = true
+    const marked =
+      change?.predecessor === undefined
+        ? (summary.active?.compacted ?? [])
+        : undefined
     if (change?.resetSettings) {
       delete summary.settings
       delete summary.selectionIssue
@@ -2505,6 +2606,17 @@ export class DurableSessionStore<Body extends JsonValue> {
         historyRevision: count,
         resume: undefined
       })
+      let active =
+        summary.active ??
+        emptyPointers(summary.projection === undefined ? 0 : undefined)
+      for (const entry of projected.entries)
+        active = advancePointers(
+          active,
+          entry,
+          projected.cursors.get(entry.id)?.entry ?? 0,
+          projected.unconfirmed
+        )
+      summary.active = active
       const entries = projected.entries.map(entry => {
         if (entry.type === 'session.forked') {
           summary.openTools?.clear()
@@ -2660,7 +2772,32 @@ export class DurableSessionStore<Body extends JsonValue> {
     this.db
       .prepare('UPDATE history_head SET value = ?')
       .run(this.encode(summary))
+    const marks = summary.active?.compacted ?? []
+    if (marks !== marked && (marks.length > 0 || marked?.length !== 0))
+      this.saveCompactionMarks(marks)
     this.updateView({ summary })
+  }
+
+  /**
+   * The compactions that still count, on their own: a read says where the
+   * active conversation begins without decoding the summary they come from.
+   */
+  compactionMarks(): readonly CompactionMark[] {
+    if (!exists(this.db, 'compaction_marks')) return []
+    const row = this.db.prepare('SELECT value FROM compaction_marks').get()
+    return row === undefined ? [] : unpack(row)
+  }
+
+  private saveCompactionMarks(marks: readonly CompactionMark[]): void {
+    if (!exists(this.db, 'compaction_marks')) {
+      if (marks.length === 0) return
+      this.db.exec('CREATE TABLE compaction_marks (value BLOB NOT NULL)')
+    }
+    this.db.exec('DELETE FROM compaction_marks')
+    if (marks.length > 0)
+      this.db
+        .prepare('INSERT INTO compaction_marks VALUES (?)')
+        .run(this.encode(marks))
   }
 
   /** Whether this store has the type index. A store that does not is read in full. */
@@ -2758,6 +2895,16 @@ export class DurableSessionStore<Body extends JsonValue> {
       }
       await backgroundTurn()
     }
+  }
+
+  /** Display bytes of a small saved range before fetching its values. */
+  displayHistoryBytes(after: number, through: number): number {
+    const row = this.db
+      .prepare(
+        'SELECT coalesce(sum(length(value)), 0) AS bytes FROM history WHERE position > ? AND position <= ?'
+      )
+      .get(after, through)
+    return Number(row?.['bytes'] ?? 0)
   }
 
   /** Positions in `(after, through]` that carry one of `types`, in log order. */
@@ -3493,6 +3640,16 @@ export class DurableSessionStore<Body extends JsonValue> {
     return this.userMessage(id)
   }
 
+  initialBindingId(): Incarnation {
+    const row = this.db
+      .prepare('SELECT binding FROM history ORDER BY position LIMIT 1')
+      .get()
+    return (
+      (row?.['binding'] as Incarnation | undefined) ??
+      this.definition.incarnation
+    )
+  }
+
   savedBindings(
     { resume }: { resume: ResumeHandle | undefined } = this.snapshotState()
   ): readonly {
@@ -4155,6 +4312,7 @@ export class DurableSessionStore<Body extends JsonValue> {
 
   close(): void {
     releaseSessionStore(this.db)
+    this.derived?.close()
     this.db.close()
   }
 }

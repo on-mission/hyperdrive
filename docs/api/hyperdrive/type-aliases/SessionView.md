@@ -54,9 +54,19 @@ about it (`restart-agent`: call restartAgent); null when it can.
 Whether the vendor keeps the forked session only while its process
 runs. Such a session does not outlive the manager that made it.
 
+#### epoch?
+
+> `optional` **epoch?**: `string`
+
+The source head at a latest fork without copied history.
+
 #### sessionId
 
 > **sessionId**: `string` = `identifierSchema`
+
+#### through?
+
+> `optional` **through?**: `number`
 
 #### throughTurn
 

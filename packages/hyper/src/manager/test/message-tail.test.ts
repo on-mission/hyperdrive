@@ -1,8 +1,11 @@
-import { mkdtempSync, rmSync } from 'node:fs'
+import { fork } from 'node:child_process'
+import { once } from 'node:events'
+import { existsSync, mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
-import { setImmediate } from 'node:timers/promises'
+import { setImmediate, setTimeout as sleep } from 'node:timers/promises'
+import { fileURLToPath } from 'node:url'
 import { deserialize, serialize } from 'node:v8'
 import { Worker } from 'node:worker_threads'
 import { expect, onTestFinished, test, vi } from 'vitest'
@@ -15,12 +18,22 @@ import {
 import { readerCacheVersion } from '../../events/reader-cache.js'
 import { recentPart } from '../../events/recent.js'
 import type { PublicEntry, SharedEntry } from '../../events/schema.js'
-import { entrySequence, rowEndSequence } from '../../events/sequence.js'
+import {
+  entrySequence,
+  rowEndSequence,
+  sequenceStride
+} from '../../events/sequence.js'
 import { createSequencedProjection } from '../../events/sequenced-projection.js'
 import { deliversEntry } from '../../events/typed-read.js'
 import type { JsonValue, SessionId } from '../../events/values.js'
+import {
+  DerivedFilePending,
+  derivedFileName,
+  openDerivedFile,
+  savedCopyName
+} from '../../host/derived-file.js'
 import { createSessionFiles } from '../../host/files/session-files.js'
-import { pageRows } from '../../host/files/session-history.js'
+import { activeFromOf, pageRows } from '../../host/files/session-history.js'
 import * as keeperHost from '../../host/host.js'
 import {
   MessageTailReleases,
@@ -43,6 +56,17 @@ import { incarnation, sessionId, stdio } from '../../test/fake-keeper.js'
 import { fixtureDefinition } from '../../test/fake-provider.js'
 import { createTestSessionManager } from '../../test/session-manager.js'
 import { createMessageTail } from '../message-tail.js'
+
+/**
+ * The most thread CPU one bounded slice may take. GitHub's Windows and Intel
+ * Mac runners are several times slower; a slice that grew with the history
+ * would still be far over either bound.
+ */
+const sliceCpuMs =
+  process.platform === 'win32' ||
+  (process.platform === 'darwin' && process.arch === 'x64')
+    ? 120
+    : 35
 
 const item = (id: string, event: object) => makeEntry(sessionId, event, id, 1)
 const data = (entries: readonly ReturnType<typeof item>[]): JsonValue[] =>
@@ -83,12 +107,15 @@ const fixture = () => {
   )
   const store = DurableSessionStore.create<JsonValue>(directory, definition)
   store.close()
+  // What the host reports, so a failed assertion can say why.
+  const reports: string[] = []
   const host = keeperHost.createKeeperHost({
     directory: root,
     socketRoot: root,
     keeperBinary: '/nonexistent',
     nodeBinary: process.execPath,
-    providers: []
+    providers: [],
+    report: ({ message }) => reports.push(message)
   })
   const append = (
     id: string,
@@ -106,8 +133,16 @@ const fixture = () => {
     assertOpen = () => {},
     report: (message: string) => void = () => {}
   ) => createMessageTail(host, undefined, undefined, assertOpen, report)
-  const state = () =>
-    host.withRecent(sessionId, store => store.messageTailIndex().head())
+  const state = () => {
+    try {
+      return host.withRecent(sessionId, store =>
+        store.messageTailIndex().head()
+      )
+    } catch (error) {
+      if (error instanceof DerivedFilePending) return undefined
+      throw error
+    }
+  }
   const view = () => host.historySnapshot(sessionId)
   const full = () => {
     const snapshot = view()
@@ -123,6 +158,7 @@ const fixture = () => {
     files,
     append,
     reader,
+    reports,
     state,
     view,
     full
@@ -763,7 +799,7 @@ test('an indexed ID seeks past the probe cap without decoding the head', async (
   expect(syncHead).not.toHaveBeenCalled()
 
   const snapshot = view()
-  const db = new DatabaseSync(join(directory, 'session.sqlite'))
+  const db = new DatabaseSync(join(directory, derivedFileName))
   try {
     db.exec(
       "UPDATE message_tail_seek_metadata SET epoch = 'other' WHERE key = 512"
@@ -1082,13 +1118,16 @@ test.each([
   try {
     tail.firstUse(sessionId)
     await expect
-      .poll(() => {
-        const current = view()
-        return host.withRecent(
-          sessionId,
-          store => store.messageTailIndex().open(current.version)?.cursor
-        )
-      })
+      .poll(
+        () => {
+          const current = view()
+          return host.withRecent(
+            sessionId,
+            store => store.messageTailIndex().open(current.version)?.cursor
+          )
+        },
+        { timeout: 10_000 }
+      )
       .toBe(666)
     expect(
       walk.mock.calls.some(
@@ -1110,7 +1149,7 @@ test.each([
   }
 })
 
-test('a checkpoint and its root and incarnation raw layouts publish or roll back together', async () => {
+test('a checkpoint is saved only after its root and incarnation raw layouts', async () => {
   const { append, definition, directory, files, reader, state, view } =
     fixture()
   append('seed', data(Array.from({ length: 64 }, (_, i) => message(i))))
@@ -1125,8 +1164,10 @@ test('a checkpoint and its root and incarnation raw layouts publish or roll back
   const file = join(source, 'session.sqlite')
   const db = new DatabaseSync(join(directory, 'session.sqlite'))
   const sibling = new DatabaseSync(file)
+  const derived = openDerivedFile(directory, 1_000)!
   try {
-    const index = new MessageTailStore(db)
+    const index = new MessageTailStore(db, undefined, derived.db)
+    index.invalidate()
     const keys = encodeSavedValue(['legacy-key'])
     const layouts = [
       { position: 10, keys },
@@ -1136,22 +1177,376 @@ test('a checkpoint and its root and incarnation raw layouts publish or roll back
       store
         .prepare('SELECT keys FROM history_raw_slots WHERE position = 10')
         .get()
-    db.exec(`CREATE TRIGGER refuse_point BEFORE INSERT ON message_tail_head
-      BEGIN SELECT RAISE(ABORT, 'refused checkpoint'); END;`)
+    sibling.exec(`CREATE TRIGGER refuse_layout BEFORE INSERT ON history_raw_slots
+      BEGIN SELECT RAISE(ABORT, 'refused layout'); END;`)
     expect(() => index.save(head, [], undefined, layouts)).toThrow(
-      'refused checkpoint'
+      'refused layout'
     )
     expect(layout(db)).toBeUndefined()
-    expect(layout(sibling)).toBeUndefined()
-    db.exec('DROP TRIGGER refuse_point')
+    expect(index.hasHead()).toBe(false)
+    sibling.exec('DROP TRIGGER refuse_layout')
     index.save(head, [], undefined, layouts)
     expect(layout(db)?.['keys']).toEqual(new Uint8Array(keys))
     expect(layout(sibling)?.['keys']).toEqual(new Uint8Array(keys))
+    expect(index.hasHead()).toBe(true)
   } finally {
+    derived.close()
     sibling.close()
     db.close()
   }
 })
+
+const slotPrefix = { 0: 'message_tail_', 1: 'message_tail_next_' }
+const slotTables = [
+  'message',
+  'checkpoint',
+  'payload',
+  'payload_ref',
+  'seek_metadata',
+  'open',
+  'head'
+]
+/** Leaves the index as an older Hyper did, in the session's own store. */
+const moveToMain = (directory: string, slot: 0 | 1) => {
+  const path = join(directory, derivedFileName)
+  const db = new DatabaseSync(join(directory, 'session.sqlite'))
+  db.prepare('ATTACH ? AS derived').run(path)
+  const active = db
+    .prepare(
+      "SELECT 1 FROM derived.sqlite_master WHERE name = 'message_tail_slot'"
+    )
+    .get()
+    ? db.prepare('SELECT active FROM derived.message_tail_slot').get()?.[
+        'active'
+      ]
+    : 0
+  const from = slotPrefix[active === 1 ? 1 : 0]
+  const to = slotPrefix[slot]
+  for (const table of slotTables) {
+    const schemas = db
+      .prepare(
+        'SELECT name, sql FROM derived.sqlite_master WHERE tbl_name = ? AND sql IS NOT NULL ORDER BY type DESC'
+      )
+      .all(from + table)
+    if (schemas.length === 0) continue
+    for (const { name, sql } of schemas) {
+      const target = String(name).replace(from, to)
+      const known = db
+        .prepare('SELECT 1 FROM main.sqlite_master WHERE name = ?')
+        .get(target)
+      if (known === undefined) db.exec(String(sql).replaceAll(from, to))
+    }
+    db.exec(
+      `INSERT INTO main.${to}${table} SELECT * FROM derived.${from}${table}`
+    )
+  }
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS main.message_tail_slot (
+      id INTEGER PRIMARY KEY, active INTEGER NOT NULL, retired INTEGER
+    );
+    INSERT OR REPLACE INTO main.message_tail_slot VALUES (1, ${slot}, NULL);
+    DETACH derived
+  `)
+  db.close()
+  rmSync(path)
+}
+const clearMain = (directory: string) => {
+  const db = new DatabaseSync(join(directory, 'session.sqlite'))
+  db.exec('DELETE FROM message_tail_head; DELETE FROM message_tail_next_head')
+  db.close()
+}
+const restart = (directory: string) => {
+  const db = new DatabaseSync(join(directory, derivedFileName))
+  db.exec("UPDATE derived_mark SET boot = 'another'")
+  db.close()
+}
+
+test('a tail from another boot is built again', async () => {
+  const { append, directory, reader, state, view } = fixture()
+  append('seed', data(Array.from({ length: 80 }, (_, i) => message(i))))
+  const expected = await reader().read(view(), 5, {})
+  expect(state()).toBeDefined()
+  restart(directory)
+  expect(state()).toBeUndefined()
+  await expect(reader().read(view(), 5, {})).resolves.toEqual(expected)
+  expect(state()).toBeDefined()
+})
+
+test('after a restart only the rows since the saved copy are folded', async () => {
+  const { append, directory, host, reader, state, view } = fixture()
+  append('seed', data(Array.from({ length: 1_100 }, (_, i) => message(i))))
+  const tail = reader()
+  tail.committed(sessionId)
+  await expect
+    .poll(() => existsSync(join(directory, savedCopyName)), { timeout: 10_000 })
+    .toBe(true)
+  await tail.close()
+  const saved = state()!
+  expect(saved.cursor).toBeGreaterThan(1_024)
+
+  append(
+    'later',
+    data(Array.from({ length: 70 }, (_, i) => message(2_000 + i)))
+  )
+  restart(directory)
+  expect(state()).toBeUndefined()
+  await host.prepareIndex(sessionId)
+  expect(state()).toEqual(saved)
+  const pages = vi.spyOn(host, 'messageTailPages')
+  const page = await reader().read(view(), 5, {})
+  expect(pages.mock.calls.every(([, after]) => Number(after) >= 1_000)).toBe(
+    true
+  )
+  expect(state()!.cursor).toBeGreaterThan(saved.cursor)
+
+  // The same page from an index built from nothing.
+  for (const name of [derivedFileName, savedCopyName])
+    rmSync(join(directory, name))
+  expect(state()).toBeUndefined()
+  await expect(reader().read(view(), 5, {})).resolves.toEqual(page)
+})
+
+test('a page read brings an index that is far behind up to date', async () => {
+  const { append, directory, reader, state, view } = fixture()
+  append('seed', data(Array.from({ length: 80 }, (_, i) => message(i))))
+  await reader().read(view(), 5, {})
+  moveToMain(directory, 0)
+  append(
+    'later',
+    data(Array.from({ length: 600 }, (_, i) => message(2_000 + i)))
+  )
+  const tail = reader()
+  const page = await tail.readPrepared(view(), 5, {})
+  expect(page).not.toBeNull()
+  await expect
+    .poll(() => state()?.cursor ?? 0, { timeout: 10_000 })
+    .toBeGreaterThan(600)
+  await tail.close()
+})
+
+test.each([
+  0, 1
+] as const)('the tables of an older Hyper in slot %i answer until they are copied', async slot => {
+  const { append, directory, host, reader, state, view } = fixture()
+  append('seed', data(Array.from({ length: 1_100 }, (_, i) => message(i))))
+  const page = await reader().read(view(), 5, {})
+  const head = state()!
+  moveToMain(directory, slot)
+  expect(state()).toBeUndefined()
+
+  const snapshot = view()
+  await expect(reader().readPrepared(snapshot, 5, {})).resolves.toEqual(page)
+  expect(state()).toBeUndefined()
+
+  // Every batch is its own use of the store, as when a read parks the copy.
+  let batches = 1
+  while (
+    host.withRecent(sessionId, store => store.messageTailIndex().copyFromMain())
+  ) {
+    batches++
+    expect(state()).toBeUndefined()
+  }
+  expect(batches).toBeGreaterThan(1)
+  expect(state()).toEqual(head)
+  await expect(reader().readPrepared(snapshot, 5, {})).resolves.toEqual(page)
+})
+
+test('a build starts from the tables of an older Hyper', async () => {
+  const { append, directory, host, reader, state, view } = fixture()
+  append('seed', data(Array.from({ length: 1_100 }, (_, i) => message(i))))
+  await reader().read(view(), 5, {})
+  const head = state()!
+  moveToMain(directory, 1)
+  // A partial copy from before a crash is cleared first.
+  host.withRecent(sessionId, store => store.messageTailIndex().copyFromMain())
+  append(
+    'later',
+    data(Array.from({ length: 70 }, (_, i) => message(2_000 + i)))
+  )
+  const pages = vi.spyOn(host, 'messageTailPages')
+  const page = await reader().read(view(), 5, {})
+  expect(pages.mock.calls.every(([, after]) => Number(after) >= 1_000)).toBe(
+    true
+  )
+  expect(state()!.cursor).toBeGreaterThan(head.cursor)
+  clearMain(directory)
+  rmSync(join(directory, derivedFileName))
+  await expect(reader().read(view(), 5, {})).resolves.toEqual(page)
+})
+
+test('a page read waits only a moment for the saved copy', async () => {
+  const { append, directory, host, reader, view } = fixture()
+  append('seed', data(Array.from({ length: 1_100 }, (_, i) => message(i))))
+  const tail = reader()
+  const page = await tail.read(view(), 5, {})
+  tail.committed(sessionId)
+  await expect
+    .poll(() => existsSync(join(directory, savedCopyName)), { timeout: 10_000 })
+    .toBe(true)
+  await tail.close()
+
+  // Ready in time: the first read already uses the copy.
+  restart(directory)
+  await expect(reader().readPrepared(view(), 5, {})).resolves.toEqual(page)
+
+  // A slow disk: the read goes on without it, and the next does not wait.
+  restart(directory)
+  const disk = Promise.withResolvers<void>()
+  const real = host.prepareIndex
+  const slow = vi
+    .spyOn(host, 'prepareIndex')
+    .mockImplementation(id => disk.promise.then(() => real(id)))
+  const next = reader()
+  await expect(next.readPrepared(view(), 5, {})).resolves.toBeNull()
+  await expect(next.readPrepared(view(), 5, {})).resolves.toBeNull()
+  expect(slow).toHaveBeenCalledTimes(1)
+  disk.resolve()
+  await next.close()
+  slow.mockRestore()
+  await expect(reader().readPrepared(view(), 5, {})).resolves.toEqual(page)
+})
+
+test('no read starts on the file of a session that is being deleted', async () => {
+  const { append, directory, host, reader, view } = fixture()
+  append('seed', data(Array.from({ length: 80 }, (_, i) => message(i))))
+  await reader().read(view(), 5, {})
+  restart(directory)
+  const disk = Promise.withResolvers<void>()
+  const real = host.prepareIndex
+  const prepare = vi
+    .spyOn(host, 'prepareIndex')
+    .mockImplementation(id => disk.promise.then(() => real(id)))
+  onTestFinished(() => prepare.mockRestore())
+  const tail = reader()
+  const snapshot = view()
+  const early = tail.readPrepared(snapshot, 5, {})
+  expect(prepare).toHaveBeenCalledTimes(1)
+
+  const removing = Promise.withResolvers<void>()
+  const taken = Promise.withResolvers<void>()
+  let started = false
+  const deletion = tail.withoutBuild(sessionId, async () => {
+    started = true
+    taken.resolve()
+    await removing.promise
+  })
+  await setImmediate()
+  // Work on the file that was there first is waited for.
+  expect(started).toBe(false)
+  disk.resolve()
+  await taken.promise
+  await early
+
+  // A damaged file would otherwise be checked by the next first read.
+  tail.forget(sessionId)
+  restart(directory)
+  await expect(tail.readPrepared(snapshot, 5, {})).resolves.toBeNull()
+  expect(prepare).toHaveBeenCalledTimes(1)
+  removing.resolve()
+  await deletion
+  await tail.readPrepared(snapshot, 5, {})
+  expect(prepare).toHaveBeenCalledTimes(2)
+  await tail.close()
+})
+
+test.each([
+  'prepared',
+  'copied'
+] as const)("typed coverage of one session goes on while another's file is being %s", async work => {
+  const { append, cover, files, host, tail } = typedFixture()
+  const other = 'slow-disk' as SessionId
+  DurableSessionStore.create<JsonValue>(
+    files.root(other),
+    fixtureDefinition(other, incarnation, {}, { hash: '', tools: [] })
+  ).close()
+  append(
+    'slow',
+    data([makeEntry(other, { type: 'notice', message: 'slow' }, 'slow', 1)]),
+    files.root(other)
+  )
+  append('seed', data(Array.from({ length: 80 }, (_, i) => message(i))))
+  const disk = Promise.withResolvers<void>()
+  const reached = Promise.withResolvers<void>()
+  const wait = (id: SessionId) => {
+    if (id !== other) return undefined
+    reached.resolve()
+    return disk.promise
+  }
+  const spy =
+    work === 'prepared'
+      ? vi.spyOn(host, 'prepareIndex').mockImplementation(wait)
+      : vi.spyOn(host, 'saveIndexCopy').mockImplementation(async id => wait(id))
+  onTestFinished(() => spy.mockRestore())
+  const cursor = () =>
+    host.withRecent(other, store => store.messageTailIndex().head()?.cursor)
+  tail.committed(other)
+  await reached.promise
+  await cover()
+  if (work === 'prepared') expect(cursor()).toBeUndefined()
+  disk.resolve()
+  // The held session goes on by itself: its index is built, with no
+  // messages to count in this session.
+  await expect
+    .poll(() =>
+      host.withRecent(other, store => store.messageTailIndex().seekMetadata(0))
+    )
+    .toMatchObject({ complete: true, cursor: 0 })
+})
+
+test('a typed read never opens the derived file', async () => {
+  const { append, directory, host, reader, view } = fixture()
+  append('seed', data(Array.from({ length: 80 }, (_, i) => message(i))))
+  const tail = reader()
+  const snapshot = view()
+  const read = () =>
+    tail.readEntries(snapshot, 5, ['message.user'], undefined, false)
+  tail.requestReleases(snapshot)
+  await expect.poll(read, { timeout: 10_000 }).toBeDefined()
+  await tail.close()
+  rmSync(join(directory, derivedFileName), { force: true })
+  // Holds back the background job, which does make the file.
+  const job = Promise.withResolvers<void>()
+  const prepare = vi
+    .spyOn(host, 'prepareIndex')
+    .mockImplementation(() => job.promise)
+  const typed = reader()
+  await expect(
+    typed.readEntries(snapshot, 5, ['message.user'], undefined, false)
+  ).resolves.toBeDefined()
+  expect(existsSync(join(directory, derivedFileName))).toBe(false)
+  job.resolve()
+  await typed.close()
+  prepare.mockRestore()
+})
+
+test('a copy cut off by SIGKILL never changes what is read', async () => {
+  const { append, directory, host, reader, reports, state, view } = fixture()
+  append('seed', data(Array.from({ length: 1_100 }, (_, i) => message(i))))
+  const page = await reader().read(view(), 5, {})
+  const head = state()!
+  const script = fileURLToPath(
+    new URL('./saved-copy-kill.fixture.ts', import.meta.url)
+  )
+  let cutOff = 0
+  for (let round = 0; round < 20 && cutOff < 3; round++) {
+    const child = fork(script, [directory], { execArgv: [] })
+    const exited = once(child, 'exit')
+    try {
+      await once(child, 'message')
+      await sleep(round * 3)
+    } finally {
+      child.kill('SIGKILL')
+      await exited
+    }
+    if (existsSync(join(directory, `${savedCopyName}.tmp`))) cutOff++
+    restart(directory)
+    await host.prepareIndex(sessionId)
+    // On failure, the reports name why the saved copy was not used.
+    expect(state(), reports.join('\n')).toEqual(head)
+    await expect(reader().read(view(), 5, {})).resolves.toEqual(page)
+  }
+  expect(cutOff).toBeGreaterThan(0)
+}, 120_000)
 
 test('a suspended repair retries checkpoint work with backoff', async () => {
   const { append, host, reader, state } = fixture()
@@ -1325,7 +1720,7 @@ test('a large checkpoint publishes staged chunks and restores open tool output',
   const output = [...state()!.checkpoint.projection.tools.values()][0]?.output
   expect(output?.length).toBe(1)
   expect(output?.[0] === text).toBe(true)
-  const db = new DatabaseSync(join(directory, 'session.sqlite'), {
+  const db = new DatabaseSync(join(directory, derivedFileName), {
     readOnly: true
   })
   try {
@@ -1472,7 +1867,8 @@ test('root idle sweep parks and deletes legacy orphans in small yielded batches'
     store.messageTailIndex().head()
   )!
   host.withRecent(sessionId, root => {
-    const staged = root.messageTailIndex().other()
+    // The tables an older Hyper left in the root store.
+    const staged = root.messageTailIndex().inMain().other()
     staged.ensure()
     staged.releases().ensure()
     staged.save(point, [], undefined, [], {
@@ -1519,7 +1915,7 @@ test('root idle sweep parks and deletes legacy orphans in small yielded batches'
     const start = process.threadCpuUsage()
     const result = work()
     const elapsed = process.threadCpuUsage(start)
-    expect((elapsed.user + elapsed.system) / 1000).toBeLessThan(35)
+    expect((elapsed.user + elapsed.system) / 1000).toBeLessThan(sliceCpuMs)
     return result
   }
   const cleared = vi
@@ -1582,7 +1978,7 @@ test('root idle sweep parks and deletes legacy orphans in small yielded batches'
     expect(orphanCount()).toBe(0)
     expect(
       host.withRecent(sessionId, store =>
-        store.messageTailIndex().other().hasHead()
+        store.messageTailIndex().inMain().other().hasHead()
       )
     ).toBe(false)
     expect(passes).toBeGreaterThanOrEqual(64)
@@ -1590,7 +1986,7 @@ test('root idle sweep parks and deletes legacy orphans in small yielded batches'
     expect(sweptRows.mock.calls.length).toBeGreaterThan(
       cleared.mock.calls.length
     )
-    expect(longest).toBeLessThan(35)
+    expect(longest).toBeLessThan(sliceCpuMs)
     expect(
       db
         .prepare(
@@ -1642,13 +2038,18 @@ test('typed reconstruction keeps its legacy slot until the read finishes', async
         }
       ]
     })
-    // Freshness will replace this head and retire the captured legacy slot.
-    db.prepare('UPDATE message_tail_head SET value = ? WHERE id = 1').run(
-      Buffer.from([0])
-    )
   } finally {
     db.close()
   }
+  // Freshness will replace this head and retire the slot it is in.
+  host.withRecent(sessionId, store => {
+    store.messageTailIndex()
+    const derived = new DatabaseSync(join(directory, derivedFileName))
+    derived
+      .prepare('UPDATE message_tail_head SET value = ? WHERE id = 1')
+      .run(Buffer.from([0]))
+    derived.close()
+  })
 
   const tail = reader()
   const reconstructing = Promise.withResolvers<void>()
@@ -1754,16 +2155,18 @@ test('a 256-entry typed page slices release fetches and large payload restores',
 
   // Give each fetch a small CPU cost so the real time slice has to yield
   // repeatedly. CPU time excludes the host being scheduled off the thread.
-  let longest = 0
+  // Fetches per turn of the loop. A turn ends once its slice's budget is
+  // spent, so this counts the work of each turn, not the time it took.
+  let fetchesThisTurn = 0
+  let longestTurn = 0
   let ticks = 0
   let running = true
-  let from = process.threadCpuUsage()
   const measureTurn = () => {
-    const elapsed = process.threadCpuUsage(from)
-    longest = Math.max(longest, (elapsed.user + elapsed.system) / 1000)
-    from = process.threadCpuUsage()
+    longestTurn = Math.max(longestTurn, fetchesThisTurn)
+    fetchesThisTurn = 0
   }
   const charge = () => {
+    fetchesThisTurn++
     const until = performance.now() + 0.5
     while (performance.now() < until) {}
   }
@@ -1794,7 +2197,6 @@ test('a 256-entry typed page slices release fetches and large payload restores',
         await pause?.()
       })
     })
-  from = process.threadCpuUsage()
   void setImmediate().then(tick)
   try {
     const result = await tail.readEntries(
@@ -1808,7 +2210,9 @@ test('a 256-entry typed page slices release fetches and large payload restores',
     running = false
     expect(result).toEqual({ entries: expected, older: false, newer: false })
     expect(ticks).toBeGreaterThan(10)
-    expect(longest).toBeLessThanOrEqual(35)
+    // A slice's budget is about 10 ms, and each fetch here spends 0.5 ms, so a
+    // turn holds about 20 fetches. A read that stops yielding holds hundreds.
+    expect(longestTurn).toBeLessThanOrEqual(40)
   } finally {
     running = false
     reads.mockRestore()
@@ -1818,14 +2222,21 @@ test('a 256-entry typed page slices release fetches and large payload restores',
 })
 
 test.each([
-  { mode: 'ordinary', slot: 0, prefix: 'message_tail_' },
+  {
+    mode: 'ordinary',
+    file: derivedFileName,
+    slot: 0,
+    prefix: 'message_tail_'
+  },
   {
     mode: 'typed',
+    file: 'session.sqlite',
     slot: releaseCoverageSlot,
     prefix: 'message_tail_packed_v1_'
   }
 ])('a parked $mode build resumes without leaving abandoned checkpoint chunks', async ({
   mode,
+  file,
   slot,
   prefix
 }) => {
@@ -1897,7 +2308,7 @@ test.each([
       const key = await park.promise
       abandoned.push(key)
       await setImmediate()
-      const parkedStore = new DatabaseSync(join(directory, 'session.sqlite'), {
+      const parkedStore = new DatabaseSync(join(directory, file), {
         readOnly: true
       })
       try {
@@ -1919,7 +2330,7 @@ test.each([
     for (let turn = 0; turn < 10; turn++) await setImmediate()
     expect(legacy).not.toHaveBeenCalled()
 
-    const db = new DatabaseSync(join(directory, 'session.sqlite'), {
+    const db = new DatabaseSync(join(directory, file), {
       readOnly: true
     })
     try {
@@ -2078,7 +2489,7 @@ test('approval holds keep the durable checkpoint before the hold and drain in sl
   expectWindow(await tail.read(held, 5, {}), expected)
   expect(state()?.cursor).toBe(pageRows)
   expect(state()?.checkpoint.order.pending).toEqual([])
-  const db = new DatabaseSync(join(directory, 'session.sqlite'), {
+  const db = new DatabaseSync(join(directory, derivedFileName), {
     readOnly: true
   })
   try {
@@ -2326,7 +2737,7 @@ test('a legacy tail stays readable while a sequenced index is staged and retired
   append('legacy', data(Array.from({ length: 600 }, (_, i) => message(i))))
   const snapshot = view()
   await reader().read(snapshot, 5, {})
-  const db = new DatabaseSync(join(directory, 'session.sqlite'))
+  const db = new DatabaseSync(join(directory, derivedFileName))
   try {
     db.exec('DROP TABLE message_tail_seek_metadata')
     for (const table of ['message_tail_head', 'message_tail_checkpoint']) {
@@ -2438,7 +2849,7 @@ test('a legacy tail stays readable while a sequenced index is staged and retired
     )
   })
   await vi.waitFor(() => {
-    const legacy = new DatabaseSync(join(directory, 'session.sqlite'), {
+    const legacy = new DatabaseSync(join(directory, derivedFileName), {
       readOnly: true
     })
     try {
@@ -2478,7 +2889,7 @@ test('a wide legacy window replays from its own checkpoint', async () => {
   const snapshot = view()
   const tail = reader()
   const expected = await tail.read(snapshot, 2, {})
-  const db = new DatabaseSync(join(directory, 'session.sqlite'))
+  const db = new DatabaseSync(join(directory, derivedFileName))
   try {
     const row = db
       .prepare('SELECT value FROM message_tail_head WHERE id = 1')
@@ -2551,7 +2962,7 @@ test('an out-of-row checkpoint cannot skip the remainder of a canonical row', as
     last?.seq === undefined
   )
     throw Error('Missing fixture messages')
-  const db = new DatabaseSync(join(directory, 'session.sqlite'))
+  const db = new DatabaseSync(join(directory, derivedFileName))
   try {
     const checkpoint = db
       .prepare('SELECT value FROM message_tail_checkpoint WHERE cursor = 256')
@@ -2629,7 +3040,7 @@ test.each([
     const expected = recentPart(full(), 80, {})
     const snapshot = view()
     await reader().read(snapshot, 80, {})
-    const db = new DatabaseSync(join(directory, 'session.sqlite'))
+    const db = new DatabaseSync(join(directory, derivedFileName))
     try {
       const column = db
         .prepare('SELECT value FROM message_tail_checkpoint WHERE cursor = 512')
@@ -3436,6 +3847,130 @@ test.each(
   ).toEqual(Array.from({ length: 20 }, (_, i) => text(version, i + 20)))
 })
 
+test.each(
+  (['read', 'readConversation', 'readTurns'] as const).flatMap(method =>
+    (['rewrite', 'append'] as const).map(change => ({ method, change }))
+  )
+)('$method() says where the active conversation began in the version it returns, after a $change', async ({
+  method,
+  change
+}) => {
+  const { directory, append, view } = fixture()
+  const compactedTurn = (turn: string) =>
+    data([
+      item(`${turn}-start`, { type: 'turn.started', turnId: turn }),
+      item(`${turn}-compacted`, {
+        type: 'compaction.finished',
+        turnId: turn,
+        attemptId: turn,
+        outcome: 'completed',
+        message: null
+      }),
+      item(`${turn}-end`, {
+        type: 'turn.completed',
+        turnId: turn,
+        outcome: 'completed'
+      })
+    ])
+  append(
+    'large',
+    data(
+      Array.from({ length: pageRows * 2 }, (_, i) =>
+        item(`m${i}`, {
+          type: 'message.user',
+          text: 'x'.repeat(16 * 1024),
+          steer: false
+        })
+      )
+    )
+  )
+  append('first', compactedTurn('first'))
+  const before = view()
+  const root = join(directory, '..', '..')
+  const manager = await createTestSessionManager({
+    dataDirectory: root,
+    socketRoot: root,
+    keeperBinary: '/nonexistent',
+    providers: []
+  })
+  onTestFinished(() => manager.close())
+  // A repair of saved history that takes the compaction away.
+  const rewrite = () => {
+    const db = new DatabaseSync(join(directory, 'session.sqlite'))
+    try {
+      db.exec('DELETE FROM compaction_marks')
+      db.exec('UPDATE history SET value = value')
+    } finally {
+      db.close()
+    }
+  }
+  let changed = false
+  /** Runs while the read is parked after its first rows. */
+  const changeOnce = () => {
+    if (changed) return
+    changed = true
+    void setImmediate().then(() =>
+      change === 'rewrite'
+        ? rewrite()
+        : append('second', compactedTurn('second'))
+    )
+  }
+  const { historyPart, historyRange } = DurableSessionStore.prototype
+  const parts = vi
+    .spyOn(DurableSessionStore.prototype, 'historyPart')
+    .mockImplementation(function (
+      this: DurableSessionStore<JsonValue>,
+      ...args
+    ) {
+      changeOnce()
+      return historyPart.apply(this, args)
+    })
+  const ranges = vi
+    .spyOn(DurableSessionStore.prototype, 'historyRange')
+    .mockImplementation(function (
+      this: DurableSessionStore<JsonValue>,
+      ...args
+    ) {
+      changeOnce()
+      return historyRange.apply(this, args)
+    })
+  const now = vi.spyOn(performance, 'now').mockImplementation(() => {
+    slicedClock += 20
+    return slicedClock
+  })
+  const summaries = vi.spyOn(DurableSessionStore.prototype, 'historySummary')
+  view()
+  expect(summaries).not.toHaveBeenCalled()
+  summaries.mockRestore()
+  const said = async () => {
+    if (method === 'read')
+      return manager.read({ sessionId, messages: 20, raw: true }, () => {})
+    if (method === 'readConversation')
+      return manager.readConversation({ sessionId })
+    const turns = manager.readTurns({ sessionId })
+    let next = await turns.next()
+    while (next.done !== true) next = await turns.next()
+    return next.value
+  }
+  let result: Awaited<ReturnType<typeof said>>
+  try {
+    result = await said()
+  } finally {
+    now.mockRestore()
+    parts.mockRestore()
+    ranges.mockRestore()
+  }
+  expect(changed).toBe(true)
+  const after = view()
+  const served = change === 'rewrite' ? after : before
+  expect(before.compactions).toHaveLength(1)
+  expect(after.compactions).toHaveLength(change === 'rewrite' ? 0 : 2)
+  expect(result).toMatchObject({
+    historyVersion: served.version,
+    activeFrom: activeFromOf(served.compactions)
+  })
+})
+
 test('packed pages return all requested ranges by default and resume after a byte limit', async () => {
   const { append, reader, view, host } = fixture()
   const notices = Array.from({ length: 4 }, (_, i) =>
@@ -3741,6 +4276,39 @@ test.each([
     } finally {
       history.mockRestore()
     }
+  } finally {
+    await tail.close()
+  }
+})
+
+test('a timed build reports how its index saves split', async () => {
+  const { append, host, view } = fixture()
+  append('messages', data(Array.from({ length: 300 }, (_, i) => message(i))))
+  const splits: string[] = []
+  const covered = Promise.withResolvers<void>()
+  const tail = createMessageTail(
+    host,
+    undefined,
+    undefined,
+    () => {},
+    note => {
+      if (note.includes('state=complete')) covered.resolve()
+    },
+    step => ({
+      start: () => ({ phase() {}, end() {} }),
+      finish(_details, _wall, writer) {
+        if (step === 'typed-release-coverage' && writer !== undefined)
+          splits.push(writer.writeDiagnostics())
+      }
+    })
+  )
+  try {
+    tail.requestReleases(view())
+    await covered.promise
+    expect(splits).toHaveLength(1)
+    expect(splits[0]).toMatch(
+      /^indexSaves=[1-9]\d* indexSaveMs=lock:[\d.]+,write:[\d.]+,commit:[\d.]+ longestIndexSaveMs=lock:/
+    )
   } finally {
     await tail.close()
   }
@@ -4456,7 +5024,7 @@ test('legacy release retirement yields and parks for foreground work between com
   const store = DurableSessionStore.open(directory)
   try {
     const tail = store.messageTailIndex()
-    const old = tail.releases()
+    const old = tail.inMain().releases()
     const packed = tail.at(releaseCoverageSlot)
     packed.initializePackedSchema(() => {})
     old.ensure()
@@ -4523,5 +5091,396 @@ test('legacy release retirement yields and parks for foreground work between com
     release?.()
     await tail.close()
     timed.mockRestore()
+  }
+})
+
+test.each([
+  'same process',
+  'new process'
+])('typed coverage stopped before its checkpoint reuses written payloads in the $0', async process => {
+  const { append, reader, view, host } = fixture()
+  // Past the replay limit, each notice is saved as its own payload.
+  for (let i = 0; i < 40; i++)
+    append(
+      `large-${i}`,
+      data([
+        item(`large-${i}`, {
+          type: 'notice',
+          message: `${i}`.padEnd(200 * 1024, 'x')
+        })
+      ])
+    )
+  const canonical = createSequencedProjection(() =>
+    createSharedProjection(sessionId)
+  )
+  const complete = Promise.withResolvers<void>()
+  const start = () =>
+    reader(undefined, message => {
+      if (message.includes('state=complete')) complete.resolve()
+      if (message.startsWith('Could not')) complete.reject(new Error(message))
+    })
+  let tail = start()
+  const stopped = Promise.withResolvers<void>()
+  const written: string[] = []
+  const early: number[] = []
+  const stage = MessageTailStore.prototype.stageReleasePayloads
+  const payloads = vi
+    .spyOn(MessageTailStore.prototype, 'stageReleasePayloads')
+    .mockImplementation(function (this: MessageTailStore, parts) {
+      stage.call(this, parts)
+      for (const { seq, offset } of parts) written.push(`${seq}/${offset}`)
+      if (written.length >= 12 && early.length === 0) {
+        early.push(written.length)
+        append('later', data([message(1)]))
+        tail.committed(sessionId)
+        stopped.resolve()
+      }
+    })
+  const rows = vi.spyOn(MessageTailStore.prototype, 'stage')
+  try {
+    tail.requestReleases(view())
+    await stopped.promise
+    if (process === 'new process') {
+      await tail.close()
+      tail = start()
+      tail.requestReleases(view())
+    }
+    await complete.promise
+    const repeated = written.length - new Set(written).size
+    if (process === 'same process') expect(repeated).toBe(0)
+    else expect(repeated).toBe(early[0])
+    expect(rows.mock.calls.filter(call => call[1]?.length)).toEqual([])
+
+    const snapshot = view()
+    const expected = [...host.historyPages(snapshot)]
+      .flatMap(page => [...canonical.iterate({ ...snapshot, entries: page })])
+      .filter(entry => entry.type === 'notice')
+    expect(expected).toHaveLength(40)
+    expect(
+      await tail.readEntries(snapshot, 100, ['notice'], undefined, false)
+    ).toEqual({ entries: expected, older: false, newer: false })
+  } finally {
+    payloads.mockRestore()
+    rows.mockRestore()
+    await tail.close()
+  }
+})
+
+test('typed coverage resumes a burst of released payloads larger than it holds in memory', async () => {
+  const { append, reader, view, host } = fixture()
+  const count = 6000
+  append(
+    'hold',
+    data([
+      item('start-hold', { type: 'turn.started', turnId: 'turn' }),
+      item('hold-request', {
+        type: 'approval.requested',
+        turnId: 'turn',
+        approvalId: 'hold',
+        subject: { kind: 'command', command: 'pwd' },
+        choices: [
+          { id: 'allow', origin: 'request', effect: 'approve', scope: 'once' }
+        ]
+      }),
+      item('hold-end', {
+        type: 'turn.completed',
+        turnId: 'turn',
+        outcome: 'completed'
+      }),
+      ...Array.from({ length: count }, (_, i) =>
+        item(`held-${i}`, {
+          type: 'notice',
+          message: `${i}`.padEnd(512, 'x')
+        })
+      )
+    ])
+  )
+  append(
+    'release',
+    data([
+      item('release', {
+        type: 'approval.resolved',
+        turnId: 'turn',
+        approvalId: 'hold',
+        outcome: 'withdrawn'
+      })
+    ])
+  )
+  const complete = Promise.withResolvers<void>()
+  const tail = reader(undefined, message => {
+    if (message.includes('state=complete')) complete.resolve()
+    if (message.startsWith('Could not')) complete.reject(new Error(message))
+  })
+  const written: string[] = []
+  let spilled = 0
+  let parked = 0
+  const stagePayloads = MessageTailStore.prototype.stageReleasePayloads
+  const payloads = vi
+    .spyOn(MessageTailStore.prototype, 'stageReleasePayloads')
+    .mockImplementation(function (this: MessageTailStore, parts) {
+      stagePayloads.call(this, parts)
+      for (const { seq, offset } of parts) written.push(`${seq}/${offset}`)
+      // Stop once after entries had to be written early.
+      if (spilled > 0 && parked === 0) {
+        parked = written.length
+        append('later', data([message(1)]))
+        tail.committed(sessionId)
+      }
+    })
+  const stage = MessageTailStore.prototype.stage
+  const rows = vi
+    .spyOn(MessageTailStore.prototype, 'stage')
+    .mockImplementation(function (
+      this: MessageTailStore,
+      messages,
+      releases = []
+    ) {
+      stage.call(this, messages, releases)
+      if (releases.length > 0) spilled++
+    })
+  const lookups = vi.spyOn(MessageTailReleases.prototype, 'payloadSizes')
+  try {
+    tail.requestReleases(view())
+    await complete.promise
+    expect(parked).toBeGreaterThan(3000)
+    expect(new Set(written).size).toBe(written.length)
+    expect(lookups.mock.calls.length).toBeGreaterThan(parked / 128 - 1)
+    for (const { value } of lookups.mock.results)
+      expect(value.length).toBeLessThanOrEqual(128)
+
+    const snapshot = view()
+    const canonical = createSequencedProjection(() =>
+      createSharedProjection(sessionId)
+    )
+    const expected = [...host.historyPages(snapshot)]
+      .flatMap(page => [...canonical.iterate({ ...snapshot, entries: page })])
+      .filter(entry => entry.type === 'notice')
+    expect(expected).toHaveLength(count)
+    const actual: unknown[] = []
+    let before: number | undefined
+    do {
+      const part = await tail.readEntries(
+        snapshot,
+        2000,
+        ['notice'],
+        before,
+        false
+      )
+      actual.unshift(...part!.entries)
+      before = part!.older ? part!.entries[0]!.seq : undefined
+    } while (before !== undefined)
+    expect(actual).toEqual(expected)
+  } finally {
+    payloads.mockRestore()
+    rows.mockRestore()
+    lookups.mockRestore()
+    await tail.close()
+  }
+})
+
+test('typed coverage finishes a partly written payload after publishing the rows before it', async () => {
+  const { append, reader, view, host } = fixture()
+  // One row short of a stable page, so nothing past row 0 can be saved yet.
+  for (let i = 1; i < pageRows - 1; i++) append(`row-${i}`, data([message(i)]))
+  append(
+    'large',
+    data([item('large', { type: 'notice', message: 'x'.repeat(700 * 1024) })])
+  )
+  expect(view().historyRevision).toBe(pageRows - 1)
+  const complete = Promise.withResolvers<void>()
+  const tail = reader(undefined, message => {
+    if (message.includes('state=complete')) complete.resolve()
+    if (message.startsWith('Could not')) complete.reject(new Error(message))
+  })
+  const calls: string[] = []
+  let parked = false
+  const stagePayloads = MessageTailStore.prototype.stageReleasePayloads
+  const payloads = vi
+    .spyOn(MessageTailStore.prototype, 'stageReleasePayloads')
+    .mockImplementation(function (this: MessageTailStore, parts) {
+      stagePayloads.call(this, parts)
+      const large = parts.filter(part => part.size > releasePayloadChunk)
+      calls.push(...large.map(part => `payload ${part.offset}`))
+      if (large.length > 0 && !parked) {
+        parked = true
+        append('completes-page', data([message(pageRows)]))
+        tail.committed(sessionId)
+      }
+    })
+  const save = MessageTailStore.prototype.save
+  const saves = vi
+    .spyOn(MessageTailStore.prototype, 'save')
+    .mockImplementation(function (this: MessageTailStore, head, ...rest) {
+      if (this.slot === releaseCoverageSlot) calls.push(`save ${head.cursor}`)
+      return save.call(this, head, ...rest)
+    })
+  try {
+    tail.requestReleases(view())
+    await complete.promise
+    // The retry published earlier rows before it came back to the payload.
+    const resumed = calls.indexOf(`payload ${releasePayloadChunk}`)
+    const published = calls
+      .slice(calls.indexOf('payload 0'), resumed)
+      .filter(call => call.startsWith('save'))
+    expect(published).not.toEqual([])
+    expect(calls.filter(call => call === 'payload 0')).toHaveLength(1)
+
+    const snapshot = view()
+    const canonical = createSequencedProjection(() =>
+      createSharedProjection(sessionId)
+    )
+    const expected = [...host.historyPages(snapshot)]
+      .flatMap(page => [...canonical.iterate({ ...snapshot, entries: page })])
+      .filter(entry => entry.type === 'notice')
+    expect(expected).toHaveLength(1)
+    expect(
+      await tail.readEntries(snapshot, 10, ['notice'], undefined, false)
+    ).toEqual({ entries: expected, older: false, newer: false })
+  } finally {
+    payloads.mockRestore()
+    saves.mockRestore()
+    await tail.close()
+  }
+})
+
+test('typed coverage finishes two partly written payloads left by separate stops', async () => {
+  const { append, reader, view, host } = fixture()
+  const large = (id: string, kilobytes: number) =>
+    append(
+      id,
+      data([
+        item(id, { type: 'notice', message: id.padEnd(kilobytes * 1024, 'x') })
+      ])
+    )
+  for (let row = 1; row < pageRows; row++)
+    if (row === 20) large('early', 200)
+    else if (row === pageRows - 1) large('late', 700)
+    else append(`row-${row}`, data([message(row)]))
+  const complete = Promise.withResolvers<void>()
+  const tail = reader(undefined, message => {
+    if (message.includes('state=complete')) complete.resolve()
+    if (message.startsWith('Could not')) complete.reject(new Error(message))
+  })
+  const calls: string[] = []
+  let stops = 0
+  const stop = () => {
+    append(`stop-${++stops}`, data([message(pageRows + stops)]))
+    tail.committed(sessionId)
+  }
+  const stagePayloads = MessageTailStore.prototype.stageReleasePayloads
+  const payloads = vi
+    .spyOn(MessageTailStore.prototype, 'stageReleasePayloads')
+    .mockImplementation(function (this: MessageTailStore, parts) {
+      stagePayloads.call(this, parts)
+      for (const { seq, offset, size } of parts) {
+        if (size <= releasePayloadChunk) continue
+        const row = Math.floor(seq / sequenceStride)
+        calls.push(`${row}/${offset / releasePayloadChunk}`)
+        // The first build stops in the late payload, the third in the early one.
+        if (offset === 0 && stops === (row === 20 ? 2 : 0)) stop()
+      }
+    })
+  const save = MessageTailStore.prototype.save
+  const saves = vi
+    .spyOn(MessageTailStore.prototype, 'save')
+    .mockImplementation(function (this: MessageTailStore, head, ...rest) {
+      const result = save.call(this, head, ...rest)
+      // The second build stops at a save that is not a replay point. The next
+      // one then stores the early entry, which the first left to replay.
+      if (this.slot === releaseCoverageSlot && head.cursor > 0 && stops === 1) {
+        expect(head.cursor).toBeLessThan(20)
+        stop()
+      }
+      return result
+    })
+  try {
+    tail.requestReleases(view())
+    await complete.promise
+    expect(stops).toBe(3)
+    expect(calls.slice(0, 2)).toEqual([`${pageRows - 1}/0`, '20/0'])
+    expect(new Set(calls).size).toBe(calls.length)
+
+    const snapshot = view()
+    const canonical = createSequencedProjection(() =>
+      createSharedProjection(sessionId)
+    )
+    const expected = [...host.historyPages(snapshot)]
+      .flatMap(page => [...canonical.iterate({ ...snapshot, entries: page })])
+      .filter(entry => entry.type === 'notice')
+    expect(expected).toHaveLength(2)
+    expect(
+      await tail.readEntries(snapshot, 10, ['notice'], undefined, false)
+    ).toEqual({ entries: expected, older: false, newer: false })
+  } finally {
+    payloads.mockRestore()
+    saves.mockRestore()
+    await tail.close()
+  }
+})
+
+test.each([
+  { incomplete: 8, reused: true },
+  { incomplete: 9, reused: false }
+])('typed coverage with $incomplete partly written payloads reuses them: $reused', async ({
+  incomplete,
+  reused
+}) => {
+  const { append, reader, view, host } = fixture()
+  for (let i = 0; i < 40; i++)
+    append(
+      `large-${i}`,
+      data([
+        item(`large-${i}`, {
+          type: 'notice',
+          message: `${i}`.padEnd(100 * 1024, 'x')
+        })
+      ])
+    )
+  const complete = Promise.withResolvers<void>()
+  const tail = reader(undefined, message => {
+    if (message.includes('state=complete')) complete.resolve()
+    if (message.startsWith('Could not')) complete.reject(new Error(message))
+  })
+  const written: string[] = []
+  let marked = 0
+  const stagePayloads = MessageTailStore.prototype.stageReleasePayloads
+  const payloads = vi
+    .spyOn(MessageTailStore.prototype, 'stageReleasePayloads')
+    .mockImplementation(function (this: MessageTailStore, parts) {
+      stagePayloads.call(this, parts)
+      for (const part of parts) {
+        written.push(`${part.seq}/${part.offset}`)
+        // Ordinary stops leave at most a few of these, so make whole payloads
+        // look unfinished. The next build finds nothing left to add to them.
+        if (marked === incomplete) continue
+        marked++
+        part.size++
+        if (marked === incomplete) {
+          append('later', data([message(1)]))
+          tail.committed(sessionId)
+        }
+      }
+    })
+  try {
+    tail.requestReleases(view())
+    await complete.promise
+    expect(marked).toBe(incomplete)
+    const repeated = written.length - new Set(written).size
+    expect(repeated).toBe(reused ? 0 : incomplete)
+
+    const snapshot = view()
+    const canonical = createSequencedProjection(() =>
+      createSharedProjection(sessionId)
+    )
+    const expected = [...host.historyPages(snapshot)]
+      .flatMap(page => [...canonical.iterate({ ...snapshot, entries: page })])
+      .filter(entry => entry.type === 'notice')
+    expect(expected).toHaveLength(40)
+    expect(
+      await tail.readEntries(snapshot, 100, ['notice'], undefined, false)
+    ).toEqual({ entries: expected, older: false, newer: false })
+  } finally {
+    payloads.mockRestore()
+    await tail.close()
   }
 })

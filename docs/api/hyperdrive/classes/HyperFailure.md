@@ -123,7 +123,7 @@ when there is one.
 
 ### refusal
 
-> `readonly` **refusal**: `"already-on-provider"` \| `"command-id-conflict"` \| `"restart-required"` \| `"stale-handoff"` \| `"turn-running"` \| `undefined`
+> `readonly` **refusal**: `"already-on-provider"` \| `"command-id-conflict"` \| `"restart-required"` \| `"stale-handoff"` \| `"fork-index-not-ready"` \| `"turn-running"` \| `undefined`
 
 ***
 

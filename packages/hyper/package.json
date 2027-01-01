@@ -1,6 +1,6 @@
 {
   "name": "@on-mission/hyperdrive",
-  "version": "0.1.1",
+  "version": "0.2.2",
   "description": "Drive AI coding harnesses (Claude Code, Codex, Cursor, Grok, Antigravity) through one unified interface, with a sidecar that keeps agents running while your app restarts.",
   "keywords": [
     "ai",
@@ -100,10 +100,10 @@
     "typescript": "5.8.3"
   },
   "optionalDependencies": {
-    "@on-mission/hyperdrive-keeper-darwin-arm64": "0.1.1",
-    "@on-mission/hyperdrive-keeper-darwin-x64": "0.1.1",
-    "@on-mission/hyperdrive-keeper-linux-arm64": "0.1.1",
-    "@on-mission/hyperdrive-keeper-linux-x64": "0.1.1",
-    "@on-mission/hyperdrive-keeper-win32-x64": "0.1.1"
+    "@on-mission/hyperdrive-keeper-darwin-arm64": "0.2.2",
+    "@on-mission/hyperdrive-keeper-darwin-x64": "0.2.2",
+    "@on-mission/hyperdrive-keeper-linux-arm64": "0.2.2",
+    "@on-mission/hyperdrive-keeper-linux-x64": "0.2.2",
+    "@on-mission/hyperdrive-keeper-win32-x64": "0.2.2"
   }
 }
