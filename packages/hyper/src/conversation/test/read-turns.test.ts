@@ -607,6 +607,56 @@ test('the default handoff uses every incoming message and the final answer only'
   )
 })
 
+test('recent tool details are opt-in and the formatter selects and clips the latest calls', async () => {
+  const { formatHandoff } = await import('../format-handoff.js')
+  const history = turns(['message'])
+  const calls = Array.from({ length: 11 }, (_, i) => [
+    entry(`start-tool-${i}`, {
+      type: 'tool.started',
+      turnId: 'vendor-1',
+      toolCallId: `call-${i}`,
+      name: `tool-${i}`,
+      kind: 'command',
+      input: 'a'.repeat(2100)
+    }),
+    entry(`end-tool-${i}`, {
+      type: 'tool.completed',
+      turnId: 'vendor-1',
+      toolCallId: `call-${i}`,
+      status: 'completed',
+      output: '',
+      structured: { text: 'r'.repeat(600) }
+    })
+  ])
+  history.splice(2, 0, ...calls.flat())
+  const ordinary = await read(history)
+  expect(ordinary[0]).toMatchObject({
+    tools: [
+      { name: 'tool-0' },
+      ...calls.slice(1).map((_, i) => ({ name: `tool-${i + 1}` }))
+    ]
+  })
+  expect(formatHandoff(ordinary).text).not.toContain('Recent tool calls')
+  const parts = (await read(history, { toolDetails: true })).map(part =>
+    conversationPartSchema.parse(part)
+  )
+  const text = formatHandoff(parts).text
+  expect(text).not.toContain('\ntool-0\n')
+  expect(text.indexOf('\ntool-1\n')).toBeLessThan(text.indexOf('\ntool-10\n'))
+  expect(text).toContain(`Arguments: ${'a'.repeat(1989)}[truncated]`)
+  expect(text.match(/^Result: (.*)$/m)?.[1]).toHaveLength(500)
+  expect(
+    formatHandoff(parts, {
+      limits: { recentToolCalls: 1, toolArgsChars: 13, toolResultChars: 13 }
+    }).text
+  ).toContain('tool-10\nArguments: aa[truncated]\nResult: {"[truncated]')
+  const unlimited = formatHandoff(parts, { limits: false }).text
+  expect(unlimited).toContain('\ntool-0\n')
+  expect(unlimited).toContain('a'.repeat(2100))
+  expect(unlimited).toContain('r'.repeat(600))
+  expect(unlimited).not.toContain('[truncated]')
+})
+
 test('a handoff keeps 60 turns by default, marks the ones it leaves out, and is whole when asked', async () => {
   const { formatHandoff } = await import('../format-handoff.js')
   const parts = await read(

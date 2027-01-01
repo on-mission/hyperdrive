@@ -64,6 +64,14 @@ The parts from this turn on; with `original`, a turn before any summary.
 
 ***
 
+### toolDetails?
+
+> `optional` **toolDetails?**: `boolean`
+
+Include the saved arguments and result on tool summaries.
+
+***
+
 ### toTurn?
 
 > `optional` **toTurn?**: [`TurnId`](TurnId.md)

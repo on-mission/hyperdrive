@@ -4,8 +4,14 @@ import { TurnId } from '../events/turn-id.js'
 import { HyperFailure } from '../failure.js'
 import { advancePointers, emptyPointers } from '../host/active-pointers.js'
 import type { createKeeperHost } from '../host/host.js'
+import type { HistoryCursor } from '../host/session-store.js'
 import { type ActiveStart, activeParts, lastMark } from './active.js'
-import { formatHandoffInSteps, type HandoffPart } from './format-handoff.js'
+import {
+  clipTool,
+  defaultHandoffLimits,
+  formatHandoffInSteps,
+  type HandoffPart
+} from './format-handoff.js'
 import { projectedPages } from './history.js'
 import { type IndexedConversationItem, TurnIndex } from './turn-index.js'
 import { summaryNotice, turnFacts } from './turns.js'
@@ -41,6 +47,11 @@ const textOf = (entry: LogEntry): Text | undefined => {
   }
 }
 
+const toolEntry = (
+  entry: LogEntry
+): entry is Extract<LogEntry, { type: 'tool.started' | 'tool.completed' }> =>
+  entry.type === 'tool.started' || entry.type === 'tool.completed'
+
 /** What decides a handoff's shape, without what the entry says. Undefined when it decides nothing. */
 const outlineOf = (entry: LogEntry): LogEntry | undefined => {
   switch (entry.type) {
@@ -50,6 +61,20 @@ const outlineOf = (entry: LogEntry): LogEntry | undefined => {
     }
     case 'text.completed':
       return { ...entry, text: '' }
+    case 'tool.started':
+      return { ...entry, input: '' }
+    case 'tool.completed':
+      return {
+        type: entry.type,
+        formatVersion: entry.formatVersion,
+        id: entry.id,
+        at: entry.at,
+        sessionId: entry.sessionId,
+        ...(entry.turnId === undefined ? {} : { turnId: entry.turnId }),
+        toolCallId: entry.toolCallId,
+        status: entry.status,
+        output: ''
+      }
     case 'question':
       return {
         ...entry,
@@ -171,6 +196,15 @@ const handoffAt = async (
   // Turns, summaries and restores, which decide the turns still shown.
   const marks: LogEntry[] = []
   const startedAt = new Map<string, number>()
+  type SavedTool = {
+    cursor: HistoryCursor
+    position: number
+    id: string
+    type: 'tool.started' | 'tool.completed'
+  }
+  const lastTool = new Map<string, SavedTool>()
+  const toolPositions = new WeakMap<LogEntry, SavedTool>()
+  const toolCursors = new WeakMap<LogEntry, HistoryCursor>()
   const harnessSummaries: { position: number; id: string; loose: boolean }[] =
     []
   // Where an entry's text has another key than its id.
@@ -186,7 +220,9 @@ const handoffAt = async (
     view,
     host.historyPages(view, { raw: false }),
     undefined,
-    signal
+    signal,
+    undefined,
+    toolCursors
   )) {
     builder ??= TurnIndex.builder(page.initialBindingId)
     for (const full of page.entries) {
@@ -203,6 +239,7 @@ const handoffAt = async (
       const key = textOf(full) === undefined ? full.id : keyOf(full.id)
       // An id names its last entry, so this one is no longer a turn's start.
       if (full.type !== 'turn.started') startedAt.delete(full.id)
+      lastTool.delete(full.id)
       let entry = outlineOf(full)
       if (entry === undefined) {
         if (!unnamed || full.turnId == null) continue
@@ -211,6 +248,14 @@ const handoffAt = async (
       }
       const at = position++
       if (key !== full.id) repeated.set(at, key)
+      if (toolEntry(full)) {
+        const cursor = toolCursors.get(full)
+        if (cursor !== undefined) {
+          const saved = { cursor, position: at, id: full.id, type: full.type }
+          lastTool.set(full.id, saved)
+          toolPositions.set(entry, saved)
+        }
+      }
       if (entry.type === 'turn.started') {
         unnamed = entry.turnId === undefined
         if (!starts.has(entry.id))
@@ -254,7 +299,11 @@ const handoffAt = async (
     missing.set(repeated.get(position) ?? id, text)
     return text
   }
+  type Tool = NonNullable<
+    Extract<HandoffPart, { kind: 'turn' }>['tools']
+  >[number]
   const placed: { position: number; part: HandoffPart }[] = []
+  const toolParts = new Map<TurnId, Tool[]>()
   const turns = new Map<
     TurnId,
     { messages: Text[]; final: IndexedConversationItem | null }
@@ -279,10 +328,13 @@ const handoffAt = async (
       messages: [],
       final: null
     }
+    const tools: Tool[] = []
+    toolParts.set(turn.id, tools)
     placed.push({
       position: at,
       part: {
         kind: 'turn',
+        tools,
         id: turn.id,
         messages,
         final: final === null ? null : textFrom(final.item.id, final.position)
@@ -343,6 +395,99 @@ const handoffAt = async (
     })
   if (placed.length === 0) return undefined
   placed.sort((a, b) => a.position - b.position)
+
+  // The outline pass saved cursors. Fetch bodies only for the selected calls.
+  const recent: {
+    turn: TurnId
+    position: number
+    started: SavedTool
+    completed: SavedTool | undefined
+  }[] = []
+  const activeAt =
+    compacted === undefined
+      ? -1
+      : (startedAt.get(
+          index.turns.find(turn => turn.id === compacted.turn)?.started ?? ''
+        ) ?? -1)
+  for (const turn of index.turns) {
+    if (
+      !toolParts.has(turn.id) ||
+      (startedAt.get(turn.started) ?? -1) < activeAt
+    )
+      continue
+    for (const tool of turn.tools) {
+      const pause = budget()
+      if (pause !== undefined) await pause
+      const started = lastTool.get(tool.started)
+      if (started?.type !== 'tool.started') continue
+      const ended = facts.completedTools.get(tool.started)
+      const call = {
+        turn: turn.id,
+        position: started.position,
+        started,
+        completed:
+          ended === undefined
+            ? lastTool.get(tool.completed ?? '')
+            : toolPositions.get(ended)
+      }
+      const at = recent.findIndex(previous => previous.position > call.position)
+      if (at < 0) recent.push(call)
+      else recent.splice(at, 0, call)
+      if (recent.length > defaultHandoffLimits.recentToolCalls) recent.shift()
+    }
+  }
+
+  // Seek to at most two rows per call. Decode and discard each row before
+  // seeking the next one; a whole typed tool scan would load unrelated bodies.
+  const toolAt = async ({ id, cursor }: SavedTool) => {
+    const pause = budget()
+    if (pause !== undefined) await pause
+    const at = { ...view, through: cursor.entry }
+    for await (const { entries } of projectedPages(
+      at,
+      host.historyPages(at, {
+        raw: false,
+        rowsPerPage: 1,
+        after: { entry: cursor.entry - 1, eventIndex: null }
+      }),
+      undefined,
+      signal,
+      undefined,
+      toolCursors
+    ))
+      return entries.findLast(entry => {
+        const found = toolCursors.get(entry)
+        return (
+          entry.id === id &&
+          found?.entry === cursor.entry &&
+          found.eventIndex === cursor.eventIndex
+        )
+      })
+    return undefined
+  }
+  for (const { turn, position, started, completed } of recent) {
+    let tool: { name: string; details: NonNullable<Tool['details']> }
+    {
+      const opened = await toolAt(started)
+      if (opened?.type !== 'tool.started') continue
+      tool = {
+        name: opened.name,
+        details: {
+          arguments: clipTool(opened.input, defaultHandoffLimits.toolArgsChars),
+          position
+        }
+      }
+    }
+    const ended = completed === undefined ? undefined : await toolAt(completed)
+    if (ended?.type === 'tool.completed')
+      tool.details.result = clipTool(
+        ended.output === '' && ended.structured !== undefined
+          ? ended.structured
+          : ended.output,
+        defaultHandoffLimits.toolResultChars
+      )
+    toolParts.get(turn)?.push(tool)
+  }
 
   const fill = async (pages: ReturnType<typeof host.historyPages>) => {
     const keyOf = textKeys()

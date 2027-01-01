@@ -52,6 +52,7 @@ export const handoffParts = async (
   ...args: Parameters<typeof turnsFromEntriesInSteps>
 ): Promise<PlacedPart[]> => {
   const parts: PlacedPart[] = []
+  args[3] = { ...args[3], toolDetails: true }
   for (const part of turnsFromEntriesInSteps(...args)) {
     if (part !== undefined) parts.push(part)
     const pause = budget()

@@ -39,3 +39,21 @@ How to shorten a handoff. What is left out has its default.
 ### middleTurns?
 
 > `optional` **middleTurns?**: `number`
+
+***
+
+### recentToolCalls?
+
+> `optional` **recentToolCalls?**: `number`
+
+***
+
+### toolArgsChars?
+
+> `optional` **toolArgsChars?**: `number`
+
+***
+
+### toolResultChars?
+
+> `optional` **toolResultChars?**: `number`

@@ -184,6 +184,10 @@ const agent = String.raw`
       if (is('hold background tool')) {say({type:'request',id:88,turn:'background'}); end(); return;}
       if (is('open approval')) { say({type:'approval',id:61,subject:{subject:{kind:'other',title:'Permission'},choices:[]}}); end(); return; }
       if (is('open question')) { end(); say({type:'raw',text:'question-after-turn'}); return; }
+      if (is('completed tool')) {
+        say({type:'event', item:'tool-open', event:{type:'tool.started', toolCallId:'tool-1', turnId:turn, name:'list_files', input:'src', kind:'command'}});
+        say({type:'event', item:'tool-close', event:{type:'tool.completed', toolCallId:'tool-1', turnId:turn, status:'completed', output:'index.ts'}});
+      }
       if (is('open background tool')) say({type:'event', item:'tool', event:{type:'tool.started', toolCallId:'tool-1', turnId:turn, name:'shell', input:'{}', kind:'command'}});
       if (is('open background helper')) {helperTurn = turn; say({type:'event', item:'helper', event:{type:'helper.started', helperId:'helper-1', turnId:turn}});}
       const text = command.text.includes('summariz') ? '## Intent & Context\nFallback summary.' :
@@ -2336,6 +2340,72 @@ contractTest(
         expect(await active()).toBe('unknown')
       },
       { fork: true }
+    )
+)
+
+contractTest.each(['restore', 'summarize', 'switch'] as const)(
+  'carries recent tool calls in the default %s handoff',
+  mode =>
+    fixture(
+      async ({ manager, turn, entries }) => {
+        await turn('completed tool')
+        await turn('second')
+        const recent =
+          'Recent tool calls\n\nlist_files\nArguments: src\nResult: index.ts'
+        if (mode === 'restore') {
+          await manager.restoreTo({ ...parent, at: { turnId: T2 } })
+        } else if (mode === 'summarize') {
+          await manager.summarize({
+            ...parent,
+            below: { turnId: T2 },
+            summary: 'A summary'
+          })
+        } else {
+          const served = await serveSessionManager(manager)
+          try {
+            const remote = await connectSessionManager({
+              dataDirectory: manager.dataDirectory
+            })
+            const details = []
+            for await (const part of remote.readTurns({
+              ...parent,
+              toolDetails: true
+            }))
+              if (part.kind === 'turn')
+                details.push(...part.tools.map(tool => tool.details))
+            expect(details).toMatchObject([
+              { arguments: 'src', result: 'index.ts' }
+            ])
+            const result = await remote.handoff(other)
+            expect(result.text).toContain(recent)
+            expect(
+              (
+                await remote.handoff({
+                  ...other,
+                  limits: { recentToolCalls: 0 }
+                })
+              ).text
+            ).not.toContain('Recent tool calls')
+            await remote.switchSession({
+              ...other,
+              throughEventId: result.throughEventId,
+              handoff: result.text
+            })
+          } finally {
+            await served.close()
+          }
+        }
+        const marker = (await entries()).findLast(
+          entry =>
+            entry.type === 'session.restored' ||
+            entry.type === 'session.compacted' ||
+            entry.type === 'session.switched'
+        )
+        expect(marker).toMatchObject({
+          handoff: expect.stringContaining(recent)
+        })
+      },
+      { fork: false }
     )
 )
 

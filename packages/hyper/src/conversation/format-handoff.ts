@@ -1,3 +1,4 @@
+import type { JsonValue } from '../events/json.js'
 import type { ImageRef } from '../events/schema.js'
 import type { TurnId } from '../events/turn-id.js'
 import { withImageReferences } from './image-text.js'
@@ -12,6 +13,9 @@ import { finishWork } from './work.js'
 export type HandoffLimits = {
   messageChars?: number | undefined
   answerChars?: number | undefined
+  recentToolCalls?: number | undefined
+  toolArgsChars?: number | undefined
+  toolResultChars?: number | undefined
   firstTurns?: number | undefined
   middleTurns?: number | undefined
   lastTurns?: number | undefined
@@ -26,6 +30,9 @@ export const defaultHandoffLimits: Readonly<
 > = {
   messageChars: 1500,
   answerChars: 3000,
+  recentToolCalls: 10,
+  toolArgsChars: 2000,
+  toolResultChars: 500,
   firstTurns: 5,
   middleTurns: 15,
   lastTurns: 40
@@ -34,6 +41,9 @@ export const defaultHandoffLimits: Readonly<
 const noLimits: Readonly<Record<keyof HandoffLimits, number>> = {
   messageChars: Infinity,
   answerChars: Infinity,
+  recentToolCalls: Infinity,
+  toolArgsChars: Infinity,
+  toolResultChars: Infinity,
   firstTurns: Infinity,
   middleTurns: 0,
   lastTurns: 0
@@ -48,6 +58,16 @@ export type HandoffPart =
       id: TurnId
       messages: readonly HandoffText[]
       final: { text: string } | null
+      tools?: readonly {
+        name: string
+        details?:
+          | {
+              arguments: string
+              result?: JsonValue | undefined
+              position: number
+            }
+          | undefined
+      }[]
     }
   | { kind: 'summary'; replaces: readonly TurnId[]; text: string }
   | { kind: 'harness-summary'; text: string }
@@ -212,6 +232,44 @@ export const formatHandoffInSteps = function* (
     }
   }
   flush()
+  const toolCount = limits.recentToolCalls ?? defaults.recentToolCalls
+  const recent: {
+    name: string
+    arguments: string
+    result?: JsonValue | undefined
+    position: number
+  }[] = []
+  if (toolCount > 0) {
+    for (const turn of turns) {
+      for (const tool of turn.tools ?? []) {
+        if (cooperative) yield
+        if (tool.details === undefined) continue
+        const call = { name: tool.name, ...tool.details }
+        if (toolCount === Infinity) recent.push(call)
+        else {
+          const at = recent.findIndex(
+            previous => previous.position > call.position
+          )
+          if (at < 0) recent.push(call)
+          else recent.splice(at, 0, call)
+          if (recent.length > toolCount) recent.shift()
+        }
+      }
+    }
+    if (toolCount === Infinity) recent.sort((a, b) => a.position - b.position)
+  }
+  if (recent.length > 0) {
+    lines.push('', 'Recent tool calls')
+    for (const call of recent) {
+      if (cooperative) yield
+      lines.push(
+        '',
+        call.name,
+        `Arguments: ${clipTool(call.arguments, limits.toolArgsChars ?? defaults.toolArgsChars)}`,
+        `Result: ${call.result === undefined ? 'No result recorded.' : clipTool(call.result, limits.toolResultChars ?? defaults.toolResultChars)}`
+      )
+    }
+  }
   lines.push(earlierConversationEnd)
   const text = lines.join('\n')
   return {
@@ -228,3 +286,51 @@ export const formatHandoff = (
   parts: readonly ConversationPart[],
   options?: Parameters<typeof formatHandoffInSteps>[1]
 ) => finishWork(formatHandoffInSteps(parts, options, false))
+
+/** Encode only the prefix that can fit in a tool's result budget. */
+function* jsonPieces(value: JsonValue): Generator<string> {
+  if (typeof value === 'string') {
+    yield '"'
+    for (const char of value) yield JSON.stringify(char).slice(1, -1)
+    yield '"'
+  } else if (Array.isArray(value)) {
+    yield '['
+    for (const [index, item] of value.entries()) {
+      if (index > 0) yield ','
+      yield* jsonPieces(item)
+    }
+    yield ']'
+  } else if (value !== null && typeof value === 'object') {
+    yield '{'
+    let first = true
+    for (const key in value) {
+      if (!Object.hasOwn(value, key)) continue
+      if (!first) yield ','
+      first = false
+      yield* jsonPieces(key)
+      yield ':'
+      yield* jsonPieces(value[key]!)
+    }
+    yield '}'
+  } else yield JSON.stringify(value)
+}
+
+export const clipTool = (value: JsonValue, limit: number): string => {
+  const marker = '[truncated]'
+  const cut = (text: string) => {
+    let end = Math.max(0, limit - marker.length)
+    const tail = text.charCodeAt(end - 1)
+    if (tail >= 0xd800 && tail <= 0xdbff) end--
+    // Copy the prefix so a small handoff cannot retain a large source string.
+    return Array.from(text.slice(0, end)).join('') + marker
+  }
+  if (typeof value === 'string')
+    return value.length <= limit ? value : cut(value)
+  if (limit === Infinity) return JSON.stringify(value)
+  let text = ''
+  for (const piece of jsonPieces(value)) {
+    text += piece
+    if (text.length > limit) return cut(text)
+  }
+  return text
+}
