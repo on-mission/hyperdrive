@@ -1,3 +1,17 @@
+/** The clock the budgets read. Only tests replace it, with `setClock`. */
+let now: () => number = () => performance.now()
+
+/**
+ * Replaces the clock the budgets read, and starts both lanes at its current
+ * time. Without an argument, restores the real clock. Tests only.
+ */
+export const setClock = (clock?: () => number): void => {
+  now = clock ?? (() => performance.now())
+  started.read = now()
+  started.background = now()
+  waitingReads = 0
+}
+
 /** How long long work may hold the event loop before it gets a turn; fixed. */
 const sliceMs = 10
 /**
@@ -19,7 +33,7 @@ type BeginYield = () => () => void
 // One budget per lane for the whole process, so several at once still hand
 // the loop back after one slice, not one slice each. Reads have their own:
 // background work cannot spend it.
-const started = { read: performance.now(), background: performance.now() }
+const started = { read: now(), background: now() }
 
 /** Reads between two slices. They count only while handing back the loop. */
 let waitingReads = 0
@@ -32,9 +46,9 @@ const yieldToLoop = () => new Promise<void>(resolve => setImmediate(resolve))
  * here, so background work it depends on keeps going.
  */
 export const backgroundTurn = async (): Promise<void> => {
-  const asked = performance.now()
+  const asked = now()
   do await yieldToLoop()
-  while (waitingReads > 0 && performance.now() - asked < longestWaitMs)
+  while (waitingReads > 0 && now() - asked < longestWaitMs)
 }
 
 const readTurn = async (): Promise<void> => {
@@ -50,11 +64,11 @@ const sliceOf =
   (lane: () => keyof typeof started, turn: () => Promise<void>) =>
   async (): Promise<void> => {
     const current = lane()
-    if (performance.now() - started[current] < sliceMs) return
-    const asked = performance.now()
+    if (now() - started[current] < sliceMs) return
+    const asked = now()
     await turn()
     // The first one back in this turn starts the lane's next slice.
-    if (started[current] < asked) started[current] = performance.now()
+    if (started[current] < asked) started[current] = now()
   }
 
 /**
@@ -86,9 +100,9 @@ export type ForegroundRead = {
 export const foregroundRead = (beginYield?: BeginYield): ForegroundRead => {
   let worked = 0
   /** When the read's current stretch of work began; undefined while away. */
-  let resumed: number | undefined = performance.now()
+  let resumed: number | undefined = now()
   const stop = () => {
-    if (resumed !== undefined) worked += performance.now() - resumed
+    if (resumed !== undefined) worked += now() - resumed
     resumed = undefined
   }
   const lane = () => (worked < readPriorityMs ? 'read' : 'background')
@@ -97,12 +111,12 @@ export const foregroundRead = (beginYield?: BeginYield): ForegroundRead => {
     const endYield = beginYield?.()
     await (lane() === 'read' ? readTurn : backgroundTurn)()
     endYield?.()
-    resumed = performance.now()
+    resumed = now()
   }
   const away = () => {
     stop()
     return () => {
-      resumed = performance.now()
+      resumed = now()
     }
   }
   return { turn, slice: sliceOf(lane, turn), away }
