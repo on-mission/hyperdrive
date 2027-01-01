@@ -184,6 +184,24 @@ How this running incarnation accepts a change to the consumer's tools.
 
 ***
 
+### isProcessLocalResume()?
+
+> `optional` **isProcessLocalResume**(`resume`): `boolean`
+
+Whether a saved handle is usable only in the process that created it.
+
+#### Parameters
+
+##### resume
+
+[`ResumeHandle`](../type-aliases/ResumeHandle.md)
+
+#### Returns
+
+`boolean`
+
+***
+
 ### launchSpec()
 
 > **launchSpec**(`input`): [`LaunchSpec`](../type-aliases/LaunchSpec.md) \| `Promise`\<[`LaunchSpec`](../type-aliases/LaunchSpec.md)\>

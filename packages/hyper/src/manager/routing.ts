@@ -33,8 +33,10 @@ import {
   failureFields,
   failureFromFields,
   HyperFailure,
+  type HyperFailureFields,
   operationFailure
 } from '../failure.js'
+import { ephemeralConversationLost } from '../host/agent/missing-resume.js'
 import type { HostCommand } from '../host/commands.js'
 import type { createKeeperHost } from '../host/host.js'
 import type { CommandResult } from '../host/ledger.js'
@@ -859,6 +861,34 @@ export const createRouting = (options: {
     if (!options.hasHistoryEvent(sessionId, eventId(notice)))
       record(sessionId, { type: 'notice', message }, notice)
   }
+  const failEphemeralQueue = (
+    session: SessionId,
+    failure: HyperFailureFields,
+    refusedIds: readonly string[] = []
+  ): void => {
+    const entries = queue(session)
+      .queued.filter(
+        message =>
+          message.handover.state !== 'handed-over' ||
+          refusedIds.includes(message.messageId)
+      )
+      .map(({ messageId }) =>
+        makeEntry(
+          session,
+          {
+            type: 'message.resolved',
+            messageId,
+            outcome: 'failed',
+            reason: failure.message,
+            failure
+          },
+          eventId(`queue/ephemeral-lost/${session}/${messageId}`)
+        )
+      )
+    // Commit together so the first failure cannot park the remaining sends.
+    const first = entries[0]
+    if (first !== undefined) options.appendBatch(session, first.id, entries)
+  }
   type BatchOutcome =
     | { outcome: 'delivered'; turnId: string }
     | { outcome: 'failed' | 'unknown'; reason: string }
@@ -983,6 +1013,14 @@ export const createRouting = (options: {
       })
     } catch (error) {
       if (options.phase() !== 'open') return
+      if (
+        error instanceof HyperFailure &&
+        error.cause === ephemeralConversationLost &&
+        error.delivery !== 'unknown'
+      ) {
+        failEphemeralQueue(sessionId, failureFields(error), [id])
+        return
+      }
       if (
         error instanceof PromptTurnRunning ||
         (error instanceof HyperFailure &&
@@ -1176,11 +1214,15 @@ export const createRouting = (options: {
           return
         }
         if ('refused' in ready) {
-          if (
-            options.phase() !== 'open' ||
-            generation !== generationForSend(sessionId)
-          )
+          if (options.phase() !== 'open') return
+          if (ready.refused.code === ephemeralConversationLost) {
+            failEphemeralQueue(
+              session,
+              failureFields(operationFailure(ready.refused, { sessionId }))
+            )
             return
+          }
+          if (generation !== generationForSend(sessionId)) return
           if (message.actNow) {
             record(sessionId, {
               type: 'message.resolved',
@@ -1312,6 +1354,17 @@ export const createRouting = (options: {
             generation !== generationForSend(sessionId) ||
             isHeld(queue(sessionId))
         })
+        if (
+          receipt.delivery === 'not-written' &&
+          receipt.refused?.code === ephemeralConversationLost
+        ) {
+          failEphemeralQueue(
+            session,
+            failureFields(operationFailure(receipt.refused, { sessionId })),
+            batch?.messageIds ?? [message.messageId]
+          )
+          return
+        }
         if (
           receipt.refused !== undefined &&
           (receipt.resumeMissing ||
@@ -1991,7 +2044,14 @@ export const createRouting = (options: {
       const result = (await releaseStopHold(
         sessionId,
         commandId,
-        options.host.releaseQueue
+        async session => {
+          const lost = await options.host.releaseQueue(session)
+          if (lost !== undefined)
+            failEphemeralQueue(
+              session,
+              failureFields(operationFailure(lost, { sessionId }))
+            )
+        }
       ))
         ? 'released'
         : 'idle'
