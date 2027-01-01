@@ -110,3 +110,34 @@ test('a save reports the file it wrote, and its pages before and after COMMIT', 
     ' indexSavesDerived=1 indexSavesSession=1 longestIndexSaveFile=derived longestIndexSavePages=7->9'
   )
 })
+
+test('a page count that cannot be read does not fail the save, and is reported as unknown', () => {
+  const directory = mkdtempSync(join(tmpdir(), 'save-times-'))
+  const db = new DatabaseSync(join(directory, 'index.sqlite'))
+  onTestFinished(() => {
+    db.close()
+    rmSync(directory, { recursive: true, force: true })
+  })
+  const store = new MessageTailStore(db)
+  store.ensure()
+  store.saveTimes = createSaveTimes()
+  db.exec('CREATE TABLE history_raw_slots (position INTEGER PRIMARY KEY, keys)')
+  // Every page read fails, before and after COMMIT.
+  Object.defineProperty(store, 'pageCount', {
+    value: () => {
+      throw new Error('database is locked')
+    }
+  })
+  store.stageRawSlots([
+    { position: 1, keys: null },
+    { position: 2, keys: null }
+  ])
+  expect(
+    db.prepare('SELECT count(*) AS count FROM history_raw_slots').get()?.[
+      'count'
+    ]
+  ).toBe(2)
+  expect(store.saveTimes.writeDiagnostics()).toMatch(
+    / indexSaveRawSlots=2 longestIndexSaveRawSlots=2 indexSavesDerived=0 indexSavesSession=1 longestIndexSaveFile=session longestIndexSavePages=\?->\?$/
+  )
+})

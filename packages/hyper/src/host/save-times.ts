@@ -7,8 +7,9 @@
 /** Which file a save wrote, and its page count just before and after COMMIT. */
 export type SaveWhere = {
   file: 'derived' | 'session'
-  pagesBefore: number
-  pagesAfter: number
+  /** Undefined when the page count could not be read. */
+  pagesBefore: number | undefined
+  pagesAfter: number | undefined
 }
 
 export const createSaveTimes = (now = () => performance.now()) => {
@@ -49,7 +50,7 @@ export const createSaveTimes = (now = () => performance.now()) => {
       }
     },
     writeDiagnostics: (): string =>
-      `indexSaves=${saves} indexSaveMs=${format(total)} longestIndexSaveMs=${format(longest)} indexSaveRawSlots=${rawSlots} longestIndexSaveRawSlots=${longestRawSlots} indexSavesDerived=${savesIn.derived} indexSavesSession=${savesIn.session} longestIndexSaveFile=${longestWhere?.file ?? 'none'} longestIndexSavePages=${longestWhere === undefined ? 'none' : `${longestWhere.pagesBefore}->${longestWhere.pagesAfter}`}`
+      `indexSaves=${saves} indexSaveMs=${format(total)} longestIndexSaveMs=${format(longest)} indexSaveRawSlots=${rawSlots} longestIndexSaveRawSlots=${longestRawSlots} indexSavesDerived=${savesIn.derived} indexSavesSession=${savesIn.session} longestIndexSaveFile=${longestWhere?.file ?? 'none'} longestIndexSavePages=${longestWhere === undefined ? 'none' : `${longestWhere.pagesBefore ?? '?'}->${longestWhere.pagesAfter ?? '?'}`}`
   }
 }
 
