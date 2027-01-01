@@ -410,6 +410,15 @@ Each session has a folder in the data folder. `session.sqlite` holds its history
 - **Backing up or restoring:** leave `derived.sqlite` and `derived.saved.sqlite` out. If you put an older `session.sqlite` back, delete both of them beside it.
 - **On Windows:** Hyper keeps a random ID in the registry key `HKCU\Software\HyperdriveBoot`, to tell whether the computer restarted. The key is held in memory only and is gone after a restart.
 
+#### Data folder compatibility
+
+Hyper saves values in V8's serialization format. The wire version comes from the JavaScript engine that wrote the value. Use a runtime with the same or a newer V8 version to read the data folder.
+
+- Electron 45 writes V8 wire format 16. Released Node.js 24, 25, and 26 cannot read format 16 yet. Use Electron 45 or later to read a folder with those values. You can run Electron as Node.js by setting `ELECTRON_RUN_AS_NODE=1`.
+- A folder written by Node.js 24 can be read by Node.js 24 or later, or by Electron with an equally recent or newer V8 engine.
+
+Going back to an older runtime after an upgrade can leave values written since the upgrade unreadable. Hyper names the wire version in the error, for example `V8 wire format 16: …`.
+
 ## Next
 
 - [API reference](api/README.md)

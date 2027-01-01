@@ -4,6 +4,8 @@ All notable changes to `@on-mission/hyperdrive` and its Keeper packages. The pro
 
 ## Unreleased
 
+- The getting-started guide explains which Node.js and Electron runtimes can read a saved Hyper data folder and how a runtime downgrade affects saved values.
+
 - A session's derived message file that was flagged as possibly damaged, but whose check passes, is kept only if its mark is valid for this boot; otherwise it is built again and reported. It could be left unusable, silently, after a crash on Windows. Hyper also reports why it set a derived file aside.
 
 ## 0.2.3
