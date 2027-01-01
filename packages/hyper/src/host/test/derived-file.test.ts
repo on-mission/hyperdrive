@@ -381,7 +381,11 @@ test('a whole file that was suspect and is from another boot is built again', as
   const ready = openReady(directory, 1_000)
   expect(ready).toBeDefined()
   ready?.close()
-  expect(reports).toHaveLength(1)
+  // The suspect state, which the first reporter hears of, and the rebuild.
+  expect(reports).toHaveLength(2)
+  expect(reports).toContain(
+    'The derived file may be damaged; it is checked before use.'
+  )
 })
 
 test('a file from another boot is reported when it is built again', async () => {
@@ -437,4 +441,19 @@ test('a suspect file is reported once, not on every open', async () => {
   expect(reports).toEqual([
     'The derived file may be damaged; it is checked before use.'
   ])
+})
+
+test('a state seen without a reporter is still reported to a later one', async () => {
+  // The session store opens without a reporter; the host prepares with one.
+  const { directory } = folder()
+  await prepareDerivedFile(directory, 1_000)
+  const file = openReady(directory, 1_000)!
+  file.failure(Object.assign(new Error('malformed'), { errcode: 11 }))
+  file.close()
+  const reports: string[] = []
+  await prepareDerivedFile(directory, 1_000, message => reports.push(message))
+  expect(reports).toContain(
+    'The derived file may be damaged; it is checked before use.'
+  )
+  expect(openReady(directory, 1_000)).toBeDefined()
 })

@@ -79,14 +79,17 @@ const tell = (
   }
 }
 
-/** Reports a state of the file the first time it is seen, until the file opens. */
+/**
+ * Reports a state of the file the first time it is seen, until the file opens.
+ * Without a reporter nothing is recorded, so a later reporter still hears it.
+ */
 const announce = (
   path: string,
   state: string,
   report: ((message: string) => void) | undefined,
   message: string
 ): void => {
-  if (announced.get(path) === state) return
+  if (report === undefined || announced.get(path) === state) return
   announced.set(path, state)
   tell(report, message)
 }
