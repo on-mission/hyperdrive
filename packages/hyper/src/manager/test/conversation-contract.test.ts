@@ -24,6 +24,7 @@ import {
   withTestServices
 } from '../../test/fake-provider.js'
 import { createTestSessionManager as createSessionManager } from '../../test/session-manager.js'
+import { pauseStartupReplay } from '../../test/startup-replay.js'
 import {
   testAgentEnvironment,
   testSocketRoot,
@@ -253,6 +254,7 @@ const fixture = async (
     gateCandidate?: boolean
     memoryProviders?: string[]
     memoryOff?: boolean
+    questionsAndHelpersOff?: boolean
     captureLaunch?: (provider: string, settings: unknown, mode: string) => void
     deleteScratch?: (vendorSessionId: string) => Promise<'deleted'>
   } = {}
@@ -555,6 +557,18 @@ const fixture = async (
         ...service.support,
         vendorTools: {
           ...service.support.vendorTools,
+          ...(options.questionsAndHelpersOff
+            ? {
+                helpers:
+                  id === 'fake'
+                    ? (['leave', 'off'] as const)
+                    : (['leave'] as const),
+                questions:
+                  id === 'fake'
+                    ? (['leave', 'off'] as const)
+                    : (['leave'] as const)
+              }
+            : {}),
           ...(options.memoryProviders?.includes(id)
             ? { memory: ['leave', 'off'] as const }
             : {})
@@ -661,6 +675,11 @@ const fixture = async (
       model: 'fake-model',
       prompt: '',
       ...(options.memoryOff ? { vendorTools: { memory: 'off' as const } } : {}),
+      ...(options.questionsAndHelpersOff
+        ? {
+            vendorTools: { questions: 'off' as const, helpers: 'off' as const }
+          }
+        : {}),
       ...(options.holdTool
         ? { hostTools: ['test'] }
         : options.variants
@@ -2117,15 +2136,36 @@ contractTest.each([
             ? expect((await audit()).at(-1)?.command.type).toBe('fork')
             : expect(await readdir(root)).toContain('fresh-agent-awaiting-id')
         )
-        await reopen(undefined, () => writeFile(join(root, release), ''))
-        await vi.waitFor(async () =>
-          expect(await readdir(join(root, 'data', 'sessions'))).toEqual([
-            'parent'
-          ])
-        )
-        expect(deleted).toEqual([
-          expect.stringMatching(forkRunsIn === 'source' ? /^fork-/ : /^vendor-/)
-        ])
+        const startup: { replay?: ReturnType<typeof pauseStartupReplay> } = {}
+        try {
+          const next = await reopen(undefined, async () => {
+            if (forkRunsIn === 'source')
+              startup.replay = pauseStartupReplay(parent.sessionId)
+            await writeFile(join(root, release), '')
+          })
+          if (startup.replay !== undefined) {
+            // Open has scheduled cleanup even though the source has acquired
+            // its Keeper and still cannot replay the fork reply.
+            await startup.replay.entered
+            expect((await next.getSession(parent)).catchingUp).toBe(true)
+            startup.replay.finish('resume')
+          }
+          await vi.waitFor(() =>
+            expect(deleted).toEqual([
+              expect.stringMatching(
+                forkRunsIn === 'source' ? /^fork-/ : /^vendor-/
+              )
+            ])
+          )
+          await vi.waitFor(async () =>
+            expect(await readdir(join(root, 'data', 'sessions'))).toEqual([
+              'parent'
+            ])
+          )
+        } finally {
+          startup.replay?.finish('resume')
+          startup.replay?.restore()
+        }
       },
       {
         forkRunsIn,
@@ -3379,6 +3419,35 @@ contractTest.each([false, true])(
       {
         memoryOff: true,
         memoryProviders: supported ? ['fake', 'other'] : ['fake']
+      }
+    )
+  }
+)
+
+contractTest(
+  'switch launches a leave-only target with inherited question and helper settings',
+  async () => {
+    const launches: unknown[] = []
+    await fixture(
+      async ({ manager, turn }) => {
+        await turn('first')
+        await move(manager, 'other')
+        expect(await manager.getSession(parent)).toMatchObject({
+          provider: 'other',
+          vendorTools: { questions: 'off', helpers: 'off' }
+        })
+        expect(launches).toContainEqual(
+          expect.objectContaining({
+            vendorTools: { questions: 'off', helpers: 'off' }
+          })
+        )
+        await turn('after switch')
+      },
+      {
+        questionsAndHelpersOff: true,
+        captureLaunch: (provider, settings) => {
+          if (provider === 'other') launches.push(settings)
+        }
       }
     )
   }

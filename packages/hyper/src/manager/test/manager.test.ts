@@ -7,7 +7,7 @@ import {
   stat,
   writeFile
 } from 'node:fs/promises'
-import { basename, join } from 'node:path'
+import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { setTimeout as delay } from 'node:timers/promises'
 import { deserialize } from 'node:v8'
@@ -22,7 +22,6 @@ import * as keeperHost from '../../host/host.js'
 import { decodeSavedValue, encodeSavedValue } from '../../host/saved-value.js'
 import { DurableSessionStore } from '../../host/session-store.js'
 import { deferHistoryRepair } from '../../host/store-migrations/deferred-repair.js'
-import * as keeperClient from '../../keeper/client.js'
 import { connectKeeper } from '../../keeper/client.js'
 import {
   type MessageAnchor,
@@ -44,6 +43,7 @@ import {
   withTestServices
 } from '../../test/fake-provider.js'
 import { createTestSessionManager as createSessionManager } from '../../test/session-manager.js'
+import { pauseStartupReplay } from '../../test/startup-replay.js'
 import { stopTestKeeper } from '../../test/stop-keeper.js'
 import {
   testAgentEnvironment,
@@ -5463,40 +5463,6 @@ test.skipIf(keeperBinary === null)(
   },
   30000
 )
-
-/** Pause a real Keeper's first replay watch after its lease has been taken. */
-const pauseStartupReplay = (sessionId: string) => {
-  const entered = Promise.withResolvers<void>()
-  const gate = Promise.withResolvers<'resume' | 'fail' | 'closed'>()
-  let intercepted = false
-  const connect = keeperClient.connectKeeper
-  const spy = vi
-    .spyOn(keeperClient, 'connectKeeper')
-    .mockImplementation(async (...args) => {
-      const keeper = await connect(...args)
-      if (keeper === null || intercepted || basename(args[0]) !== sessionId)
-        return keeper
-      intercepted = true
-      const { watch, close } = keeper
-      return Object.assign(keeper, {
-        async *watch(from: Parameters<typeof watch>[0]) {
-          entered.resolve()
-          const action = await gate.promise
-          if (action === 'fail') throw new Error('Paused replay failed.')
-          if (action === 'resume') yield* watch(from)
-        },
-        close(reason?: unknown) {
-          gate.resolve('closed')
-          close(reason)
-        }
-      })
-    })
-  return {
-    entered: entered.promise,
-    finish: gate.resolve,
-    restore: () => spy.mockRestore()
-  }
-}
 
 test.skipIf(keeperBinary === null)(
   'opens while replay is paused, keeps old messages held, and sends and stops in order',

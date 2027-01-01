@@ -554,3 +554,24 @@ test.each([
   )
   expect(state.plan?.vendorModel).toBe('gemini-4-argon-low')
 })
+
+test('inherited question and helper settings leave Antigravity startup unchanged', async () => {
+  const provider = antigravity({
+    clientName: 'Hyper test',
+    executable: process.execPath
+  })
+  const input = { ...all, mode: 'new' as const }
+  const inherited = {
+    ...input,
+    settings: {
+      ...all.settings,
+      vendorTools: { questions: 'off', helpers: 'off' }
+    }
+  }
+  expect(await provider.agent.launchSpec(inherited)).toEqual(
+    await provider.agent.launchSpec(input)
+  )
+  expect(sends(startThrough(inherited).out)).toEqual(
+    sends(startThrough(input).out)
+  )
+})
