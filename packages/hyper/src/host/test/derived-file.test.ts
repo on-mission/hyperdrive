@@ -364,3 +364,98 @@ test('damage that came from the saved copy drops the copy too', async () => {
   })
   expect(existsSync(saved)).toBe(false)
 })
+
+test('a whole file that was suspect and is from another boot is built again', async () => {
+  const { directory, path } = folder()
+  const file = await open(directory)
+  // A damage error marks the file suspect, though the file itself is whole.
+  file.failure(
+    Object.assign(new Error('database disk image is malformed'), {
+      errcode: 11
+    })
+  )
+  file.close()
+  restart(path)
+  const reports: string[] = []
+  await prepareDerivedFile(directory, 1_000, message => reports.push(message))
+  const ready = openReady(directory, 1_000)
+  expect(ready).toBeDefined()
+  ready?.close()
+  // The suspect state, which the first reporter hears of, and the rebuild.
+  expect(reports).toHaveLength(2)
+  expect(reports).toContain(
+    'The derived file may be damaged; it is checked before use.'
+  )
+})
+
+test('a file from another boot is reported when it is built again', async () => {
+  const { directory, path } = folder()
+  await open(directory).then(file => file.close())
+  restart(path)
+  const reports: string[] = []
+  await prepareDerivedFile(directory, 1_000, message => reports.push(message))
+  expect(reports).toEqual([
+    "The derived file's mark did not validate for this boot or session; it is built again."
+  ])
+  const ready = openReady(directory, 1_000)
+  expect(ready).toBeDefined()
+  ready?.close()
+})
+
+test('a reporter that throws cannot stop a file from another boot being built again', async () => {
+  const { directory, path } = folder()
+  await open(directory).then(file => file.close())
+  restart(path)
+  await prepareDerivedFile(directory, 1_000, () => {
+    throw new Error('observer')
+  })
+  const ready = openReady(directory, 1_000)
+  expect(ready).toBeDefined()
+  ready?.close()
+})
+
+test('a reporter that throws cannot stop a whole suspect file being checked', async () => {
+  const { directory, path } = folder()
+  const file = await open(directory)
+  file.failure(Object.assign(new Error('malformed'), { errcode: 11 }))
+  file.close()
+  restart(path)
+  await prepareDerivedFile(directory, 1_000, () => {
+    throw new Error('observer')
+  })
+  const ready = openReady(directory, 1_000)
+  expect(ready).toBeDefined()
+  ready?.close()
+})
+
+test('a suspect file is reported once, not on every open', async () => {
+  const { directory } = folder()
+  await prepareDerivedFile(directory, 1_000)
+  const reports: string[] = []
+  const report = (message: string) => reports.push(message)
+  const file = openReady(directory, 1_000, report)!
+  file.failure(Object.assign(new Error('malformed'), { errcode: 11 }))
+  file.close()
+  for (let i = 0; i < 3; i++)
+    expect(openReady(directory, 1_000, report)).toBeUndefined()
+  expect(reports).toEqual([
+    'The derived file may be damaged; it is checked before use.'
+  ])
+})
+
+test('a state seen without a reporter is still reported to a later one', async () => {
+  // The session store opens without a reporter; the host prepares with one.
+  const { directory } = folder()
+  await prepareDerivedFile(directory, 1_000)
+  const file = openReady(directory, 1_000)!
+  file.failure(Object.assign(new Error('malformed'), { errcode: 11 }))
+  file.close()
+  const reports: string[] = []
+  await prepareDerivedFile(directory, 1_000, message => reports.push(message))
+  expect(reports).toContain(
+    'The derived file may be damaged; it is checked before use.'
+  )
+  const ready = openReady(directory, 1_000)
+  expect(ready).toBeDefined()
+  ready?.close()
+})
