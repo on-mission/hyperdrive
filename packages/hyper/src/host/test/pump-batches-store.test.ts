@@ -91,7 +91,13 @@ test.each([
     { execArgv: [], stdio: ['ignore', 'ignore', 'pipe', 'ipc'] }
   )
   const reported: { type: string; savedSeq?: number; keys?: string[] }[] = []
-  child.on('message', message => reported.push(message as never))
+  child.on('message', message => {
+    reported.push(message as never)
+    // The child is stopped at its kill point and writes nothing more: this kill
+    // is abrupt, and works the same on Windows, where a self-kill reports no signal.
+    if ((message as { type?: string }).type === 'kill-point')
+      child.kill('SIGKILL')
+  })
   const [code, signal] = await once(child, 'exit')
   expect(signal ?? code).toBe('SIGKILL')
   const savedBefore = reported.filter(message => message.type === 'saved')
