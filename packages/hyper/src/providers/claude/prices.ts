@@ -20,11 +20,14 @@ const claude = (
 const rows: Readonly<Record<string, PriceRow>> = {
   // Fast mode is published for Opus 5.5 ($8/$40) and Fable 5.2
   // ($16/$80), twice standard, with caching multipliers on top.
+  // Opus 5.6 and Sonnet 5.6 cost the same as 5.5; Opus 5.6 has no fast mode.
+  'claude-opus-5-6': claude(rates(4, 0.2, 5, 8, 20)),
   'claude-opus-5-5': claude(rates(4, 0.2, 5, 8, 20), { fastMultiplier: 2 }),
   'claude-fable-5-2': claude(rates(8, 0.2, 10, 16, 40), {
     fastMultiplier: 2
   }),
   'claude-fable-5-1': claude(rates(10, 0.25, 12.5, 20, 50)),
+  'claude-sonnet-5-6': claude(rates(2, 0.1, 2.5, 4, 10)),
   'claude-sonnet-5-5': claude(rates(2, 0.1, 2.5, 4, 10)),
   // Priced by prompt length: over 100,000 input tokens (cache reads and
   // writes included) the whole request pays the higher rates.
@@ -38,6 +41,6 @@ const rows: Readonly<Record<string, PriceRow>> = {
 
 export const claudePrices: PriceTable = {
   source: hyperPriceTable,
-  asOf: '2026-12-11',
+  asOf: '2026-12-31',
   rows
 }
