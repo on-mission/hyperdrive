@@ -4,6 +4,8 @@ All notable changes to `@on-mission/hyperdrive` and its Keeper packages. The pro
 
 ## Unreleased
 
+- A long startup catch-up saves what it reads in batches of about 1,000 rows, instead of one large save at the end that could hold up the manager. Batching stops at the first finished turn, which is still saved with the final commit.
+- The slow-work report for message-tail saves names the file each index save wrote and its page count before and after the commit.
 - Claude usage is priced for `claude-opus-5-6` and `claude-sonnet-5-6`, at the same rates as the 5.5 models. It used to report no cost for them.
 - The manager opens once it has reconnected to every running agent, without waiting for each one to read what it recorded while the app was closed. A session still doing that has `catchingUp: true` in `getSession()` and `listSessions()`; its saved history reads and subscriptions work, and messages sent to it are saved at once and delivered in order once it has caught up. `createSessionManager({ onCaughtUp })` is called once per session when it is done, also when it failed or the agent had exited. Calls that need the agent, such as a switch or fork, wait for it. The `Startup phases` report adds a histogram of how long sessions took to catch up.
 - Hyper refuses changes that would restart an ephemeral Codex fork, so its running agent can still take prompts. If that agent exits, a queued send reports `message.resolved` with `outcome: 'failed'` and `conversation-missing`.
