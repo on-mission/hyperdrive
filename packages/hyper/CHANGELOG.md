@@ -2,6 +2,10 @@
 
 All notable changes to `@on-mission/hyperdrive` and its Keeper packages. The project follows [Semantic Versioning](https://semver.org); while on 0.x, a breaking change raises the minor version.
 
+## Unreleased
+
+- A session's derived message file that was flagged as possibly damaged, but whose check passes, is kept only if its mark is valid for this boot; otherwise it is built again and reported. It could be left unusable, silently, after a crash on Windows. Hyper also reports why it set a derived file aside.
+
 ## 0.2.3
 
 - A long startup catch-up saves what it reads in batches of about 1,000 rows, instead of one large save at the end that could hold up the manager. Batching stops at the first finished turn, which is still saved with the final commit.
