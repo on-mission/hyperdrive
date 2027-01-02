@@ -54,6 +54,7 @@ import { createSaveTimes } from '../host/save-times.js'
 import { encodeSavedValue } from '../host/saved-value.js'
 import type { StoreWork } from '../host/store-work.js'
 import { backgroundTurn, foregroundRead } from '../host/time-slice.js'
+import type { BackgroundJob, BackgroundWork } from './background-work.js'
 import {
   createHistoryJobScheduler,
   isParkedHistoryJob,
@@ -301,7 +302,8 @@ export const createMessageTail = (
     checkpoint: number | undefined,
     forkCuts: ReadonlySet<TurnId>,
     ordinary: boolean
-  ) => Promise<void>
+  ) => Promise<void>,
+  backgroundWork?: BackgroundWork
 ) => {
   let closed = false
   let activeSaver: ReturnType<typeof createMessageTailSaver> | undefined
@@ -376,6 +378,7 @@ export const createMessageTail = (
       report(`Could not update message tail: ${String(error)}`, id)
   })
   const { foreground } = jobs
+  backgroundWork?.setQueued(() => jobs.queued())
   const request = (id: SessionId, urgent = false) => {
     tailRequested.set(id, Symbol())
     jobs.request(id, urgent)
@@ -672,8 +675,11 @@ export const createMessageTail = (
     if (closed || tailRequested.has(id)) return
     if (!jobs.isQuiet(id)) return 'idle'
     jobs.check(id)
-    const work = host
-      .saveIndexCopy(id)
+    const job = backgroundWork?.begin('derived-copy', id)
+    const copy = host.saveIndexCopy(id)
+    // Only the synchronous start of the copy runs on this thread; the rest waits on the disk.
+    job?.pause()
+    const settled = copy
       .catch(error => {
         if (error instanceof UnreadableMessageTail) ready.delete(id)
         // The working file is unharmed, and the next quiet moment tries again.
@@ -683,20 +689,44 @@ export const createMessageTail = (
             id
           )
       })
-      .finally(() => copying.delete(id))
-    copying.set(id, work)
-    jobs.hold(id, work)
+      .finally(() => {
+        copying.delete(id)
+        job?.finish()
+      })
+    copying.set(id, settled)
+    jobs.hold(id, settled)
   }
 
   const heldReleases = Symbol('typed release coverage held by an approval')
   const staleReleaseCoverage = Symbol('stale typed release coverage')
   const deprioritizeReleases = Symbol('defer typed release coverage')
 
-  const build = async (
+  const build = (
     view: HistorySnapshot,
     background = false,
     onIdle = true,
     indexReleases = false
+  ): Promise<boolean> => {
+    // Counted per job. CPU is counted between yields, so the awaits a run makes
+    // without yielding can include other work on the thread.
+    const job = backgroundWork?.begin(
+      indexReleases ? 'typed-coverage' : 'index',
+      view.sessionId
+    )
+    // Without counting there is nothing to finish: the build's own promise is kept.
+    if (job === undefined)
+      return buildFolds(view, background, onIdle, indexReleases, undefined)
+    return buildFolds(view, background, onIdle, indexReleases, job).finally(
+      () => job.finish()
+    )
+  }
+
+  const buildFolds = async (
+    view: HistorySnapshot,
+    background: boolean,
+    onIdle: boolean,
+    indexReleases: boolean,
+    job: BackgroundJob | undefined
   ): Promise<boolean> => {
     const id = view.sessionId
     const timing = timedStoreWork?.(
@@ -735,8 +765,13 @@ export const createMessageTail = (
       // Rest only when nothing else is queued, and end the rest when something
       // is: queued work never waits for a rest.
       const owed = pacer?.owed() ?? 0
-      if (owed >= 1 && jobs.isAlone(id)) await jobs.rest(owed)
+      job?.pause()
+      if (owed >= 1 && jobs.isAlone(id)) {
+        job?.paused()
+        await jobs.rest(owed)
+      }
       await wait()
+      job?.resume()
       if (
         indexReleases &&
         (!jobs.isQuiet(id) || (progressed && jobs.hasUrgentWork()))
@@ -748,7 +783,10 @@ export const createMessageTail = (
       pacer?.resume()
     }
     const yieldPage = async () => {
+      job?.pause()
+      job?.yielded()
       await backgroundTurn()
+      job?.resume()
       await pause()
     }
     let slice: ReturnType<NonNullable<typeof timing>['start']> | undefined
@@ -1135,6 +1173,7 @@ export const createMessageTail = (
               replayWork = Infinity
           }
         }
+        job?.rows(page.length)
         const cursor = page.at(-1)?.cursor.entry
         if (cursor === undefined) continue
         tail.cursor = cursor
@@ -1289,6 +1328,7 @@ export const createMessageTail = (
           saver ??= createMessageTailSaver()
           activeSaver = saver
           const bytes = await saver.encode(saved, pause)
+          job?.bytes(bytes.byteLength)
           await pause()
           const chunk = 128 * 1024
           let value: Uint8Array | { messageTailPayload: string } = bytes
@@ -2629,6 +2669,7 @@ export const createMessageTail = (
       sweeps.clear()
       cleanups.clear()
       const finished = jobs.close()
+      backgroundWork?.close()
       await activeSaver?.close()
       await finished
       await Promise.allSettled([...preparing.values(), ...copying.values()])

@@ -254,6 +254,8 @@ export const createHistoryJobScheduler = ({
     },
     hasUrgentWork: () =>
       [...priority].some(available) || [...dirty].some(preferred),
+    /** Sessions waiting for a job, whether or not one may run now. */
+    queued: (): number => new Set([...dirty, ...priority]).size,
     isRunning: (id: SessionId) => pending.has(id),
     isQuiet: (id: SessionId) => Date.now() >= (quietAt.get(id) ?? 0),
     committed(id: SessionId) {
