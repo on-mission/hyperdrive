@@ -1581,7 +1581,9 @@ test('a suspended repair retries checkpoint work with backoff', async () => {
     suspended = false
     await vi.advanceTimersByTimeAsync(1)
     vi.useRealTimers()
-    await expect.poll(() => state()?.cursor).toBe(pageRows)
+    // The build then runs on real time, paced, and a loaded machine can take
+    // well over the default second to finish it.
+    await expect.poll(() => state()?.cursor, { timeout: 10_000 }).toBe(pageRows)
     expect(attempts).toBe(3)
   } finally {
     await tail.close()
