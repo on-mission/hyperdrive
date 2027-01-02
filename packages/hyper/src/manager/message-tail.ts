@@ -75,6 +75,32 @@ type Host = Pick<
   | 'withRecent'
   | 'withRecentReader'
 >
+/**
+ * Builds take turns, in order, across sessions. A turn is held from `take`
+ * until `drop`; a paced build drops its turn while it rests, so another
+ * session's build runs in the rest, and takes it back when it resumes.
+ */
+const createBuildTurns = () => {
+  let last: Promise<void> = Promise.resolve()
+  return () => {
+    let free: (() => void) | undefined
+    return {
+      async take(): Promise<void> {
+        const previous = last
+        last = new Promise<void>(resolve => {
+          free = resolve
+        })
+        await previous
+      },
+      drop(): void {
+        free?.()
+        free = undefined
+      }
+    }
+  }
+}
+type BuildTurn = ReturnType<ReturnType<typeof createBuildTurns>>
+
 type Project = ReturnType<typeof createSequencedProjection>
 type SequencedEntry = SharedEntry & { seq: number }
 type Page = ReturnType<Host['readHistory']>['entries']
@@ -703,9 +729,10 @@ export const createMessageTail = (
 
   const build = (
     view: HistorySnapshot,
-    background = false,
-    onIdle = true,
-    indexReleases = false
+    background: boolean,
+    onIdle: boolean,
+    indexReleases: boolean,
+    turn: BuildTurn
   ): Promise<boolean> => {
     // Counted per job. CPU is counted between yields, so the awaits a run makes
     // without yielding can include other work on the thread.
@@ -715,10 +742,22 @@ export const createMessageTail = (
     )
     // Without counting there is nothing to finish: the build's own promise is kept.
     if (job === undefined)
-      return buildFolds(view, background, onIdle, indexReleases, undefined)
-    return buildFolds(view, background, onIdle, indexReleases, job).finally(
-      () => job.finish()
-    )
+      return buildFolds(
+        view,
+        background,
+        onIdle,
+        indexReleases,
+        undefined,
+        turn
+      )
+    return buildFolds(
+      view,
+      background,
+      onIdle,
+      indexReleases,
+      job,
+      turn
+    ).finally(() => job.finish())
   }
 
   const buildFolds = async (
@@ -726,7 +765,8 @@ export const createMessageTail = (
     background: boolean,
     onIdle: boolean,
     indexReleases: boolean,
-    job: BackgroundJob | undefined
+    job: BackgroundJob | undefined,
+    turn: BuildTurn
   ): Promise<boolean> => {
     const id = view.sessionId
     const timing = timedStoreWork?.(
@@ -768,7 +808,10 @@ export const createMessageTail = (
       job?.pause()
       if (owed >= 1) {
         job?.paused()
+        // Other sessions' builds run in the rest, so this build's turn goes too.
+        turn.drop()
         await jobs.yieldSlot(id, owed)
+        await turn.take()
       }
       await wait()
       job?.resume()
@@ -1442,18 +1485,20 @@ export const createMessageTail = (
   }
 
   // At most one rebuild is encoding a checkpoint in this manager.
-  let building: Promise<unknown> = Promise.resolve()
-  const prepare = (
+  const newBuildTurn = createBuildTurns()
+  const prepare = async (
     view: HistorySnapshot,
     background = false,
     onIdle = true,
     indexReleases = false
-  ) => {
-    const run = building.then(() =>
-      build(view, background, onIdle, indexReleases)
-    )
-    building = run.catch(() => {})
-    return run
+  ): Promise<boolean> => {
+    const turn = newBuildTurn()
+    await turn.take()
+    try {
+      return await build(view, background, onIdle, indexReleases, turn)
+    } finally {
+      turn.drop()
+    }
   }
 
   const failRelease = (demand: ReleaseDemand | undefined) => {
