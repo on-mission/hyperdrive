@@ -2,7 +2,10 @@ import { setImmediate } from 'node:timers/promises'
 import { expect, test, vi } from 'vitest'
 import type { SessionId } from '../../events/values.js'
 import { sessionId } from '../../test/fake-keeper.js'
-import { createHistoryJobScheduler } from '../history-job-scheduler.js'
+import {
+  abandonedHistoryJob,
+  createHistoryJobScheduler
+} from '../history-job-scheduler.js'
 
 test('closing wakes a serialized job waiting on a foreground scope', async () => {
   const jobs = createHistoryJobScheduler({
@@ -135,65 +138,193 @@ test('a preferred session that is always ready again leaves turns for the others
   }
 })
 
-test('a rest ends as soon as another job is requested, so queued work is not delayed', async () => {
-  const jobs = createHistoryJobScheduler({
-    assertOpen() {},
-    run: vi.fn(async () => {}),
-    report: vi.fn()
-  })
-  const resting = jobs.rest(60_000)
-  const started = performance.now()
-  jobs.request('other-session' as SessionId)
-  await resting
-  expect(performance.now() - started).toBeLessThan(1_000)
-  await jobs.close()
-})
+// Waits until the condition holds, letting the scheduler run.
+const until = async (condition: () => boolean) => {
+  // Timers fire only in real time, so wait on them, not just on turns.
+  for (let i = 0; i < 2_000 && !condition(); i++)
+    await new Promise(resolve => setTimeout(resolve, 1))
+  expect(condition()).toBe(true)
+}
 
-test('a rest is only taken when no other job is queued', async () => {
+test('a rest frees the slot, so another session runs meanwhile', async () => {
+  const log: string[] = []
+  const other = 'other-session' as SessionId
   const jobs = createHistoryJobScheduler({
     assertOpen() {},
-    run: vi.fn(async () => {}),
+    run: async id => {
+      log.push(`start ${id}`)
+      if (id === sessionId) {
+        await jobs.yieldSlot(id, 60_000)
+        log.push(`resumed ${id}`)
+      } else log.push(`ran ${id}`)
+    },
     report: vi.fn()
   })
-  const mine = sessionId
-  const other = 'queued-session' as SessionId
-  expect(jobs.isAlone(mine)).toBe(true)
+  jobs.request(sessionId)
+  await until(() => log.includes(`start ${sessionId}`))
   jobs.request(other)
-  expect(jobs.isAlone(mine)).toBe(false)
+  await until(() => log.includes(`ran ${other}`))
+  expect(log).not.toContain(`resumed ${sessionId}`)
   await jobs.close()
-
-  // Its own request does not count against its rest.
-  const alone = createHistoryJobScheduler({
-    assertOpen() {},
-    run: vi.fn(async () => {}),
-    report: vi.fn()
-  })
-  alone.request(mine)
-  expect(alone.isAlone(mine)).toBe(true)
-  await alone.close()
 })
 
-test('a rest that starts after close takes no timer', async () => {
+test('a resumed job keeps its state and is not run again', async () => {
+  const run = vi.fn(async (id: SessionId) => {})
+  const state = { folds: 0 }
   const jobs = createHistoryJobScheduler({
     assertOpen() {},
-    run: vi.fn(async () => {}),
+    run: async id => {
+      run(id)
+      state.folds++
+      await jobs.yieldSlot(id, 60_000)
+      state.folds++
+    },
     report: vi.fn()
   })
+  jobs.request(sessionId)
+  await until(() => state.folds === 1)
+  // A read wakes the rest; the job resumes from where it stopped.
+  const done = jobs.foreground(sessionId)
+  await until(() => state.folds === 2)
+  done()
+  expect(run).toHaveBeenCalledTimes(1)
   await jobs.close()
+})
+
+test('the same session cannot start again while its job rests', async () => {
+  const run = vi.fn(async (id: SessionId) => {
+    await jobs.yieldSlot(id, 60_000)
+  })
+  const jobs = createHistoryJobScheduler({
+    assertOpen() {},
+    run,
+    report: vi.fn()
+  })
+  jobs.request(sessionId)
+  await until(() => run.mock.calls.length === 1)
+  jobs.request(sessionId)
+  for (let i = 0; i < 20; i++) await setImmediate()
+  expect(run).toHaveBeenCalledTimes(1)
+  await jobs.close()
+})
+
+test('a resume waits for foreground admission to end', async () => {
+  const log: string[] = []
+  const jobs = createHistoryJobScheduler({
+    assertOpen() {},
+    run: async id => {
+      await jobs.yieldSlot(id, 60_000)
+      log.push('resumed')
+    },
+    report: vi.fn()
+  })
+  jobs.request(sessionId)
+  await until(() => jobs.queued() === 0 && log.length === 0)
+  const admitted = jobs.foregroundAdmission()
+  const done = jobs.foreground(sessionId)
+  for (let i = 0; i < 20; i++) await setImmediate()
+  expect(log).toEqual([])
+  admitted()
+  await until(() => log.length === 1)
+  done()
+  await jobs.close()
+})
+
+test('a read queued behind a resting job waits only until the job is woken', async () => {
+  const jobs = createHistoryJobScheduler({
+    assertOpen() {},
+    run: async id => {
+      await jobs.yieldSlot(id, 60_000)
+      jobs.check(id)
+    },
+    report: vi.fn()
+  })
+  jobs.request(sessionId)
+  await until(() => jobs.isRunning(sessionId))
   const started = performance.now()
-  await jobs.rest(60_000)
+  const done = jobs.foreground(sessionId)
+  const read = jobs.serial(sessionId, async () => 'read')
+  await expect(read).resolves.toBe('read')
   expect(performance.now() - started).toBeLessThan(1_000)
+  done()
+  await jobs.close()
 })
 
-test('closing wakes a rest that is in progress', async () => {
+test('forgetting a session abandons its resting job without a report', async () => {
+  const report = vi.fn()
+  let caught: unknown
+  const jobs = createHistoryJobScheduler({
+    assertOpen() {},
+    run: async id => {
+      try {
+        await jobs.yieldSlot(id, 60_000)
+      } catch (error) {
+        caught = error
+        throw error
+      }
+    },
+    report
+  })
+  jobs.request(sessionId)
+  await until(() => jobs.isRunning(sessionId))
+  jobs.forget(sessionId)
+  await until(() => caught === abandonedHistoryJob)
+  expect(report).not.toHaveBeenCalled()
+  await jobs.close()
+})
+
+test('closing settles a resume that waits for the slot', async () => {
+  const log: string[] = []
+  const jobs = createHistoryJobScheduler({
+    assertOpen() {},
+    run: async id => {
+      await jobs.yieldSlot(id, 60_000)
+      log.push('resumed')
+    },
+    report: vi.fn()
+  })
+  jobs.request(sessionId)
+  await until(() => jobs.isRunning(sessionId))
+  const admitted = jobs.foregroundAdmission()
+  jobs.foreground(sessionId)
+  await jobs.close()
+  expect(log).toEqual(['resumed'])
+  admitted()
+})
+
+test('at most one job runs at a time while jobs rest and resume', async () => {
+  const other = 'other-session' as SessionId
+  let active = 0
+  let most = 0
+  let finished = 0
+  const jobs = createHistoryJobScheduler({
+    assertOpen() {},
+    run: async id => {
+      for (let cycle = 0; cycle < 3; cycle++) {
+        active++
+        most = Math.max(most, active)
+        active--
+        await jobs.yieldSlot(id, 5)
+      }
+      finished++
+    },
+    report: vi.fn()
+  })
+  jobs.request(sessionId)
+  jobs.request(other)
+  await until(() => finished === 2)
+  expect(most).toBe(1)
+  await jobs.close()
+})
+
+test('a yield after close returns at once and takes no timer', async () => {
   const jobs = createHistoryJobScheduler({
     assertOpen() {},
     run: vi.fn(async () => {}),
     report: vi.fn()
   })
-  const resting = jobs.rest(60_000)
-  const started = performance.now()
   await jobs.close()
-  await resting
+  const started = performance.now()
+  await jobs.yieldSlot(sessionId, 60_000)
   expect(performance.now() - started).toBeLessThan(1_000)
 })

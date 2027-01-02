@@ -762,13 +762,13 @@ export const createMessageTail = (
     // uses about half a core. Other sessions' work runs in the rest.
     const pacer = indexReleases ? createPacer() : undefined
     const pause = async () => {
-      // Rest only when nothing else is queued, and end the rest when something
-      // is: queued work never waits for a rest.
+      // A rest gives the slot up, so queued work runs in it; this build keeps
+      // its state and gets the slot back before it goes on.
       const owed = pacer?.owed() ?? 0
       job?.pause()
-      if (owed >= 1 && jobs.isAlone(id)) {
+      if (owed >= 1) {
         job?.paused()
-        await jobs.rest(owed)
+        await jobs.yieldSlot(id, owed)
       }
       await wait()
       job?.resume()
