@@ -1,4 +1,6 @@
+import { serialize } from 'node:v8'
 import type { NamedModel } from '../events/model-name.js'
+import { fitsProjectionBytes } from '../events/projection.js'
 import type { LogEntry } from '../events/schema.js'
 import { TurnId } from '../events/turn-id.js'
 import type { SessionId, SessionSettings } from '../events/values.js'
@@ -57,6 +59,12 @@ const version = 2
 
 /** The rolling tail checkpoint. Never a window start, so not 0 or 1, 2, ... */
 const TAIL_ROW = -1
+
+/** Optional, byte-capped checkpoint for the request-path restore overlay. */
+const RESTORE_TAIL_ROW = Number.MIN_SAFE_INTEGER
+const maxRestoreCheckpointBytes = 512 * 1024
+const maxRestoreHeadBytes = 2 * 1024 * 1024
+type RestoreTail = TurnIndexCheckpointRow & { uniqueStarts: boolean }
 
 /**
  * Which log the index covers, for a read that needs no more of the head. Its
@@ -119,8 +127,10 @@ export const foregroundTurnIndex = (host: Host): Host => {
   let fresh = false
   return {
     ...reads,
-    readTurnIndexRow: (id, row) =>
-      rows.has(row) || fresh ? rows.get(row) : host.readTurnIndexRow(id, row),
+    readTurnIndexRow: (id, row, maxBytes) =>
+      rows.has(row) || fresh
+        ? rows.get(row)
+        : host.readTurnIndexRow(id, row, maxBytes),
     saveTurnIndex: (id, saved, replace) => {
       if (replace) {
         rows.clear()
@@ -408,7 +418,9 @@ export const restoreTurnIndex = async (
   | undefined
 > => {
   const { view } = at
-  const head = cachedRow(() => asHead(host.readTurnIndexRow(view.sessionId, 0)))
+  const head = cachedRow(() =>
+    asHead(host.readTurnIndexRow(view.sessionId, 0, maxRestoreHeadBytes))
+  )
   const progress = cachedRow(() =>
     host.readRestoreIdsProgress?.(view.sessionId)
   )
@@ -423,7 +435,7 @@ export const restoreTurnIndex = async (
       ? progress['cursor']
       : null
   coverage(head?.cursor ?? null, proofThrough)
-  if (head === undefined) return miss('head-missing-or-unreadable')
+  if (head === undefined) return miss('head-missing-unreadable-or-oversized')
   if (head.epoch !== view.epoch) return miss('head-epoch-mismatch')
   if (head.model !== modelOf(view)) return miss('head-model-mismatch')
   if (!hasRestoreMetadata(head)) return miss('head-restore-metadata-missing')
@@ -450,20 +462,41 @@ export const restoreTurnIndex = async (
   )
     return miss('overlay-active-display-budget')
 
-  const tail = cachedRow(() =>
-    asCheckpoint(host.readTurnIndexRow(view.sessionId, TAIL_ROW))
-  )
+  const tail = cachedRow(() => {
+    const value = host.readTurnIndexRow(
+      view.sessionId,
+      RESTORE_TAIL_ROW,
+      maxRestoreCheckpointBytes
+    )
+    return isObject(value) && typeof value['uniqueStarts'] === 'boolean'
+      ? (asCheckpoint(value) as RestoreTail | undefined)
+      : undefined
+  })
   if (
     tail === undefined ||
     tail.position !== head.position ||
     tail.cursor !== head.cursor
   )
-    return miss('overlay-tail-checkpoint-missing')
+    return miss('overlay-tail-checkpoint-missing-or-oversized')
+  if (!tail.uniqueStarts) return miss('duplicate-turn-start')
+  if (tail.turnIndex.active !== null) return miss('overlay-carried-open-turn')
+  // Build metadata for the appended turns only. The bounded read decodes the
+  // published head once and uses its existing prefix in saved order.
   const result = await feed(
     host,
     at,
     segments,
-    { head, from: tail },
+    {
+      head: {
+        ...head,
+        turns: [],
+        cuts: [],
+        messages: [],
+        restoreItems: [],
+        restoreAmbiguousMessages: []
+      },
+      from: tail
+    },
     Infinity,
     {
       ...options,
@@ -473,7 +506,42 @@ export const restoreTurnIndex = async (
   if (result === 'from-start') return miss('overlay-reaches-prefix')
   if (result.head.cursor !== view.historyRevision)
     return miss('overlay-tail-incomplete')
-  return ready(result.head, true)
+  const delta = result.head
+  const lastTurn = head.turns.at(-1)
+  if (
+    delta.turns.some(
+      turn =>
+        lastTurn !== undefined && numberOf(turn.id) <= numberOf(lastTurn.id)
+    )
+  )
+    return miss('overlay-changes-prefix-turn')
+  const newStarts = new Set(delta.turns.map(turn => turn.startId))
+  if (
+    newStarts.size !== delta.turns.length ||
+    head.turns.some(turn => newStarts.has(turn.startId))
+  )
+    return miss('duplicate-turn-start')
+  const newKeys = result.overlayMessageKeys ?? new Set<string>()
+  for (const [key] of delta.messages) newKeys.add(key)
+  if (
+    head.messages.some(([key]) => newKeys.has(key)) ||
+    head.restoreAmbiguousMessages.some(key => newKeys.has(key))
+  )
+    return miss('overlay-changes-prefix-message')
+  return ready(
+    {
+      ...delta,
+      turns: [...head.turns, ...delta.turns],
+      cuts: head.cuts,
+      restoreItems: [...head.restoreItems, ...(delta.restoreItems ?? [])],
+      restoreAmbiguousMessages: [
+        ...head.restoreAmbiguousMessages,
+        ...(delta.restoreAmbiguousMessages ?? [])
+      ],
+      messages: [...head.messages, ...delta.messages]
+    },
+    true
+  )
 }
 
 /**
@@ -584,10 +652,24 @@ export const extendTurnIndex = async (
     run === 'from-start'
       ? await feed(host, at, current, undefined, every, options)
       : run
-  if (result === 'from-start')
-    throw new Error('A fresh turn index cannot need a fresh start.')
+  if (result === 'from-start' || result.tail === undefined)
+    throw new Error('The turn index build did not produce its tail checkpoint.')
   check()
   options.checkBackground?.()
+  const overlayTail =
+    fitsProjectionBytes(result.tail.value, 4 * maxRestoreCheckpointBytes) &&
+    serialize(result.tail.value).byteLength <= maxRestoreCheckpointBytes
+      ? {
+          ...result.tail.value,
+          uniqueStarts:
+            new Set(result.head.turns.map(turn => turn.startId)).size ===
+            result.head.turns.length
+        }
+      : {
+          position: result.tail.position,
+          cursor: result.head.cursor,
+          oversized: true
+        }
   host.saveTurnIndex(
     id,
     [
@@ -596,6 +678,11 @@ export const extendTurnIndex = async (
         id: TAIL_ROW,
         position: result.tail.position,
         value: result.tail.value
+      },
+      {
+        id: RESTORE_TAIL_ROW,
+        position: result.tail.position,
+        value: overlayTail
       },
       ...(resumed === undefined || run === 'from-start' || complete
         ? logRows(result.head, every)
@@ -624,14 +711,18 @@ const feed = async (
   | {
       head: TurnIndexHead
       rows: { id: number; position: number; value: SavedCheckpointRow }[]
-      tail: { position: number; value: TurnIndexCheckpointRow }
+      tail?: { position: number; value: TurnIndexCheckpointRow }
+      overlayMessageKeys?: Set<string>
     }
 > => {
   const { from } = resumed ?? {}
   const sessionId = view.sessionId
-  const projection = structuredClone(
-    from?.projection ?? createHistoryProjection()
-  )
+  const projection =
+    from === undefined
+      ? createHistoryProjection()
+      : options.restoreOverlay
+        ? from.projection
+        : structuredClone(from.projection)
   const pendingCuts: { at: number; positions: readonly number[] }[] = []
   // A resumed checkpoint already carries its binding. A build from the start
   // does not: the session's incarnation may be a later relaunch, and the
@@ -767,6 +858,15 @@ const feed = async (
             })
           // Restored from a checkpoint, a cut of an entry fed before it
           // can't be measured here: start again from the beginning.
+          if (
+            options.restoreOverlay &&
+            (cutEntries.has(position) ||
+              entry.type === 'session.forked' ||
+              entry.type === 'session.switched' ||
+              entry.type === 'session.rebound' ||
+              (entry.type === 'message.user' && entry.batchId !== undefined))
+          )
+            return 'from-start'
           const cutting = cutEntries.get(position)
           if (
             from !== undefined &&
@@ -861,7 +961,9 @@ const feed = async (
     fed.get(entryId) ?? settled.positionOf(entryId)
   const carriedActive = from?.turnIndex.active ?? null
   for (const turnId of [
-    ...(carriedActive === null ? [] : [carriedActive]),
+    ...(carriedActive === null || options.restoreOverlay
+      ? []
+      : [carriedActive]),
     ...built.turns.map(turn => turn.id)
   ])
     for (const ref of [turnId, TurnId.you(turnId), TurnId.agent(turnId)])
@@ -885,7 +987,13 @@ const feed = async (
   }
   // Messages carried from before the checkpoint can be bound here.
   for (const message of settled.messageRefs()) {
-    if (message.turn === null) continue
+    if (
+      message.turn === null ||
+      (options.restoreOverlay &&
+        message.position < from!.position &&
+        (message.reboundAt ?? -1) < from!.position)
+    )
+      continue
     span(message.turn, message.position)
     if (message.reboundAt !== undefined) span(message.turn, message.reboundAt)
   }
@@ -921,7 +1029,13 @@ const feed = async (
     cuts.set(at, { at, smallest, turnIds, explicit: true })
   }
   const bound = new Map<string, TurnId>(resumed?.head.messages ?? [])
-  const current = settled.boundUserMessages()
+  const current = settled
+    .boundUserMessages()
+    .filter(
+      message =>
+        !options.restoreOverlay ||
+        numberOf(message.turn) > from!.turnIndex.turnCount
+    )
   // A resumed builder still names a settled message's entry id, but not its
   // messageId: that lives on the message, and a checkpoint keeps only messages
   // a later entry can rebind. Drop a key the builder no longer reports only
@@ -959,14 +1073,16 @@ const feed = async (
     const everyIdNamed = [...group.ids].every(id => group.named.has(id))
     if (everyIdNamed) bound.delete(key)
   }
-  const tailValue: TurnIndexCheckpointRow = structuredClone({
-    position,
-    cursor,
-    initialBindingId,
-    projection,
-    turnIndex: settled.checkpoint(),
-    facts: facts.checkpoint()
-  })
+  const tailValue = options.restoreOverlay
+    ? undefined
+    : structuredClone({
+        position,
+        cursor,
+        initialBindingId,
+        projection,
+        turnIndex: settled.checkpoint(),
+        facts: facts.checkpoint()
+      })
   const head: TurnIndexHead = {
     version,
     epoch: view.epoch,
@@ -992,7 +1108,13 @@ const feed = async (
       ? { settings: snapshotSettings ?? view.definition.settings }
       : {})
   }
-  return { head, rows, tail: { position, value: tailValue } }
+  return {
+    head,
+    rows,
+    ...(tailValue === undefined
+      ? { overlayMessageKeys: seenMessageKeys }
+      : { tail: { position, value: tailValue } })
+  }
 }
 
 type RestoreIdProgress = {
@@ -1132,7 +1254,11 @@ const foldWindow = async (
   { view, check }: SnapshotRead,
   row: TurnIndexCheckpointRow | undefined,
   end: number,
-  options: { signal?: AbortSignal | undefined; restore?: boolean },
+  options: {
+    signal?: AbortSignal | undefined
+    restore?: boolean
+    ownedCheckpoint?: boolean
+  },
   onPage?: (page: Parameters<typeof foldSnapshotSettings>[1]) => void
 ): Promise<
   Omit<TurnReadWindow, 'visibleOutside' | 'coversEnd'> & {
@@ -1140,9 +1266,12 @@ const foldWindow = async (
     reachesTrimmed: boolean
   }
 > => {
-  const projection = structuredClone(
-    row?.projection ?? createHistoryProjection()
-  )
+  const projection =
+    row === undefined
+      ? createHistoryProjection()
+      : options.ownedCheckpoint
+        ? row.projection
+        : structuredClone(row.projection)
   // A checkpoint carries the binding it was built with. A read from the
   // start has no checkpoint: use the first projected row's binding, not
   // the incarnation a relaunch has since given the session.
@@ -1357,7 +1486,13 @@ export const readTurnWindow = async (
   const { view, check } = at
   const head =
     options.head ?? (await extendTurnIndex(host, sessionId, { ...options, at }))
-  const spans = new Map(head.turns.map(span => [span.id, span]))
+  const spans = options.restore
+    ? undefined
+    : new Map(head.turns.map(span => [span.id, span]))
+  const spanFor = (id: TurnId) =>
+    spans === undefined
+      ? head.turns.find(span => span.id === id)
+      : spans.get(id)
   if (head.turns.length === 0) return undefined
   const fromN =
     range.fromTurn === undefined
@@ -1368,12 +1503,15 @@ export const readTurnWindow = async (
       ? numberOf(head.turns.at(-1)!.id)
       : numberOf(range.toTurn)
   if (
-    (range.fromTurn !== undefined && !spans.has(range.fromTurn)) ||
-    (range.toTurn !== undefined && !spans.has(range.toTurn))
+    (range.fromTurn !== undefined && spanFor(range.fromTurn) === undefined) ||
+    (range.toTurn !== undefined && spanFor(range.toTurn) === undefined)
   )
     return undefined
-  const named = new Set(head.cuts.flatMap(cut => cut.turnIds))
-  const uncut = head.turns.filter(span => !named.has(span.id))
+  const named = options.restore
+    ? undefined
+    : new Set(head.cuts.flatMap(cut => cut.turnIds))
+  const uncut =
+    named === undefined ? [] : head.turns.filter(span => !named.has(span.id))
   let before = uncut.filter(span => numberOf(span.id) < fromN).at(-1)
   if (
     options.restore &&
@@ -1385,14 +1523,14 @@ export const readTurnWindow = async (
     )
     const previous = head.restoreItems[pivot - 1]
     before =
-      previous?.kind === 'turn' ? spans.get(previous.turnIds[0]!) : undefined
+      previous?.kind === 'turn' ? spanFor(previous.turnIds[0]!) : undefined
   }
   const after = uncut.find(span => numberOf(span.id) > toN)
   let start =
     range.fromTurn === undefined
       ? 0
       : (before?.first ??
-        (options.restore ? spans.get(range.fromTurn)!.first : 0))
+        (options.restore ? spanFor(range.fromTurn)!.first : 0))
   let end =
     range.toTurn === undefined || after === undefined
       ? head.position - 1
@@ -1451,11 +1589,26 @@ export const readTurnWindow = async (
     if (options.maxRestoreRows !== undefined) {
       if (checkpoint?.cursor == null || checkpoint.cursor <= 0)
         return options.restoreMiss?.('overlay-window-checkpoint-missing')
-      if (view.historyRevision - checkpoint.cursor > options.maxRestoreRows)
+      if (
+        view.historyRevision - checkpoint.cursor > options.maxRestoreRows ||
+        host.fitsActiveDisplayRange?.(
+          view,
+          checkpoint.cursor,
+          maxRestoreOverlayBytes
+        ) === false
+      )
         return options.restoreMiss?.('overlay-window-budget')
     }
     const readCheckpoint = (key: number) =>
-      asCheckpoint(host.readTurnIndexRow(id, key))
+      asCheckpoint(
+        host.readTurnIndexRow(
+          id,
+          key,
+          options.maxRestoreRows === undefined
+            ? undefined
+            : maxRestoreCheckpointBytes
+        )
+      )
     const row =
       checkpoint === undefined
         ? undefined
@@ -1475,7 +1628,7 @@ export const readTurnWindow = async (
       at,
       row,
       options.maxRestoreRows === undefined ? end : Infinity,
-      options
+      { ...options, ownedCheckpoint: options.maxRestoreRows !== undefined }
     )
     if (options.maxRestoreRows !== undefined && folded.reachesTrimmed)
       return options.restoreMiss?.('overlay-window-reaches-prefix')

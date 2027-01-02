@@ -525,8 +525,12 @@ export const createKeeperHost = (options: KeeperHostOptions) => {
       sessionId: SessionId,
       rows: readonly { id: number; value: unknown }[]
     ) => files.withIndex(sessionId, store => store.saveForkIndexRows(rows)),
-    readTurnIndexRow: (sessionId: SessionId, id: number): unknown =>
-      files.withIndex(sessionId, store => store.turnIndexRow(id)),
+    readTurnIndexRow: (
+      sessionId: SessionId,
+      id: number,
+      maxBytes?: number
+    ): unknown =>
+      files.withIndex(sessionId, store => store.turnIndexRow(id, maxBytes)),
     saveTurnIndex: (
       sessionId: SessionId,
       rows: readonly { id: number; position: number; value: unknown }[],

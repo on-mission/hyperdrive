@@ -331,12 +331,14 @@ const indexedRestore = async (
   // The full visibility fold resolves repeated starts to the last turn with
   // that entry ID. A suffix cannot establish the earlier occurrence's pivot
   // position, so use the full resolver for such histories.
-  const starts = new Set<string | undefined>()
-  for (const turn of head.turns) {
-    if (starts.has(turn.startId)) return miss('duplicate-turn-start')
-    starts.add(turn.startId)
-    const pause = budget()
-    if (pause !== undefined) await pause
+  if (!overlay) {
+    const starts = new Set<string | undefined>()
+    for (const turn of head.turns) {
+      if (starts.has(turn.startId)) return miss('duplicate-turn-start')
+      starts.add(turn.startId)
+      const pause = budget()
+      if (pause !== undefined) await pause
+    }
   }
   if (
     'messageId' in input.at &&

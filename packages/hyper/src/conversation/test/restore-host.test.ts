@@ -146,7 +146,12 @@ const fakeHost = (
         yield [row]
       }
     },
-    readTurnIndexRow: (_id, row) => structuredClone(table.get(row)),
+    readTurnIndexRow: (_id, row, maxBytes) => {
+      const value = table.get(row)
+      return maxBytes !== undefined && serialize(value).byteLength > maxBytes
+        ? undefined
+        : structuredClone(value)
+    },
     saveTurnIndex: (_id, rows, fresh) => {
       if (fresh) table.clear()
       for (const row of rows) table.set(row.id, structuredClone(row.value))
@@ -702,6 +707,84 @@ test('an over-budget restore overlay falls back before decoding a suffix row', a
   expect(phases.has('read-project-history')).toBe(true)
 })
 
+test.each([
+  32, 8000
+])('restore bounds checkpoint decoding after %s finished compactions and one tiny append', async count => {
+  const log = [
+    ...Array.from({ length: count }, (_, index) =>
+      entry(`finish-${index}`, {
+        type: 'compaction.finished',
+        turnId: null,
+        attemptId: `attempt-${index}-${'x'.repeat(180)}`,
+        outcome: 'completed',
+        message: null
+      })
+    ),
+    ...turns(['one', 'two', 'three'])
+  ]
+  const fake = fakeHost(
+    true,
+    log.map(event => [event])
+  )
+  const host = fake.open()
+  const directory = await mkdtemp(join(tmpdir(), 'hyper-restore-checkpoint-'))
+  const store = DurableSessionStore.create<JsonValue>(directory, definition)
+  const reads: { row: number; bytes: number; limit: number | undefined }[] = []
+  const phases = new Map<string, string | undefined>()
+  try {
+    host.saveTurnIndex = (_session, rows, fresh) =>
+      store.saveTurnIndex(rows, fresh)
+    host.readTurnIndexRow = (_session, row, limit) => {
+      const value = store.turnIndexRow(row, limit)
+      reads.push({ row, bytes: serialize(value).byteLength, limit })
+      return value
+    }
+    await extendTurnIndex(host, sessionId, {
+      every: count + 4,
+      name: (_provider, model) => unreadModelName(model),
+      repairRestoreIndex: true
+    })
+    const fullTail = store.turnIndexRow(-1)
+    expect(serialize(fullTail).byteLength).toBeGreaterThan(count * 64)
+    if (count > 100) expect(store.turnIndexRow(-1, 512 * 1024)).toBeUndefined()
+    reads.length = 0
+    fake.appendHistory({
+      entries: [entry('late-notice', { type: 'notice', message: 'Ready.' })]
+    })
+    await restoreTo(
+      host,
+      { ...input, at: { turnId: TurnId.nth(3) } },
+      {
+        diagnostic: phase => (_status, _error, detail) => {
+          phases.set(phase, detail)
+        }
+      }
+    )
+    expect(
+      reads.every(
+        ({ row, bytes, limit }) =>
+          row !== -1 && limit !== undefined && bytes <= limit
+      )
+    ).toBe(true)
+    const tail = reads.find(({ row }) => row === Number.MIN_SAFE_INTEGER)
+    expect(tail?.limit).toBe(512 * 1024)
+    if (count > 100) {
+      expect(tail?.bytes).toBeLessThan(256)
+      expect(phases.get('read-restore-window')).toContain(
+        'rowsDecoded=0 bytesDecoded=0 indexMiss=overlay-tail-checkpoint-missing-or-oversized'
+      )
+      expect(phases.has('read-project-history')).toBe(true)
+    } else {
+      expect(tail?.bytes).toBeLessThan(64 * 1024)
+      expect(phases.get('read-restore-window')).toContain('indexPath=overlay')
+      expect(phases.has('read-project-history')).toBe(false)
+    }
+  } finally {
+    store.close()
+    await rm(directory, { recursive: true })
+  }
+})
+
 test('a stale restore window with no checkpoint never reads from row zero', async () => {
   const fake = fakeHost(true)
   const host = fake.open()
@@ -741,7 +824,7 @@ test('a cold restore names the index miss and counts no indexed rows', async () 
     }
   })
   expect(phases.get('read-restore-window')).toBe(
-    'indexPath=none publishedCursor=null restoreProofCursor=null rowsDecoded=0 bytesDecoded=0 indexMiss=head-missing-or-unreadable'
+    'indexPath=none publishedCursor=null restoreProofCursor=null rowsDecoded=0 bytesDecoded=0 indexMiss=head-missing-unreadable-or-oversized'
   )
   expect(phases.has('read-project-history')).toBe(true)
 })

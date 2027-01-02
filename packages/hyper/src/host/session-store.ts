@@ -2249,7 +2249,7 @@ export class DurableSessionStore<Body extends JsonValue> {
    * checkpoints), or undefined when absent or unreadable. A cache, never a
    * saved format: a reader rebuilds it from the log.
    */
-  turnIndexRow(id: number): unknown {
+  turnIndexRow(id: number, maxBytes?: number): unknown {
     try {
       const exists = this.db
         .prepare(
@@ -2258,8 +2258,12 @@ export class DurableSessionStore<Body extends JsonValue> {
         .get()
       if (exists === undefined) return undefined
       const row = this.db
-        .prepare('SELECT value FROM turn_index_v1 WHERE id = ?')
-        .get(id)
+        .prepare(
+          maxBytes === undefined
+            ? 'SELECT value FROM turn_index_v1 WHERE id = ?'
+            : 'SELECT value FROM turn_index_v1 WHERE id = ? AND length(value) <= ?'
+        )
+        .get(...(maxBytes === undefined ? [id] : [id, maxBytes]))
       return row?.['value'] == null
         ? undefined
         : deserialize(row['value'] as Uint8Array)
