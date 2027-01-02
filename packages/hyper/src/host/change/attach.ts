@@ -1,5 +1,6 @@
 import type { JsonValue, SessionId } from '../../events/values.js'
 import { type Failed, failure } from '../failed.js'
+import { recordHandoffDelivery } from '../files/pending-handoff.js'
 import { DurableSessionStore, type RestartPlan } from '../session-store.js'
 import {
   type CatchUpScope,
@@ -149,22 +150,6 @@ export const createAttach = (
             : undefined
         if (scratch !== undefined)
           return { state: 'scratch', operationId: scratch.operationId }
-        const replacement = root
-          .replacements()
-          .find(plan => plan.step !== 'committed' && plan.step !== 'abandoned')
-        if (replacement?.refusal !== undefined) {
-          await abandonReplacement(root, replacement)
-        } else if (replacement !== undefined) {
-          return {
-            state: 'restarting',
-            step:
-              replacement.step === 'candidate-spawned'
-                ? 'new-spawned'
-                : replacement.step === 'source-stopped'
-                  ? 'old-stopped'
-                  : 'planned'
-          }
-        }
         const promotion = root.promotion()
         active =
           promotion === undefined
@@ -175,6 +160,27 @@ export const createAttach = (
             ? root
             : DurableSessionStore.open<JsonValue>(active, openOptions)
         store = opened
+        const index = root
+        opened.finishHandoffDelivery(handoff =>
+          recordHandoffDelivery(index, handoff)
+        )
+        const replacement = root
+          .replacements()
+          .find(plan => plan.step !== 'committed' && plan.step !== 'abandoned')
+        if (replacement?.refusal !== undefined) {
+          await abandonReplacement(root, replacement)
+        } else if (replacement !== undefined) {
+          opened.close()
+          return {
+            state: 'restarting',
+            step:
+              replacement.step === 'candidate-spawned'
+                ? 'new-spawned'
+                : replacement.step === 'source-stopped'
+                  ? 'old-stopped'
+                  : 'planned'
+          }
+        }
         if (
           timeStartup('deferred-repair', sessionId, () =>
             opened.pendingHistoryRepairs()

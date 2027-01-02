@@ -6,10 +6,12 @@ import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { expect, onTestFinished, test } from 'vitest'
 import type { JsonValue } from '../../events/values.js'
+import type { Incarnation } from '../../keeper/record.js'
 import { incarnation, sessionId } from '../../test/fake-keeper.js'
-import { fixtureDefinition } from '../../test/fake-provider.js'
+import { fakeProvider, fixtureDefinition } from '../../test/fake-provider.js'
 import { handoffDelivered } from '../files/pending-handoff.js'
 import { createSessionFiles } from '../files/session-files.js'
+import { createKeeperHost } from '../host.js'
 import { DurableSessionStore, type ReplacementPlan } from '../session-store.js'
 import { driveCatchUp, driveRecord, turnIds } from './pump-batches-drive.js'
 import { keeperWith, runCatchUp } from './pump-batches-rows.js'
@@ -128,10 +130,13 @@ test.each([
   )
 }, 60_000)
 
-test('handoff delivery survives a kill between the session commit and replacement index update', async () => {
+test.each([
+  false,
+  true
+])('reopening without Keeper recovers a killed handoff delivery (index already updated: %s)', async indexUpdated => {
   const root = mkdtempSync(join(tmpdir(), 'hyper-handoff-'))
   onTestFinished(() => rmSync(root, { recursive: true, force: true }))
-  const files = createSessionFiles({ sessionsRoot: root })
+  const files = createSessionFiles({ sessionsRoot: join(root, 'sessions') })
   const definition = fixtureDefinition(
     sessionId,
     incarnation,
@@ -150,19 +155,22 @@ test('handoff delivery survives a kill between the session commit and replacemen
     },
     definition,
     result: {
-      from: incarnation,
+      from: 'source' as Incarnation,
       to: incarnation,
       status: 'confirmed',
       firstPrompt: 'pending'
     },
     step: 'committed'
   }
-  const index = DurableSessionStore.create(files.root(sessionId), definition)
-  index.saveReplacement(plan)
-  index.close()
   const store = DurableSessionStore.create<JsonValue>(directory, definition)
   store.loadLegacyHandoff(plan)
   store.close()
+  const index = DurableSessionStore.create(files.root(sessionId), {
+    ...definition,
+    incarnation: 'source' as Incarnation
+  })
+  files.promoteReplacement(index, plan, 1, false)
+  index.close()
 
   const child = fork(fixture, [directory, '1', 'handoff'], {
     execArgv: [],
@@ -188,19 +196,46 @@ test('handoff delivery survives a kill between the session commit and replacemen
     const deliver = (handoff: Parameters<typeof handoffDelivered>[2]) =>
       handoffDelivered(files, sessionId, handoff)
     // A failure after the index write also leaves a retryable marker.
-    expect(() =>
-      reopened.finishHandoffDelivery(handoff => {
-        deliver(handoff)
-        throw new Error('interrupted after index write')
-      })
-    ).toThrow('interrupted after index write')
-    expect(indexStatus()).toBeUndefined()
+    if (indexUpdated) {
+      expect(() =>
+        reopened.finishHandoffDelivery(handoff => {
+          deliver(handoff)
+          throw new Error('interrupted after index write')
+        })
+      ).toThrow('interrupted after index write')
+      expect(indexStatus()).toBeUndefined()
+    }
     expect(reopened.state().deliveredHandoff).toBeDefined()
-    reopened.finishHandoffDelivery(deliver)
-    expect(reopened.state().deliveredHandoff).toBeUndefined()
-    expect(indexStatus()).toBeUndefined()
   } finally {
     reopened.close()
+  }
+  const gone: string[] = []
+  const host = createKeeperHost({
+    directory: root,
+    socketRoot: root,
+    keeperBinary: 'unused',
+    nodeBinary: process.execPath,
+    providers: [fakeProvider()],
+    onAgentGone: async id => {
+      gone.push(id)
+    }
+  })
+  try {
+    await host.attach({ lockTimeoutMs: 100 })
+    expect(gone).toEqual([sessionId])
+    expect(
+      host.getConversationReplacement(plan.input)?.result.firstPrompt
+    ).toBeUndefined()
+    await expect(host.replaceConversation(plan.input)).resolves.toEqual({
+      from: plan.result.from,
+      to: plan.result.to,
+      status: 'confirmed'
+    })
+    expect(
+      files.withActive(sessionId, store => store.state().deliveredHandoff)
+    ).toBeUndefined()
+  } finally {
+    await host.release()
   }
 }, 60_000)
 
