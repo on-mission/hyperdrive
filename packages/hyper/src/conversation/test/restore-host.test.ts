@@ -790,6 +790,8 @@ test.each([
 test.each([
   'current',
   'legacy publication',
+  'no publication',
+  'long incarnation chain',
   'stale'
 ] as const)('a head over 2 MiB is decoded only for an exact restore (%s)', async publication => {
   const log = turns(
@@ -800,6 +802,21 @@ test.each([
     log.map(event => [event])
   )
   const host = fake.open()
+  if (publication === 'long incarnation chain') {
+    const snapshot = host.historySnapshot
+    const archives = Array.from({ length: 2048 }, (_, base) => ({
+      incarnation: `retired-incarnation-${base.toString().padStart(12, '0')}`,
+      base,
+      last: base + 1,
+      rewrite: null,
+      bindings: [],
+      seeds: new Map()
+    }))
+    host.historySnapshot = id => {
+      const view = snapshot(id)
+      return { ...view, segments: [...archives, ...view.segments] }
+    }
+  }
   const directory = await mkdtemp(join(tmpdir(), 'hyper-restore-large-head-'))
   const store = DurableSessionStore.create<JsonValue>(directory, definition)
   const headReads: (number | undefined)[] = []
@@ -811,8 +828,10 @@ test.each([
       store.saveTurnIndex(
         rows.flatMap(row => {
           if (
-            publication === 'legacy publication' &&
-            row.id === Number.MIN_SAFE_INTEGER + 1
+            ((publication === 'legacy publication' ||
+              publication === 'no publication') &&
+              row.id === Number.MIN_SAFE_INTEGER + 1) ||
+            (publication === 'no publication' && row.id === -2)
           )
             return []
           return [
@@ -841,22 +860,32 @@ test.each([
     })
     expect(store.turnIndexRow(0, 2 * 1024 * 1024)).toBeUndefined()
     expect(store.turnIndexRow(0)).toBeDefined()
+    if (publication === 'long incarnation chain') {
+      expect(store.turnIndexRow(-2, 64 * 1024)).toBeUndefined()
+      expect(store.turnIndexRow(-2)).toBeDefined()
+      const stamp = store.turnIndexRow(Number.MIN_SAFE_INTEGER + 1, 256)
+      expect(stamp).toMatchObject({ historyVersion: String(log.length) })
+    }
     headReads.length = 0
     if (publication === 'stale')
       fake.appendHistory({
         entries: turns(['first', 'second']).slice(4) as JsonValue[]
       })
     const pages = vi.spyOn(host, 'historyPages')
+    const requestTurnIndex = vi.fn()
     const result = await restoreTo(
       host,
       { ...input, at: { turnId: TurnId.nth(32) } },
       {
+        requestTurnIndex,
         diagnostic: phase => (_status, _error, detail) => {
           phases.set(phase, detail)
         }
       }
     )
     expect(result.pivotTurn).toBe(TurnId.nth(32))
+    if (publication === 'no publication')
+      expect(requestTurnIndex).toHaveBeenCalledWith(sessionId)
     if (publication === 'stale') {
       expect(headReads).toEqual([2 * 1024 * 1024])
       expect(phases.has('read-project-history')).toBe(true)

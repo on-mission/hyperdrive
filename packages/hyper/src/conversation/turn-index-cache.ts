@@ -296,18 +296,17 @@ const asLog = (value: unknown): IndexedLog | undefined =>
     ? (value as IndexedLog)
     : undefined
 
-const restoreHeadRow = (head: TurnIndexHead, every: number) => ({
+const asRestorePublication = (value: unknown): string | undefined =>
+  isObject(value) &&
+  value['logic'] === TURN_INDEX_LOGIC &&
+  typeof value['historyVersion'] === 'string'
+    ? value['historyVersion']
+    : undefined
+
+const restoreHeadRow = (head: TurnIndexHead, view: SnapshotRead['view']) => ({
   id: RESTORE_HEAD_ROW,
   position: head.position,
-  value: {
-    version,
-    epoch: head.epoch,
-    segments: head.segments,
-    logic: head.logic,
-    model: head.model,
-    every,
-    usable: false
-  } satisfies IndexedLog
+  value: { logic: TURN_INDEX_LOGIC, historyVersion: view.version }
 })
 
 /** None for a head saved without all this needs: a read asks for its repair. */
@@ -439,24 +438,27 @@ export const restoreTurnIndex = async (
   const readHead = (maxBytes?: number) =>
     cachedRow(() => asHead(host.readTurnIndexRow(view.sessionId, 0, maxBytes)))
   const boundedHead = readHead(maxRestoreHeadBytes)
-  const currentPublication = (row: number) => {
-    const published = cachedRow(() =>
-      asLog(
-        host.readTurnIndexRow(view.sessionId, row, maxRestorePublicationBytes)
-      )
+  const readPublication = (row: number) =>
+    cachedRow(() =>
+      host.readTurnIndexRow(view.sessionId, row, maxRestorePublicationBytes)
     )
-    return (
-      published?.epoch === view.epoch &&
-      published.model === modelOf(view) &&
-      same(published.segments, segments)
-    )
-  }
-  // Preserve the existing indexed cut for current heads of any size. An
-  // older writer can leave our publication behind, so validate the head
-  // itself again before using it. Only the capped head may seed an overlay.
+  const stamp =
+    boundedHead === undefined
+      ? asRestorePublication(readPublication(RESTORE_HEAD_ROW))
+      : undefined
+  const legacy =
+    boundedHead === undefined && stamp !== view.version
+      ? asLog(readPublication(LOG_ROW))
+      : undefined
+  const legacyCurrent =
+    legacy?.epoch === view.epoch &&
+    legacy.model === modelOf(view) &&
+    same(legacy.segments, segments)
+  // Pre-publication stores keep the old exact path. Only a byte-capped
+  // head can seed an overlay, even if the legacy read decoded a stale head.
   const head =
     boundedHead ??
-    (currentPublication(RESTORE_HEAD_ROW) || currentPublication(LOG_ROW)
+    (stamp === view.version || legacyCurrent || stamp === undefined
       ? readHead()
       : undefined)
   const progress = cachedRow(() =>
@@ -483,7 +485,11 @@ export const restoreTurnIndex = async (
       ? { head: candidate, proofThrough, overlay }
       : miss('overlay-restore-metadata-missing')
 
-  if (same(head.segments, segments)) return ready(head, false)
+  if (same(head.segments, segments)) {
+    if (boundedHead === undefined && stamp !== view.version)
+      host.requestTurnIndex?.(view.sessionId)
+    return ready(head, false)
+  }
   if (boundedHead === undefined) return miss('overlay-head-oversized')
   if (head.segments.length !== segments.length)
     return miss('overlay-crosses-promotion')
@@ -614,6 +620,21 @@ export const extendTurnIndex = async (
   const { view, check } = at
   const current = segmentsOf(view)
   const stored = asHead(host.readTurnIndexRow(id, 0))
+  if (
+    options.repairRestoreIndex &&
+    !options.rebuild &&
+    stored !== undefined &&
+    stored.epoch === view.epoch &&
+    stored.model === modelOf(view) &&
+    same(stored.segments, current) &&
+    asRestorePublication(
+      host.readTurnIndexRow(id, RESTORE_HEAD_ROW, maxRestorePublicationBytes)
+    ) !== view.version
+  ) {
+    check()
+    options.checkBackground?.()
+    host.saveTurnIndex(id, [restoreHeadRow(stored, view)], false)
+  }
   // A forced repair invalidates an already-published proof. An unfinished
   // background scan leaves its prepared turn head available for the retry.
   const rebuild =
@@ -722,7 +743,7 @@ export const extendTurnIndex = async (
         position: result.tail.position,
         value: overlayTail
       },
-      restoreHeadRow(result.head, every),
+      restoreHeadRow(result.head, view),
       ...(resumed === undefined || run === 'from-start' || complete
         ? logRows(result.head, every)
         : []),
