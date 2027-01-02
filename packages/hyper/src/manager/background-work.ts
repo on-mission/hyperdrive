@@ -158,6 +158,32 @@ export const createBackgroundWork = ({
       )
   }
 
+  /** Takes the window's counts out, so nothing counted later is in this window. */
+  const takeWindow = (): Record<BackgroundKind, Totals> => {
+    const taken = { ...totals }
+    for (const kind of backgroundKinds) totals[kind] = empty()
+    return taken
+  }
+  /** Reports a taken window, if anything ran in it. */
+  const emit = (window: Record<BackgroundKind, Totals>): void => {
+    const active = backgroundKinds.filter(
+      kind =>
+        window[kind].finished > 0 ||
+        window[kind].yielded > 0 ||
+        window[kind].paused > 0
+    )
+    if (active.length === 0) return
+    let waiting = 0
+    try {
+      waiting = queued()
+    } catch {
+      // A queue count that fails is left out of the summary.
+    }
+    const parts = active.map(kind => format(kind, window[kind])).join(' ')
+    say(
+      `Background work window=${Math.round(windowMs / 1000)}s queued=${waiting} ${parts}`
+    )
+  }
   const work = {
     /** The queue length to report at the end of a window. */
     setQueued(count: () => number): void {
@@ -222,24 +248,7 @@ export const createBackgroundWork = ({
     /** The summary of the window, or nothing when nothing ran in it. Starts a new window. */
     flush(): void {
       if (closed) return
-      const active = backgroundKinds.filter(
-        kind =>
-          totals[kind].finished > 0 ||
-          totals[kind].yielded > 0 ||
-          totals[kind].paused > 0
-      )
-      if (active.length === 0) return
-      let waiting = 0
-      try {
-        waiting = queued()
-      } catch {
-        // A queue count that fails is left out of the summary.
-      }
-      const parts = active.map(kind => format(kind, totals[kind])).join(' ')
-      say(
-        `Background work window=${Math.round(windowMs / 1000)}s queued=${waiting} ${parts}`
-      )
-      for (const kind of backgroundKinds) totals[kind] = empty()
+      emit(takeWindow())
     },
     /**
      * Starts the window timer, once the manager has opened: a failed open
@@ -256,11 +265,12 @@ export const createBackgroundWork = ({
      */
     close(): void {
       if (closed) return
-      work.flush()
+      // Closed and stopped before the final window is reported, so a reporter
+      // that calls close or flush again gets nothing.
       closed = true
       if (timer !== undefined) clearInterval(timer)
       timer = undefined
-      for (const kind of backgroundKinds) totals[kind] = empty()
+      emit(takeWindow())
     }
   }
   return work

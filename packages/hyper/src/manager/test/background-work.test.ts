@@ -188,3 +188,38 @@ test('the window timer starts only when started, and a failed open never starts 
   work.close()
   vi.useRealTimers()
 })
+
+test('a reporter that calls close again during the final report gets one report', () => {
+  const lines: string[] = []
+  let collector: ReturnType<typeof createBackgroundWork> | undefined
+  collector = createBackgroundWork({
+    report: line => {
+      lines.push(line)
+      // Re-entering close, and flush, from the report itself.
+      collector?.close()
+      collector?.flush()
+    },
+    now: () => 0,
+    cpu: () => 0
+  })
+  collector.record('startup-fold', { wallMs: 1 })
+  collector.close()
+  expect(lines).toHaveLength(1)
+})
+
+test('a reporter that calls flush during a window gets no repeat of it', () => {
+  const lines: string[] = []
+  let collector: ReturnType<typeof createBackgroundWork> | undefined
+  collector = createBackgroundWork({
+    report: line => {
+      lines.push(line)
+      collector?.flush()
+    },
+    now: () => 0,
+    cpu: () => 0
+  })
+  onTestFinished(() => collector?.close())
+  collector.record('startup-fold', { wallMs: 1 })
+  collector.flush()
+  expect(lines).toHaveLength(1)
+})
