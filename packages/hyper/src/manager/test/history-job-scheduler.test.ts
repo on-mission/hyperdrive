@@ -377,6 +377,10 @@ test('a read for a session does not wait for an unrelated admission', async () =
 })
 
 test('a read for one session does constant work, however many resumes are queued', async () => {
+  // Counts operations during the reads, rather than timing them, so the result
+  // does not depend on the machine's load. A queue walk re-adds each entry it
+  // passes, and a per-session lookup is one Map call. Wrappers count by hand:
+  // a spy would record each call with the very methods being counted.
   const measure = async (queued: number) => {
     let started = 0
     const jobs = createHistoryJobScheduler({
@@ -392,15 +396,54 @@ test('a read for one session does constant work, however many resumes are queued
     for (let i = 0; i < queued; i++) jobs.request(`queued-${i}` as SessionId)
     await until(() => started === queued)
     await new Promise(resolve => setTimeout(resolve, 20))
-    const unrelated = 'unrelated-session' as SessionId
-    const began = performance.now()
-    for (let i = 0; i < 20_000; i++) jobs.foreground(unrelated)()
-    const elapsed = performance.now() - began
-    admitted()
-    await jobs.close()
-    return elapsed
+    const counts = { readded: 0, walked: 0, looked: 0 }
+    const restores: (() => void)[] = []
+    const wrap = (
+      target: object,
+      name: PropertyKey,
+      count: (args: unknown[]) => void
+    ) => {
+      const record = target as Record<PropertyKey, unknown>
+      const original = record[name] as (...args: unknown[]) => unknown
+      record[name] = function (this: unknown, ...args: unknown[]) {
+        count(args)
+        return original.apply(this, args)
+      }
+      restores.push(() => {
+        record[name] = original
+      })
+    }
+    wrap(Array.prototype, 'push', args => {
+      counts.readded += args.length
+    })
+    for (const name of [
+      'entries',
+      'values',
+      'keys',
+      'forEach',
+      Symbol.iterator
+    ])
+      wrap(Map.prototype, name, () => {
+        counts.walked++
+      })
+    for (const name of ['get', 'set', 'has', 'delete'])
+      wrap(Map.prototype, name, () => {
+        counts.looked++
+      })
+    try {
+      const unrelated = 'unrelated-session' as SessionId
+      for (let i = 0; i < 1_000; i++) jobs.foreground(unrelated)()
+      return { ...counts }
+    } finally {
+      for (const restore of restores.reverse()) restore()
+      admitted()
+      await jobs.close()
+    }
   }
   const few = await measure(5)
   const many = await measure(5_000)
-  expect(many).toBeLessThan(few * 4 + 50)
+  // The same work at any queue length: nothing is re-added or walked per read.
+  expect(many.readded).toBe(few.readded)
+  expect(many.walked).toBe(few.walked)
+  expect(many.looked).toBe(few.looked)
 }, 60_000)
