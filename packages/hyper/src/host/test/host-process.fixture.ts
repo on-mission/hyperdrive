@@ -445,12 +445,6 @@ process.on('message', async message => {
     })
   } else if (message === 'seed') {
     const history = host.readHistory({ sessionId })
-    const selected = history.entries.find(
-      entry =>
-        entry.type === 'batch' &&
-        entry.batch.display.some(item => item.event['text'] === 'before')
-    )
-    if (selected?.type !== 'batch') throw new Error('Missing seed origin.')
     const args = {
       sessionId: 'fork-child' as typeof sessionId,
       operationId: 'create-fork-operation',
@@ -467,16 +461,7 @@ process.on('message', async message => {
           historyRevision: history.historyRevision
         }
       },
-      seedHistory: {
-        sourceSessionId: sessionId,
-        through: {
-          ...selected.cursor,
-          eventIndex: selected.batch.display.findIndex(
-            item => item.event['text'] === 'before'
-          )
-        },
-        marker: { type: 'forked' }
-      }
+      forkMarker: { type: 'forked' }
     }
     let stale: string | undefined
     try {

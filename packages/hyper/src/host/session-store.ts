@@ -222,11 +222,6 @@ export type CreateSessionInput = ConversationTarget & {
   handoff?: string
   /** A fork marker without a translated prefix. */
   forkMarker?: JsonValue
-  seedHistory?: {
-    sourceSessionId: SessionId
-    through: HistoryCursor | 'latest'
-    marker: JsonValue
-  }
 }
 
 export type ScratchDeleteResult =
@@ -469,6 +464,7 @@ type SavedState<Body extends JsonValue> = {
   readonly stopped?: boolean
   readonly restart?: RestartPlan
   readonly resumeBase?: ResumeBase
+  readonly creationForkEphemeral?: boolean | undefined
   readonly forkBase?: {
     source: ResumeHandle
     point: ForkPoint
@@ -1800,6 +1796,9 @@ export class DurableSessionStore<Body extends JsonValue> {
     this.saveState({
       ...state,
       resume,
+      ...(this.creationInput()?.forkMarker === undefined
+        ? {}
+        : { creationForkEphemeral: reportedForkEphemeral(resume) }),
       resumeBase: { resume, body: null, bodyVersion: null }
     })
   }
@@ -4132,12 +4131,12 @@ export class DurableSessionStore<Body extends JsonValue> {
       const current = this.state()
       if (current.savedSeq !== null && batch.savedSeq <= current.savedSeq)
         throw new Error('Keeper session cursor must advance.')
-      if (
-        current.forkBase !== undefined &&
-        current.resume === undefined &&
-        batch.resume !== undefined
-      )
-        this.recordForkSeedResume(batch.resume)
+      const initialForkResume =
+        current.forkBase !== undefined && current.resume === undefined
+          ? batch.resume
+          : undefined
+      if (initialForkResume !== undefined)
+        this.recordForkSeedResume(initialForkResume)
       const { restart, ...currentState } = current
       const applied = batch.hostTools?.filter(
         result => result.result.kind === 'applied'
@@ -4177,6 +4176,11 @@ export class DurableSessionStore<Body extends JsonValue> {
             }
       const state: SavedState<Body> = {
         ...currentState,
+        ...(initialForkResume === undefined
+          ? {}
+          : {
+              creationForkEphemeral: reportedForkEphemeral(initialForkResume)
+            }),
         ...(restart !== undefined &&
         !(
           restart.step === 'new-spawned' &&

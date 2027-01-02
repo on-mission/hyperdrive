@@ -1,22 +1,13 @@
-import { historyBatchThrough } from '../../conversation/history.js'
-import type { JsonValue, SessionId } from '../../events/values.js'
+import type { SessionId } from '../../events/values.js'
 import { operationFailure } from '../../failure.js'
-import type { Incarnation } from '../../keeper/record.js'
 import type {
   ForkPoint,
   AnyProvider as Provider,
   ResumeHandle
 } from '../../providers/contract.js'
 import { requestHoldsSession } from '../commands.js'
-import { loadLegacyHandoff } from '../files/pending-handoff.js'
-import type { SessionHistory } from '../files/session-history.js'
 import { savedSnapshot } from '../files/session-snapshot.js'
-import type {
-  CreateSessionInput,
-  DurableSessionStore,
-  HistoryEntry,
-  SessionDefinition
-} from '../session-store.js'
+import type { CreateSessionInput } from '../session-store.js'
 import type { ChangeContext } from './context.js'
 import type { Ensure } from './ensure.js'
 import type { Fork } from './fork.js'
@@ -25,7 +16,7 @@ import { unchangedSince } from './unchanged.js'
 /** The operation a new session's fork is saved under in its source. */
 export const sourceForkOperation = (created: string) => `create/${created}`
 
-/** Prepare a fork source and its saved seed at the caller's boundaries. */
+/** Prepare a provider fork at the caller's boundary. */
 export const createForkSource = ({
   context,
   ensureAgent,
@@ -54,8 +45,6 @@ export const createForkSource = ({
     gateSource: (id: SessionId) => void
     sourceChanging: (id: SessionId) => boolean
   }) => {
-    let sourceHistory: ReturnType<typeof history.read> | undefined
-    let forkHandoff: string | undefined
     let initialFork:
       | {
           source: ResumeHandle
@@ -64,7 +53,7 @@ export const createForkSource = ({
         }
       | undefined
 
-    const sourceId = start.sourceSessionId ?? input.seedHistory?.sourceSessionId
+    const sourceId = start.sourceSessionId
     const point = start.point
     let expected = start.expected
     const inCandidate = provider.agent.forkRunsIn === 'candidate'
@@ -131,9 +120,6 @@ export const createForkSource = ({
       throw Object.assign(new Error('The source conversation is busy.'), {
         code: 'source-changed'
       })
-    const seedSource = input.seedHistory?.sourceSessionId
-    if (seedSource !== undefined && seedSource !== sourceId)
-      throw new Error('The fork and its seed must use the same source.')
     gateSource(sourceId)
     if (live === undefined) {
       const keeper = await processes.connect(
@@ -154,17 +140,6 @@ export const createForkSource = ({
       throw Object.assign(new Error('The source conversation changed.'), {
         code: 'source-changed'
       })
-    if (input.seedHistory !== undefined) {
-      sourceHistory = history.read({ sessionId: sourceId, raw: true })
-      const readHandoff = (store: DurableSessionStore<JsonValue>) => {
-        loadLegacyHandoff(files, store)
-        return store.state().pendingHandoff?.text
-      }
-      forkHandoff =
-        live === undefined
-          ? files.withActive(sourceId, readHandoff)
-          : readHandoff(live.store)
-    }
     const { ephemeral } = start
     let runFork: (() => Promise<ResumeHandle>) | undefined
     if (inCandidate) {
@@ -198,55 +173,8 @@ export const createForkSource = ({
         return result.resume
       }
     }
-    return { sourceHistory, forkHandoff, runFork, initialFork }
+    return { runFork, initialFork }
   }
-  const seedEntries = ({
-    seedHistory,
-    forkMarker,
-    sourceHistory,
-    definition,
-    incarnation,
-    resume
-  }: {
-    seedHistory: CreateSessionInput['seedHistory']
-    forkMarker?: CreateSessionInput['forkMarker']
-    sourceHistory: ReturnType<SessionHistory['read']> | undefined
-    definition: SessionDefinition
-    incarnation: Incarnation
-    resume: ResumeHandle | undefined
-  }): HistoryEntry<JsonValue>[] => {
-    let seed: HistoryEntry<JsonValue>[] = []
-    if (seedHistory !== undefined) {
-      const { sourceSessionId, through } = seedHistory
-      const source =
-        sourceHistory ?? history.read({ sessionId: sourceSessionId, raw: true })
-      seed = source.entries.flatMap(entry => {
-        if (through === 'latest' || entry.cursor.entry < through.entry)
-          return [entry]
-        if (entry.cursor.entry !== through.entry) return []
-        if (entry.type === 'batch' && through.eventIndex !== null)
-          return [
-            {
-              ...entry,
-              batch: historyBatchThrough(entry.batch, through.eventIndex)
-            }
-          ]
-        return [entry]
-      })
-    }
-    const marker = seedHistory === undefined ? forkMarker : seedHistory.marker
-    if (marker !== undefined)
-      seed.push({
-        type: 'change',
-        cursor: { entry: seed.length + 1, eventIndex: null },
-        definition,
-        incarnation,
-        resume,
-        change: marker
-      })
-
-    return seed
-  }
-  return { forkSource, seedEntries }
+  return { forkSource }
 }
 export type ForkSource = ReturnType<typeof createForkSource>

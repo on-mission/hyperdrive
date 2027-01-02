@@ -1,5 +1,4 @@
 import { expect, test, vi } from 'vitest'
-import { historyBatchThrough } from '../../conversation/history.js'
 import { sourceKey } from '../../keeper/record.js'
 import { incarnation, sessionId, stdio } from '../../test/fake-keeper.js'
 import { fixtureDefinition } from '../../test/fake-provider.js'
@@ -236,41 +235,6 @@ test('rejected provider events and saved changes appear as raw even on the defau
   expect(sharedEntries(sessionId, history, false)).toEqual(
     sharedEntries(sessionId, history, true)
   )
-})
-
-test('a fork cutoff inside a batch retains raw frames through the selected event', () => {
-  const key = (byteOffset: number, kind: string) =>
-    sourceKey({
-      anchor: { incarnation, connection: stdio, dir: 'in', seq: 1, byteOffset },
-      kind
-    })
-  const batch = {
-    savedSeq: 1,
-    activeTurnId: null,
-    resume: undefined,
-    ends: [],
-    display: [
-      {
-        type: 'event' as const,
-        key: key(20, 'turn.completed'),
-        event: { type: 'turn.completed', at: 1 }
-      },
-      {
-        type: 'event' as const,
-        key: key(30, 'notice'),
-        event: { type: 'notice', at: 1 }
-      }
-    ],
-    raw: [10, 20, 30].map(offset => ({
-      type: 'raw' as const,
-      key: key(offset, 'raw'),
-      frame: offset,
-      at: 1
-    }))
-  }
-  const seeded = historyBatchThrough(batch, 0)
-  expect(seeded.display).toEqual([batch.display[0]])
-  expect(seeded.raw.map(row => row.frame)).toEqual([10, 20])
 })
 
 test('a duplicate subscription anchor resumes after its last occurrence', async () => {

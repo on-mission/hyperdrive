@@ -998,14 +998,8 @@ export const connectSessionManager = async (options: {
       return Catalogue.storedSelection(selection)
     },
     async forkSession(input) {
-      const { copyHistory, ...fields } = input
-      if (copyHistory !== false)
-        return call(
-          { operation: 'forkSession', ...fields },
-          serveResponseSchemas.forkSession
-        )
       const request = {
-        ...fields,
+        ...input,
         operation: 'forkSessionWithoutHistory' as const
       }
       const [error, result] = await tryit(() =>

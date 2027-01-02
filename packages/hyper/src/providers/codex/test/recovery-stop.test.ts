@@ -169,7 +169,6 @@ read.on('line', line => {
       )
       const { sessionId, ephemeral } = await manager.forkSession({
         sessionId: parent.sessionId,
-        copyHistory: false,
         ephemeral: true
       })
       expect(ephemeral).toBe(true)

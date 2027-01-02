@@ -167,10 +167,10 @@ const approvalAnswerFields = {
   response: jsonValueSchema.optional()
 }
 
-// A separate operation prevents an old parser from stripping copyHistory: false.
-export const forkSessionWithoutHistorySchema = forkSessionInputSchema
-  .omit({ copyHistory: true })
-  .extend({ operation: z.literal('forkSessionWithoutHistory') })
+// The marker-only operation is distinct from the retired copying operation.
+export const forkSessionWithoutHistorySchema = forkSessionInputSchema.extend({
+  operation: z.literal('forkSessionWithoutHistory')
+})
 
 /**
  * Its own operation, because an older server strips a field it doesn't know
@@ -258,7 +258,7 @@ export const serveRequestSchema = z.discriminatedUnion('operation', [
   startSessionInputSchema.extend({
     operation: z.literal('startSession')
   }),
-  forkSessionInputSchema.omit({ copyHistory: true }).extend({
+  forkSessionInputSchema.extend({
     operation: z.literal('forkSession'),
     copyHistory: z.literal(true).optional()
   }),

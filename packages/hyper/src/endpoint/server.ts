@@ -879,19 +879,15 @@ const dispatch = async (
       writeSuccess(
         response,
         body.operation,
-        await manager.forkSession({
-          ...omit(body, ['operation']),
-          copyHistory: false
-        })
-      )
-      return
-    case 'forkSession':
-      writeSuccess(
-        response,
-        body.operation,
         await manager.forkSession(omit(body, ['operation']))
       )
       return
+    case 'forkSession':
+      throw new HyperFailure(
+        'invalid-request',
+        'This Hyper no longer copies history when forking. Upgrade the client to request a marker-only fork.',
+        { sessionId: body.sessionId }
+      )
     case 'summarizeRange':
       writeSuccess(
         response,

@@ -1,5 +1,4 @@
 import { join } from 'node:path'
-import { forkWithoutHistory } from '../conversation/fork.js'
 import { rejectRetiredTemplate } from '../conversation/handoff.js'
 import {
   ask,
@@ -19,7 +18,7 @@ import { type HarnessOptions, harnessOptionsSchema } from '../events/json.js'
 import type { NamedModel } from '../events/model-name.js'
 import type { TurnId } from '../events/turn-id.js'
 import type { ProviderId, SessionId } from '../events/values.js'
-import { HyperFailure, operationFailure } from '../failure.js'
+import { HyperFailure } from '../failure.js'
 import {
   type ChangeDiagnostic,
   changeDiagnostic,
@@ -244,14 +243,6 @@ export const conversationMethods = (options: {
     })()
   }
 
-  const ensureAgent = async (sessionId: string) => {
-    const available = await host.ensureAgent(sessionId as SessionId)
-    if ('refused' in available)
-      throw operationFailure(available.refused, {
-        sessionId,
-        cause: available.refused
-      })
-  }
   return {
     ask: ({ sessionId, prompt, signal: caller }) =>
       host.duringWork(async working => {
@@ -284,15 +275,7 @@ export const conversationMethods = (options: {
       }),
     forkSession: input =>
       mutating(input.sessionId, async () => {
-        if (
-          input.copyHistory !== false &&
-          !(await host.forksAsItIs(input.sessionId as SessionId))
-        )
-          await ensureAgent(input.sessionId)
-        const child =
-          input.copyHistory === false
-            ? await forkWithoutHistory(readHost, input)
-            : await forkSession(host, input)
+        const child = await forkSession(readHost, input)
         options.changed(child.sessionId)
         return child
       }),

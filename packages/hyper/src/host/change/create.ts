@@ -59,9 +59,10 @@ export const createSessionFactory = ({
     context
   const { run } = runner
   const { open } = attach
-  const { forkSource, seedEntries } = sourceTools
+  const { forkSource } = sourceTools
   async function createSession(
-    request: CreateSessionInput
+    request: CreateSessionInput,
+    reportFork?: (ephemeral: boolean | undefined) => void
   ): Promise<SessionId> {
     const input = withoutEpoch(request)
     if (lifecycle.phase() !== 'live' || lifecycle.signal().aborted)
@@ -102,6 +103,7 @@ export const createSessionFactory = ({
           stored.close()
           throw new Error('Keeper session ID already has different input.')
         }
+        reportFork?.(stored.state().creationForkEphemeral)
         if (roster.has(sessionId) || stored.state().stopped) {
           stored.close()
           return sessionId
@@ -128,8 +130,6 @@ export const createSessionFactory = ({
               gateSource,
               sourceChanging: gates.isChanging
             })
-      const sourceHistory = prepared?.sourceHistory
-      const forkHandoff = prepared?.forkHandoff
       // A temporary session is saved before its fork is asked for, so a copy
       // the vendor made is never without an owner.
       let initialResume =
@@ -143,16 +143,6 @@ export const createSessionFactory = ({
         input.settings,
         input.declaredTools
       )
-      const seed = seedEntries({
-        seedHistory: input.seedHistory,
-        ...(input.forkMarker === undefined
-          ? {}
-          : { forkMarker: input.forkMarker }),
-        sourceHistory,
-        definition,
-        incarnation,
-        resume: initialResume
-      })
       const scratch = input.scratch
       if (
         scratch !== undefined &&
@@ -170,8 +160,8 @@ export const createSessionFactory = ({
               operationId: scratch.operationId,
               incarnation,
               sourceVendorSessionId:
-                (sourceHistory ?? savedSnapshot(files, scratch.sourceSessionId))
-                  .resume?.vendorSessionId ?? null
+                savedSnapshot(files, scratch.sourceSessionId).resume
+                  ?.vendorSessionId ?? null
             }
       const store = DurableSessionStore.create<JsonValue>(
         directory,
@@ -182,9 +172,20 @@ export const createSessionFactory = ({
       try {
         store.stageCreation(
           input,
-          seed,
+          input.forkMarker === undefined
+            ? []
+            : [
+                {
+                  type: 'change',
+                  cursor: { entry: 1, eventIndex: null },
+                  definition,
+                  incarnation,
+                  resume: initialResume,
+                  change: input.forkMarker
+                }
+              ],
           scratchOwnership,
-          forkHandoff ?? input.handoff
+          input.handoff
         )
         if (scratch !== undefined) initialResume = await prepared?.runFork?.()
         if (initialResume !== undefined) store.setInitialResume(initialResume)
@@ -273,6 +274,7 @@ export const createSessionFactory = ({
           roster.promote(sessionId, live)
           hooks.onLive?.(sessionId, store.state().savedSeq)
         }
+        reportFork?.(store.state().creationForkEphemeral)
         return sessionId
       } catch (error) {
         if (!pumping) store.close()

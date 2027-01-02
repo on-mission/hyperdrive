@@ -8,19 +8,13 @@ import type { SessionId } from '../events/values.js'
 import { HyperFailure, unsupportedByProvider } from '../failure.js'
 import type { createKeeperHost } from '../host/host.js'
 import { indexedForkTurn } from './fork-index.js'
-import {
-  conversationChange,
-  historyChange,
-  projectHistory,
-  reportedForkEphemeral
-} from './history.js'
+import { conversationChange, projectHistory } from './history.js'
 import { TurnIndex } from './turn-index.js'
 
 export const forkSessionInputSchema = z.object({
   sessionId: identifierSchema,
   throughTurn: TurnId.schema.optional(),
-  ephemeral: z.boolean().optional(),
-  copyHistory: z.boolean().optional()
+  ephemeral: z.boolean().optional()
 })
 
 export type ForkSessionInput = z.infer<typeof forkSessionInputSchema>
@@ -119,100 +113,16 @@ export const forkFailure = (
 
 type ForkHost = Pick<
   ReturnType<typeof createKeeperHost>,
-  'readHistory' | 'sessionSnapshot' | 'createSession'
->
-
-export const forkSession = async (
-  host: ForkHost,
-  input: ForkSessionInput
-): Promise<ForkSessionResult> => {
-  const sessionId = input.sessionId as SessionId
-  const snapshot = host.sessionSnapshot({ sessionId })
-  const history = host.readHistory({ sessionId, raw: false })
-  const view = projectHistory(sessionId, history)
-  const { point, throughEventId } = planFork(input, {
-    log: view.entries,
-    initialBindingId: view.initialBindingId,
-    bindingId: view.bindingId,
-    vendorSessionId: view.resume?.vendorSessionId ?? null,
-    running: !snapshot.idle,
-    supportsLatest: true,
-    supportsThroughTurn: true
-  })
-  const through =
-    throughEventId === null
-      ? (history.entries.at(-1)?.cursor ?? { entry: 0, eventIndex: null })
-      : view.cursors.get(throughEventId)
-  if (through === undefined)
-    throw new HyperFailure('other', 'The fork history boundary is missing.', {
-      sessionId
-    })
-
-  const ephemeral = input.ephemeral === true
-  const operationId = createId()
-  const child = randomUUID() as SessionId
-  const marker: Extract<LogEntry, { type: 'session.forked' }> = {
-    formatVersion: 1,
-    id: createId(),
-    sessionId: child,
-    at: Date.now(),
-    type: 'session.forked',
-    from: {
-      sessionId,
-      bindingId: view.bindingId,
-      throughTurn: input.throughTurn ?? null,
-      ephemeral
-    }
-  }
-  const { providerId, settings, declaredTools } = view.definition
-  const childSessionId = await host
-    .createSession({
-      providerId,
-      settings,
-      declaredTools,
-      sessionId: child,
-      operationId,
-      start: {
-        kind: 'fork',
-        point,
-        expected: view.expected,
-        ...(ephemeral ? { ephemeral } : {})
-      },
-      seedHistory: {
-        sourceSessionId: sessionId,
-        through: point.kind === 'latest' ? 'latest' : through,
-        marker: conversationChange(operationId, operationId, marker)
-      }
-    })
-    .catch((error: unknown) => {
-      throw forkFailure(error, providerId, sessionId)
-    })
-  const record = host
-    .readHistory({ sessionId: childSessionId, raw: false })
-    .entries.find(
-      entry =>
-        entry.type === 'change' &&
-        historyChange(entry.change)?.event.id === marker.id
-    )
-  return {
-    sessionId: childSessionId,
-    ephemeral: reportedForkEphemeral(record?.resume) ?? ephemeral
-  }
-}
-
-type UnseededForkHost = Pick<
-  ReturnType<typeof createKeeperHost>,
   | 'historySnapshot'
   | 'forkHead'
   | 'sessionSnapshot'
   | 'boundedForkHistory'
   | 'readForkIndexRow'
   | 'createSession'
-  | 'unseededForkResume'
 > & { requestForkIndex?(id: SessionId, turn: TurnId): void }
 
-export const forkWithoutHistory = async (
-  host: UnseededForkHost,
+export const forkSession = async (
+  host: ForkHost,
   input: ForkSessionInput
 ): Promise<ForkSessionResult> => {
   const sessionId = input.sessionId as SessionId
@@ -328,6 +238,7 @@ export const forkWithoutHistory = async (
   const operationId = createId()
   const child = randomUUID() as SessionId
   const ephemeral = input.ephemeral === true
+  let reportedEphemeral: boolean | undefined
   const marker: Extract<LogEntry, { type: 'session.forked' }> = {
     formatVersion: 1,
     id: createId(),
@@ -344,28 +255,31 @@ export const forkWithoutHistory = async (
   }
   const { providerId, settings, declaredTools } = source.definition
   const childSessionId = await host
-    .createSession({
-      providerId,
-      settings,
-      declaredTools,
-      sessionId: child,
-      operationId,
-      start: {
-        kind: 'fork',
-        sourceSessionId: sessionId,
-        point,
-        expected: { epoch, historyRevision, incarnation, bounded: true },
-        ...(ephemeral ? { ephemeral } : {})
+    .createSession(
+      {
+        providerId,
+        settings,
+        declaredTools,
+        sessionId: child,
+        operationId,
+        start: {
+          kind: 'fork',
+          sourceSessionId: sessionId,
+          point,
+          expected: { epoch, historyRevision, incarnation, bounded: true },
+          ...(ephemeral ? { ephemeral } : {})
+        },
+        forkMarker: conversationChange(operationId, operationId, marker)
       },
-      forkMarker: conversationChange(operationId, operationId, marker)
-    })
+      value => {
+        reportedEphemeral = value
+      }
+    )
     .catch((error: unknown) => {
       throw forkFailure(error, providerId, sessionId)
     })
   return {
     sessionId: childSessionId,
-    ephemeral:
-      reportedForkEphemeral(host.unseededForkResume(childSessionId)) ??
-      ephemeral
+    ephemeral: reportedEphemeral ?? ephemeral
   }
 }

@@ -1048,7 +1048,7 @@ contractTest('4.1 forkSession results', () =>
     const started = (await entries()).find(
       entry => entry.type === 'turn.started'
     )
-    const latest = await manager.forkSession({ ...parent, copyHistory: true })
+    const latest = await manager.forkSession(parent)
     expect(latest.ephemeral).toBe(false)
     expect(
       (await manager.getSession({ sessionId: latest.sessionId })).lastTurn
@@ -1097,7 +1097,6 @@ contractTest.each(['latest', 'through'] as const)(
         })
         child = await remote.forkSession({
           ...parent,
-          copyHistory: false,
           ...(mode === 'through' ? { throughTurn: T1 } : { ephemeral: true })
         })
         if (mode === 'latest') expect(child).toMatchObject({ ephemeral: true })
@@ -1193,7 +1192,7 @@ contractTest(
       } finally {
         store.close()
       }
-      const input = { ...parent, copyHistory: false, throughTurn: T1 }
+      const input = { ...parent, throughTurn: T1 }
       await expect(manager.forkSession(input)).rejects.toMatchObject({
         refusal: 'fork-index-not-ready'
       })
@@ -1742,7 +1741,7 @@ contractTest.each(['summary', 'restore', 'caller text'] as const)(
 )
 
 contractTest(
-  'a fork of a relaunched summary conversation keeps the handoff once on both branches',
+  'a fork leaves an undelivered summary handoff with its source',
   () =>
     fixture(
       async ({ manager, turn, audit, beginTarget, reopen, root }) => {
@@ -1806,10 +1805,10 @@ contractTest(
           source,
           source
         ])
-        const composed = writes[0]?.command.text
+        const composed = writes[2]?.command.text
         expect(composed?.split(summary)).toHaveLength(2)
         expect(writes.map(row => row.command)).toEqual([
-          { type: 'prompt', text: composed },
+          { type: 'prompt', text: 'ask' },
           { type: 'prompt', text: 'ask' },
           { type: 'prompt', text: composed },
           { type: 'prompt', text: 'ask' }
@@ -2330,9 +2329,7 @@ contractTest('a session says where its active conversation begins', () =>
       }
 
       const fork = await manager.forkSession(parent)
-      expect(await active(manager, fork.sessionId)).toMatchObject({
-        turn: 'T2'
-      })
+      expect(await active(manager, fork.sessionId)).toBe('unknown')
       const earlier = await manager.forkSession({ ...parent, throughTurn: T1 })
       expect(await active(manager, earlier.sessionId)).toBe('unknown')
 
@@ -2374,7 +2371,7 @@ contractTest(
           active(
             (await manager.forkSession({ ...parent, throughTurn })).sessionId
           )
-        expect(await through(T3)).toMatchObject({ turn: 'T2' })
+        expect(await through(T3)).toBe('unknown')
         expect(await through(T2)).toBe('unknown')
         await manager.restoreTo({ ...parent, at: { turnId: T3 } })
         expect(await active()).toBe('unknown')
@@ -2712,7 +2709,7 @@ contractTest.each(
           const boundary = log.findLastIndex(
             e => e.type === 'session.forked' && e.sessionId === child.sessionId
           )
-          expect(boundary).toBeGreaterThan(0)
+          expect(boundary).toBe(0)
           if (i === 0 || i === 3) {
             const full: PublicEntry[] = []
             const { epoch } = await next.read({ ...child, raw: true }, e => {
@@ -2739,12 +2736,10 @@ contractTest.each(
           }
           if (scenario === 'helper') {
             expect(
-              log
-                .slice(0, boundary)
-                .some(
-                  e => e.type === 'helper.started' && e.helperId === 'helper-1'
-                )
-            ).toBe(true)
+              log.some(
+                e => e.type === 'helper.started' && e.helperId === 'helper-1'
+              )
+            ).toBe(false)
             expect(
               log
                 .slice(boundary + 1)
@@ -2759,26 +2754,19 @@ contractTest.each(
             )
             try {
               expect(
-                childStore.historySummary().observedQueue?.queue
-              ).toMatchObject({
-                queued: [],
-                unknown: [],
-                stopped: false,
-                parked: false
-              })
+                childStore.historySummary().observedQueue?.queue?.queued ?? []
+              ).toEqual([])
             } finally {
               childStore.close()
             }
             expect(
-              log
-                .slice(0, boundary)
-                .some(
-                  e =>
-                    e.type === 'message.queued' &&
-                    e.messageId === 'waiting' &&
-                    e.sessionId === parent.sessionId
-                )
-            ).toBe(true)
+              log.some(
+                e =>
+                  e.type === 'message.queued' &&
+                  e.messageId === 'waiting' &&
+                  e.sessionId === parent.sessionId
+              )
+            ).toBe(false)
             expect(['idle', 'released']).toContain(
               await next.releaseQueue({
                 ...child,
@@ -2809,8 +2797,7 @@ contractTest.each(
         await expect(
           next.summarize({
             ...children[0]!,
-
-            above: { turnId: T2 },
+            below: { turnId: T1 },
             summary: 'brief'
           })
         ).resolves.toBeDefined()

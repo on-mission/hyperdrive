@@ -659,9 +659,7 @@ endpointTest(
         { install: unused, cancelInstall: unused },
         async client => {
           const input = { sessionId: 'session-1' }
-          await expect(
-            client.forkSession({ ...input, copyHistory: false })
-          ).rejects.toMatchObject({
+          await expect(client.forkSession(input)).rejects.toMatchObject({
             kind: 'invalid-request',
             message: expect.stringContaining('older Hyper')
           })
@@ -669,8 +667,42 @@ endpointTest(
           expect(parse.mock.calls[0]?.[0]).toMatchObject({
             operation: 'forkSessionWithoutHistory'
           })
-          await client.forkSession({ ...input, copyHistory: true })
-          expect(forkSession.mock.calls).toEqual([[input]])
+        },
+        unused,
+        unused,
+        unused,
+        { forkSession }
+      )
+    } finally {
+      parse.mockRestore()
+    }
+  }
+)
+
+endpointTest(
+  'a new server explicitly refuses the legacy copying fork operation',
+  async () => {
+    const parseRequest = serveRequestSchema.safeParse.bind(serveRequestSchema)
+    const parse = vi
+      .spyOn(serveRequestSchema, 'safeParse')
+      .mockImplementation(input =>
+        parseRequest({ ...(input as object), operation: 'forkSession' })
+      )
+    const forkSession = vi.fn<Manager['forkSession']>(async () => ({
+      sessionId: 'child',
+      ephemeral: false
+    }))
+    try {
+      await withEndpoint(
+        { install: unused, cancelInstall: unused },
+        async client => {
+          await expect(
+            client.forkSession({ sessionId: 'session-1' })
+          ).rejects.toMatchObject({
+            kind: 'invalid-request',
+            message: expect.stringContaining('no longer copies history')
+          })
+          expect(forkSession).not.toHaveBeenCalled()
         },
         unused,
         unused,

@@ -15,7 +15,6 @@ import { grokProviderId } from '../../providers/grok-cli/provider-id.js'
 import { incarnation, sessionId } from '../../test/fake-keeper.js'
 import { fixtureDefinition } from '../../test/fake-provider.js'
 import { createTestSessionManager } from '../../test/session-manager.js'
-import { createForkSource } from '../change/fork-source.js'
 import { createSessionFiles } from '../files/session-files.js'
 import { createSessionHistory } from '../files/session-history.js'
 import type { PumpCommit } from '../pump.js'
@@ -269,22 +268,9 @@ test('growing Grok prefixes share chunks and preserve saved bytes across reads, 
     let child: DurableSessionStore<JsonValue> | undefined =
       DurableSessionStore.create(files.root(childId), childDefinition)
     try {
-      const { seedEntries } = createForkSource({
-        context: { files, history }
-      } as never)
-      const seedHistory = {
-        sourceSessionId: sessionId,
-        through: 'latest',
-        marker: { type: 'fixture' }
-      } as const
-      const seed = seedEntries({
-        seedHistory,
-        sourceHistory: undefined,
-        definition: childDefinition,
-        incarnation: childDefinition.incarnation,
-        resume: undefined
-      })
-      child!.stageCreation({ ...childDefinition, seedHistory }, seed)
+      // Materialize the format written by Hyper versions that copied forks.
+      const seed = history.read({ sessionId, raw: true }).entries
+      child!.stageCreation(childDefinition, seed)
       // Fork seeding has always serialized the decoded and possibly clipped batch again.
       const seedBytes = seed.flatMap(entry =>
         entry.type === 'batch' ? [serialize(entry.batch.raw)] : []

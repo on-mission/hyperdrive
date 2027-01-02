@@ -488,7 +488,7 @@ test.skipIf(keeperBinary === null)(
         seed.history.entries.flatMap(
           entry => entry.batch?.display.map(item => item.event.text) ?? []
         )
-      ).toEqual(['before'])
+      ).toEqual([])
       expect(
         await lifecycle.wait(message => message.type === 'deleted-seed')
       ).toMatchObject({

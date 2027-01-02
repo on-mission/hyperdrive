@@ -8,12 +8,10 @@ import { HyperFailure } from '../failure.js'
 import type { createKeeperHost } from '../host/host.js'
 import type {
   ConversationExpectation,
-  HistoryBatch,
   HistoryCursor,
   HistoryEntry
 } from '../host/session-store.js'
 import { timeSlice } from '../host/time-slice.js'
-import { sourceKeyPosition } from '../keeper/record.js'
 import type { ResumeHandle } from '../providers/contract.js'
 import { grokProviderId } from '../providers/grok-cli/provider-id.js'
 import { Handoff, isConversationEvent } from './handoff.js'
@@ -355,29 +353,6 @@ export const reportedForkEphemeral = (
     return undefined
   const { ephemeral } = extra
   return typeof ephemeral === 'boolean' ? ephemeral : undefined
-}
-
-/** Keep raw frames at or before the cutoff when a fork seeds part of a batch. */
-export const historyBatchThrough = <Body extends JsonValue>(
-  batch: HistoryBatch<Body>,
-  index: number
-): HistoryBatch<Body> => {
-  const display = batch.display.slice(0, index + 1)
-  const cutoff = display
-    .map(frame => sourceKeyPosition(frame.key))
-    .findLast(anchor => anchor !== null)
-  const raw =
-    cutoff === undefined
-      ? []
-      : batch.raw.filter(frame => {
-          const anchor = sourceKeyPosition(frame.key)
-          return (
-            anchor !== null &&
-            (anchor.seq < cutoff.seq ||
-              (anchor.seq === cutoff.seq && anchor.offset <= cutoff.offset))
-          )
-        })
-  return { ...batch, display, raw, ends: [] }
 }
 
 export const eventId = (incarnation: string, key: string): string =>
