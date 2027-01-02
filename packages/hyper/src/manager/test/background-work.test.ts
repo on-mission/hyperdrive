@@ -144,6 +144,7 @@ test('closing stops the window timer and drops what was counted', () => {
     report: line => lines.push(line),
     windowMs: 1_000
   })
+  work.start()
   work.record('startup-fold', { wallMs: 1 })
   vi.advanceTimersByTime(1_000)
   expect(lines).toHaveLength(1)
@@ -153,5 +154,37 @@ test('closing stops the window timer and drops what was counted', () => {
   expect(lines).toHaveLength(2)
   vi.advanceTimersByTime(10_000)
   expect(lines).toHaveLength(2)
+  vi.useRealTimers()
+})
+
+test('a job that finishes after close reports nothing and counts nothing', () => {
+  const { clock, lines, work } = fake()
+  work.record('startup-fold', { wallMs: 1 })
+  const late = work.begin('index', 'session-late')
+  clock.now += 900
+  // Closing reports what ran, then the collector is terminal.
+  work.close()
+  expect(lines).toHaveLength(1)
+  late.finish()
+  work.record('derived-copy', { wallMs: 1 })
+  work.flush()
+  expect(lines).toHaveLength(1)
+  expect(lines.join('\n')).not.toContain('session-late')
+})
+
+test('the window timer starts only when started, and a failed open never starts it', () => {
+  vi.useFakeTimers()
+  const lines: string[] = []
+  const work = createBackgroundWork({
+    report: line => lines.push(line),
+    windowMs: 1_000
+  })
+  work.record('startup-fold', { wallMs: 1 })
+  vi.advanceTimersByTime(5_000)
+  expect(lines).toEqual([])
+  work.start()
+  vi.advanceTimersByTime(1_000)
+  expect(lines).toHaveLength(1)
+  work.close()
   vi.useRealTimers()
 })

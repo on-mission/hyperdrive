@@ -98,6 +98,8 @@ export const createBackgroundWork = ({
   cpu?: () => number
 }) => {
   let timer: ReturnType<typeof setInterval> | undefined
+  // Once closed, nothing is counted or reported again, even by a job that finishes late.
+  let closed = false
   const totals = Object.fromEntries(
     backgroundKinds.map(kind => [kind, empty()])
   ) as Record<BackgroundKind, Totals>
@@ -129,6 +131,7 @@ export const createBackgroundWork = ({
     sessionId: string | undefined,
     part: Partial<Totals> & { wallMs: number; cpuMs?: number }
   ) => {
+    if (closed) return
     const total = totals[kind]
     total.finished++
     total.wallMs += part.wallMs
@@ -218,6 +221,7 @@ export const createBackgroundWork = ({
     },
     /** The summary of the window, or nothing when nothing ran in it. Starts a new window. */
     flush(): void {
+      if (closed) return
       const active = backgroundKinds.filter(
         kind =>
           totals[kind].finished > 0 ||
@@ -237,16 +241,27 @@ export const createBackgroundWork = ({
       )
       for (const kind of backgroundKinds) totals[kind] = empty()
     },
-    /** Reports the last partial window, then stops the timer and drops the counts. */
+    /**
+     * Starts the window timer, once the manager has opened: a failed open
+     * never starts one. The timer never keeps the process alive.
+     */
+    start(): void {
+      if (closed || timer !== undefined) return
+      timer = setInterval(() => work.flush(), windowMs)
+      timer.unref()
+    },
+    /**
+     * Reports the last partial window, then stops the timer. Terminal: later
+     * finishes, records and flushes change nothing and report nothing.
+     */
     close(): void {
+      if (closed) return
       work.flush()
+      closed = true
       if (timer !== undefined) clearInterval(timer)
       timer = undefined
       for (const kind of backgroundKinds) totals[kind] = empty()
     }
   }
-  // The timer never keeps the process alive.
-  timer = setInterval(() => work.flush(), windowMs)
-  timer.unref()
   return work
 }

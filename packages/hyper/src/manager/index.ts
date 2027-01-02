@@ -5478,5 +5478,7 @@ const openSessionManager = async (
   }
   reportStartup()
   setImmediate(() => recoveryReady.resolve())
+  // The window timer starts only once the manager has opened.
+  background?.start()
   return manager
 }
