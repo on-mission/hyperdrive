@@ -622,6 +622,7 @@ export const extendTurnIndex = async (
   const stored = asHead(host.readTurnIndexRow(id, 0))
   if (
     options.repairRestoreIndex &&
+    options.checkpoint === undefined &&
     !options.rebuild &&
     stored !== undefined &&
     stored.epoch === view.epoch &&
