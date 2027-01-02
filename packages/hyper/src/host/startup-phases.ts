@@ -42,6 +42,8 @@ export type StartupPhases = {
   beginAttach(): () => void
   /** Records a catch-up already in progress, even after startup opens. */
   addCatchUp(catchUp: CatchUpTotals, completed?: boolean): void
+  /** Calls `sink` with each catch-up that completes, for the background counts. */
+  watchCatchUps(sink: (catchUp: CatchUpTotals) => void): void
   /** Stops recording startup phases while allowing existing catch-ups to finish. */
   seal(): void
   format(wallMs: number): string
@@ -93,6 +95,7 @@ export const createStartupPhases = (): StartupPhases => {
   let attachStarted: number | undefined
   let attachEnded: number | undefined
   let slowestCatchUp: CatchUpTotals | undefined
+  let catchUpSink: ((catchUp: CatchUpTotals) => void) | undefined
   const catchUpBuckets = [
     { key: 'lt10ms', upper: 10, count: 0 },
     { key: 'lt100ms', upper: 100, count: 0 },
@@ -139,8 +142,17 @@ export const createStartupPhases = (): StartupPhases => {
         attachEnded = performance.now()
       }
     },
+    watchCatchUps(sink) {
+      catchUpSink = sink
+    },
     addCatchUp(catchUp, completed = true) {
       if (!collectingCatchUps) return
+      if (completed)
+        try {
+          catchUpSink?.(catchUp)
+        } catch {
+          // A count observer cannot change startup.
+        }
       const { sessionId, ms } = catchUp
       const totals = bucket('keeper-catch-up')
       totals.total += ms

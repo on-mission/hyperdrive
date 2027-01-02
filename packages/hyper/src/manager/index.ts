@@ -125,6 +125,7 @@ import {
   type WorkRequest
 } from '../providers/contract.js'
 import type { ProviderSupport } from '../providers/index.js'
+import { createBackgroundWork } from './background-work.js'
 import { conversationMethods } from './conversation.js'
 import { checkHarnessOptions } from './harness-options.js'
 import { requireMessageRole } from './message-role.js'
@@ -2217,6 +2218,20 @@ const openSessionManager = async (
       publishLater(sessionId)
     }
   })
+  const background =
+    options.report === undefined
+      ? undefined
+      : createBackgroundWork({
+          report: message => options.report?.({ message })
+        })
+  if (background !== undefined)
+    startupPhases?.watchCatchUps(catchUp =>
+      background.record(
+        'startup-fold',
+        { wallMs: catchUp.ms, rows: catchUp.rows, bytes: catchUp.bytes },
+        catchUp.sessionId
+      )
+    )
   const messageTail = createMessageTail(
     host,
     nameModel,
@@ -2240,7 +2255,8 @@ const openSessionManager = async (
           repairRestoreIndex: true,
           checkpoint
         })
-    }
+    },
+    background
   )
   const savedSettings = (sessionId: string, value: unknown) => {
     if (value === undefined) return {}

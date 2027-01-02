@@ -55,6 +55,7 @@ import {
 import { incarnation, sessionId, stdio } from '../../test/fake-keeper.js'
 import { fixtureDefinition } from '../../test/fake-provider.js'
 import { createTestSessionManager } from '../../test/session-manager.js'
+import { createBackgroundWork } from '../background-work.js'
 import { createMessageTail } from '../message-tail.js'
 
 /**
@@ -5483,4 +5484,28 @@ test.each([
     payloads.mockRestore()
     await tail.close()
   }
+})
+
+test('an index build is counted in the window it ran in', async () => {
+  const { append, host, view } = fixture()
+  append('seed', data(Array.from({ length: 80 }, (_, i) => message(i))))
+  const lines: string[] = []
+  const background = createBackgroundWork({ report: line => lines.push(line) })
+  const tail = createMessageTail(
+    host,
+    undefined,
+    undefined,
+    () => {},
+    () => {},
+    undefined,
+    undefined,
+    undefined,
+    background
+  )
+  await tail.read(view(), 5, {})
+  await tail.close()
+  background.flush()
+  expect(lines.join('\n')).toMatch(
+    /index\(finished=[1-9]\d* wallMs=[\d.]+ cpuMs=[\d.]+ rows=[1-9]\d* bytes=[1-9]\d* /
+  )
 })

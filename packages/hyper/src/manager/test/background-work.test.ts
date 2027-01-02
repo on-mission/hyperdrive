@@ -1,0 +1,98 @@
+import { expect, onTestFinished, test } from 'vitest'
+import { createBackgroundWork } from '../background-work.js'
+
+// A clock and a CPU counter the test moves by hand.
+const fake = () => {
+  const clock = { now: 0, cpu: 0 }
+  const lines: string[] = []
+  const work = createBackgroundWork({
+    report: message => lines.push(message),
+    now: () => clock.now,
+    cpu: () => clock.cpu
+  })
+  onTestFinished(() => work.close())
+  return { clock, lines, work }
+}
+
+test('a window in which nothing ran reports nothing', () => {
+  const { lines, work } = fake()
+  work.flush()
+  expect(lines).toEqual([])
+})
+
+test('a window summarizes what ran, with the queue at its end', () => {
+  const { clock, lines, work } = fake()
+  work.setQueued(() => 3)
+  const job = work.begin('index', 'session-a')
+  clock.cpu += 30
+  job.pause()
+  job.paused()
+  job.yielded()
+  job.resume()
+  job.rows(5)
+  job.bytes(100)
+  clock.now += 50
+  job.finish()
+  work.flush()
+  expect(lines).toEqual([
+    'Background work window=60s queued=3 index(finished=1 wallMs=50.0 cpuMs=30.0 rows=5 bytes=100 yielded=1 paused=1)'
+  ])
+})
+
+test('each window starts empty, and a quiet window after a busy one reports nothing', () => {
+  const { lines, work } = fake()
+  work.record('startup-fold', { wallMs: 10 })
+  work.flush()
+  work.flush()
+  expect(lines).toHaveLength(1)
+})
+
+test('a job that takes the slow threshold is reported on its own, with its CPU and rows', () => {
+  const { clock, lines, work } = fake()
+  const slow = work.begin('typed-coverage', 'session-b')
+  clock.cpu += 400
+  slow.pause()
+  slow.resume()
+  slow.rows(900)
+  clock.now += 600
+  slow.finish()
+  const quick = work.begin('derived-copy', 'session-b')
+  clock.now += 20
+  quick.finish()
+  expect(lines).toEqual([
+    'Slow background job kind=typed-coverage session=session-b wallMs=600.0 cpuMs=400.0 rows=900 bytes=0 yielded=0 paused=0'
+  ])
+})
+
+test('a fold counted without CPU says so in the summary', () => {
+  const { lines, work } = fake()
+  work.record('startup-fold', { wallMs: 20, rows: 7, bytes: 9 }, 'session-c')
+  work.flush()
+  expect(lines).toEqual([
+    'Background work window=60s queued=0 startup-fold(finished=1 wallMs=20.0 cpuMs=not-counted rows=7 bytes=9 yielded=0 paused=0)'
+  ])
+})
+
+test('a job is finished once, even when finished twice', () => {
+  const { clock, lines, work } = fake()
+  const job = work.begin('index')
+  clock.now += 5
+  job.finish()
+  job.finish()
+  work.flush()
+  expect(lines[0]).toContain('index(finished=1 ')
+})
+
+test('a report that throws changes nothing it measures', () => {
+  const work = createBackgroundWork({
+    report: () => {
+      throw new Error('observer')
+    },
+    now: () => 0,
+    cpu: () => 0
+  })
+  onTestFinished(() => work.close())
+  const job = work.begin('index')
+  expect(() => job.finish()).not.toThrow()
+  expect(() => work.flush()).not.toThrow()
+})
