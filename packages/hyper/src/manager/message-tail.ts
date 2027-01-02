@@ -337,6 +337,9 @@ export const createMessageTail = (
   // cancels all of them, not only the latest.
   const liveSavers = new Set<ReturnType<typeof createMessageTailSaver>>()
   const startSaver = () => {
+    // Refused after close: close has taken its snapshot, so a saver started now
+    // would be one it never cancels. Checked before the worker exists.
+    assertOpen()
     const saver = createMessageTailSaver()
     liveSavers.add(saver)
     return saver

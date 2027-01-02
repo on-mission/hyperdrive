@@ -51,12 +51,12 @@ export const createHistoryJobScheduler = ({
   // How a rest ends: by its timer or a close (the job may resume), by a read
   // for its session (the job parks now), or by forgetting the session.
   const sleeping = new Map<SessionId, (outcome: RestEnd) => void>()
-  // Jobs waiting to get the slot back after a rest, in order.
-  const resumes: {
-    id: SessionId
-    grant(): void
-    reject(error: unknown): void
-  }[] = []
+  // Jobs waiting to get the slot back after a rest. A session has one job at a
+  // time, so one entry per session; the map keeps the order they asked in.
+  const resumes = new Map<
+    SessionId,
+    { grant(): void; reject(error: unknown): void }
+  >()
   let preferredInRow = 0
   const pending = new Map<SessionId, Promise<void>>()
   const busy = new Map<string, number>()
@@ -129,12 +129,12 @@ export const createHistoryJobScheduler = ({
   }
 
   const allIdle = () => busy.size === 0 && admissions === 0
-  // Drops the queued resumes of `id`, which reject with `error`; the rest keep their order.
+  // Drops the queued resume of `id`, if any, and rejects it. Constant work.
   const cancelResume = (id: SessionId, error: unknown) => {
-    for (const entry of resumes.splice(0)) {
-      if (entry.id === id) entry.reject(error)
-      else resumes.push(entry)
-    }
+    const entry = resumes.get(id)
+    if (entry === undefined) return
+    resumes.delete(id)
+    entry.reject(error)
   }
   const available = (id: SessionId) =>
     !busy.has(id) &&
@@ -149,7 +149,7 @@ export const createHistoryJobScheduler = ({
       closed ||
       scheduled ||
       slotOwner !== undefined ||
-      (dirty.size === 0 && resumes.length === 0)
+      (dirty.size === 0 && resumes.size === 0)
     )
       return
     scheduled = true
@@ -159,10 +159,12 @@ export const createHistoryJobScheduler = ({
       // A job that rested gets the slot back before any new job starts.
       // A resume is permission to run background work again, so it waits for the
       // whole host to be idle, as a job parked for admission does.
-      const next = allIdle() ? resumes.shift() : undefined
-      if (next !== undefined) {
-        slotOwner = next.id
-        next.grant()
+      const next = allIdle() ? resumes.entries().next() : undefined
+      if (next !== undefined && !next.done) {
+        const [id, entry] = next.value
+        resumes.delete(id)
+        slotOwner = id
+        entry.grant()
         return
       }
       const waiting = [...dirty].find(id => available(id) && !preferred(id))
@@ -236,7 +238,8 @@ export const createHistoryJobScheduler = ({
   function regain(id: SessionId): Promise<void> {
     if (closed) return Promise.resolve()
     return new Promise<void>((grant, reject) => {
-      resumes.push({ id, grant, reject })
+      resumes.get(id)?.reject(parked)
+      resumes.set(id, { grant, reject })
       schedule()
     })
   }
@@ -325,7 +328,9 @@ export const createHistoryJobScheduler = ({
     async close() {
       closed = true
       for (const end of [...sleeping.values()]) end('close')
-      for (const entry of resumes.splice(0)) entry.grant()
+      const all = [...resumes.values()]
+      resumes.clear()
+      for (const entry of all) entry.grant()
       dirty.clear()
       priority.clear()
       awaitingAdmission.clear()

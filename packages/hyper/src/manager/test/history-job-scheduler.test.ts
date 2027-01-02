@@ -375,3 +375,32 @@ test('a read for a session does not wait for an unrelated admission', async () =
   admitted()
   await jobs.close()
 })
+
+test('a read for one session does constant work, however many resumes are queued', async () => {
+  const measure = async (queued: number) => {
+    let started = 0
+    const jobs = createHistoryJobScheduler({
+      assertOpen() {},
+      run: async id => {
+        started++
+        await jobs.yieldSlot(id, 1)
+      },
+      report: vi.fn()
+    })
+    // Held admission keeps every resume queued once its rest is over.
+    const admitted = jobs.foregroundAdmission()
+    for (let i = 0; i < queued; i++) jobs.request(`queued-${i}` as SessionId)
+    await until(() => started === queued)
+    await new Promise(resolve => setTimeout(resolve, 20))
+    const unrelated = 'unrelated-session' as SessionId
+    const began = performance.now()
+    for (let i = 0; i < 20_000; i++) jobs.foreground(unrelated)()
+    const elapsed = performance.now() - began
+    admitted()
+    await jobs.close()
+    return elapsed
+  }
+  const few = await measure(5)
+  const many = await measure(5_000)
+  expect(many).toBeLessThan(few * 4 + 50)
+}, 60_000)
