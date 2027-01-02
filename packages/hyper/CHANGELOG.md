@@ -6,6 +6,7 @@ All notable changes to `@on-mission/hyperdrive` and its Keeper packages. The pro
 
 - New forks always save a fork marker followed by the child's own history. The provider still makes its native fork. The `copyHistory` option is removed, and existing copied children remain readable.
 
+- A long startup catch-up keeps saving in batches past finished turns. A batch that ends a turn settles it as a live save would, in the same order, so nothing is settled early, lost in a crash or sent to the agent twice. A handoff's delivery is also recorded with the save that carried it, and finished on reopen even when the agent has gone.
 - A Grok MCP request in URL mode offers `accept` (no content), `decline` and `cancel`, as its form mode does. A request in any other mode keeps the options Grok gives it.
 - The report gets a `Background work` summary every 60 s while background jobs run: per kind (index, typed coverage, derived copy, startup catch-up), how many finished, their wall and CPU time, rows and bytes, how often they yielded or paused, the session that used the most CPU, and the queue length. A job over the slow threshold gets its own `Slow background job` line.
 - `restoreTo()` a few turns back on a long conversation no longer reads the whole history when the turn index is slightly behind: it extends the index's latest checkpoint with the few newest rows, and an ordinary index refresh no longer disables the indexed restore path. The restore diagnostics name why a restore fell back to a full read, with the rows decoded.

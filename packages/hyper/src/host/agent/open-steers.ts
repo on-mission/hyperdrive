@@ -1,4 +1,5 @@
 import type { JsonValue } from '../../events/values.js'
+import type { Seq } from '../../keeper/record.js'
 import type { PumpEffects } from '../pump.js'
 
 type Result = Parameters<NonNullable<PumpEffects<JsonValue>['steerResult']>>[0]
@@ -14,7 +15,7 @@ type Pending = {
 
 /** Which steers are still undecided. The caller wakes whoever waits on them. */
 export const createOpenSteers = (input: {
-  hasCompletedTurn: (id: string) => boolean
+  hasCompletedTurn: (id: string, before?: Seq) => boolean
   mayStaySilent: boolean
 }) => {
   const pendingSteers = new Map<string, Pending>()
@@ -50,14 +51,14 @@ export const createOpenSteers = (input: {
         )
           pendingSteers.delete(id)
     },
-    stopIntent(stopId: string) {
+    stopIntent(stopId: string, replaySeq?: Seq) {
       const unconfirmed: string[] = []
       for (const [id, pending] of pendingSteers) {
         pending.stopIds = [...new Set([...(pending.stopIds ?? []), stopId])]
         if (
           input.mayStaySilent &&
           pending.originTurnId !== null &&
-          input.hasCompletedTurn(pending.originTurnId)
+          input.hasCompletedTurn(pending.originTurnId, replaySeq)
         ) {
           if (!pending.delivered) unconfirmed.push(id)
           pendingSteers.delete(id)
