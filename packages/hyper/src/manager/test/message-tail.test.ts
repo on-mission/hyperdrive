@@ -5511,3 +5511,145 @@ test('an index build is counted in the window it ran in', async () => {
     /index\(finished=[1-9]\d* wallMs=[\d.]+ cpuMs=[\d.]+ rows=[1-9]\d* bytes=[1-9]\d* /
   )
 })
+
+test('closing cancels every saver still mid-encode, not only the latest one', async () => {
+  const { append, cover, files, tail } = typedFixture()
+  const other = 'resting-other' as SessionId
+  DurableSessionStore.create<JsonValue>(
+    files.root(other),
+    fixtureDefinition(other, incarnation, {}, { hash: '', tools: [] })
+  ).close()
+  const rows = Array.from({ length: 1_100 }, (_, i) => message(i))
+  append('seed', data(rows))
+  append('other', data(rows), files.root(other))
+  // The session's own typed build rests inside its encode and gives up its turn.
+  // The other session's build runs in that rest and also stops in its encode,
+  // waiting on a worker reply that only its saver's close ends. Close must end
+  // both, not only the saver that was created last.
+  const encodingOther = Promise.withResolvers<void>()
+  const releaseOwn = Promise.withResolvers<never>()
+  const releaseOther = Promise.withResolvers<never>()
+  const closed: string[] = []
+  const wrappers: ((
+    saver: ReturnType<typeof tailSave.createMessageTailSaver>
+  ) => ReturnType<typeof tailSave.createMessageTailSaver>)[] = [
+    saver => ({
+      ...saver,
+      async encode(_message: unknown, pause: () => Promise<void>) {
+        // Enough CPU that the pacer owes a rest; the rest gives the turn away.
+        const until = performance.now() + 300
+        for (;;) {
+          if (performance.now() >= until) break
+        }
+        void pause().catch(() => {})
+        tail.firstUse(other)
+        await encodingOther.promise
+        return releaseOwn.promise
+      },
+      async close() {
+        closed.push('own')
+        releaseOwn.reject(new Error('cancelled'))
+        await saver.close()
+      }
+    }),
+    saver => ({
+      ...saver,
+      async encode() {
+        encodingOther.resolve()
+        return releaseOther.promise
+      },
+      async close() {
+        closed.push('other')
+        releaseOther.reject(new Error('cancelled'))
+        await saver.close()
+      }
+    })
+  ]
+  const create = tailSave.createMessageTailSaver
+  const spy = vi
+    .spyOn(tailSave, 'createMessageTailSaver')
+    .mockImplementation(() => {
+      const wrap = wrappers.shift()
+      const saver = create()
+      return wrap === undefined ? saver : wrap(saver)
+    })
+  onTestFinished(() => spy.mockRestore())
+  void cover().catch(() => {})
+  await encodingOther.promise
+  expect(closed).toEqual([])
+  await tail.close()
+  // Each saver is closed at least once, and both closed.
+  expect([...new Set(closed)].sort()).toEqual(['other', 'own'])
+})
+
+test('closing between a release payload and its decoder starts no saver', async () => {
+  const { append, directory, host, reader, view } = fixture()
+  // Serialized past 16 KB, so reading it builds a decoder.
+  const notice = item('large-notice', {
+    type: 'notice',
+    message: 'x'.repeat(20_000)
+  })
+  append('large', data([notice]))
+  const snapshot = view()
+  const seed = reader()
+  await seed.read(snapshot, 1, {})
+  await seed.close()
+  const entry = { ...notice, seq: entrySequence(1, 0)! }
+  const bytes = serialize(entry)
+  const db = new DatabaseSync(join(directory, 'session.sqlite'))
+  try {
+    const release = new MessageTailReleases(db, 'message_tail_')
+    release.ensure()
+    release.stagePayload(entry.seq, 0, bytes)
+    release.publish({
+      epoch: snapshot.epoch,
+      through: rowEndSequence(snapshot.historyRevision)!,
+      entries: [
+        {
+          seq: entry.seq,
+          type: 'notice',
+          visible: true,
+          mode: 'payload',
+          value: serialize(bytes.byteLength),
+          provider: null
+        }
+      ]
+    })
+  } finally {
+    db.close()
+  }
+  host.withRecent(sessionId, store => {
+    store.messageTailIndex()
+    const derived = new DatabaseSync(join(directory, derivedFileName))
+    derived
+      .prepare('UPDATE message_tail_head SET value = ? WHERE id = 1')
+      .run(Buffer.from([0]))
+    derived.close()
+  })
+  const tail = reader()
+  // The payload is whole when it is handed back; hold the read there, before
+  // its decoder is built.
+  const original = MessageTailReleases.prototype.payload
+  const payloadRead = Promise.withResolvers<void>()
+  const payloadHeld = Promise.withResolvers<void>()
+  const payload = vi
+    .spyOn(MessageTailReleases.prototype, 'payload')
+    .mockImplementation(async function (this: MessageTailReleases, ...args) {
+      const whole = await original.apply(this, args)
+      payloadRead.resolve()
+      await payloadHeld.promise
+      return whole
+    })
+  onTestFinished(() => payload.mockRestore())
+  const created = vi.spyOn(tailSave, 'createMessageTailSaver')
+  onTestFinished(() => created.mockRestore())
+  const reading = tail.readEntries(snapshot, 1, ['notice'], undefined, false)
+  reading.catch(() => {})
+  await payloadRead.promise
+  const before = created.mock.calls.length
+  await tail.close()
+  payloadHeld.resolve()
+  await expect(reading).rejects.toThrow('closed')
+  // No decoder was built after close, so no worker is left for close to miss.
+  expect(created.mock.calls.length).toBe(before)
+})

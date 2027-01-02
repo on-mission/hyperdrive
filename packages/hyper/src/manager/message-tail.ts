@@ -75,6 +75,32 @@ type Host = Pick<
   | 'withRecent'
   | 'withRecentReader'
 >
+/**
+ * Builds take turns, in order, across sessions. A turn is held from `take`
+ * until `drop`; a paced build drops its turn while it rests, so another
+ * session's build runs in the rest, and takes it back when it resumes.
+ */
+const createBuildTurns = () => {
+  let last: Promise<void> = Promise.resolve()
+  return () => {
+    let free: (() => void) | undefined
+    return {
+      async take(): Promise<void> {
+        const previous = last
+        last = new Promise<void>(resolve => {
+          free = resolve
+        })
+        await previous
+      },
+      drop(): void {
+        free?.()
+        free = undefined
+      }
+    }
+  }
+}
+type BuildTurn = ReturnType<ReturnType<typeof createBuildTurns>>
+
 type Project = ReturnType<typeof createSequencedProjection>
 type SequencedEntry = SharedEntry & { seq: number }
 type Page = ReturnType<Host['readHistory']>['entries']
@@ -306,7 +332,18 @@ export const createMessageTail = (
   backgroundWork?: BackgroundWork
 ) => {
   let closed = false
-  let activeSaver: ReturnType<typeof createMessageTailSaver> | undefined
+  // Every saver with a worker that may still be running, from its start until it is
+  // closed. Several builds can be mid-encode at once while one rests, so close
+  // cancels all of them, not only the latest.
+  const liveSavers = new Set<ReturnType<typeof createMessageTailSaver>>()
+  const startSaver = () => {
+    // Refused after close: close has taken its snapshot, so a saver started now
+    // would be one it never cancels. Checked before the worker exists.
+    assertOpen()
+    const saver = createMessageTailSaver()
+    liveSavers.add(saver)
+    return saver
+  }
   const assertOpen = () => {
     if (closed) throw new Error('The message tail is closed.')
     assertReadable()
@@ -703,9 +740,10 @@ export const createMessageTail = (
 
   const build = (
     view: HistorySnapshot,
-    background = false,
-    onIdle = true,
-    indexReleases = false
+    background: boolean,
+    onIdle: boolean,
+    indexReleases: boolean,
+    turn: BuildTurn
   ): Promise<boolean> => {
     // Counted per job. CPU is counted between yields, so the awaits a run makes
     // without yielding can include other work on the thread.
@@ -715,10 +753,22 @@ export const createMessageTail = (
     )
     // Without counting there is nothing to finish: the build's own promise is kept.
     if (job === undefined)
-      return buildFolds(view, background, onIdle, indexReleases, undefined)
-    return buildFolds(view, background, onIdle, indexReleases, job).finally(
-      () => job.finish()
-    )
+      return buildFolds(
+        view,
+        background,
+        onIdle,
+        indexReleases,
+        undefined,
+        turn
+      )
+    return buildFolds(
+      view,
+      background,
+      onIdle,
+      indexReleases,
+      job,
+      turn
+    ).finally(() => job.finish())
   }
 
   const buildFolds = async (
@@ -726,7 +776,8 @@ export const createMessageTail = (
     background: boolean,
     onIdle: boolean,
     indexReleases: boolean,
-    job: BackgroundJob | undefined
+    job: BackgroundJob | undefined,
+    turn: BuildTurn
   ): Promise<boolean> => {
     const id = view.sessionId
     const timing = timedStoreWork?.(
@@ -762,13 +813,16 @@ export const createMessageTail = (
     // uses about half a core. Other sessions' work runs in the rest.
     const pacer = indexReleases ? createPacer() : undefined
     const pause = async () => {
-      // Rest only when nothing else is queued, and end the rest when something
-      // is: queued work never waits for a rest.
+      // A rest gives the slot up, so queued work runs in it; this build keeps
+      // its state and gets the slot back before it goes on.
       const owed = pacer?.owed() ?? 0
       job?.pause()
-      if (owed >= 1 && jobs.isAlone(id)) {
+      if (owed >= 1) {
         job?.paused()
-        await jobs.rest(owed)
+        // Other sessions' builds run in the rest, so this build's turn goes too.
+        turn.drop()
+        await jobs.yieldSlot(id, owed)
+        await turn.take()
       }
       await wait()
       job?.resume()
@@ -1225,8 +1279,7 @@ export const createMessageTail = (
             } else {
               slice?.end('spillRelease')
               slice = undefined
-              saver ??= createMessageTailSaver()
-              activeSaver = saver
+              saver ??= startSaver()
               let bytes: Uint8Array
               if (slotRef === undefined) {
                 bytes = fitsProjectionBytes(entry, 16 * 1024)
@@ -1325,8 +1378,7 @@ export const createMessageTail = (
           slice?.end('saveCheckpoint')
           slice = undefined
           assertOpen()
-          saver ??= createMessageTailSaver()
-          activeSaver = saver
+          saver ??= startSaver()
           const bytes = await saver.encode(saved, pause)
           job?.bytes(bytes.byteLength)
           await pause()
@@ -1436,24 +1488,28 @@ export const createMessageTail = (
       epoch.close()
       if (unfinishedPayload !== undefined) queueCleanup(id, unfinishedPayload)
       if (clearingReleases) queueCleanup(id, releaseCoverageSlot)
-      await saver?.close()
-      if (activeSaver === saver) activeSaver = undefined
+      if (saver !== undefined) {
+        liveSavers.delete(saver)
+        await saver.close()
+      }
     }
   }
 
   // At most one rebuild is encoding a checkpoint in this manager.
-  let building: Promise<unknown> = Promise.resolve()
-  const prepare = (
+  const newBuildTurn = createBuildTurns()
+  const prepare = async (
     view: HistorySnapshot,
     background = false,
     onIdle = true,
     indexReleases = false
-  ) => {
-    const run = building.then(() =>
-      build(view, background, onIdle, indexReleases)
-    )
-    building = run.catch(() => {})
-    return run
+  ): Promise<boolean> => {
+    const turn = newBuildTurn()
+    await turn.take()
+    try {
+      return await build(view, background, onIdle, indexReleases, turn)
+    } finally {
+      turn.drop()
+    }
   }
 
   const failRelease = (demand: ReleaseDemand | undefined) => {
@@ -2322,7 +2378,7 @@ export const createMessageTail = (
               )
               if (bytes !== undefined) {
                 if (bytes.byteLength > 16 * 1024) {
-                  decoder ??= createMessageTailSaver()
+                  decoder ??= startSaver()
                   entry = await decoder.decode<SharedEntry>(bytes, pause, away)
                 } else {
                   await pause()
@@ -2350,7 +2406,10 @@ export const createMessageTail = (
         }
         return { entries, older, newer }
       } finally {
-        await decoder?.close()
+        if (decoder !== undefined) {
+          liveSavers.delete(decoder)
+          await decoder.close()
+        }
       }
     })
     return reading
@@ -2670,7 +2729,9 @@ export const createMessageTail = (
       cleanups.clear()
       const finished = jobs.close()
       backgroundWork?.close()
-      await activeSaver?.close()
+      // Cancel every saver before waiting on the jobs: a job mid-encode waits on its
+      // worker, and only closing the worker lets it finish.
+      await Promise.allSettled([...liveSavers].map(saver => saver.close()))
       await finished
       await Promise.allSettled([...preparing.values(), ...copying.values()])
     },
