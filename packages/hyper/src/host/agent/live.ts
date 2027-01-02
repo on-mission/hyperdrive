@@ -603,6 +603,9 @@ export const createAgentRunner = ({
     const save = async (): Promise<Failed | null> => {
       let store = DurableSessionStore.open<JsonValue>(directory, openOptions)
       try {
+        store.finishHandoffDelivery(handoff =>
+          handoffDelivered(files, sessionId, handoff)
+        )
         const { savedSeq } = store.state()
         if (durableSeq === null || durableSeq <= (savedSeq ?? -1)) return null
         if (store.pendingHistoryRepairs().includes('grok-finished-tools')) {

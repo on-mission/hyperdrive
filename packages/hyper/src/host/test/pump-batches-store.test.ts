@@ -8,7 +8,9 @@ import { expect, onTestFinished, test } from 'vitest'
 import type { JsonValue } from '../../events/values.js'
 import { incarnation, sessionId } from '../../test/fake-keeper.js'
 import { fixtureDefinition } from '../../test/fake-provider.js'
-import { DurableSessionStore } from '../session-store.js'
+import { handoffDelivered } from '../files/pending-handoff.js'
+import { createSessionFiles } from '../files/session-files.js'
+import { DurableSessionStore, type ReplacementPlan } from '../session-store.js'
 import { keeperWith, runCatchUp } from './pump-batches-rows.js'
 
 const fixture = fileURLToPath(
@@ -118,4 +120,80 @@ test.each([
   expect(new Set([...beforeKeys, ...after.saved]).size).toBe(
     beforeKeys.length + after.saved.length
   )
+}, 60_000)
+
+test('handoff delivery survives a kill between the session commit and replacement index update', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'hyper-handoff-'))
+  onTestFinished(() => rmSync(root, { recursive: true, force: true }))
+  const files = createSessionFiles({ sessionsRoot: root })
+  const definition = fixtureDefinition(
+    sessionId,
+    incarnation,
+    {},
+    { hash: '', tools: [] }
+  )
+  const directory = files.incarnation(sessionId, incarnation)
+  const plan: ReplacementPlan = {
+    input: {
+      sessionId,
+      operationId: 'handoff',
+      expected: { incarnation, historyRevision: 0 },
+      mode: { kind: 'fresh' },
+      historyChange: null,
+      firstPrompt: { text: 'carried work' }
+    },
+    definition,
+    result: {
+      from: incarnation,
+      to: incarnation,
+      status: 'confirmed',
+      firstPrompt: 'pending'
+    },
+    step: 'committed'
+  }
+  const index = DurableSessionStore.create(files.root(sessionId), definition)
+  index.saveReplacement(plan)
+  index.close()
+  const store = DurableSessionStore.create<JsonValue>(directory, definition)
+  store.loadLegacyHandoff(plan)
+  store.close()
+
+  const child = fork(fixture, [directory, '1', 'handoff'], {
+    execArgv: [],
+    stdio: ['ignore', 'ignore', 'inherit', 'ipc']
+  })
+  child.on('message', message => {
+    if ((message as { type?: string }).type === 'kill-point')
+      child.kill('SIGKILL')
+  })
+  const [code, signal] = await once(child, 'exit')
+  expect(signal ?? code).toBe('SIGKILL')
+
+  const reopened = DurableSessionStore.open<JsonValue>(directory)
+  try {
+    expect(reopened.state().pendingHandoff).toBeNull()
+    expect(reopened.hasCompletedTurn('one')).toBe(true)
+    const indexStatus = () =>
+      files.withIndex(
+        sessionId,
+        index => index.replacements()[0]?.result.firstPrompt
+      )
+    expect(indexStatus()).toBe('pending')
+    const deliver = (handoff: Parameters<typeof handoffDelivered>[2]) =>
+      handoffDelivered(files, sessionId, handoff)
+    // A failure after the index write also leaves a retryable marker.
+    expect(() =>
+      reopened.finishHandoffDelivery(handoff => {
+        deliver(handoff)
+        throw new Error('interrupted after index write')
+      })
+    ).toThrow('interrupted after index write')
+    expect(indexStatus()).toBeUndefined()
+    expect(reopened.state().deliveredHandoff).toBeDefined()
+    reopened.finishHandoffDelivery(deliver)
+    expect(reopened.state().deliveredHandoff).toBeUndefined()
+    expect(indexStatus()).toBeUndefined()
+  } finally {
+    reopened.close()
+  }
 }, 60_000)

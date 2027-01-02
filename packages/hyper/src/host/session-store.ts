@@ -465,6 +465,7 @@ export type PendingHandoff = {
 type SavedState<Body extends JsonValue> = {
   readonly savedSeq: Seq | null
   readonly pendingHandoff?: PendingHandoff | null
+  readonly deliveredHandoff?: PendingHandoff
   readonly retriedPrompt?: string
   readonly stopped?: boolean
   readonly restart?: RestartPlan
@@ -1044,7 +1045,7 @@ export class DurableSessionStore<Body extends JsonValue> {
   ): void {
     this.db.exec('BEGIN IMMEDIATE')
     try {
-      const { pendingHandoff } = this.state()
+      const { pendingHandoff, deliveredHandoff } = this.state()
       const resume = this.snapshotState().resume
       this.db
         .prepare('UPDATE bindings SET archived_resume = ? WHERE id = ?')
@@ -1130,6 +1131,7 @@ export class DurableSessionStore<Body extends JsonValue> {
       this.saveState({
         ...initial,
         ...(pendingHandoff === undefined ? {} : { pendingHandoff }),
+        ...(deliveredHandoff === undefined ? {} : { deliveredHandoff }),
         restart: plan,
         ...(plan.retryUnstartedPrompt === undefined
           ? {}
@@ -2060,6 +2062,16 @@ export class DurableSessionStore<Body extends JsonValue> {
         'revision'
       ] ?? 0
     )
+  }
+
+  finishHandoffDelivery(deliver: (handoff: PendingHandoff) => void): void {
+    const { deliveredHandoff } = this.state()
+    if (deliveredHandoff === undefined) return
+    deliver(deliveredHandoff)
+    this.transaction(() => {
+      const { deliveredHandoff: _delivered, ...state } = this.state()
+      this.saveState(state)
+    })
   }
 
   loadLegacyHandoff(plan: ReplacementPlan): void {
@@ -4304,7 +4316,11 @@ export class DurableSessionStore<Body extends JsonValue> {
             (row !== undefined &&
               unpack<CommandEntry>(row).carriesHandoff === true)
           ) {
-            this.saveState({ ...state, pendingHandoff: null })
+            this.saveState({
+              ...state,
+              pendingHandoff: null,
+              deliveredHandoff: state.pendingHandoff
+            })
             break
           }
         }

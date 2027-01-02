@@ -22,7 +22,7 @@ const { keeperWith, runCatchUp } = await import('./pump-batches-rows.js')
 const [directory, killAt, phase, settled] = process.argv.slice(2) as [
   string,
   string,
-  'before' | 'after',
+  'before' | 'after' | 'handoff',
   'settled' | 'unsettled'
 ]
 const store = DurableSessionStore.open<never>(directory)
@@ -36,6 +36,31 @@ const stopAtKillPoint = async (at: number): Promise<never> => {
     process.send?.({ type: 'kill-point', at }, () => resolve())
   )
   return new Promise<never>(() => {})
+}
+
+if (phase === 'handoff') {
+  await store.commit({
+    savedSeq: 0,
+    activeTurnId: null,
+    starts: [{ turnId: 'one', commandId: 'replacement/handoff' }],
+    display: [
+      {
+        type: 'event',
+        vendorItemId: 'one.completed',
+        key: 'one.completed' as never,
+        event: {
+          type: 'turn.completed',
+          turnId: 'one',
+          outcome: 'completed',
+          at: 0
+        }
+      }
+    ],
+    raw: [],
+    ends: [],
+    resume: undefined
+  })
+  await stopAtKillPoint(1)
 }
 
 let batches = 0

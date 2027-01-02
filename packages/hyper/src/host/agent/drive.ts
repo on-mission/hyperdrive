@@ -68,6 +68,7 @@ export const drive = async (
   } finally {
     endIdentify?.()
   }
+  store.finishHandoffDelivery(onHandoffDelivered)
   const recoverPromptStarts = (state: unknown) => {
     for (const { commandId, turnId } of agent.recoveredPromptStarts?.(state) ??
       []) {
@@ -169,8 +170,6 @@ export const drive = async (
       },
       async commit(batch, harnessAdvanced) {
         const completed = batch.completedTurns ?? []
-        const pending =
-          completed.length > 0 ? store.state().pendingHandoff : undefined
         const unconfirmedSteers = live.steers.unconfirmedAt(completed)
         const { sessionId, incarnation } = store.definition
         const timing = storeWork(
@@ -191,8 +190,7 @@ export const drive = async (
           finishActivity?.()
           timing?.finish(undefined, undefined, store)
         }
-        if (pending != null && store.state().pendingHandoff === null)
-          onHandoffDelivered(pending)
+        store.finishHandoffDelivery(onHandoffDelivered)
         await effects.commit(batch, harnessAdvanced)
         recoverPromptStarts(live.foldState)
         // A steer written just after its turn ended starts a turn of its own.
