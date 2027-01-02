@@ -115,6 +115,9 @@ const run = async (
       closeRequest: vi.fn(),
       unknownWrite: vi.fn()
     } as never,
+    onReady: () => {
+      controller.abort()
+    },
     signal: controller.signal
   })
   return { result, controller }
@@ -122,9 +125,7 @@ const run = async (
 
 // Runs a catch-up until its final commit is saved, then stops it.
 const catchUp = async (keeper: FakeKeeper, into: Run, persisted: Persisted) => {
-  const { result, controller } = await run(keeper, into, persisted)
-  await vi.waitFor(() => expect(into.commits.length).toBeGreaterThan(0))
-  controller.abort()
+  const { result } = await run(keeper, into, persisted)
   await result
 }
 
@@ -152,15 +153,18 @@ test('catch-up saves in batches that settle nothing, and one final commit settle
   expect(new Set(keys).size).toBe(keys.length)
 })
 
-test('no batch is saved past a turn end that waits to settle; the final commit settles it once', async () => {
+test('a turn end settles in a catch-up commit before later history batches', async () => {
   const keeper = new FakeKeeper()
   for (const row of rows(3000, 5)) keeper.inbound(row)
   const got = emptyRun()
   await catchUp(keeper, got, freshStore())
-  // The turn ended at row 5, and its end is settled only by the final commit.
-  expect(got.batches).toEqual([])
-  expect(got.commits).toHaveLength(1)
-  expect(got.commits[0]!.completedTurns).toEqual(['one'])
+  expect(got.batches.length).toBeGreaterThan(0)
+  expect(got.commits[0]?.completedTurns).toEqual(['one'])
+  expect(got.commits[0]?.ends).toHaveLength(1)
+  expect(got.batches[0]?.savedSeq).toBeGreaterThan(got.commits[0]!.savedSeq)
+  expect(got.commits.flatMap(batch => batch.completedTurns ?? [])).toEqual([
+    'one'
+  ])
   expect(got.settlements).toEqual([])
 })
 
@@ -194,7 +198,7 @@ test('a crash in the middle of a batched catch-up resumes from the last batch wi
   expect([...keys].sort()).toEqual([...wholeKeys].sort())
 })
 
-test('a turn completion that is not settled stops batching, and nothing is saved before it', async () => {
+test('a completion with settled false uses the live commit before later history batches', async () => {
   // Output, then a turn that ends while its background work goes on, then more output.
   const keeper = new FakeKeeper()
   keeper.inbound(line({ type: 'start', turn: 'one' }))
@@ -202,19 +206,22 @@ test('a turn completion that is not settled stops batching, and nothing is saved
     keeper.inbound(line({ type: 'event', item: `item-${i}`, text }))
   keeper.inbound(line({ type: 'end', turn: 'one' }))
   keeper.inbound(completion())
-  // More than a batch of rows after the completion: a batch cut would land here
-  // on code that does not hold batches for a completion.
+  // More than a batch of rows after the completion.
   for (let i = 0; i < 1500; i++)
     keeper.inbound(line({ type: 'event', item: `late-${i}`, text }))
   const got = emptyRun()
   await catchUp(keeper, got, freshStore())
-  // Batches come from the output before the completion, never with it.
-  expect(got.batches.length).toBeGreaterThanOrEqual(3)
+  // There are history-only batches on both sides of the full commit.
+  expect(got.batches.length).toBeGreaterThanOrEqual(4)
   for (const batch of got.batches)
     expect(
       batch.display.some(event => event.event.type === 'turn.completed')
     ).toBe(false)
-  expect(got.commits).toHaveLength(1)
-  expect(got.commits[0]!.completedTurns).toEqual(['one'])
+  expect(got.commits[0]?.completedTurns).toEqual(['one'])
+  expect(got.commits[0]?.ends).toEqual([])
+  expect(got.commits.flatMap(batch => batch.completedTurns ?? [])).toEqual([
+    'one'
+  ])
+  expect(got.batches.at(-1)?.savedSeq).toBeGreaterThan(got.commits[0]!.savedSeq)
   expect(got.settlements).toEqual([])
 })
