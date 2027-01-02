@@ -3972,7 +3972,8 @@ export class DurableSessionStore<Body extends JsonValue> {
     raw: HistoryRaw,
     maxBytes: number,
     bindings?: ReturnType<DurableSessionStore<Body>['savedBindings']>,
-    maxRawBytes?: number
+    maxRawBytes?: number,
+    onDecoded?: (rows: number, bytes: number) => void
   ): HistoryPart<Body> {
     return this.takeRows(
       this.historyRows(
@@ -3983,7 +3984,8 @@ export class DurableSessionStore<Body extends JsonValue> {
       raw,
       maxBytes,
       bindings,
-      maxRawBytes
+      maxRawBytes,
+      onDecoded
     )
   }
 
@@ -4014,7 +4016,8 @@ export class DurableSessionStore<Body extends JsonValue> {
     raw: HistoryRaw,
     maxBytes: number,
     bindings?: ReturnType<DurableSessionStore<Body>['savedBindings']>,
-    maxRawBytes?: number
+    maxRawBytes?: number,
+    onDecoded?: (rows: number, bytes: number) => void
   ): HistoryPart<Body> {
     const entries: HistoryEntry<Body>[] = []
     let bytes = 0
@@ -4027,12 +4030,16 @@ export class DurableSessionStore<Body extends JsonValue> {
       },
       maxRawBytes
     )
-    for (const entry of read) {
-      entries.push(entry)
-      const full = bytes >= maxBytes || entry.releaseBytes?.largeRaw === true
-      if (full && entry.cursor.entry !== last) return { entries, more: true }
+    try {
+      for (const entry of read) {
+        entries.push(entry)
+        const full = bytes >= maxBytes || entry.releaseBytes?.largeRaw === true
+        if (full && entry.cursor.entry !== last) return { entries, more: true }
+      }
+      return { entries, more: false }
+    } finally {
+      onDecoded?.(entries.length, bytes)
     }
-    return { entries, more: false }
   }
 
   /**

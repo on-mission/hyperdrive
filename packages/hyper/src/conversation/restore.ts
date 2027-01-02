@@ -305,6 +305,7 @@ const indexedRestore = async (
   budget: ReturnType<typeof sliceWork>,
   miss: (reason: string) => undefined,
   indexed: (path: 'exact' | 'overlay') => void,
+  coverage: (published: number | null, proof: number | null) => void,
   signal?: AbortSignal,
   repair?: () => void
 ) => {
@@ -315,7 +316,8 @@ const indexedRestore = async (
       name: nameHandoffModel,
       ...(signal === undefined ? {} : { signal })
     },
-    miss
+    miss,
+    coverage
   ).catch(error => {
     at.check()
     signal?.throwIfAborted()
@@ -376,7 +378,11 @@ const indexedRestore = async (
     return undefined
   })
   if (window === undefined) {
-    if (windowMiss !== 'overlay-window-budget') repair?.()
+    if (
+      windowMiss !== 'overlay-window-budget' &&
+      windowMiss !== 'overlay-window-checkpoint-missing'
+    )
+      repair?.()
     return miss(windowMiss ?? 'window-unavailable')
   }
   if (
@@ -723,6 +729,9 @@ export const restoreTo = async (
     if (indexed !== undefined) {
       let rebuild = false
       let rowsDecoded = 0
+      let bytesDecoded = 0
+      let publishedCursor: number | null = null
+      let restoreProofCursor: number | null = null
       let reason = 'none'
       let path: string = 'none'
       const diagnostic = options.diagnostic
@@ -731,11 +740,17 @@ export const restoreTo = async (
           ? indexed
           : {
               ...indexed,
-              *historyPages(...args: Parameters<typeof indexed.historyPages>) {
-                for (const page of indexed.historyPages(...args)) {
-                  rowsDecoded += page.length
-                  yield page
-                }
+              historyPages(
+                view: Parameters<typeof indexed.historyPages>[0],
+                options?: Parameters<typeof indexed.historyPages>[1]
+              ) {
+                return indexed.historyPages(view, {
+                  ...options,
+                  onDecoded(rows, bytes) {
+                    rowsDecoded += rows
+                    bytesDecoded += bytes
+                  }
+                })
               }
             }
       const bounded = await measureChangeAsync(
@@ -754,12 +769,17 @@ export const restoreTo = async (
             used => {
               path = used
             },
+            (published, proof) => {
+              publishedCursor = published
+              restoreProofCursor = proof
+            },
             options.signal,
             () => {
               rebuild = true
             }
           ),
-        () => `indexPath=${path} rowsDecoded=${rowsDecoded} indexMiss=${reason}`
+        () =>
+          `indexPath=${path} publishedCursor=${publishedCursor} restoreProofCursor=${restoreProofCursor} rowsDecoded=${rowsDecoded} bytesDecoded=${bytesDecoded} indexMiss=${reason}`
       )
       if (bounded !== undefined) {
         if (path === 'overlay') options.requestTurnIndex?.(sessionId)

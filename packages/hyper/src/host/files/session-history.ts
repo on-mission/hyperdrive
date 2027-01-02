@@ -915,9 +915,11 @@ export const createSessionHistory = (
       rowsPerPage?: number
       parts?: boolean
       maxRawBytes?: number
+      onDecoded?: (rows: number, bytes: number) => void
     } = {}
   ): Generator<HistoryPage> {
-    const { after, parts = false } = options
+    const { after, onDecoded } = options
+    const parts = options.parts === true || onDecoded !== undefined
     const raw = options.raw ?? true
     const rowsPerPage = options.rowsPerPage ?? pageRows
     const limit = view.through ?? Infinity
@@ -988,7 +990,8 @@ export const createSessionHistory = (
                   raw,
                   partBytes,
                   segment.bindings,
-                  options.maxRawBytes
+                  options.maxRawBytes,
+                  onDecoded
                 )
               : {
                   entries: store.historyRange(from, to, raw, segment.bindings),

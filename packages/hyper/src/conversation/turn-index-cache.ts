@@ -397,7 +397,8 @@ export const restoreTurnIndex = async (
   host: Host,
   at: SnapshotRead,
   options: { name: Names; signal?: AbortSignal },
-  miss: (reason: string) => undefined
+  miss: (reason: string) => undefined,
+  coverage: (published: number | null, proof: number | null) => void
 ): Promise<
   | {
       head: RestoreTurnIndexHead
@@ -408,40 +409,37 @@ export const restoreTurnIndex = async (
 > => {
   const { view } = at
   const head = cachedRow(() => asHead(host.readTurnIndexRow(view.sessionId, 0)))
+  const progress = cachedRow(() =>
+    host.readRestoreIdsProgress?.(view.sessionId)
+  )
+  const proofThrough =
+    isObject(progress) &&
+    progress['logic'] === TURN_INDEX_LOGIC &&
+    progress['epoch'] === view.epoch &&
+    typeof progress['cursor'] === 'number' &&
+    Number.isSafeInteger(progress['cursor']) &&
+    progress['cursor'] >= 0 &&
+    progress['cursor'] <= view.historyRevision
+      ? progress['cursor']
+      : null
+  coverage(head?.cursor ?? null, proofThrough)
   if (head === undefined) return miss('head-missing-or-unreadable')
   if (head.epoch !== view.epoch) return miss('head-epoch-mismatch')
   if (head.model !== modelOf(view)) return miss('head-model-mismatch')
   if (!hasRestoreMetadata(head)) return miss('head-restore-metadata-missing')
   const segments = segmentsOf(view)
   if (!prefixOf(head.segments, segments)) return miss('head-chain-mismatch')
-  const progress =
-    head.restoreIdPositions === 'history-rows'
-      ? undefined
-      : cachedRow(() => host.readRestoreIdsProgress?.(view.sessionId))
-  const proofThrough =
-    head.restoreIdPositions === 'history-rows'
-      ? head.cursor
-      : isObject(progress) &&
-          progress['logic'] === TURN_INDEX_LOGIC &&
-          progress['epoch'] === view.epoch &&
-          typeof progress['cursor'] === 'number' &&
-          Number.isSafeInteger(progress['cursor']) &&
-          progress['cursor'] >= 0
-        ? progress['cursor']
-        : null
-
   const ready = (candidate: TurnIndexHead, overlay: boolean) =>
     hasRestoreMetadata(candidate)
       ? { head: candidate, proofThrough, overlay }
       : miss('overlay-restore-metadata-missing')
 
-  if (proofThrough === null && view.historyRevision > maxRestoreOverlayRows)
-    return miss('prefix-id-proof-missing')
   if (same(head.segments, segments)) return ready(head, false)
   if (head.segments.length !== segments.length)
     return miss('overlay-crosses-promotion')
   if (
     head.cursor === null ||
+    head.cursor <= 0 ||
     head.cursor > view.historyRevision ||
     view.historyRevision - head.cursor > maxRestoreOverlayRows
   )
@@ -1450,13 +1448,12 @@ export const readTurnWindow = async (
       head.checkpoints.some(candidate => candidate.position <= from)
     )
       return options.restoreMiss?.('prefix-id-proof-incomplete')
-    if (
-      options.maxRestoreRows !== undefined &&
-      (checkpoint?.cursor == null
-        ? view.historyRevision > maxRestoreOverlayRows
-        : view.historyRevision - checkpoint.cursor > options.maxRestoreRows)
-    )
-      return options.restoreMiss?.('overlay-window-budget')
+    if (options.maxRestoreRows !== undefined) {
+      if (checkpoint?.cursor == null || checkpoint.cursor <= 0)
+        return options.restoreMiss?.('overlay-window-checkpoint-missing')
+      if (view.historyRevision - checkpoint.cursor > options.maxRestoreRows)
+        return options.restoreMiss?.('overlay-window-budget')
+    }
     const readCheckpoint = (key: number) =>
       asCheckpoint(host.readTurnIndexRow(id, key))
     const row =

@@ -140,7 +140,11 @@ const fakeHost = (
     }),
     *historyPages(view, options) {
       const from = options?.after?.entry ?? 0
-      for (let i = from; i < view.historyRevision; i++) yield [history[i]!]
+      for (let i = from; i < view.historyRevision; i++) {
+        const row = history[i]!
+        options?.onDecoded?.(1, serialize(row).byteLength)
+        yield [row]
+      }
     },
     readTurnIndexRow: (_id, row) => structuredClone(table.get(row)),
     saveTurnIndex: (_id, rows, fresh) => {
@@ -627,10 +631,12 @@ test.each([
   const pages = host.historyPages
   const offsets: number[] = []
   let decoded = 0
+  let decodedBytes = 0
   host.historyPages = function* (view, options) {
     offsets.push(options?.after?.entry ?? 0)
     for (const page of pages(view, options)) {
       decoded += page.length
+      for (const row of page) decodedBytes += serialize(row).byteLength
       yield page
     }
   }
@@ -653,11 +659,12 @@ test.each([
     point: { kind: 'through-turn', turnId: `vendor-${previous}` }
   })
   expect(phases.get('read-restore-window')).toEqual(
-    `indexPath=${refreshed ? 'exact' : 'overlay'} rowsDecoded=${decoded} indexMiss=none`
+    `indexPath=${refreshed ? 'exact' : 'overlay'} publishedCursor=${previous + (refreshed ? 8 : 0)} restoreProofCursor=${previous} rowsDecoded=${decoded} bytesDecoded=${decodedBytes} indexMiss=none`
   )
   expect(phases.has('read-project-history')).toBe(false)
   expect(offsets.every(offset => offset >= previous - 16)).toBe(true)
   expect(decoded).toBeGreaterThan(0)
+  expect(decodedBytes).toBeGreaterThan(decoded)
   expect(decoded).toBeLessThanOrEqual(32)
   expect(publish).not.toHaveBeenCalled()
   expect(repair).toHaveBeenCalledTimes(refreshed ? 0 : 1)
@@ -690,9 +697,40 @@ test('an over-budget restore overlay falls back before decoding a suffix row', a
     8 * 1024 * 1024
   )
   expect(phases.get('read-restore-window')).toBe(
-    'indexPath=none rowsDecoded=0 indexMiss=overlay-active-display-budget'
+    'indexPath=none publishedCursor=1 restoreProofCursor=1 rowsDecoded=0 bytesDecoded=0 indexMiss=overlay-active-display-budget'
   )
   expect(phases.has('read-project-history')).toBe(true)
+})
+
+test('a stale restore window with no checkpoint never reads from row zero', async () => {
+  const fake = fakeHost(true)
+  const host = fake.open()
+  await extendTurnIndex(host, sessionId, {
+    name: (_provider, model) => unreadModelName(model),
+    repairRestoreIndex: true
+  })
+  fake.appendHistory({
+    entries: turns(['one', 'two', 'three']).slice(8) as JsonValue[]
+  })
+  const pages = vi.spyOn(host, 'historyPages')
+  const phases = new Map<string, string | undefined>()
+  await restoreTo(
+    host,
+    { ...input, at: { turnId: TurnId.nth(3) } },
+    {
+      diagnostic: phase => (_status, _error, detail) => {
+        phases.set(phase, detail)
+      }
+    }
+  )
+  expect(phases.get('read-restore-window')).toContain(
+    'indexMiss=overlay-window-checkpoint-missing'
+  )
+  expect(phases.has('read-project-history')).toBe(true)
+  expect(pages.mock.calls.map(([, options]) => options?.after?.entry)).toEqual([
+    1,
+    undefined
+  ])
 })
 
 test('a cold restore names the index miss and counts no indexed rows', async () => {
@@ -703,7 +741,7 @@ test('a cold restore names the index miss and counts no indexed rows', async () 
     }
   })
   expect(phases.get('read-restore-window')).toBe(
-    'indexPath=none rowsDecoded=0 indexMiss=head-missing-or-unreadable'
+    'indexPath=none publishedCursor=null restoreProofCursor=null rowsDecoded=0 bytesDecoded=0 indexMiss=head-missing-or-unreadable'
   )
   expect(phases.has('read-project-history')).toBe(true)
 })
