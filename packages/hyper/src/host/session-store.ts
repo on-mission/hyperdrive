@@ -464,6 +464,7 @@ export type PendingHandoff = {
 
 type SavedState<Body extends JsonValue> = {
   readonly savedSeq: Seq | null
+  readonly receiptCheckpoint?: PumpStore['receiptCheckpoint']
   readonly pendingHandoff?: PendingHandoff | null
   readonly deliveredHandoff?: PendingHandoff
   readonly retriedPrompt?: string
@@ -1187,6 +1188,9 @@ export class DurableSessionStore<Body extends JsonValue> {
       replayFrom: state.settled.at(-1)?.replayFrom ?? { seq: 0, byteOffset: 0 },
       ...(previousReplayFrom === undefined ? {} : { previousReplayFrom }),
       activeTurnId: state.activeTurnId,
+      ...(state.receiptCheckpoint === undefined
+        ? {}
+        : { receiptCheckpoint: state.receiptCheckpoint }),
       shownKeys: {
         has: id => shown.get(id, incarnation, position) !== undefined
       },
@@ -1409,7 +1413,18 @@ export class DurableSessionStore<Body extends JsonValue> {
     return this.keeperLookup('turn-completed', turnId, after) !== undefined
   }
 
-  hasCompletedTurn(turnId: string): boolean {
+  hasCompletedTurn(turnId: string, before?: Seq): boolean {
+    if (before !== undefined) {
+      return (
+        this.db
+          .prepare(`
+        SELECT 1 FROM history_lookup JOIN history USING (position)
+        WHERE kind = 'turn-completed' AND id = ? AND history_lookup.binding = ?
+          AND seq < ? LIMIT 1
+      `)
+          .get(turnId, this.definition.incarnation, before) !== undefined
+      )
+    }
     return (
       this.db
         .prepare(
@@ -3543,7 +3558,7 @@ export class DurableSessionStore<Body extends JsonValue> {
     )
   }
 
-  recordSteer(id: string, outcome: SteerOutcome): void {
+  recordSteer(id: string, outcome: SteerOutcome): boolean {
     const commands = table<CommandEntry>(
       this.db,
       'commands',
@@ -3552,11 +3567,12 @@ export class DurableSessionStore<Body extends JsonValue> {
     )
     const entry = commands.get(id)
     if (entry?.command.type !== 'steer' || entry.result?.steer !== undefined)
-      return
+      return false
     this.writeCommandEntry(id, {
       ...entry,
       result: { delivery: 'written', ...entry.result, steer: outcome }
     })
+    return true
   }
 
   acceptedSteerTurn(id: string): string | null | undefined {
@@ -4128,7 +4144,7 @@ export class DurableSessionStore<Body extends JsonValue> {
     withHostTools?: (body: JsonValue, tools: DeclaredToolSet) => JsonValue,
     timing?: StoreWork
   ): Promise<void> {
-    const { unconfirmedSteers = [], ...batch } = input
+    const { unconfirmedSteers = [], receiptCheckpoint, ...batch } = input
     const slice = timing?.start()
     if (timing !== undefined) this.sampleWrite()
     let began = false
@@ -4198,6 +4214,7 @@ export class DurableSessionStore<Body extends JsonValue> {
           ? { restart }
           : {}),
         savedSeq: batch.savedSeq,
+        ...(receiptCheckpoint === undefined ? {} : { receiptCheckpoint }),
         activeTurnId: batch.activeTurnId,
         settled,
         resume: batch.resume ?? current.resume,

@@ -260,7 +260,7 @@ export const createAgentRunner = ({
       forkSupport: forkSupportFor(provider),
       prompts: createOpenPrompts(prompts),
       steers: createOpenSteers({
-        hasCompletedTurn: id => store.hasCompletedTurn(id),
+        hasCompletedTurn: (id, before) => store.hasCompletedTurn(id, before),
         mayStaySilent: provider.agent.steerMayStaySilent === true
       }),
       stopWaiters: new Set(),

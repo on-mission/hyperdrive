@@ -190,8 +190,10 @@ export const drive = async (
           finishActivity?.()
           timing?.finish(undefined, undefined, store)
         }
-        store.finishHandoffDelivery(onHandoffDelivered)
-        await effects.commit(batch, harnessAdvanced)
+        if (completed.length > 0)
+          store.finishHandoffDelivery(onHandoffDelivered)
+        const { receiptCheckpoint: _receiptCheckpoint, ...published } = batch
+        await effects.commit(published, harnessAdvanced)
         recoverPromptStarts(live.foldState)
         // A steer written just after its turn ended starts a turn of its own.
         for (const { commandId, turnId } of batch.starts ?? []) {
