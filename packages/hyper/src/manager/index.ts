@@ -2795,6 +2795,8 @@ const openSessionManager = async (
     // A thrown attach still reports. The success path reports once the
     // manager is about to be returned, after the opening session pass.
     if (!startupAttachFinished) {
+      // The manager never opens, so its background counts stop here.
+      background?.close()
       await cancelStartupRecovery()
       reportStartup()
     }

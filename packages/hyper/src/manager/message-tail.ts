@@ -713,8 +713,11 @@ export const createMessageTail = (
       indexReleases ? 'typed-coverage' : 'index',
       view.sessionId
     )
+    // Without counting there is nothing to finish: the build's own promise is kept.
+    if (job === undefined)
+      return buildFolds(view, background, onIdle, indexReleases, undefined)
     return buildFolds(view, background, onIdle, indexReleases, job).finally(
-      () => job?.finish()
+      () => job.finish()
     )
   }
 

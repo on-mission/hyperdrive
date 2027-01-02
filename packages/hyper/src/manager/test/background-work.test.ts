@@ -1,4 +1,4 @@
-import { expect, onTestFinished, test } from 'vitest'
+import { afterEach, expect, onTestFinished, test, vi } from 'vitest'
 import { createBackgroundWork } from '../background-work.js'
 
 // A clock and a CPU counter the test moves by hand.
@@ -109,4 +109,49 @@ test('the window names the heaviest session by CPU, across its jobs', () => {
   run('session-light', 45)
   work.flush()
   expect(lines[0]).toContain('topSession=session-light topSessionCpuMs=55.0)')
+})
+
+test("CPU after a pause is not the job's, and neither is a job finished while paused", () => {
+  const { clock, lines, work } = fake()
+  const job = work.begin('derived-copy', 'session-d')
+  clock.cpu += 5
+  job.pause()
+  // Unrelated host work while the job waits on the disk.
+  clock.cpu += 100
+  job.finish()
+  work.flush()
+  expect(lines[0]).toContain('derived-copy(finished=1 wallMs=0.0 cpuMs=5.0 ')
+})
+
+test('CPU counts again from a resume, and only from there', () => {
+  const { clock, lines, work } = fake()
+  const job = work.begin('index', 'session-e')
+  clock.cpu += 3
+  job.pause()
+  clock.cpu += 100
+  job.resume()
+  clock.cpu += 7
+  job.finish()
+  work.flush()
+  expect(lines[0]).toContain('index(finished=1 wallMs=0.0 cpuMs=10.0 ')
+})
+
+test('closing stops the window timer and drops what was counted', () => {
+  vi.useFakeTimers()
+  afterEach(() => vi.useRealTimers())
+  const lines: string[] = []
+  const work = createBackgroundWork({
+    report: line => lines.push(line),
+    windowMs: 1_000
+  })
+  work.record('startup-fold', { wallMs: 1 })
+  vi.advanceTimersByTime(1_000)
+  expect(lines).toHaveLength(1)
+  work.record('startup-fold', { wallMs: 1 })
+  // Close reports the partial window, then nothing more is counted or reported.
+  work.close()
+  expect(lines).toHaveLength(2)
+  vi.advanceTimersByTime(10_000)
+  expect(lines).toHaveLength(2)
+  vi.useRealTimers()
 })

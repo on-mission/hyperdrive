@@ -162,18 +162,23 @@ export const createBackgroundWork = ({
     },
     begin(kind: BackgroundKind, sessionId?: string): BackgroundJob {
       const began = now()
-      let mark = cpu()
+      // The CPU since `mark` is this job's, and only while it is active: a pause
+      // or a finish ends the count, so work outside the job is never in it.
+      let mark: number | undefined = cpu()
       let cpuMs = 0
+      const settle = () => {
+        if (mark !== undefined) cpuMs += cpu() - mark
+        mark = undefined
+      }
       let rows = 0
       let bytes = 0
       let yielded = 0
       let paused = 0
       let done = false
       return {
-        pause() {
-          cpuMs += cpu() - mark
-        },
+        pause: settle,
         resume() {
+          settle()
           mark = cpu()
         },
         rows(count) {
@@ -191,7 +196,7 @@ export const createBackgroundWork = ({
         finish() {
           if (done) return
           done = true
-          cpuMs += cpu() - mark
+          settle()
           add(kind, sessionId, {
             wallMs: now() - began,
             cpuMs,
@@ -232,10 +237,12 @@ export const createBackgroundWork = ({
       )
       for (const kind of backgroundKinds) totals[kind] = empty()
     },
-    /** Stops the window timer. The last window is not reported. */
+    /** Reports the last partial window, then stops the timer and drops the counts. */
     close(): void {
+      work.flush()
       if (timer !== undefined) clearInterval(timer)
       timer = undefined
+      for (const kind of backgroundKinds) totals[kind] = empty()
     }
   }
   // The timer never keeps the process alive.

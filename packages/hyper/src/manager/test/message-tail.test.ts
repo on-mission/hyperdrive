@@ -5503,8 +5503,8 @@ test('an index build is counted in the window it ran in', async () => {
     background
   )
   await tail.read(view(), 5, {})
+  // Closing reports the last partial window, with the build in it.
   await tail.close()
-  background.flush()
   expect(lines.join('\n')).toMatch(
     /index\(finished=[1-9]\d* wallMs=[\d.]+ cpuMs=[\d.]+ rows=[1-9]\d* bytes=[1-9]\d* /
   )
