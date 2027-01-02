@@ -566,7 +566,12 @@ export const pump = async <
     const checkpointable = new Set<OpId>()
     const recoverableToolChanges = new Set(
       savedCommands
-        .filter(entry => entry.command.type === 'set-host-tools')
+        .filter(
+          entry =>
+            entry.command.type === 'set-host-tools' &&
+            (entry.result?.delivery === 'written' ||
+              entry.result?.delivery === 'unknown')
+        )
         .map(entry => entry.id)
     )
     // A saved prompt is not an instruction to submit it on open. Replay
@@ -1875,9 +1880,13 @@ export const pump = async <
         if (
           entry.unsubmitted !== true &&
           (!checkpointOnly ||
-            entry.writes.some((action, i) =>
-              receiptSeqs.has(actionId(entry, i, action))
-            )) &&
+            // Keep the original host-tool receipt in the checkpoint until
+            // command recovery reads it. A saved result would make a fresh
+            // attach eligible to resend while the provider report is pending.
+            (entry.command.type !== 'set-host-tools' &&
+              entry.writes.some((action, i) =>
+                receiptSeqs.has(actionId(entry, i, action))
+              ))) &&
           (entry.result === undefined || entry.result.delivery === 'queued') &&
           entry.writes.every((action, i) => {
             const id = actionId(entry, i, action)

@@ -47,6 +47,15 @@ export const driveRecord = async (seed?: DurableSessionStore<JsonValue>) => {
       })
       keeper.completeNext('written')
     }
+    if (index === 2) {
+      await write({
+        id: 'host-tools',
+        command: { type: 'set-host-tools', tools: { hash: 'new', tools: [] } },
+        owningTurnId: null,
+        writes: [encoded]
+      })
+      // The provider has accepted the write but has yet to report its tools.
+    }
     const promptId = `prompt-${turnId}`
     await write({
       id: promptId,

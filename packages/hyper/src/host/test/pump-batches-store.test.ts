@@ -319,6 +319,7 @@ const resumeDrive = async (
       notices,
       state: store.state(),
       splitReceipt: (await store.ledger.getCommand('split-command'))?.result,
+      hostToolsReceipt: (await store.ledger.getCommand('host-tools'))?.result,
       unknownSteer: (await store.ledger.getCommand('unknown-steer'))?.result,
       commands: await Promise.all(
         turnIds.flatMap(turnId =>
@@ -372,12 +373,22 @@ test.each([
     expect(partial.hasCompletedTurn('one')).toBe(true)
     expect(partial.hasCompletedTurn('two')).toBe(true)
     expect(partial.hasCompletedTurn('three')).toBe(killAt === 3)
-    if (killAt === 3)
-      expect(partial.state().receiptCheckpoint).toContainEqual(
-        expect.objectContaining({
-          id: expect.stringContaining('split-command/0')
-        })
+    if (killAt === 3) {
+      expect(partial.state().receiptCheckpoint).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            id: expect.stringContaining('split-command/0')
+          }),
+          expect.objectContaining({
+            id: expect.stringContaining('host-tools/0'),
+            delivery: expect.objectContaining({ state: 'written' })
+          })
+        ])
       )
+      const hostTools = await partial.ledger.getCommand('host-tools')
+      expect(hostTools).toMatchObject({ id: 'host-tools' })
+      expect(hostTools?.result).toBeUndefined()
+    }
     expect(partial.state().pendingHandoff).toBeNull()
   } finally {
     partial.close()
@@ -388,6 +399,8 @@ test.each([
   expect(resumed.commands).toEqual(whole.commands)
   expect(whole.splitReceipt).toEqual({ delivery: 'written' })
   expect(resumed.splitReceipt).toEqual(whole.splitReceipt)
+  expect(whole.hostToolsReceipt).toEqual({ delivery: 'written' })
+  expect(resumed.hostToolsReceipt).toEqual(whole.hostToolsReceipt)
   const notices = [...before, ...resumed.notices]
   expect(notices).toEqual(whole.notices)
   expect(notices.filter(notice => notice.type === 'handoff')).toEqual([
