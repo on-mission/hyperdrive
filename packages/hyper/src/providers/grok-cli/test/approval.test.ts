@@ -514,12 +514,45 @@ test('an MCP form: accept takes the form values, decline and cancel take none', 
   })
 })
 
+test('an MCP URL request keeps the options it gives: no form buttons, and a raw reply still goes through', () => {
+  const { opened, request, subject } = openFixed('_x.ai/mcp/elicit', {
+    sessionId: 'vendor-1',
+    toolCallId: 'mcp-elicit-3',
+    serverName: 'probe',
+    message: 'Open the consent page.',
+    mode: 'url',
+    url: 'https://example.test/consent',
+    elicitationId: 'e-1'
+  })
+  expect(subject).toMatchObject({ choices: [] })
+  const response = { action: 'accept' }
+  expect(
+    replyFor(opened, request.request, { response } as unknown as ApprovalAnswer)
+  ).toEqual({ jsonrpc: '2.0', id: 8, result: response })
+})
+
+test('an MCP URL request with options from Grok keeps those options', () => {
+  const { subject } = openFixed('_x.ai/mcp/elicit', {
+    sessionId: 'vendor-1',
+    toolCallId: 'mcp-elicit-4',
+    serverName: 'probe',
+    message: 'Open the consent page.',
+    mode: 'url',
+    url: 'https://example.test/consent',
+    options: [{ optionId: 'open', name: 'Open', kind: 'allow_once' }]
+  })
+  expect(subject).toMatchObject({
+    choices: [{ id: 'open', effect: 'approve', scope: 'once' }]
+  })
+})
+
 test('an MCP request with no form fields offers accept without content', () => {
   const { subject } = openFixed('_x.ai/mcp/elicit', {
     sessionId: 'vendor-1',
     toolCallId: 'mcp-elicit-2',
     serverName: 'probe',
     message: 'Confirm.',
+    mode: 'form',
     requestedSchema: { type: 'object', properties: {} }
   })
   const accept = (subject as { choices: Record<string, unknown>[] }).choices[0]

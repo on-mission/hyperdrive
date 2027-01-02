@@ -11,9 +11,17 @@ import type { JsonValue } from '../../events/values.js'
  */
 export type FixedAnswer = 'plan' | 'elicit'
 
-export const fixedAnswerFor = (method: string): FixedAnswer | null => {
+/**
+ * Only the form mode of an MCP request is measured. A URL request, or any
+ * other mode, keeps the options the request gives, as before.
+ */
+export const fixedAnswerFor = (
+  method: string,
+  params: Record<string, unknown>
+): FixedAnswer | null => {
   if (method === '_x.ai/exit_plan_mode') return 'plan'
-  if (method === '_x.ai/mcp/elicit') return 'elicit'
+  if (method === '_x.ai/mcp/elicit' && params['mode'] === 'form')
+    return 'elicit'
   return null
 }
 

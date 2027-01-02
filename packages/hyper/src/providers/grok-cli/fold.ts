@@ -2315,7 +2315,7 @@ const openRequest = (
     vendorRequestId: vendorId,
     firstSeen: anchor
   })
-  const fixed = fixedAnswerFor(frame.method)
+  const fixed = fixedAnswerFor(frame.method, params)
   const options = Array.isArray(params['options']) ? params['options'] : []
   const choices: JsonValue[] = []
   const seen = new Set<string>()
