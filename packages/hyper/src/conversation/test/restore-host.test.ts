@@ -792,8 +792,11 @@ test.each([
   'legacy publication',
   'no publication',
   'long incarnation chain',
-  'stale'
+  'stale',
+  'stale legacy publication'
 ] as const)('a head over 2 MiB is decoded only for an exact restore (%s)', async publication => {
+  const stale =
+    publication === 'stale' || publication === 'stale legacy publication'
   const log = turns(
     Array.from({ length: 32 }, (_, index) => `message ${index}`)
   )
@@ -830,6 +833,7 @@ test.each([
         rows.flatMap(row => {
           if (
             ((publication === 'legacy publication' ||
+              publication === 'stale legacy publication' ||
               publication === 'no publication') &&
               row.id === Number.MIN_SAFE_INTEGER + 1) ||
             (publication === 'no publication' && row.id === -2)
@@ -867,10 +871,16 @@ test.each([
       const stamp = store.turnIndexRow(Number.MIN_SAFE_INTEGER + 1, 256)
       expect(stamp).toMatchObject({ historyVersion: String(log.length) })
     }
+    if (publication === 'stale legacy publication') {
+      expect(store.turnIndexRow(Number.MIN_SAFE_INTEGER + 1)).toBeUndefined()
+      expect(store.turnIndexRow(-2, 64 * 1024)).toBeDefined()
+    }
     headReads.length = 0
-    if (publication === 'stale')
+    if (stale)
       fake.appendHistory({
-        entries: turns(['first', 'second']).slice(4) as JsonValue[]
+        entries: [
+          entry('late-notice', { type: 'notice', message: 'Ready.' })
+        ] as JsonValue[]
       })
     const pages = vi.spyOn(host, 'historyPages')
     const requestTurnIndex = vi.fn()
@@ -887,7 +897,7 @@ test.each([
     expect(result.pivotTurn).toBe(TurnId.nth(32))
     if (publication === 'no publication')
       expect(requestTurnIndex).toHaveBeenCalledWith(sessionId)
-    if (publication === 'stale') {
+    if (stale) {
       expect(headReads).toEqual([2 * 1024 * 1024])
       expect(phases.has('read-project-history')).toBe(true)
     } else {

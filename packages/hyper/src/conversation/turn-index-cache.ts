@@ -458,7 +458,9 @@ export const restoreTurnIndex = async (
   // head can seed an overlay, even if the legacy read decoded a stale head.
   const head =
     boundedHead ??
-    (stamp === view.version || legacyCurrent || stamp === undefined
+    (stamp === view.version ||
+    legacyCurrent ||
+    (stamp === undefined && legacy === undefined)
       ? readHead()
       : undefined)
   const progress = cachedRow(() =>
