@@ -33,6 +33,10 @@ const deletedPrefix = '.deleted.'
 export const dataFolder = {
   forkRetention: (root: string): string =>
     join(root, 'retained-history', 'ownership.sqlite'),
+  retainedStore: (root: string, id: string): string => {
+    assertIdentifier(id, 'The physical store id is not valid.')
+    return join(root, 'retained-history', id)
+  },
   sessions: (root: string): string => join(root, 'sessions'),
   /**
    * Where a deleted session's folder is moved before it is removed. The

@@ -1,8 +1,9 @@
-import { mkdtempSync, rmSync } from 'node:fs'
-import { join } from 'node:path'
+import { existsSync, mkdtempSync, renameSync, rmSync } from 'node:fs'
+import { join, relative } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { expect, test, vi } from 'vitest'
 import type { SessionId } from '../../events/values.js'
+import { dataFolder } from '../../platform/data-folder.js'
 import { incarnation } from '../../test/fake-keeper.js'
 import { testTempRoot } from '../../test/temp-root.js'
 import { type ForkReservation, ForkRetention } from '../fork-retention.js'
@@ -177,5 +178,72 @@ test('physical pins preserve sparse row, raw and binding preimages in the mutati
     db.close()
     store.close()
     rmSync(directory, { recursive: true, force: true })
+  }
+})
+
+test('a retained store resumes a move and waits for actual open SQLite readers', async () => {
+  const root = mkdtempSync(join(testTempRoot(), 'retained-move-'))
+  const source = join(root, 'sessions', 'parent')
+  const store = DurableSessionStore.create(source, {
+    sessionId: 'parent' as SessionId,
+    providerId: 'fake',
+    bodyVersion: 1,
+    incarnation,
+    settings: {},
+    declaredTools: { tools: [], hash: 'empty' }
+  })
+  store.fenceRetainedHistory()
+  const generation = store.historyGeneration()
+  store.close()
+  const ownership = new ForkRetention(root)
+  try {
+    ownership.registerStore(generation.id, source)
+    const fork = {
+      operation: 'fork',
+      child: 'child' as SessionId,
+      ranges: [
+        { storeId: generation.id, generation: null, first: 1, last: 1, base: 0 }
+      ]
+    }
+    ownership.reserve(fork)
+    const reader = ownership.openStore(generation.id)
+    try {
+      expect(reader.store.historyGeneration()).toEqual(generation)
+      await expect(ownership.retainStore(generation.id)).resolves.toBe(false)
+    } finally {
+      reader.close()
+    }
+
+    const destination = dataFolder.retainedStore(root, generation.id)
+    const registry = new DatabaseSync(dataFolder.forkRetention(root))
+    try {
+      registry
+        .prepare(
+          "UPDATE retained_store SET state = 'moving', destination = ? WHERE id = ?"
+        )
+        .run(relative(root, destination), generation.id)
+      renameSync(source, destination)
+    } finally {
+      registry.close()
+    }
+    expect(() => ownership.openStore(generation.id)).toThrow('unavailable')
+    await expect(ownership.retainStore(generation.id)).resolves.toBe(true)
+    expect(existsSync(source)).toBe(false)
+    await expect(ownership.collectStore(generation.id)).resolves.toBe(false)
+
+    const retained = ownership.openStore(generation.id)
+    ownership.forget(fork, () => undefined)
+    try {
+      expect(retained.store.historyGeneration()).toEqual(generation)
+      await expect(ownership.collectStore(generation.id)).resolves.toBe(false)
+    } finally {
+      retained.close()
+    }
+    await expect(ownership.collectStore(generation.id)).resolves.toBe(true)
+    expect(existsSync(destination)).toBe(false)
+    await expect(ownership.collectStore(generation.id)).resolves.toBe(true)
+  } finally {
+    ownership.close()
+    rmSync(root, { recursive: true, force: true })
   }
 })
