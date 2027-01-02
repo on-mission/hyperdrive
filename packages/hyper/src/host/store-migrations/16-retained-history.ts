@@ -5,12 +5,13 @@ export const retainedHistoryVersion = 16
 
 /** A preimage keeps the first version seen by a pin, including missing rows. */
 const rowPreimage = (at: string) => `
-  INSERT OR IGNORE INTO retained_row
+  INSERT INTO retained_row
   SELECT pin.id, ${at}, h.binding, h.source, h.seq, h.value, r.value, r.codec
   FROM retained_pin pin
   LEFT JOIN history h ON h.position = ${at}
   LEFT JOIN history_raw r ON r.position = ${at}
-  WHERE ${at} BETWEEN pin.first AND pin.last;
+  WHERE ${at} BETWEEN pin.first AND pin.last
+  ON CONFLICT(pin, position) DO NOTHING;
 `
 
 const rowTriggers = ['history', 'history_raw'].flatMap(table => [
@@ -35,10 +36,12 @@ const metadataTables = [
 
 const metadataTriggers = metadataTables.flatMap(({ table, key, columns }) => {
   const save = (row: 'NEW' | 'OLD') => `
-    INSERT OR IGNORE INTO retained_metadata
+    INSERT INTO retained_metadata
     SELECT pin.id, '${table}', ${row}.${key}, ${columns.map(column => (column === 'NULL' ? column : `m.${column}`)).join(', ')}
     FROM retained_pin pin
-    LEFT JOIN ${table} m ON m.${key} = ${row}.${key};
+    LEFT JOIN ${table} m ON m.${key} = ${row}.${key}
+    WHERE true
+    ON CONFLICT(pin, kind, key) DO NOTHING;
   `
   return [
     `CREATE TRIGGER retain_${table}_before_insert BEFORE INSERT ON ${table}
