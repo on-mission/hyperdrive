@@ -4,6 +4,7 @@ All notable changes to `@on-mission/hyperdrive` and its Keeper packages. The pro
 
 ## Unreleased
 
+- While a paced typed index build rests, other sessions' background work runs; the build keeps its progress and resumes when the host is idle. A read of that session ends its rest at once.
 - New forks always save a fork marker followed by the child's own history. The provider still makes its native fork. The `copyHistory` option is removed, and existing copied children remain readable.
 
 - A long startup catch-up keeps saving in batches past finished turns. A batch that ends a turn settles it as a live save would, in the same order, so nothing is settled early, lost in a crash or sent to the agent twice. A handoff's delivery is also recorded with the save that carried it, and finished on reopen even when the agent has gone.
