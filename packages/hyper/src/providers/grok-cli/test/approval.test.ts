@@ -3,8 +3,10 @@ import type { SessionId } from '../../../events/values.js'
 import type {
   ConnectionId,
   Incarnation,
-  RecordEntry
+  RecordEntry,
+  RequestId
 } from '../../../keeper/record.js'
+import type { ApprovalAnswer } from '../../../providers/contract.js'
 import { grok } from '../index.js'
 
 const incarnation = 'test' as Incarnation
@@ -378,7 +380,11 @@ test('a raw response is sent to Grok unchanged', () => {
     throw new Error('plan exit was not passed on')
   expect(request.what.subject).toMatchObject({
     subject: { kind: 'other', title: '_x.ai/exit_plan_mode' },
-    choices: []
+    choices: [
+      { id: 'approve', effect: 'approve', scope: 'once' },
+      { id: 'changes', effect: 'decline', scope: 'once', takesNote: true },
+      { id: 'abandon', effect: 'cancel', scope: 'once' }
+    ]
   })
   expect(opened.out.some(item => item.type === 'send')).toBe(false)
   const response = { outcome: 'cancelled', reason: 'not now' }
@@ -400,6 +406,125 @@ test('a raw response is sent to Grok unchanged', () => {
     how: 'answered'
   })
   expect(closed.state.pending).toEqual({})
+})
+
+const openFixed = (method: string, params: Record<string, unknown>) => {
+  const opened = apply(
+    started(),
+    entry(6, 'in', { jsonrpc: '2.0', id: 8, method, params })
+  )
+  const request = opened.out.find(item => item.type === 'request-opened')
+  if (request?.type !== 'request-opened' || request.what.kind !== 'approval')
+    throw new Error(`${method} was not passed on as an approval`)
+  return { opened, request, subject: request.what.subject }
+}
+
+const replyFor = (
+  opened: ReturnType<typeof openFixed>['opened'],
+  request: RequestId,
+  answer: ApprovalAnswer
+) => {
+  const encoded = provider.agent.driver.encode(
+    opened.state,
+    { type: 'answer', request, answer },
+    request
+  )
+  if (!Array.isArray(encoded) || !encoded[0] || !('bytes' in encoded[0]))
+    return { refused: encoded }
+  return JSON.parse(Buffer.from(encoded[0].bytes).toString())
+}
+
+test('plan exit: approve, request changes with a note, and abandon are each the reply Grok reads', () => {
+  const { opened, request } = openFixed('_x.ai/exit_plan_mode', {
+    sessionId: 'vendor-1',
+    toolCallId: 'call-9',
+    planContent: 'Create hello.txt.'
+  })
+  expect(replyFor(opened, request.request, 'approve')).toEqual({
+    jsonrpc: '2.0',
+    id: 8,
+    result: { outcome: 'approved' }
+  })
+  expect(
+    replyFor(opened, request.request, {
+      choiceId: 'changes',
+      note: 'Also write bye.txt.'
+    })
+  ).toEqual({
+    jsonrpc: '2.0',
+    id: 8,
+    result: { outcome: 'changes', feedback: 'Also write bye.txt.' }
+  })
+  expect(replyFor(opened, request.request, 'abandon')).toEqual({
+    jsonrpc: '2.0',
+    id: 8,
+    result: { outcome: 'abandoned' }
+  })
+  expect(replyFor(opened, request.request, 'changes')).toHaveProperty('refused')
+  expect(replyFor(opened, request.request, 'nope')).toHaveProperty('refused')
+})
+
+test('an MCP form: accept takes the form values, decline and cancel take none', () => {
+  const requestedSchema = {
+    type: 'object',
+    properties: {
+      color: { type: 'string', title: 'Color', enum: ['red', 'green'] }
+    },
+    required: ['color']
+  }
+  const { opened, request, subject } = openFixed('_x.ai/mcp/elicit', {
+    sessionId: 'vendor-1',
+    toolCallId: 'mcp-elicit-1',
+    serverName: 'probe',
+    message: 'Pick a color.',
+    mode: 'form',
+    requestedSchema
+  })
+  expect(subject).toMatchObject({
+    choices: [
+      {
+        id: 'accept',
+        effect: 'approve',
+        scope: 'once',
+        contentSchema: requestedSchema
+      },
+      { id: 'decline', effect: 'decline', scope: 'once' },
+      { id: 'cancel', effect: 'cancel', scope: 'once' }
+    ]
+  })
+  expect(
+    replyFor(opened, request.request, {
+      choiceId: 'accept',
+      content: { color: 'red' }
+    })
+  ).toEqual({
+    jsonrpc: '2.0',
+    id: 8,
+    result: { outcome: 'accept', content: { color: 'red' } }
+  })
+  expect(replyFor(opened, request.request, 'decline')).toEqual({
+    jsonrpc: '2.0',
+    id: 8,
+    result: { outcome: 'decline' }
+  })
+  expect(replyFor(opened, request.request, 'cancel')).toEqual({
+    jsonrpc: '2.0',
+    id: 8,
+    result: { outcome: 'cancel' }
+  })
+})
+
+test('an MCP request with no form fields offers accept without content', () => {
+  const { subject } = openFixed('_x.ai/mcp/elicit', {
+    sessionId: 'vendor-1',
+    toolCallId: 'mcp-elicit-2',
+    serverName: 'probe',
+    message: 'Confirm.',
+    requestedSchema: { type: 'object', properties: {} }
+  })
+  const accept = (subject as { choices: Record<string, unknown>[] }).choices[0]
+  expect(accept).toMatchObject({ id: 'accept', effect: 'approve' })
+  expect(accept).not.toHaveProperty('contentSchema')
 })
 
 test('Grok: a question with no text keeps the others at their positions', () => {

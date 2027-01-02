@@ -276,6 +276,8 @@ export type State = {
       questions?: string[]
       /** Grok's folder-trust question: answered with `{ outcome }`. */
       folderTrust?: true
+      /** Plan exit or an MCP form: answered with its own reply shape. */
+      fixed?: 'plan' | 'elicit'
     }
   >
   /**

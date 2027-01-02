@@ -9,6 +9,7 @@ import { promptItems } from '../prompt-items.js'
 import { ToolSocket } from '../tool-socket.js'
 import { grokCommandsMethod } from './commands.js'
 import { GrokFailure } from './failure.js'
+import { fixedReply } from './fixed-answers.js'
 import type { Body, State } from './state.js'
 import { bytes, folderTrustOutcome, stdio } from './state.js'
 import { encodeMcpRead } from './tool-ui.js'
@@ -230,6 +231,37 @@ export const createDriver = (): ProviderAgent<State, Body>['driver'] => ({
               jsonrpc: '2.0',
               id: pending.vendorId,
               result: { outcome }
+            })
+          }
+        ]
+      }
+      if (pending.fixed !== undefined) {
+        const reply = fixedReply(pending.fixed, {
+          choiceId: optionId ?? '',
+          ...(typeof command.answer === 'string' ||
+          command.answer.note === undefined
+            ? {}
+            : { note: command.answer.note }),
+          ...(typeof command.answer === 'string' ||
+          command.answer.content === undefined
+            ? {}
+            : { content: command.answer.content })
+        })
+        if ('refusal' in reply)
+          return {
+            refused: GrokFailure.refusal('grok-failed', undefined, {
+              kind: 'invalid-request',
+              message: reply.refusal,
+              sessionId: state.hyperSessionId
+            })
+          }
+        return [
+          {
+            connection: stdio,
+            bytes: bytes({
+              jsonrpc: '2.0',
+              id: pending.vendorId,
+              result: reply.result
             })
           }
         ]

@@ -17,6 +17,7 @@ import { ToolSocket } from '../tool-socket.js'
 import { GrokCatalog } from './catalog.js'
 import { grokCommandList } from './commands.js'
 import { GrokFailure } from './failure.js'
+import { fixedAnswerFor, fixedChoices } from './fixed-answers.js'
 import { grokGoal } from './goal.js'
 import { permissionMode, vendorModel } from './launch.js'
 import { type GrokTerminalError, grokRpcErrorSchema } from './rpc-error.js'
@@ -2314,10 +2315,13 @@ const openRequest = (
     vendorRequestId: vendorId,
     firstSeen: anchor
   })
+  const fixed = fixedAnswerFor(frame.method)
   const options = Array.isArray(params['options']) ? params['options'] : []
   const choices: JsonValue[] = []
   const seen = new Set<string>()
-  for (const item of options) {
+  if (fixed !== null)
+    choices.push(...(fixedChoices(fixed, params) as JsonValue[]))
+  for (const item of fixed === null ? options : []) {
     const option = record(item)
     if (option === null) continue
     const choice = optionChoice(option)
@@ -2331,7 +2335,8 @@ const openRequest = (
   state.pending[request] = {
     vendorId,
     turnId,
-    ...(helperId === null ? {} : { helperId })
+    ...(helperId === null ? {} : { helperId }),
+    ...(fixed === null ? {} : { fixed })
   }
   out.push({
     type: 'request-opened',

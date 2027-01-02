@@ -4,6 +4,7 @@ All notable changes to `@on-mission/hyperdrive` and its Keeper packages. The pro
 
 ## Unreleased
 
+- A Grok plan exit offers `approve`, `changes` (with a note for the model) and `abandon`, and an MCP form from Grok offers `accept` (with `contentSchema` when it has fields), `decline` and `cancel`. Each is the reply Grok reads for it; before, the request had no choices, so `answerApproval()` needed a raw response.
 - Antigravity's status and catalogue reads keep their answer when deleting their temporary conversation fails; the failure is reported as a diagnostic with agy's full output. A refused delete is retried a few times, each attempt checking again that exactly that conversation is the target, and concurrent catalogue reads share one probe. It used to fail the whole read at startup when two probes ran at once.
 - The getting-started guide explains which Node.js and Electron runtimes can read a saved Hyper data folder and how a runtime downgrade affects saved values.
 
