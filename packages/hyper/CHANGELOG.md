@@ -4,6 +4,7 @@ All notable changes to `@on-mission/hyperdrive` and its Keeper packages. The pro
 
 ## Unreleased
 
+- A Grok MCP request in URL mode offers `accept` (no content), `decline` and `cancel`, as its form mode does. A request in any other mode keeps the options Grok gives it.
 - The report gets a `Background work` summary every 60 s while background jobs run: per kind (index, typed coverage, derived copy, startup catch-up), how many finished, their wall and CPU time, rows and bytes, how often they yielded or paused, the session that used the most CPU, and the queue length. A job over the slow threshold gets its own `Slow background job` line.
 - `restoreTo()` a few turns back on a long conversation no longer reads the whole history when the turn index is slightly behind: it extends the index's latest checkpoint with the few newest rows, and an ordinary index refresh no longer disables the indexed restore path. The restore diagnostics name why a restore fell back to a full read, with the rows decoded.
 - A Grok plan exit offers `approve`, `changes` (with a note for the model) and `abandon`, and an MCP form from Grok offers `accept` (with `contentSchema` when it has fields), `decline` and `cancel`. Each is the reply Grok reads for it; before, the request had no choices, so `answerApproval()` needed a raw response.

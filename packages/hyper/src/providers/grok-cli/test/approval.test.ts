@@ -514,7 +514,7 @@ test('an MCP form: accept takes the form values, decline and cancel take none', 
   })
 })
 
-test('an MCP URL request keeps the options it gives: no form buttons, and a raw reply still goes through', () => {
+test('an MCP URL request offers accept (no content), decline and cancel; each is the reply Grok reads', () => {
   const { opened, request, subject } = openFixed('_x.ai/mcp/elicit', {
     sessionId: 'vendor-1',
     toolCallId: 'mcp-elicit-3',
@@ -524,21 +524,44 @@ test('an MCP URL request keeps the options it gives: no form buttons, and a raw 
     url: 'https://example.test/consent',
     elicitationId: 'e-1'
   })
-  expect(subject).toMatchObject({ choices: [] })
+  expect(subject).toMatchObject({
+    choices: [
+      { id: 'accept', effect: 'approve', scope: 'once' },
+      { id: 'decline', effect: 'decline', scope: 'once' },
+      { id: 'cancel', effect: 'cancel', scope: 'once' }
+    ]
+  })
+  expect((subject as { choices: object[] }).choices[0]).not.toHaveProperty(
+    'contentSchema'
+  )
+  expect(replyFor(opened, request.request, 'accept')).toEqual({
+    jsonrpc: '2.0',
+    id: 8,
+    result: { outcome: 'accept' }
+  })
+  expect(replyFor(opened, request.request, 'decline')).toEqual({
+    jsonrpc: '2.0',
+    id: 8,
+    result: { outcome: 'decline' }
+  })
+  expect(replyFor(opened, request.request, 'cancel')).toEqual({
+    jsonrpc: '2.0',
+    id: 8,
+    result: { outcome: 'cancel' }
+  })
   const response = { action: 'accept' }
   expect(
     replyFor(opened, request.request, { response } as unknown as ApprovalAnswer)
   ).toEqual({ jsonrpc: '2.0', id: 8, result: response })
 })
 
-test('an MCP URL request with options from Grok keeps those options', () => {
+test('an MCP request in a mode other than form or URL keeps the options Grok gives it', () => {
   const { subject } = openFixed('_x.ai/mcp/elicit', {
     sessionId: 'vendor-1',
     toolCallId: 'mcp-elicit-4',
     serverName: 'probe',
-    message: 'Open the consent page.',
-    mode: 'url',
-    url: 'https://example.test/consent',
+    message: 'Something else.',
+    mode: 'other',
     options: [{ optionId: 'open', name: 'Open', kind: 'allow_once' }]
   })
   expect(subject).toMatchObject({

@@ -12,15 +12,18 @@ import type { JsonValue } from '../../events/values.js'
 export type FixedAnswer = 'plan' | 'elicit'
 
 /**
- * Only the form mode of an MCP request is measured. A URL request, or any
- * other mode, keeps the options the request gives, as before.
+ * The form and URL modes of an MCP request are measured (same three replies).
+ * Any other mode keeps the options the request gives, as before.
  */
 export const fixedAnswerFor = (
   method: string,
   params: Record<string, unknown>
 ): FixedAnswer | null => {
   if (method === '_x.ai/exit_plan_mode') return 'plan'
-  if (method === '_x.ai/mcp/elicit' && params['mode'] === 'form')
+  if (
+    method === '_x.ai/mcp/elicit' &&
+    (params['mode'] === 'form' || params['mode'] === 'url')
+  )
     return 'elicit'
   return null
 }
@@ -30,8 +33,9 @@ const isObject = (value: unknown): value is JsonObject =>
 
 /**
  * The choices a fixed-answer request offers. Plan exit: approve; request
- * changes, with a note for the model; abandon the plan. An MCP form: accept,
- * which takes the form's values when it has fields; decline; cancel.
+ * changes, with a note for the model; abandon the plan. An MCP request, form
+ * or URL: accept, which takes the form's values when it has fields (a URL
+ * request has none); decline; cancel.
  */
 export const fixedChoices = (
   kind: FixedAnswer,
