@@ -749,7 +749,9 @@ test.each([
     if (count > 100) expect(store.turnIndexRow(-1, 512 * 1024)).toBeUndefined()
     reads.length = 0
     fake.appendHistory({
-      entries: [entry('late-notice', { type: 'notice', message: 'Ready.' })]
+      entries: [
+        entry('late-notice', { type: 'notice', message: 'Ready.' })
+      ] as JsonValue[]
     })
     await restoreTo(
       host,
