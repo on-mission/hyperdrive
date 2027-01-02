@@ -13,6 +13,7 @@ import { messageTail } from './12-message-tail.js'
 import { rawHistoryChunks } from './13-raw-history-chunks.js'
 import { historyGeneration } from './14-history-generation.js'
 import { rawHistorySlots } from './15-raw-history-slots.js'
+import { retainedHistory } from './16-retained-history.js'
 
 /**
  * One numbered change to the shape of a session store's saved values. A step
@@ -87,6 +88,7 @@ export const storeSession = (directory: string): StoreSession => {
  * - 13 raw-history-chunks: adds empty chunk storage and a raw row codec.
  * - 14 history-generation: adds a durable rewrite generation.
  * - 15 raw-history-slots: adds empty metadata for legacy raw rows.
+ * - 16 retained-history: opt-in fence and atomic fork receipt.
  */
 export const storeSteps: readonly StoreStep[] = [
   sendShape,
@@ -99,7 +101,8 @@ export const storeSteps: readonly StoreStep[] = [
   messageTail,
   rawHistoryChunks,
   historyGeneration,
-  rawHistorySlots
+  rawHistorySlots,
+  retainedHistory
 ]
 
 /** The oldest store version a remaining step can bring up to date. */

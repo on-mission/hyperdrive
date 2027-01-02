@@ -31,6 +31,8 @@ const deletedPrefix = '.deleted.'
  *   usage/history-cache.json     records derived from vendor history files
  */
 export const dataFolder = {
+  forkRetention: (root: string): string =>
+    join(root, 'retained-history', 'ownership.sqlite'),
   sessions: (root: string): string => join(root, 'sessions'),
   /**
    * Where a deleted session's folder is moved before it is removed. The

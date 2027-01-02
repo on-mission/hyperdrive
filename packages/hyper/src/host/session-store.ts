@@ -83,6 +83,7 @@ import {
   type StoreViewUpdate,
   sessionViewObserver
 } from './files/session-view-updates.js'
+import type { ForkReservation } from './fork-retention.js'
 import type {
   CommandEntry,
   CommandResult,
@@ -117,6 +118,7 @@ import { messageTailSchema } from './store-migrations/12-message-tail.js'
 import { rawHistoryChunkSchema } from './store-migrations/13-raw-history-chunks.js'
 import { historyGenerationSchema } from './store-migrations/14-history-generation.js'
 import { rawHistorySlotSchema } from './store-migrations/15-raw-history-slots.js'
+import { retainedHistoryVersion } from './store-migrations/16-retained-history.js'
 import {
   changedHistoryRepair,
   finishHistoryRepair,
@@ -643,9 +645,8 @@ const openStoreFile = (file: string, measure: boolean): DatabaseSync => {
 // store step of its own.
 const writePortableValues = false
 /**
- * The shape version every store is brought to and created at, kept in each
- * store's `PRAGMA user_version`. Raise it with a new step in
- * `store-migrations` whenever a saved shape changes.
+ * The default shape version for new and migrated stores, saved in
+ * `PRAGMA user_version`. Retained history opts in to a separate fence.
  */
 export const sessionStoreVersion = 15
 
@@ -834,7 +835,11 @@ export class DurableSessionStore<Body extends JsonValue> {
    */
   static open<Body extends JsonValue>(
     directory: string,
-    options: { migrate?: boolean; measure?: boolean } = {}
+    options: {
+      migrate?: boolean
+      measure?: boolean
+      retainedHistory?: boolean
+    } = {}
   ): DurableSessionStore<Body> {
     const file = join(directory, 'session.sqlite')
     const sessionId = startupSessionDirectoryId(directory)
@@ -852,10 +857,13 @@ export class DurableSessionStore<Body extends JsonValue> {
       const found = timeStartup('store-open', sessionId, () =>
         Number(db.prepare('PRAGMA user_version').get()?.['user_version'])
       )
-      if (!Number.isSafeInteger(found) || found > sessionStoreVersion)
+      const readable = options.retainedHistory
+        ? retainedHistoryVersion
+        : sessionStoreVersion
+      if (!Number.isSafeInteger(found) || found > readable)
         throw new HyperFailure(
           'hyper-unavailable',
-          `This folder has session store version ${String(found)}. This build reads version ${sessionStoreVersion}.`
+          `This folder has session store version ${String(found)}. This build reads version ${readable}.`
         )
       if (found < oldestMigratableVersion)
         throw new HyperFailure(
@@ -1456,14 +1464,48 @@ export class DurableSessionStore<Body extends JsonValue> {
     if (result.changes !== 0) this.updateDeferredView(id, null)
   }
 
+  /** Fence this physical store before any child can publish a reference. */
+  fenceRetainedHistory(): void {
+    const found = Number(
+      this.db.prepare('PRAGMA user_version').get()?.['user_version']
+    )
+    if (found === retainedHistoryVersion) return
+    if (found !== sessionStoreVersion)
+      throw new Error('The store must be current before retaining history.')
+    migrateStore(this.db, found, retainedHistoryVersion, () => undefined, {
+      otherStores: []
+    })
+  }
+
+  retainedForkReceipt(): ForkReservation | undefined {
+    if (!exists(this.db, 'retained_fork_receipt')) return undefined
+    const row = this.db
+      .prepare(
+        'SELECT reservation AS value FROM retained_fork_receipt WHERE singleton = 1'
+      )
+      .get()
+    return row === undefined ? undefined : unpack<ForkReservation>(row)
+  }
+
   stageCreation(
     input: CreateSessionInput,
     seed: readonly HistoryEntry<Body>[],
     scratch?: ScratchOwnership,
-    handoff?: string
+    handoff?: string,
+    reservation?: ForkReservation
   ): void {
     this.transaction(() => {
       this.db.prepare('INSERT INTO creation VALUES (?)').run(this.encode(input))
+      if (reservation !== undefined) {
+        if (
+          reservation.child !== this.definition.sessionId ||
+          reservation.operation !== input.operationId
+        )
+          throw new Error('The retained fork receipt disagrees with creation.')
+        this.db
+          .prepare('INSERT INTO retained_fork_receipt VALUES (1, ?, ?)')
+          .run(reservation.operation, this.encode(reservation))
+      }
       if (handoff !== undefined)
         this.saveState({ ...this.state(), pendingHandoff: { text: handoff } })
       const saveDefinition = this.db.prepare(
