@@ -140,9 +140,18 @@ const fakeHost = (
     }),
     *historyPages(view, options) {
       const from = options?.after?.entry ?? 0
-      for (let i = from; i < view.historyRevision; i++) yield [history[i]!]
+      for (let i = from; i < view.historyRevision; i++) {
+        const row = history[i]!
+        options?.onDecoded?.(1, serialize(row).byteLength)
+        yield [row]
+      }
     },
-    readTurnIndexRow: (_id, row) => structuredClone(table.get(row)),
+    readTurnIndexRow: (_id, row, maxBytes) => {
+      const value = table.get(row)
+      return maxBytes !== undefined && serialize(value).byteLength > maxBytes
+        ? undefined
+        : structuredClone(value)
+    },
     saveTurnIndex: (_id, rows, fresh) => {
       if (fresh) table.clear()
       for (const row of rows) table.set(row.id, structuredClone(row.value))
@@ -592,6 +601,360 @@ test.each([
   ).toEqual(final.entries)
   expect(phases).toContain('read-restore-window')
   expect(phases).not.toContain('read-project-history')
+})
+
+test.each([
+  false,
+  true
+])('restore at a newly appended turn reads a bounded tail (ordinary head refreshed: %s)', async refreshed => {
+  const previous = 1_024
+  const log = turns(
+    Array.from({ length: previous + 2 }, (_, index) => `message ${index + 1}`)
+  )
+  const fake = fakeHost(
+    true,
+    Array.from({ length: previous }, (_, index) =>
+      log.slice(index * 4, index * 4 + 4)
+    )
+  )
+  const host = fake.open()
+  const name = (_provider: string, model: string) => unreadModelName(model)
+  await extendTurnIndex(host, sessionId, {
+    every: 16,
+    name,
+    repairRestoreIndex: true
+  })
+  fake.appendHistory({ entries: log.slice(previous * 4) as JsonValue[] })
+  if (refreshed) await extendTurnIndex(host, sessionId, { every: 16, name })
+
+  const request = { ...input, at: { messageId: `message-${previous + 1}` } }
+  const before = projectHistory(sessionId, host.readHistory({ sessionId }))
+  const whole = planRestore(request, before.entries, before.initialBindingId)
+  const publish = vi.spyOn(host, 'saveTurnIndex')
+  const repair = vi.fn()
+  const phases = new Map<string, string | undefined>()
+  const pages = host.historyPages
+  const offsets: number[] = []
+  let decoded = 0
+  let decodedBytes = 0
+  host.historyPages = function* (view, options) {
+    offsets.push(options?.after?.entry ?? 0)
+    for (const page of pages(view, options)) {
+      decoded += page.length
+      for (const row of page) decodedBytes += serialize(row).byteLength
+      yield page
+    }
+  }
+  const result = await restoreTo(host, request, {
+    requestTurnIndex: repair,
+    diagnostic: phase => (_status, _error, detail) => {
+      phases.set(phase, detail)
+    }
+  })
+  expect(result).toMatchObject({
+    nativePrefix: true,
+    pivotTurn: whole.pivotTurn,
+    keptTurnIds: whole.keptTurnIds,
+    discardedTurnIds: whole.discardedTurnIds,
+    discardedEventIds: whole.discardedEventIds,
+    restoredMessageText: whole.restoredMessageText
+  })
+  expect(fake.saved.get(`prefix/${request.commandId}`)?.input.mode).toEqual({
+    kind: 'fork',
+    point: { kind: 'through-turn', turnId: `vendor-${previous}` }
+  })
+  expect(phases.get('read-restore-window')).toEqual(
+    `indexPath=${refreshed ? 'exact' : 'overlay'} publishedCursor=${previous + (refreshed ? 8 : 0)} restoreProofCursor=${previous} rowsDecoded=${decoded} bytesDecoded=${decodedBytes} indexMiss=none`
+  )
+  expect(phases.has('read-project-history')).toBe(false)
+  expect(offsets.every(offset => offset >= previous - 16)).toBe(true)
+  expect(decoded).toBeGreaterThan(0)
+  expect(decodedBytes).toBeGreaterThan(decoded)
+  expect(decoded).toBeLessThanOrEqual(32)
+  expect(publish).not.toHaveBeenCalled()
+  expect(repair).toHaveBeenCalledTimes(refreshed ? 0 : 1)
+})
+
+test('an over-budget restore overlay falls back before decoding a suffix row', async () => {
+  const fake = fakeHost(true)
+  const host = fake.open()
+  await extendTurnIndex(host, sessionId, {
+    name: (_provider, model) => unreadModelName(model),
+    repairRestoreIndex: true
+  })
+  fake.appendHistory({
+    entries: turns(['one', 'two', 'three']).slice(8) as JsonValue[]
+  })
+  const fitsActiveDisplayRange = vi.fn(() => false)
+  const phases = new Map<string, string | undefined>()
+  await restoreTo(
+    { ...host, fitsActiveDisplayRange },
+    { ...input, at: { turnId: TurnId.nth(3) } },
+    {
+      diagnostic: phase => (_status, _error, detail) => {
+        phases.set(phase, detail)
+      }
+    }
+  )
+  expect(fitsActiveDisplayRange).toHaveBeenCalledWith(
+    expect.objectContaining({ historyRevision: 5 }),
+    1,
+    8 * 1024 * 1024
+  )
+  expect(phases.get('read-restore-window')).toBe(
+    'indexPath=none publishedCursor=1 restoreProofCursor=1 rowsDecoded=0 bytesDecoded=0 indexMiss=overlay-active-display-budget'
+  )
+  expect(phases.has('read-project-history')).toBe(true)
+})
+
+test.each([
+  32, 8000
+])('restore bounds checkpoint decoding after %s finished compactions and one tiny append', async count => {
+  const log = [
+    ...Array.from({ length: count }, (_, index) =>
+      entry(`finish-${index}`, {
+        type: 'compaction.finished',
+        turnId: null,
+        attemptId: `attempt-${index}-${'x'.repeat(180)}`,
+        outcome: 'completed',
+        message: null
+      })
+    ),
+    ...turns(['one', 'two', 'three'])
+  ]
+  const fake = fakeHost(
+    true,
+    log.map(event => [event])
+  )
+  const host = fake.open()
+  const directory = await mkdtemp(join(tmpdir(), 'hyper-restore-checkpoint-'))
+  const store = DurableSessionStore.create<JsonValue>(directory, definition)
+  const reads: { row: number; bytes: number; limit: number | undefined }[] = []
+  const phases = new Map<string, string | undefined>()
+  try {
+    host.saveTurnIndex = (_session, rows, fresh) =>
+      store.saveTurnIndex(rows, fresh)
+    host.readTurnIndexRow = (_session, row, limit) => {
+      const value = store.turnIndexRow(row, limit)
+      reads.push({ row, bytes: serialize(value).byteLength, limit })
+      return value
+    }
+    await extendTurnIndex(host, sessionId, {
+      every: count + 4,
+      name: (_provider, model) => unreadModelName(model),
+      repairRestoreIndex: true
+    })
+    const fullTail = store.turnIndexRow(-1)
+    expect(serialize(fullTail).byteLength).toBeGreaterThan(count * 64)
+    if (count > 100) expect(store.turnIndexRow(-1, 512 * 1024)).toBeUndefined()
+    reads.length = 0
+    fake.appendHistory({
+      entries: [
+        entry('late-notice', { type: 'notice', message: 'Ready.' })
+      ] as JsonValue[]
+    })
+    await restoreTo(
+      host,
+      { ...input, at: { turnId: TurnId.nth(3) } },
+      {
+        diagnostic: phase => (_status, _error, detail) => {
+          phases.set(phase, detail)
+        }
+      }
+    )
+    expect(
+      reads.every(
+        ({ row, bytes, limit }) =>
+          row !== -1 && limit !== undefined && bytes <= limit
+      )
+    ).toBe(true)
+    const tail = reads.find(({ row }) => row === Number.MIN_SAFE_INTEGER)
+    expect(tail?.limit).toBe(512 * 1024)
+    if (count > 100) {
+      expect(tail?.bytes).toBeLessThan(256)
+      expect(phases.get('read-restore-window')).toContain(
+        'rowsDecoded=0 bytesDecoded=0 indexMiss=overlay-tail-checkpoint-missing-or-oversized'
+      )
+      expect(phases.has('read-project-history')).toBe(true)
+    } else {
+      expect(tail?.bytes).toBeLessThan(64 * 1024)
+      expect(phases.get('read-restore-window')).toContain('indexPath=overlay')
+      expect(phases.has('read-project-history')).toBe(false)
+    }
+  } finally {
+    store.close()
+    await rm(directory, { recursive: true })
+  }
+})
+
+test.each([
+  'current',
+  'legacy publication',
+  'no publication',
+  'long incarnation chain',
+  'stale',
+  'stale legacy publication'
+] as const)('a head over 2 MiB is decoded only for an exact restore (%s)', async publication => {
+  const stale =
+    publication === 'stale' || publication === 'stale legacy publication'
+  const log = turns(
+    Array.from({ length: 32 }, (_, index) => `message ${index}`)
+  )
+  const fake = fakeHost(
+    true,
+    log.map(event => [event])
+  )
+  const host = fake.open()
+  if (publication === 'long incarnation chain') {
+    const snapshot = host.historySnapshot
+    const archives = Array.from({ length: 2048 }, (_, base) => ({
+      incarnation:
+        `retired-incarnation-${base.toString().padStart(12, '0')}` as Incarnation,
+      base,
+      last: base + 1,
+      rewrite: null,
+      bindings: [],
+      seeds: new Map()
+    }))
+    host.historySnapshot = id => {
+      const view = snapshot(id)
+      return { ...view, segments: [...archives, ...view.segments] }
+    }
+  }
+  const directory = await mkdtemp(join(tmpdir(), 'hyper-restore-large-head-'))
+  const store = DurableSessionStore.create<JsonValue>(directory, definition)
+  const headReads: (number | undefined)[] = []
+  const phases = new Map<string, string | undefined>()
+  try {
+    // A large settings field can make the head exceed the overlay budget
+    // independently of the size of the replay window.
+    host.saveTurnIndex = (_session, rows, fresh) =>
+      store.saveTurnIndex(
+        rows.flatMap(row => {
+          if (
+            ((publication === 'legacy publication' ||
+              publication === 'stale legacy publication' ||
+              publication === 'no publication') &&
+              row.id === Number.MIN_SAFE_INTEGER + 1) ||
+            (publication === 'no publication' && row.id === -2)
+          )
+            return []
+          return [
+            {
+              ...row,
+              value:
+                row.id === 0
+                  ? {
+                      ...(row.value as object),
+                      settings: { systemPrompt: 'x'.repeat(2 * 1024 * 1024) }
+                    }
+                  : row.value
+            }
+          ]
+        }),
+        fresh
+      )
+    host.readTurnIndexRow = (_session, row, limit) => {
+      if (row === 0) headReads.push(limit)
+      return store.turnIndexRow(row, limit)
+    }
+    await extendTurnIndex(host, sessionId, {
+      every: 8,
+      name: (_provider, model) => unreadModelName(model),
+      repairRestoreIndex: true
+    })
+    expect(store.turnIndexRow(0, 2 * 1024 * 1024)).toBeUndefined()
+    expect(store.turnIndexRow(0)).toBeDefined()
+    if (publication === 'long incarnation chain') {
+      expect(store.turnIndexRow(-2, 64 * 1024)).toBeUndefined()
+      expect(store.turnIndexRow(-2)).toBeDefined()
+      const stamp = store.turnIndexRow(Number.MIN_SAFE_INTEGER + 1, 256)
+      expect(stamp).toMatchObject({ historyVersion: String(log.length) })
+    }
+    if (publication === 'stale legacy publication') {
+      expect(store.turnIndexRow(Number.MIN_SAFE_INTEGER + 1)).toBeUndefined()
+      expect(store.turnIndexRow(-2, 64 * 1024)).toBeDefined()
+    }
+    headReads.length = 0
+    if (stale)
+      fake.appendHistory({
+        entries: [
+          entry('late-notice', { type: 'notice', message: 'Ready.' })
+        ] as JsonValue[]
+      })
+    const pages = vi.spyOn(host, 'historyPages')
+    const requestTurnIndex = vi.fn()
+    const result = await restoreTo(
+      host,
+      { ...input, at: { turnId: TurnId.nth(32) } },
+      {
+        requestTurnIndex,
+        diagnostic: phase => (_status, _error, detail) => {
+          phases.set(phase, detail)
+        }
+      }
+    )
+    expect(result.pivotTurn).toBe(TurnId.nth(32))
+    if (publication === 'no publication')
+      expect(requestTurnIndex).toHaveBeenCalledWith(sessionId)
+    if (stale) {
+      expect(headReads).toEqual([2 * 1024 * 1024])
+      expect(phases.has('read-project-history')).toBe(true)
+    } else {
+      expect(headReads).toEqual([2 * 1024 * 1024, undefined])
+      expect(phases.get('read-restore-window')).toContain('indexPath=exact')
+      expect(phases.has('read-project-history')).toBe(false)
+      expect(pages).toHaveBeenCalledOnce()
+      expect(pages.mock.calls[0]?.[1]?.after?.entry).toBeGreaterThan(100)
+    }
+  } finally {
+    store.close()
+    await rm(directory, { recursive: true })
+  }
+})
+
+test('a stale restore window with no checkpoint never reads from row zero', async () => {
+  const fake = fakeHost(true)
+  const host = fake.open()
+  await extendTurnIndex(host, sessionId, {
+    name: (_provider, model) => unreadModelName(model),
+    repairRestoreIndex: true
+  })
+  fake.appendHistory({
+    entries: turns(['one', 'two', 'three']).slice(8) as JsonValue[]
+  })
+  const pages = vi.spyOn(host, 'historyPages')
+  const phases = new Map<string, string | undefined>()
+  await restoreTo(
+    host,
+    { ...input, at: { turnId: TurnId.nth(3) } },
+    {
+      diagnostic: phase => (_status, _error, detail) => {
+        phases.set(phase, detail)
+      }
+    }
+  )
+  expect(phases.get('read-restore-window')).toContain(
+    'indexMiss=overlay-window-checkpoint-missing'
+  )
+  expect(phases.has('read-project-history')).toBe(true)
+  expect(pages.mock.calls.map(([, options]) => options?.after?.entry)).toEqual([
+    1,
+    undefined
+  ])
+})
+
+test('a cold restore names the index miss and counts no indexed rows', async () => {
+  const phases = new Map<string, string | undefined>()
+  await restoreTo(fakeHost(true).open(), input, {
+    diagnostic: phase => (_status, _error, detail) => {
+      phases.set(phase, detail)
+    }
+  })
+  expect(phases.get('read-restore-window')).toBe(
+    'indexPath=none publishedCursor=null restoreProofCursor=null rowsDecoded=0 bytesDecoded=0 indexMiss=head-missing-unreadable-or-oversized'
+  )
+  expect(phases.has('read-project-history')).toBe(true)
 })
 
 test('repeating a restore after a crash continues the recorded fork without replanning', async () => {

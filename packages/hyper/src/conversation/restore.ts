@@ -31,8 +31,9 @@ import { prefixReplacement } from './replacement.js'
 import { inTurnRange, resolvePivotIndexInSteps, turnEventIds } from './slice.js'
 import { TurnIndex } from './turn-index.js'
 import {
-  currentTurnIndex,
+  maxRestoreOverlayWindow,
   readTurnWindow,
+  restoreTurnIndex,
   turnOfMessage
 } from './turn-index-cache.js'
 import { type PreparedTurns, turnsFromEntriesInSteps } from './turns.js'
@@ -266,7 +267,11 @@ export type RestoreHost = Pick<
   Partial<
     Pick<
       ReturnType<typeof createKeeperHost>,
-      'readTurnIndexRow' | 'saveTurnIndex' | 'hasRestorePrefixIds'
+      | 'readTurnIndexRow'
+      | 'saveTurnIndex'
+      | 'hasRestorePrefixIds'
+      | 'readRestoreIdsProgress'
+      | 'fitsActiveDisplayRange'
     >
   >
 
@@ -298,32 +303,54 @@ const indexedRestore = async (
   input: RestoreInput,
   at: SnapshotRead,
   budget: ReturnType<typeof sliceWork>,
+  miss: (reason: string) => undefined,
+  indexed: (path: 'exact' | 'overlay') => void,
+  coverage: (published: number | null, proof: number | null) => void,
   signal?: AbortSignal,
   repair?: () => void
 ) => {
-  const head = currentTurnIndex(host, at)
-  if (head === undefined) return undefined
+  const preparedHead = await restoreTurnIndex(
+    host,
+    at,
+    {
+      name: nameHandoffModel,
+      ...(signal === undefined ? {} : { signal })
+    },
+    miss,
+    coverage
+  ).catch(error => {
+    at.check()
+    signal?.throwIfAborted()
+    if (error instanceof HyperFailure && error.kind === 'cancelled') throw error
+    repair?.()
+    return miss('overlay-read-failed')
+  })
+  if (preparedHead === undefined) return undefined
+  const { head, proofThrough, overlay } = preparedHead
+  indexed(overlay ? 'overlay' : 'exact')
   // The full visibility fold resolves repeated starts to the last turn with
   // that entry ID. A suffix cannot establish the earlier occurrence's pivot
   // position, so use the full resolver for such histories.
-  const starts = new Set<string | undefined>()
-  for (const turn of head.turns) {
-    if (starts.has(turn.startId)) return undefined
-    starts.add(turn.startId)
-    const pause = budget()
-    if (pause !== undefined) await pause
+  if (!overlay) {
+    const starts = new Set<string | undefined>()
+    for (const turn of head.turns) {
+      if (starts.has(turn.startId)) return miss('duplicate-turn-start')
+      starts.add(turn.startId)
+      const pause = budget()
+      if (pause !== undefined) await pause
+    }
   }
   if (
     'messageId' in input.at &&
     head.restoreAmbiguousMessages.includes(input.at.messageId)
   )
-    return undefined
+    return miss('ambiguous-message')
   const pivot =
     'turnId' in input.at
       ? input.at.turnId
       : turnOfMessage(head, input.at.messageId)
   if (pivot === undefined || !head.turns.some(span => span.id === pivot))
-    return undefined
+    return miss('pivot-not-indexed')
   const options = {
     name: nameHandoffModel,
     at,
@@ -331,26 +358,50 @@ const indexedRestore = async (
     restore: true,
     ...(signal === undefined ? {} : { signal })
   }
+  let windowMiss: string | undefined
   const window = await readTurnWindow(
     host,
     input.sessionId,
     { fromTurn: pivot },
-    options
+    {
+      ...options,
+      restoreProofThrough: proofThrough,
+      ...(overlay ? { maxRestoreRows: maxRestoreOverlayWindow } : {}),
+      restoreMiss: reason => {
+        windowMiss = reason
+        return undefined
+      }
+    }
   ).catch(error => {
     at.check()
     signal?.throwIfAborted()
     if (error instanceof HyperFailure && error.kind === 'cancelled') throw error
+    windowMiss = 'window-read-failed'
     return undefined
   })
   if (window === undefined) {
-    repair?.()
-    return undefined
+    if (
+      windowMiss !== 'overlay-window-budget' &&
+      windowMiss !== 'overlay-window-checkpoint-missing'
+    )
+      repair?.()
+    return miss(windowMiss ?? 'window-unavailable')
   }
   if (
     !window.coversEnd ||
-    (head.tailBindingId === undefined && window.cursor !== head.cursor)
+    ((overlay || head.tailBindingId === undefined) &&
+      window.cursor !== head.cursor)
   )
-    return undefined
+    return miss('window-tail-incomplete')
+  if (
+    window.offset > 0 &&
+    (window.checkpointCursor === null ||
+      proofThrough === null ||
+      window.checkpointCursor > proofThrough)
+  ) {
+    repair?.()
+    return miss('prefix-id-proof-incomplete')
+  }
   const prepared = await prepareTurns(
     window.entries,
     window.initialBindingId,
@@ -362,12 +413,12 @@ const indexedRestore = async (
   )
   const selected = prepared.visibleTurns[pivotIndex]
   if (selected?.kind !== 'turn' || selected.turn.completed === null)
-    return undefined
+    return miss('pivot-not-visible-or-completed')
   // Compare the window's visible suffix with the published order. Cuts
   // wholly before the checkpoint contribute IDs without replaying their bodies.
   const prefix: TurnId[] = []
   const prefixLength = head.restoreItems.length - prepared.visibleTurns.length
-  if (prefixLength < 0) return undefined
+  if (prefixLength < 0) return miss('window-visibility-mismatch')
   for (const [index, expected] of head.restoreItems.entries()) {
     if (index < prefixLength) {
       for (const id of expected.turnIds) {
@@ -379,13 +430,13 @@ const indexedRestore = async (
       const actual = prepared.visibleTurns[index - prefixLength]
       if (actual?.kind === 'turn') {
         if (expected.kind !== 'turn' || actual.turn.id !== expected.turnIds[0])
-          return undefined
+          return miss('window-visibility-mismatch')
       } else if (
         actual?.kind !== 'compaction' ||
         expected.kind !== 'compaction' ||
         actual.compaction.id !== expected.id
       )
-        return undefined
+        return miss('window-visibility-mismatch')
     }
     const pause = budget()
     if (pause !== undefined) await pause
@@ -403,7 +454,7 @@ const indexedRestore = async (
         )
       })
     )
-      return undefined
+      return miss('pivot-message-mismatch')
   }
   for (let index = pivotIndex; index < prepared.visibleTurns.length; index++) {
     const item = prepared.visibleTurns[index]!
@@ -416,7 +467,7 @@ const indexedRestore = async (
         id => id !== null && !prepared.byId.has(id)
       )
     )
-      return undefined
+      return miss('discarded-turn-incomplete')
     const pause = budget()
     if (pause !== undefined) await pause
   }
@@ -438,7 +489,7 @@ const indexedRestore = async (
     plan.keptLastItem === undefined &&
     head.restoreItems[prefixLength - 1]?.kind !== 'compaction'
   )
-    return undefined
+    return miss('retained-turn-missing')
   // A helper occurrence can contribute an ID to a discarded turn without
   // producing a visible item. Re-run the exact cut if it may also be shown
   // in the retained prefix, which the window did not read.
@@ -447,7 +498,7 @@ const indexedRestore = async (
       host.hasRestorePrefixIds === undefined ||
       window.checkpointCursor === null
     )
-      return undefined
+      return miss('prefix-id-lookup-unavailable')
     const slice = timeSlice()
     try {
       if (
@@ -463,14 +514,14 @@ const indexedRestore = async (
           }
         )
       )
-        return undefined
+        return miss('shared-prefix-id')
     } catch (error) {
       signal?.throwIfAborted()
       at.check()
       if (error instanceof HyperFailure && error.kind === 'cancelled')
         throw error
       repair?.()
-      return undefined
+      return miss('prefix-id-lookup-failed')
     }
   }
   at.check()
@@ -679,15 +730,63 @@ export const restoreTo = async (
   const planAt = async (at: SnapshotRead) => {
     if (indexed !== undefined) {
       let rebuild = false
+      let rowsDecoded = 0
+      let bytesDecoded = 0
+      let publishedCursor: number | null = null
+      let restoreProofCursor: number | null = null
+      let reason = 'none'
+      let path: string = 'none'
+      const diagnostic = options.diagnostic
+      const measured =
+        diagnostic === undefined
+          ? indexed
+          : {
+              ...indexed,
+              historyPages(
+                view: Parameters<typeof indexed.historyPages>[0],
+                options?: Parameters<typeof indexed.historyPages>[1]
+              ) {
+                return indexed.historyPages(view, {
+                  ...options,
+                  onDecoded(rows, bytes) {
+                    rowsDecoded += rows
+                    bytesDecoded += bytes
+                  }
+                })
+              }
+            }
       const bounded = await measureChangeAsync(
-        options.diagnostic,
+        diagnostic,
         'read-restore-window',
         () =>
-          indexedRestore(indexed, input, at, budget, options.signal, () => {
-            rebuild = true
-          })
+          indexedRestore(
+            measured,
+            input,
+            at,
+            budget,
+            miss => {
+              reason = miss
+              return undefined
+            },
+            used => {
+              path = used
+            },
+            (published, proof) => {
+              publishedCursor = published
+              restoreProofCursor = proof
+            },
+            options.signal,
+            () => {
+              rebuild = true
+            }
+          ),
+        () =>
+          `indexPath=${path} publishedCursor=${publishedCursor} restoreProofCursor=${restoreProofCursor} rowsDecoded=${rowsDecoded} bytesDecoded=${bytesDecoded} indexMiss=${reason}`
       )
-      if (bounded !== undefined) return bounded
+      if (bounded !== undefined) {
+        if (path === 'overlay') options.requestTurnIndex?.(sessionId)
+        return bounded
+      }
       options.requestTurnIndex?.(sessionId, rebuild)
     }
     return whole(at)

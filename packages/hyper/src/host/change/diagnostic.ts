@@ -10,20 +10,24 @@ export const changeDiagnostic = (
   const origin = performance.now()
   return (phase: string) => {
     const started = performance.now()
-    const emit = (state: 'start' | 'end' | 'error', error?: unknown) => {
+    const emit = (
+      state: 'start' | 'end' | 'error',
+      error?: unknown,
+      detail?: string
+    ) => {
       try {
         report?.({
           sessionId,
           ...(state === 'error' ? { error } : {}),
-          message: `${operation} sessionId=${sessionId}${commandId === undefined ? '' : ` commandId=${commandId}`} phase=${phase} state=${state} elapsedMs=${Math.round(performance.now() - origin)} phaseMs=${Math.round(performance.now() - started)}`
+          message: `${operation} sessionId=${sessionId}${commandId === undefined ? '' : ` commandId=${commandId}`} phase=${phase} state=${state} elapsedMs=${Math.round(performance.now() - origin)} phaseMs=${Math.round(performance.now() - started)}${detail === undefined ? '' : ` ${detail}`}`
         })
       } catch {
         // Diagnostics are observers and cannot affect the operation.
       }
     }
     emit('start')
-    return (state: 'end' | 'error' = 'end', error?: unknown) =>
-      emit(state, error)
+    return (state: 'end' | 'error' = 'end', error?: unknown, detail?: string) =>
+      emit(state, error, detail)
   }
 }
 
@@ -48,15 +52,16 @@ export const measureChange = <T>(
 export const measureChangeAsync = async <T>(
   diagnostic: ChangeDiagnostic | undefined,
   phase: string,
-  work: () => Promise<T>
+  work: () => Promise<T>,
+  detail?: () => string
 ): Promise<T> => {
   const done = diagnostic?.(phase)
   try {
     const result = await work()
-    done?.()
+    done?.('end', undefined, detail?.())
     return result
   } catch (error) {
-    done?.('error', error)
+    done?.('error', error, detail?.())
     throw error
   }
 }

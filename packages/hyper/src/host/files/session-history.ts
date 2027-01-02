@@ -807,6 +807,28 @@ export const createSessionHistory = (
    * versions never meet in one read. `maxRawBytes` leaves larger raw frames
    * undecoded in a `parts` read that prepares slots.
    */
+  /** Preflight an appended display range without opening archived stores. */
+  const fitsActiveDisplayRange = (
+    view: HistorySnapshot,
+    after: number,
+    bytes: number
+  ): boolean => {
+    const from = after - (view.historyRevision - view.tail.position)
+    if (from < 0 || after > view.historyRevision) return false
+    const { store, close } = files.openActive(view.sessionId)
+    try {
+      const tail = store.historyTail()
+      return (
+        tail.incarnation === view.tail.incarnation &&
+        tail.position >= view.tail.position &&
+        store.historyGeneration().rewrite === view.activeRewrite &&
+        store.displayHistoryBytes(from, view.tail.position) <= bytes
+      )
+    } finally {
+      close()
+    }
+  }
+
   /** Read an appended fork suffix out of the active store alone. */
   const boundedForkSuffix = (
     sessionId: SessionId,
@@ -893,9 +915,11 @@ export const createSessionHistory = (
       rowsPerPage?: number
       parts?: boolean
       maxRawBytes?: number
+      onDecoded?: (rows: number, bytes: number) => void
     } = {}
   ): Generator<HistoryPage> {
-    const { after, parts = false } = options
+    const { after, onDecoded } = options
+    const parts = options.parts === true || onDecoded !== undefined
     const raw = options.raw ?? true
     const rowsPerPage = options.rowsPerPage ?? pageRows
     const limit = view.through ?? Infinity
@@ -966,7 +990,8 @@ export const createSessionHistory = (
                   raw,
                   partBytes,
                   segment.bindings,
-                  options.maxRawBytes
+                  options.maxRawBytes,
+                  onDecoded
                 )
               : {
                   entries: store.historyRange(from, to, raw, segment.bindings),
@@ -1315,6 +1340,7 @@ export const createSessionHistory = (
     pages,
     boundedForkHistory,
     boundedForkSuffix,
+    fitsActiveDisplayRange,
     typedPages,
     append,
     confirmedMessage
