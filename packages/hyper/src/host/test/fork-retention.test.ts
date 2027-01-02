@@ -1,5 +1,6 @@
 import { mkdtempSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
 import { expect, test, vi } from 'vitest'
 import type { SessionId } from '../../events/values.js'
 import { incarnation } from '../../test/fake-keeper.js'
@@ -89,5 +90,92 @@ test('recovery releases missing receipts only after a successful lookup and rele
   } finally {
     ownership.close()
     rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('physical pins preserve sparse row, raw and binding preimages in the mutation transaction', () => {
+  const directory = mkdtempSync(join(testTempRoot(), 'retained-preimage-'))
+  const store = DurableSessionStore.create(directory, {
+    sessionId: 'source' as SessionId,
+    providerId: 'fake',
+    bodyVersion: 1,
+    incarnation,
+    settings: {},
+    declaredTools: { tools: [], hash: 'empty' }
+  })
+  store.fenceRetainedHistory()
+  const db = new DatabaseSync(join(directory, 'session.sqlite'))
+  const byte = (value: number) => Uint8Array.of(value)
+  try {
+    db.prepare("INSERT INTO history VALUES (?, ?, 'seed', NULL, ?)").run(
+      1,
+      incarnation,
+      byte(1)
+    )
+    db.prepare("INSERT INTO history VALUES (?, ?, 'seed', NULL, ?)").run(
+      3,
+      incarnation,
+      byte(3)
+    )
+    db.prepare(
+      'INSERT INTO history_raw(position, value, codec) VALUES (1, ?, 0)'
+    ).run(byte(5))
+    const generation = store.historyGeneration()
+    const range = {
+      storeId: generation.id,
+      generation: generation.rewrite,
+      first: 1,
+      last: 3,
+      base: 0
+    }
+    store.pinRetainedRange('wide', range)
+    store.pinRetainedRange('wide', range)
+    store.pinRetainedRange('narrow', { ...range, first: 3 })
+    db.exec(
+      "BEGIN; UPDATE history SET value = x'ff' WHERE position = 1; ROLLBACK;"
+    )
+    expect(store.retainedHistoryPreimage('wide', 1)).toBeUndefined()
+
+    const previousBinding = db
+      .prepare('SELECT value FROM bindings WHERE id = ?')
+      .get(incarnation)?.['value']
+    db.exec(`
+      BEGIN;
+      UPDATE history SET value = x'aa' WHERE position = 1;
+      UPDATE history_raw SET value = x'bb' WHERE position = 1;
+      INSERT INTO history_raw(position, value, codec) VALUES (3, x'cc', 0);
+      INSERT INTO history VALUES (2, '${incarnation}', 'seed', NULL, x'dd');
+      DELETE FROM history WHERE position = 3;
+      UPDATE bindings SET archived_resume = x'ee';
+      INSERT INTO history VALUES (4, '${incarnation}', 'seed', NULL, x'ff');
+      COMMIT;
+    `)
+    expect(store.retainedHistoryPreimage('wide', 1)).toMatchObject({
+      display: byte(1),
+      raw: byte(5),
+      codec: 0
+    })
+    expect(store.retainedHistoryPreimage('wide', 2)).toMatchObject({
+      display: null,
+      raw: null
+    })
+    expect(store.retainedHistoryPreimage('narrow', 1)).toBeUndefined()
+    for (const pin of ['wide', 'narrow']) {
+      expect(store.retainedHistoryPreimage(pin, 3)).toMatchObject({
+        display: byte(3),
+        raw: null
+      })
+      expect(
+        store.retainedMetadataPreimage(pin, 'bindings', incarnation)
+      ).toMatchObject({ first: previousBinding, second: null })
+      expect(store.retainedHistoryPreimage(pin, 4)).toBeUndefined()
+    }
+    expect(() => store.pinRetainedRange('late', range)).toThrow(
+      'changed before'
+    )
+  } finally {
+    db.close()
+    store.close()
+    rmSync(directory, { recursive: true, force: true })
   }
 })

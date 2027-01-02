@@ -16,6 +16,17 @@ export type RetainedForkRange = {
   readonly through?: HistoryCursor
 }
 
+export type RetainedMetadataTable = 'bindings' | 'replacements' | 'promotion'
+
+export type RetainedHistoryPreimage = {
+  binding: string | null
+  source: string | null
+  seq: number | null
+  display: Uint8Array | null
+  raw: Uint8Array | null
+  codec: number | null
+}
+
 export type ForkReservation = {
   readonly operation: string
   readonly child: SessionId

@@ -83,7 +83,12 @@ import {
   type StoreViewUpdate,
   sessionViewObserver
 } from './files/session-view-updates.js'
-import type { ForkReservation } from './fork-retention.js'
+import type {
+  ForkReservation,
+  RetainedForkRange,
+  RetainedHistoryPreimage,
+  RetainedMetadataTable
+} from './fork-retention.js'
 import type {
   CommandEntry,
   CommandResult,
@@ -1475,6 +1480,75 @@ export class DurableSessionStore<Body extends JsonValue> {
     migrateStore(this.db, found, retainedHistoryVersion, () => undefined, {
       otherStores: []
     })
+  }
+
+  /**
+   * Register while the source change gate still owns the captured
+   * generation. A descendant of an existing pin shares that pin's ID.
+   */
+  pinRetainedRange(id: string, range: RetainedForkRange): void {
+    if (
+      !Number.isSafeInteger(range.first) ||
+      !Number.isSafeInteger(range.last) ||
+      range.first < 1 ||
+      range.first > range.last
+    )
+      throw new Error('The retained history range is invalid.')
+    this.transaction(() => {
+      const saved = this.db
+        .prepare('SELECT range AS value FROM retained_pin WHERE id = ?')
+        .get(id)
+      if (saved !== undefined) {
+        if (!isDeepStrictEqual(unpack<RetainedForkRange>(saved), range))
+          throw new Error('The physical pin already covers a different range.')
+        return
+      }
+      const generation = this.historyGeneration()
+      if (
+        range.storeId !== generation.id ||
+        range.generation !== generation.rewrite ||
+        range.last > this.historyRevision()
+      )
+        throw new Error(
+          'The physical store changed before its range was pinned.'
+        )
+      this.db
+        .prepare('INSERT INTO retained_pin VALUES (?, ?, ?, ?)')
+        .run(id, range.first, range.last, this.encode(range))
+    })
+  }
+
+  /** A null value in a saved preimage records a hole at the time of the pin. */
+  retainedHistoryPreimage(
+    pin: string,
+    position: number
+  ): RetainedHistoryPreimage | undefined {
+    const row = this.db
+      .prepare(
+        'SELECT binding, source, seq, display, raw, codec FROM retained_row WHERE pin = ? AND position = ?'
+      )
+      .get(pin, position)
+    if (row === undefined) return undefined
+    return {
+      binding: row['binding'] as Incarnation | null,
+      source: row['source'] as string | null,
+      seq: row['seq'] as number | null,
+      display: row['display'] as Uint8Array | null,
+      raw: row['raw'] as Uint8Array | null,
+      codec: row['codec'] as number | null
+    }
+  }
+
+  retainedMetadataPreimage(
+    pin: string,
+    table: RetainedMetadataTable,
+    key: string
+  ) {
+    return this.db
+      .prepare(
+        'SELECT first, second FROM retained_metadata WHERE pin = ? AND kind = ? AND key = ?'
+      )
+      .get(pin, table, key)
   }
 
   retainedForkReceipt(): ForkReservation | undefined {
