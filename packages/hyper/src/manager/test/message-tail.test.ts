@@ -5511,3 +5511,73 @@ test('an index build is counted in the window it ran in', async () => {
     /index\(finished=[1-9]\d* wallMs=[\d.]+ cpuMs=[\d.]+ rows=[1-9]\d* bytes=[1-9]\d* /
   )
 })
+
+test('closing cancels every saver still mid-encode, not only the latest one', async () => {
+  const { append, cover, files, tail } = typedFixture()
+  const other = 'resting-other' as SessionId
+  DurableSessionStore.create<JsonValue>(
+    files.root(other),
+    fixtureDefinition(other, incarnation, {}, { hash: '', tools: [] })
+  ).close()
+  const rows = Array.from({ length: 1_100 }, (_, i) => message(i))
+  append('seed', data(rows))
+  append('other', data(rows), files.root(other))
+  // The session's own typed build rests inside its encode and gives up its turn.
+  // The other session's build runs in that rest and also stops in its encode,
+  // waiting on a worker reply that only its saver's close ends. Close must end
+  // both, not only the saver that was created last.
+  const encodingOther = Promise.withResolvers<void>()
+  const releaseOwn = Promise.withResolvers<never>()
+  const releaseOther = Promise.withResolvers<never>()
+  const closed: string[] = []
+  const wrappers: ((
+    saver: ReturnType<typeof tailSave.createMessageTailSaver>
+  ) => ReturnType<typeof tailSave.createMessageTailSaver>)[] = [
+    saver => ({
+      ...saver,
+      async encode(_message: unknown, pause: () => Promise<void>) {
+        // Enough CPU that the pacer owes a rest; the rest gives the turn away.
+        const until = performance.now() + 300
+        for (;;) {
+          if (performance.now() >= until) break
+        }
+        void pause().catch(() => {})
+        tail.firstUse(other)
+        await encodingOther.promise
+        return releaseOwn.promise
+      },
+      async close() {
+        closed.push('own')
+        releaseOwn.reject(new Error('cancelled'))
+        await saver.close()
+      }
+    }),
+    saver => ({
+      ...saver,
+      async encode() {
+        encodingOther.resolve()
+        return releaseOther.promise
+      },
+      async close() {
+        closed.push('other')
+        releaseOther.reject(new Error('cancelled'))
+        await saver.close()
+      }
+    })
+  ]
+  const create = tailSave.createMessageTailSaver
+  const spy = vi
+    .spyOn(tailSave, 'createMessageTailSaver')
+    .mockImplementation(() => {
+      const wrap = wrappers.shift()
+      const saver = create()
+      return wrap === undefined ? saver : wrap(saver)
+    })
+  onTestFinished(() => spy.mockRestore())
+  void cover().catch(() => {})
+  await encodingOther.promise
+  expect(closed).toEqual([])
+  await tail.close()
+  // Each saver is closed at least once, and both closed.
+  expect([...new Set(closed)].sort()).toEqual(['other', 'own'])
+})

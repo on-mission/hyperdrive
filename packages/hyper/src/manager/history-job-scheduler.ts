@@ -8,6 +8,8 @@ const retryMaxMs = 2000
 const preferredRuns = 8
 const parked = Symbol('foreground history work')
 const parkedForAdmission = Symbol('foreground store admission')
+/** How a job's rest ended. */
+type RestEnd = 'timer' | 'close' | 'read' | 'abandon'
 /** A job whose session was forgotten while it rested: it ends without a report. */
 export const abandonedHistoryJob = Symbol('history job of a forgotten session')
 export const isParkedHistoryJob = (error: unknown) =>
@@ -46,7 +48,9 @@ export const createHistoryJobScheduler = ({
   let slotOwner: SessionId | undefined
   let admissions = 0
   // Jobs that gave the slot up for a rest, by session, and how each ends it.
-  const sleeping = new Map<SessionId, (abandon: boolean) => void>()
+  // How a rest ends: by its timer or a close (the job may resume), by a read
+  // for its session (the job parks now), or by forgetting the session.
+  const sleeping = new Map<SessionId, (outcome: RestEnd) => void>()
   // Jobs waiting to get the slot back after a rest, in order.
   const resumes: {
     id: SessionId
@@ -73,7 +77,9 @@ export const createHistoryJobScheduler = ({
   const foreground = (id: string) => {
     busy.set(id, (busy.get(id) ?? 0) + 1)
     // A read or send waits on the session's chain, so a rest ends for it.
-    sleeping.get(id as SessionId)?.(false)
+    sleeping.get(id as SessionId)?.('read')
+    // A job queued to resume parks as well, so its chain is not held for a read.
+    cancelResume(id as SessionId, parked)
     return () => {
       const remaining = (busy.get(id) ?? 1) - 1
       if (remaining > 0) busy.set(id, remaining)
@@ -123,6 +129,13 @@ export const createHistoryJobScheduler = ({
   }
 
   const allIdle = () => busy.size === 0 && admissions === 0
+  // Drops the queued resumes of `id`, which reject with `error`; the rest keep their order.
+  const cancelResume = (id: SessionId, error: unknown) => {
+    for (const entry of resumes.splice(0)) {
+      if (entry.id === id) entry.reject(error)
+      else resumes.push(entry)
+    }
+  }
   const available = (id: SessionId) =>
     !busy.has(id) &&
     !pending.has(id) &&
@@ -144,7 +157,9 @@ export const createHistoryJobScheduler = ({
       scheduled = false
       if (closed) return
       // A job that rested gets the slot back before any new job starts.
-      const next = admissions === 0 ? resumes.shift() : undefined
+      // A resume is permission to run background work again, so it waits for the
+      // whole host to be idle, as a job parked for admission does.
+      const next = allIdle() ? resumes.shift() : undefined
       if (next !== undefined) {
         slotOwner = next.id
         next.grant()
@@ -261,14 +276,15 @@ export const createHistoryJobScheduler = ({
       schedule()
       return new Promise<void>((resolve, reject) => {
         let timer: ReturnType<typeof setTimeout> | undefined
-        const wake = (abandon: boolean) => {
+        const end = (outcome: RestEnd) => {
           clearTimeout(timer)
           sleeping.delete(id)
-          if (abandon) reject(abandonedHistoryJob)
+          if (outcome === 'read') reject(parked)
+          else if (outcome === 'abandon') reject(abandonedHistoryJob)
           else regain(id).then(resolve, reject)
         }
-        timer = setTimeout(() => wake(false), ms)
-        sleeping.set(id, wake)
+        timer = setTimeout(() => end('timer'), ms)
+        sleeping.set(id, end)
       })
     },
     /** Gives this job up until the work settles, then runs it again. */
@@ -293,11 +309,8 @@ export const createHistoryJobScheduler = ({
       request(id)
     },
     forget(id: SessionId) {
-      sleeping.get(id)?.(true)
-      for (const entry of resumes.splice(0)) {
-        if (entry.id === id) entry.reject(abandonedHistoryJob)
-        else resumes.push(entry)
-      }
+      sleeping.get(id)?.('abandon')
+      cancelResume(id, abandonedHistoryJob)
       quietAt.delete(id)
       retryDelay.delete(id)
       for (const timers of [quietTimers, retryTimers]) {
@@ -311,7 +324,7 @@ export const createHistoryJobScheduler = ({
     },
     async close() {
       closed = true
-      for (const wake of [...sleeping.values()]) wake(false)
+      for (const end of [...sleeping.values()]) end('close')
       for (const entry of resumes.splice(0)) entry.grant()
       dirty.clear()
       priority.clear()

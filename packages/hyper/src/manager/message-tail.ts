@@ -332,7 +332,15 @@ export const createMessageTail = (
   backgroundWork?: BackgroundWork
 ) => {
   let closed = false
-  let activeSaver: ReturnType<typeof createMessageTailSaver> | undefined
+  // Every saver with a worker that may still be running, from its start until it is
+  // closed. Several builds can be mid-encode at once while one rests, so close
+  // cancels all of them, not only the latest.
+  const liveSavers = new Set<ReturnType<typeof createMessageTailSaver>>()
+  const startSaver = () => {
+    const saver = createMessageTailSaver()
+    liveSavers.add(saver)
+    return saver
+  }
   const assertOpen = () => {
     if (closed) throw new Error('The message tail is closed.')
     assertReadable()
@@ -1268,8 +1276,7 @@ export const createMessageTail = (
             } else {
               slice?.end('spillRelease')
               slice = undefined
-              saver ??= createMessageTailSaver()
-              activeSaver = saver
+              saver ??= startSaver()
               let bytes: Uint8Array
               if (slotRef === undefined) {
                 bytes = fitsProjectionBytes(entry, 16 * 1024)
@@ -1368,8 +1375,7 @@ export const createMessageTail = (
           slice?.end('saveCheckpoint')
           slice = undefined
           assertOpen()
-          saver ??= createMessageTailSaver()
-          activeSaver = saver
+          saver ??= startSaver()
           const bytes = await saver.encode(saved, pause)
           job?.bytes(bytes.byteLength)
           await pause()
@@ -1479,8 +1485,10 @@ export const createMessageTail = (
       epoch.close()
       if (unfinishedPayload !== undefined) queueCleanup(id, unfinishedPayload)
       if (clearingReleases) queueCleanup(id, releaseCoverageSlot)
-      await saver?.close()
-      if (activeSaver === saver) activeSaver = undefined
+      if (saver !== undefined) {
+        liveSavers.delete(saver)
+        await saver.close()
+      }
     }
   }
 
@@ -2367,7 +2375,7 @@ export const createMessageTail = (
               )
               if (bytes !== undefined) {
                 if (bytes.byteLength > 16 * 1024) {
-                  decoder ??= createMessageTailSaver()
+                  decoder ??= startSaver()
                   entry = await decoder.decode<SharedEntry>(bytes, pause, away)
                 } else {
                   await pause()
@@ -2395,7 +2403,10 @@ export const createMessageTail = (
         }
         return { entries, older, newer }
       } finally {
-        await decoder?.close()
+        if (decoder !== undefined) {
+          liveSavers.delete(decoder)
+          await decoder.close()
+        }
       }
     })
     return reading
@@ -2715,7 +2726,9 @@ export const createMessageTail = (
       cleanups.clear()
       const finished = jobs.close()
       backgroundWork?.close()
-      await activeSaver?.close()
+      // Cancel every saver before waiting on the jobs: a job mid-encode waits on its
+      // worker, and only closing the worker lets it finish.
+      await Promise.allSettled([...liveSavers].map(saver => saver.close()))
       await finished
       await Promise.allSettled([...preparing.values(), ...copying.values()])
     },

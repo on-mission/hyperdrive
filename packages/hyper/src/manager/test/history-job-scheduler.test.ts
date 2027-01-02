@@ -176,21 +176,16 @@ test('a resumed job keeps its state and is not run again', async () => {
     run: async id => {
       run(id)
       state.folds++
-      await jobs.yieldSlot(id, 60_000)
+      await jobs.yieldSlot(id, 5)
       state.folds++
     },
     report: vi.fn()
   })
   jobs.request(sessionId)
-  await until(() => state.folds === 1)
-  // A read wakes the rest; the job resumes from where it stopped.
-  const done = jobs.foreground(sessionId)
   await until(() => state.folds === 2)
-  done()
   expect(run).toHaveBeenCalledTimes(1)
   await jobs.close()
 })
-
 test('the same session cannot start again while its job rests', async () => {
   const run = vi.fn(async (id: SessionId) => {
     await jobs.yieldSlot(id, 60_000)
@@ -213,23 +208,19 @@ test('a resume waits for foreground admission to end', async () => {
   const jobs = createHistoryJobScheduler({
     assertOpen() {},
     run: async id => {
-      await jobs.yieldSlot(id, 60_000)
+      await jobs.yieldSlot(id, 5)
       log.push('resumed')
     },
     report: vi.fn()
   })
-  jobs.request(sessionId)
-  await until(() => jobs.queued() === 0 && log.length === 0)
   const admitted = jobs.foregroundAdmission()
-  const done = jobs.foreground(sessionId)
-  for (let i = 0; i < 20; i++) await setImmediate()
+  jobs.request(sessionId)
+  await new Promise(resolve => setTimeout(resolve, 50))
   expect(log).toEqual([])
   admitted()
   await until(() => log.length === 1)
-  done()
   await jobs.close()
 })
-
 test('a read queued behind a resting job waits only until the job is woken', async () => {
   const jobs = createHistoryJobScheduler({
     assertOpen() {},
@@ -278,20 +269,18 @@ test('closing settles a resume that waits for the slot', async () => {
   const jobs = createHistoryJobScheduler({
     assertOpen() {},
     run: async id => {
-      await jobs.yieldSlot(id, 60_000)
+      await jobs.yieldSlot(id, 5)
       log.push('resumed')
     },
     report: vi.fn()
   })
-  jobs.request(sessionId)
-  await until(() => jobs.isRunning(sessionId))
   const admitted = jobs.foregroundAdmission()
-  jobs.foreground(sessionId)
+  jobs.request(sessionId)
+  await new Promise(resolve => setTimeout(resolve, 50))
   await jobs.close()
   expect(log).toEqual(['resumed'])
   admitted()
 })
-
 test('at most one job runs at a time while jobs rest and resume', async () => {
   const other = 'other-session' as SessionId
   let active = 0
@@ -327,4 +316,62 @@ test('a yield after close returns at once and takes no timer', async () => {
   const started = performance.now()
   await jobs.yieldSlot(sessionId, 60_000)
   expect(performance.now() - started).toBeLessThan(1_000)
+})
+
+test('a read for a resting job parks it, and the job runs again from its progress', async () => {
+  const run = vi.fn(async (id: SessionId) => {
+    await jobs.yieldSlot(id, 60_000)
+  })
+  const jobs = createHistoryJobScheduler({
+    assertOpen() {},
+    run,
+    report: vi.fn()
+  })
+  jobs.request(sessionId)
+  await until(() => run.mock.calls.length === 1)
+  const done = jobs.foreground(sessionId)
+  // Parked: the rest is over and the job waits for its session to be free.
+  await until(() => !jobs.isRunning(sessionId))
+  done()
+  await until(() => run.mock.calls.length === 2)
+  await jobs.close()
+})
+test('a resume waits for a read of another session, not only its own', async () => {
+  const log: string[] = []
+  const other = 'other-session' as SessionId
+  const jobs = createHistoryJobScheduler({
+    assertOpen() {},
+    run: async id => {
+      await jobs.yieldSlot(id, 5)
+      log.push('resumed')
+    },
+    report: vi.fn()
+  })
+  const read = jobs.foreground(other)
+  jobs.request(sessionId)
+  for (let i = 0; i < 20; i++)
+    await new Promise(resolve => setTimeout(resolve, 2))
+  expect(log).toEqual([])
+  read()
+  await until(() => log.length === 1)
+  await jobs.close()
+})
+
+test('a read for a session does not wait for an unrelated admission', async () => {
+  const jobs = createHistoryJobScheduler({
+    assertOpen() {},
+    run: async id => {
+      await jobs.yieldSlot(id, 60_000)
+    },
+    report: vi.fn()
+  })
+  jobs.request(sessionId)
+  await until(() => jobs.isRunning(sessionId))
+  const admitted = jobs.foregroundAdmission()
+  const done = jobs.foreground(sessionId)
+  const read = jobs.serial(sessionId, async () => 'read')
+  await expect(read).resolves.toBe('read')
+  done()
+  admitted()
+  await jobs.close()
 })
