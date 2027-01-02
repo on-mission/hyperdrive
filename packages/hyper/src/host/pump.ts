@@ -68,6 +68,11 @@ type Closed<Body extends JsonValue> = Extract<
 >
 type Send<Body extends JsonValue> = Extract<FoldOutput<Body>, { type: 'send' }>
 type Delivery = CommandDelivery
+type ReceiptCheckpoint = {
+  readonly id: OpId
+  readonly seq: Seq
+  readonly delivery?: { readonly attempt: Seq; readonly state: Delivery }
+}
 type Position = { readonly seq: Seq; readonly byteOffset: number }
 
 export type PumpStore = {
@@ -78,6 +83,7 @@ export type PumpStore = {
   readonly rawKeys?: Pick<ReadonlySet<SourceKey>, 'has'>
   readonly finalizedItems: Pick<ReadonlySet<string>, 'has'>
   readonly confirmedPrompts?: Pick<ReadonlySet<string>, 'has'>
+  readonly receiptCheckpoint?: readonly ReceiptCheckpoint[]
   readonly indexedKeys?: true
   readonly activeTurnId?: string | null
 }
@@ -99,11 +105,12 @@ export type PumpCommit<Body extends JsonValue> = {
   readonly hostTools?: readonly ReportedHostTools<Body>[]
   readonly starts?: readonly { turnId: string; commandId?: string }[]
   readonly raw: readonly Raw<Body>[]
+  readonly receiptCheckpoint?: readonly ReceiptCheckpoint[]
   readonly ends: readonly SettledEnd<Body>[]
   readonly resume: ResumeHandle | undefined
   /**
-   * Every turn completed since the last settled commit, batched or not. A
-   * turn's steers and handoff are settled from this list, once.
+   * Turns whose completion is published by this commit. A turn's steers
+   * are settled from this list.
    */
   readonly completedTurns?: readonly string[]
   readonly promptsNotStarted?: readonly string[]
@@ -148,7 +155,8 @@ export interface PumpEffects<Body extends JsonValue> {
   promptSubmitted?(id: string): void
   steerSubmitted?(id: string, turnId: string | null): void
   steerObserved?(id: string): void
-  stopIntent?(id: string): void
+  replayedTurnCompleted?(turnId: unknown): void
+  stopIntent?(id: string, replaySeq?: Seq): void
   unreadableCommand?(id: string, error: unknown): void
   steerResult?(
     result: Extract<
@@ -456,12 +464,11 @@ export const pump = async <
     let harnessAdvanced = false
     const savedAtAttach = store.savedSeq
     let saved = savedAtAttach
-    // Catch-up saves in batches (saveBatch). Turns they completed wait here
-    // for the final commit, which settles them.
-    const unsettledTurns: string[] = []
     const batchLimit = input.catchUpBatch ?? { rows: 1000, bytes: 512 * 1024 }
     let batchRows = 0
     let batchBytes = 0
+    let replayRows = 0
+    let replayBytes = 0
     // What the store last saved for resume, so a batch can tell if it changed.
     let savedResume: ResumeHandle | undefined
     let savedResumeStatus: PumpCommit<Body>['resumeStatus']
@@ -501,6 +508,10 @@ export const pump = async <
           | 'steer-cancelled'
       }
     >[] = []
+    const settleSteerResults = async (): Promise<void> => {
+      for (const result of steerResults.splice(0))
+        await effects.steerResult?.(result)
+    }
     const settingsResults: ReportedSettings<Body>[] = []
     const hostToolsResults: ReportedHostTools<Body>[] = []
     const forkResults: Extract<FoldOutput<Body>, { type: 'fork-result' }>[] = []
@@ -549,9 +560,18 @@ export const pump = async <
     const notes = new Set<OpId>()
     const resentToolChanges = new Set<string>()
     const savedCommands = (await ledger?.commands()) ?? []
+    // Track receipts only for commands that were open at attach. A cut may
+    // otherwise move their remaining Keeper evidence behind the replay start.
+    const receiptSeqs = new Map<OpId, Seq>()
+    const checkpointable = new Set<OpId>()
     const recoverableToolChanges = new Set(
       savedCommands
-        .filter(entry => entry.command.type === 'set-host-tools')
+        .filter(
+          entry =>
+            entry.command.type === 'set-host-tools' &&
+            (entry.result?.delivery === 'written' ||
+              entry.result?.delivery === 'unknown')
+        )
         .map(entry => entry.id)
     )
     // A saved prompt is not an instruction to submit it on open. Replay
@@ -848,17 +868,18 @@ export const pump = async <
       while (readIndex < unread.length) {
         const entry = unread[readIndex]
         if (entry === undefined || entry.stamp.seq > target) break
-        // A batch is cut before the next row is folded, so a later final commit
-        // always has rows to save, and only when nothing waits on a final commit.
-        // Rows the store already has are folded again, and batch nothing.
+        // Settle a completion before folding later turns. All other prefixes
+        // are cut at the size budget. Replay of saved rows does not cut batches.
         if (
           catchingUp &&
           effects.saveBatch !== undefined &&
           (saved === null || entry.stamp.seq > saved) &&
-          (batchRows >= batchLimit.rows || batchBytes >= batchLimit.bytes) &&
-          !storeSettlementPending()
+          (displayCompleted ||
+            batchRows >= batchLimit.rows ||
+            batchBytes >= batchLimit.bytes)
         ) {
-          await saveBatch()
+          if (storeSettlementPending()) await commit()
+          else await saveBatch()
           // Other work runs between batches: that is why they are batches.
           await new Promise<void>(resolve => setImmediate(resolve))
         }
@@ -886,6 +907,7 @@ export const pump = async <
           }
           if ((deliveries.get(id)?.attempt ?? -1) < seq) {
             deliveries.set(id, { attempt: seq, state: 'queued' })
+            if (checkpointable.has(id)) receiptSeqs.set(id, seq)
           }
         } else if (entry.kind === 'write-outcome') {
           const id = entry.opId as OpId
@@ -897,9 +919,12 @@ export const pump = async <
               attempt: entry.attemptSeq,
               state: entry.outcome
             })
+            if (checkpointable.has(id)) receiptSeqs.set(id, seq)
           }
         } else if (entry.kind === 'note') {
           notes.add(entry.opId as OpId)
+          if (checkpointable.has(entry.opId as OpId))
+            receiptSeqs.set(entry.opId as OpId, seq)
           try {
             const note: unknown = JSON.parse(
               Buffer.from(entry.bytes).toString('utf8')
@@ -911,7 +936,10 @@ export const pump = async <
               Reflect.get(note, 'reason') === 'stop' &&
               typeof Reflect.get(note, 'commandId') === 'string'
             )
-              effects.stopIntent?.(Reflect.get(note, 'commandId') as string)
+              effects.stopIntent?.(
+                Reflect.get(note, 'commandId') as string,
+                savedAtAttach !== null && seq <= savedAtAttach ? seq : undefined
+              )
           } catch {
             /* Unrelated or unreadable notes are handled by the fold. */
           }
@@ -937,6 +965,7 @@ export const pump = async <
         catchUp?.row('bytes' in entry ? entry.bytes.length : 0)
         try {
           const endFold = catchUp?.fold()
+          let replayedCompletions: unknown[] | undefined
           try {
             const result = fold(() =>
               agent.fold.apply(state, entry, {
@@ -956,8 +985,28 @@ export const pump = async <
             )
               harnessAdvanced = true
             collect(result.out, entry)
+            if (
+              effects.replayedTurnCompleted !== undefined &&
+              savedAtAttach !== null &&
+              seq <= savedAtAttach
+            ) {
+              for (const output of result.out) {
+                if (
+                  (output.type === 'event' || output.type === 'final') &&
+                  output.event.type === 'turn.completed'
+                ) {
+                  replayedCompletions ??= []
+                  replayedCompletions.push(output.event['turnId'])
+                }
+              }
+            }
           } finally {
             endFold?.()
+          }
+          if (replayedCompletions !== undefined) {
+            await settleSteerResults()
+            for (const turnId of replayedCompletions)
+              effects.replayedTurnCompleted?.(turnId)
           }
         } catch (error) {
           // The fold can report a terminal problem after emitting valid
@@ -967,9 +1016,25 @@ export const pump = async <
         }
         if (seq === savedAtAttach && activeTurnId !== null)
           activeTurns.add(activeTurnId)
-        if (catchingUp && (saved === null || entry.stamp.seq > saved)) {
-          batchRows += 1
-          batchBytes += 'bytes' in entry ? entry.bytes.length : 0
+        if (catchingUp) {
+          const bytes = 'bytes' in entry ? entry.bytes.length : 0
+          if (saved === null || seq > saved) {
+            batchRows += 1
+            batchBytes += bytes
+          } else {
+            // A saved prefix of unsettled turns can have no replay boundary.
+            // Rebuild it in bounded slices without saving its display again.
+            replayRows += 1
+            replayBytes += bytes
+            if (
+              replayRows >= batchLimit.rows ||
+              replayBytes >= batchLimit.bytes
+            ) {
+              replayRows = 0
+              replayBytes = 0
+              await new Promise<void>(resolve => setImmediate(resolve))
+            }
+          }
         }
         readIndex += 1
       }
@@ -1186,18 +1251,17 @@ export const pump = async <
       }
       return publish
     }
-    /**
-     * Saves what catch-up has folded so far, without settling anything: no
-     * steer, request, result, prompt or turn boundary is acted on here. The
-     * final commit does all of that, from the turns this batch recorded.
-     */
-    /** Whether something waits for a final commit to be stored or settled. */
+    /** Whether the prefix needs the live commit path. */
     const storeSettlementPending = (): boolean =>
       ends.length > 0 ||
-      unsettledTurns.length > 0 ||
-      // Any turn completion, settled or not: its completion is saved only by
-      // the final commit, which settles it and keeps its IDs.
       displayCompleted ||
+      steerResults.length > 0 ||
+      dispositions.size > 0 ||
+      forkResults.length > 0 ||
+      commandsResults.length > 0 ||
+      goalResults.length > 0 ||
+      mcpResults.length > 0 ||
+      workResults.length > 0 ||
       starts.some(start => start.commandId !== undefined) ||
       settingsResults.length > 0 ||
       hostToolsResults.length > 0 ||
@@ -1208,10 +1272,7 @@ export const pump = async <
       resumeFailure !== savedResumeFailure
     const saveBatch = async (): Promise<void> => {
       const publish = await publishable()
-      for (const event of publish)
-        if (event.event.type === 'turn.completed')
-          unsettledTurns.push(String(event.event['turnId']))
-      // Turn starts without a command are history only; the rest wait.
+      // Turn starts without a command are history only.
       const turnStarts = starts.splice(0)
       const endCommit = catchUp?.commit()
       try {
@@ -1242,8 +1303,7 @@ export const pump = async <
       batchBytes = 0
     }
     const commit = async (): Promise<void> => {
-      for (const result of steerResults.splice(0))
-        await effects.steerResult?.(result)
+      await settleSteerResults()
       // A reply in this batch must be durable before its turn end is visible.
       await publishDispositions()
       if (folded < 0 || (saved !== null && folded <= saved)) {
@@ -1258,15 +1318,16 @@ export const pump = async <
           effects.workResult?.(work.commandId, work.result)
         return
       }
+      const receiptCheckpoint =
+        effects.saveBatch !== undefined && receiptSeqs.size > 0
+          ? await checkpointReceipts()
+          : undefined
       const publish = await publishable()
-      const completedTurns = [
-        ...unsettledTurns.splice(0),
-        ...publish.flatMap(event =>
-          event.event.type === 'turn.completed'
-            ? [String(event.event['turnId'])]
-            : []
-        )
-      ]
+      const completedTurns = publish.flatMap(event =>
+        event.event.type === 'turn.completed'
+          ? [String(event.event['turnId'])]
+          : []
+      )
       const settled = ends.splice(0)
       const settings = settingsResults.splice(0)
       const hostTools = hostToolsResults.splice(0)
@@ -1280,6 +1341,7 @@ export const pump = async <
             activeTurnId,
             display: publish,
             raw: raw.splice(0),
+            ...(receiptCheckpoint === undefined ? {} : { receiptCheckpoint }),
             completedTurns,
             ...(starts.length === 0 ? {} : { starts: starts.splice(0) }),
             ends: settled,
@@ -1318,6 +1380,8 @@ export const pump = async <
       promptRejections.clear()
       display.length = 0
       displayCompleted = false
+      batchRows = 0
+      batchBytes = 0
       for (const fork of forkResults.splice(0))
         effects.forkResult?.(fork.commandId, fork.result)
       for (const list of commandsResults.splice(0))
@@ -1371,6 +1435,16 @@ export const pump = async <
       'note' in action
         ? opId.note(incarnation, 'command', JSON.stringify([entry.id, index]))
         : opId.command(incarnation, entry.id, index)
+    for (const entry of savedCommands)
+      for (const [index, action] of entry.writes.entries())
+        checkpointable.add(actionId(entry, index, action))
+    for (const { id, seq, delivery } of store.receiptCheckpoint ?? []) {
+      if (seq >= store.replayFrom.seq || !checkpointable.has(id)) continue
+      receiptSeqs.set(id, seq)
+      if (delivery === undefined) notes.add(id)
+      else deliveries.set(id, delivery)
+    }
+
     const deliveryOf = (entry: CommandEntry): CommandDelivery => {
       const states = entry.writes.flatMap((action, i) => {
         const id = actionId(entry, i, action)
@@ -1801,10 +1875,18 @@ export const pump = async <
      * end the last save read. One it has no record of stays open: no result
      * can be claimed.
      */
-    const settleInterrupted = async (): Promise<void> => {
+    const settleInterrupted = async (checkpointOnly = false): Promise<void> => {
       for (const entry of (await ledger?.commands()) ?? []) {
         if (
           entry.unsubmitted !== true &&
+          (!checkpointOnly ||
+            // Keep the original host-tool receipt in the checkpoint until
+            // command recovery reads it. A saved result would make a fresh
+            // attach eligible to resend while the provider report is pending.
+            (entry.command.type !== 'set-host-tools' &&
+              entry.writes.some((action, i) =>
+                receiptSeqs.has(actionId(entry, i, action))
+              ))) &&
           (entry.result === undefined || entry.result.delivery === 'queued') &&
           entry.writes.every((action, i) => {
             const id = actionId(entry, i, action)
@@ -1813,6 +1895,29 @@ export const pump = async <
         )
           await recordResult(entry, deliveryOf(entry))
       }
+    }
+
+    // A new replay boundary can skip the first action of a command that is
+    // still waiting for another receipt. Keep only evidence for open commands.
+    const checkpointReceipts = async (): Promise<ReceiptCheckpoint[]> => {
+      await settleInterrupted(true)
+      const checkpoint: ReceiptCheckpoint[] = []
+      for (const entry of (await ledger?.commands()) ?? []) {
+        for (const [index, action] of entry.writes.entries()) {
+          const id = actionId(entry, index, action)
+          const seq = receiptSeqs.get(id)
+          if (seq === undefined) continue
+          const delivery = deliveries.get(id)
+          checkpoint.push({
+            id,
+            seq,
+            ...(delivery === undefined ? {} : { delivery })
+          })
+        }
+      }
+      receiptSeqs.clear()
+      for (const { id, seq } of checkpoint) receiptSeqs.set(id, seq)
+      return checkpoint
     }
 
     const heldByQueue = (command: CommandEntry['command']): boolean =>
@@ -2372,7 +2477,17 @@ export const pump = async <
 
     try {
       // One target sampled after taking the lease. A busy writer cannot keep moving it.
-      if (!signal?.aborted) await through(durable)
+      if (!signal?.aborted) {
+        await through(durable)
+        // The tail sample can include a new turn after the sampled completion.
+        if (
+          !ended &&
+          !signal?.aborted &&
+          effects.saveBatch !== undefined &&
+          (displayCompleted || receiptSeqs.size > 0)
+        )
+          await commit()
+      }
       catchingUp = false
       if (!ended && !signal?.aborted) {
         // Apply one bounded ordered tail sample before offering requests.

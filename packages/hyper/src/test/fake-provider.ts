@@ -42,6 +42,7 @@ type Frame =
   | { type: 'command-note'; note: Frame }
   | { type: 'steer-result'; id: string; outcome?: 'accepted' | 'missed' }
   | { type: 'steer-delivered'; id: string }
+  | { type: 'steer-unknown'; id: string }
   | { type: 'fork-result'; id: string; handle: string; ephemeral?: boolean }
   | { type: 'vendor-session'; handle: string }
   | {
@@ -249,6 +250,16 @@ export const fakeProvider = (): Provider<State, null> => ({
                 type: 'steer-result',
                 commandId: frame.id,
                 outcome: frame.outcome ?? 'accepted'
+              })
+              break
+            case 'steer-unknown':
+              out.push({
+                type: 'steer-unknown',
+                commandId: frame.id,
+                failure: {
+                  code: 'steer-outcome-unknown',
+                  message: 'Fixture steer outcome unknown.'
+                }
               })
               break
             case 'steer-delivered':

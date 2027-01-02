@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from 'node:util'
 import type { JsonValue } from '../../events/values.js'
 import type { RequestId } from '../../keeper/record.js'
 import { failure } from '../failed.js'
@@ -55,6 +56,11 @@ export const createEffects = ({
         },
         false
       )
+    },
+    replayedTurnCompleted(turnId) {
+      if (typeof turnId !== 'string' || !store.hasCompletedTurn(turnId)) return
+      live.steers.turnCompleted(turnId)
+      notifyStopWaiters()
     },
     async commit(batch, harnessAdvanced) {
       for (const { event } of batch.display) {
@@ -126,8 +132,8 @@ export const createEffects = ({
         error
       })
     },
-    stopIntent(id) {
-      for (const steer of live.steers.stopIntent(id)) {
+    stopIntent(id, replaySeq) {
+      for (const steer of live.steers.stopIntent(id, replaySeq)) {
         const batch = store.unconfirmedSteer(steer)
         if (batch !== undefined) publish(batch)
       }
@@ -196,13 +202,18 @@ export const createEffects = ({
       if (result.type === 'steer-unknown') {
         live.steers.decided(result.commandId)
         const command = await store.ledger.getCommand(result.commandId)
-        if (command !== null && command.result?.steer === undefined)
+        const changed =
+          command !== null &&
+          command.result?.steer === undefined &&
+          (command.result?.delivery !== 'unknown' ||
+            !isDeepStrictEqual(command.result.refused, result.failure))
+        if (changed)
           await store.ledger.recordCommandResult(result.commandId, {
             delivery: 'unknown',
             refused: result.failure
           })
         notifyStopWaiters()
-        if (live.visible) hooks.onSteer?.(sessionId)
+        if (changed && live.visible) hooks.onSteer?.(sessionId)
         return
       }
       if (result.type === 'steer-result') {
@@ -210,9 +221,9 @@ export const createEffects = ({
         else if (result.outcome === 'accepted') {
           live.steers.accepted(result.commandId)
         }
-        store.recordSteer(result.commandId, result.outcome)
+        const recorded = store.recordSteer(result.commandId, result.outcome)
         notifyStopWaiters()
-        if (live.visible) hooks.onSteer?.(sessionId)
+        if (recorded && live.visible) hooks.onSteer?.(sessionId)
         return
       }
       live.steers.delivered(result.commandId, result.turnId)
