@@ -32,6 +32,8 @@ type Totals = {
   bytes: number
   yielded: number
   paused: number
+  /** CPU per session, for the window's heaviest one. */
+  cpuBySession: Map<string, number>
 }
 
 const empty = (): Totals => ({
@@ -41,7 +43,8 @@ const empty = (): Totals => ({
   rows: 0,
   bytes: 0,
   yielded: 0,
-  paused: 0
+  paused: 0,
+  cpuBySession: new Map()
 })
 
 export type BackgroundJob = {
@@ -67,7 +70,18 @@ const threadCpuMs = (): number => {
 
 const format = (kind: BackgroundKind, totals: Totals): string => {
   const cpu = countsCpu[kind] ? totals.cpuMs.toFixed(1) : 'not-counted'
-  return `${kind}(finished=${totals.finished} wallMs=${totals.wallMs.toFixed(1)} cpuMs=${cpu} rows=${totals.rows} bytes=${totals.bytes} yielded=${totals.yielded} paused=${totals.paused})`
+  let top = ''
+  if (countsCpu[kind]) {
+    // The heaviest session in the window; a store's CPU shows even when no job is slow.
+    let heaviest: [string, number] | undefined
+    for (const entry of totals.cpuBySession)
+      if (heaviest === undefined || entry[1] > heaviest[1]) heaviest = entry
+    top =
+      heaviest === undefined
+        ? ' topSession=none'
+        : ` topSession=${heaviest[0]} topSessionCpuMs=${heaviest[1].toFixed(1)}`
+  }
+  return `${kind}(finished=${totals.finished} wallMs=${totals.wallMs.toFixed(1)} cpuMs=${cpu} rows=${totals.rows} bytes=${totals.bytes} yielded=${totals.yielded} paused=${totals.paused}${top})`
 }
 
 export const createBackgroundWork = ({
@@ -123,6 +137,11 @@ export const createBackgroundWork = ({
     total.bytes += part.bytes ?? 0
     total.yielded += part.yielded ?? 0
     total.paused += part.paused ?? 0
+    if (sessionId !== undefined && part.cpuMs !== undefined)
+      total.cpuBySession.set(
+        sessionId,
+        (total.cpuBySession.get(sessionId) ?? 0) + part.cpuMs
+      )
     if (part.wallMs >= slowMs)
       slow(
         kind,

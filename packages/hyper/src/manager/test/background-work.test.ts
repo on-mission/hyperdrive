@@ -35,7 +35,7 @@ test('a window summarizes what ran, with the queue at its end', () => {
   job.finish()
   work.flush()
   expect(lines).toEqual([
-    'Background work window=60s queued=3 index(finished=1 wallMs=50.0 cpuMs=30.0 rows=5 bytes=100 yielded=1 paused=1)'
+    'Background work window=60s queued=3 index(finished=1 wallMs=50.0 cpuMs=30.0 rows=5 bytes=100 yielded=1 paused=1 topSession=session-a topSessionCpuMs=30.0)'
   ])
 })
 
@@ -95,4 +95,18 @@ test('a report that throws changes nothing it measures', () => {
   const job = work.begin('index')
   expect(() => job.finish()).not.toThrow()
   expect(() => work.flush()).not.toThrow()
+})
+
+test('the window names the heaviest session by CPU, across its jobs', () => {
+  const { clock, lines, work } = fake()
+  const run = (sessionId: string, cpu: number) => {
+    const job = work.begin('index', sessionId)
+    clock.cpu += cpu
+    job.finish()
+  }
+  run('session-light', 10)
+  run('session-heavy', 50)
+  run('session-light', 45)
+  work.flush()
+  expect(lines[0]).toContain('topSession=session-light topSessionCpuMs=55.0)')
 })
