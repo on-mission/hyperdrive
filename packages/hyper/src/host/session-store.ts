@@ -1551,6 +1551,34 @@ export class DurableSessionStore<Body extends JsonValue> {
       .get(pin, table, key)
   }
 
+  /** Drop protection and reclaim a bounded batch of its now-unused facts. */
+  releaseRetainedPinBatch(pin: string): boolean {
+    let complete = true
+    this.transaction(() => {
+      this.db.prepare('DELETE FROM retained_pin WHERE id = ?').run(pin)
+      for (const [table, key] of [
+        ['retained_row', 'position'],
+        ['retained_metadata', 'kind, key']
+      ] as const) {
+        const match = key === 'position' ? key : `(${key})`
+        this.db
+          .prepare(`
+          DELETE FROM ${table} WHERE pin = ? AND ${match} IN (
+            SELECT ${key} FROM ${table} WHERE pin = ? ORDER BY ${key} LIMIT 128
+          )
+        `)
+          .run(pin, pin)
+        if (
+          this.db
+            .prepare(`SELECT 1 FROM ${table} WHERE pin = ? LIMIT 1`)
+            .get(pin)
+        )
+          complete = false
+      }
+    })
+    return complete
+  }
+
   retainedForkReceipt(): ForkReservation | undefined {
     if (!exists(this.db, 'retained_fork_receipt')) return undefined
     const row = this.db

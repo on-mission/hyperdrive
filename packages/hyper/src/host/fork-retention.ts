@@ -77,6 +77,18 @@ export class ForkRetention {
           store TEXT NOT NULL,
           PRIMARY KEY (operation, store)
         ) WITHOUT ROWID;
+        CREATE TABLE IF NOT EXISTS retained_pin_reference (
+          operation TEXT NOT NULL REFERENCES reservation(operation) ON DELETE CASCADE,
+          store TEXT NOT NULL,
+          pin TEXT NOT NULL,
+          PRIMARY KEY (operation, store, pin)
+        ) WITHOUT ROWID;
+        CREATE INDEX IF NOT EXISTS reference_pin ON retained_pin_reference(store, pin);
+        CREATE TABLE IF NOT EXISTS released_pin (
+          store TEXT NOT NULL,
+          pin TEXT NOT NULL,
+          PRIMARY KEY (store, pin)
+        ) WITHOUT ROWID;
         CREATE INDEX IF NOT EXISTS reference_store ON retained_reference(store);
         CREATE INDEX IF NOT EXISTS pending_reservation ON reservation(operation) WHERE confirmed = 0;
       `)
@@ -126,6 +138,24 @@ export class ForkRetention {
           throw new Error('The retained store is being collected.')
         reference.run(reservation.operation, id)
       }
+      const addPin = this.db.prepare(
+        'INSERT INTO retained_pin_reference VALUES (?, ?, ?) ON CONFLICT DO NOTHING'
+      )
+      const releasing = this.db.prepare(
+        'SELECT 1 FROM released_pin WHERE store = ? AND pin = ?'
+      )
+      const byBase = new Map(
+        reservation.ranges.map(range => [range.base, range])
+      )
+      for (const part of reservation.manifest ?? []) {
+        if (part.kind !== 'range') continue
+        const { storeId } = part.range
+        if (!isDeepStrictEqual(byBase.get(part.range.base), part.range))
+          throw new Error('The retained manifest names an unreserved range.')
+        if (releasing.get(storeId, part.pin))
+          throw new Error('The retained pin is being collected.')
+        addPin.run(reservation.operation, storeId, part.pin)
+      }
       this.db.exec('COMMIT')
     } catch (error) {
       this.db.exec('ROLLBACK')
@@ -136,7 +166,7 @@ export class ForkRetention {
   /** Reconcile one pending operation, allowing callers to yield between them. */
   recoverNext(
     readReceipt: ReceiptReader,
-    release: (reservation: ForkReservation) => void
+    discardUnpublished: (reservation: ForkReservation) => void
   ): boolean {
     const row = this.db
       .prepare(
@@ -148,13 +178,10 @@ export class ForkRetention {
     const expected = deserialize(row['value'] as Uint8Array) as ForkReservation
     const receipt = readReceipt(expected.child)
     if (receipt === undefined) {
-      // Keep the reservation until pin release succeeds. Release is idempotent.
-      release(expected)
-      this.db
-        .prepare(
-          'DELETE FROM reservation WHERE operation = ? AND confirmed = 0'
-        )
-        .run(operation)
+      // Keep ownership while the aborted creation is being discarded.
+      // Physical pins are released separately by the durable queue.
+      discardUnpublished(expected)
+      this.dropReservation(expected)
     } else {
       if (!isDeepStrictEqual(receipt, expected))
         throw new Error(
@@ -300,9 +327,57 @@ export class ForkRetention {
   forget(reservation: ForkReservation, readReceipt: ReceiptReader): void {
     if (readReceipt(reservation.child) !== undefined)
       throw new Error('The retained fork still has a creation receipt.')
-    this.db
-      .prepare('DELETE FROM reservation WHERE operation = ? AND child = ?')
-      .run(reservation.operation, reservation.child)
+    this.dropReservation(reservation)
+  }
+
+  private dropReservation(reservation: ForkReservation): void {
+    this.db.exec('BEGIN IMMEDIATE')
+    try {
+      this.db
+        .prepare(`
+        INSERT INTO released_pin
+        SELECT ref.store, ref.pin
+        FROM retained_pin_reference ref JOIN reservation USING (operation)
+        JOIN retained_store backing ON backing.id = ref.store
+        WHERE ref.operation = ? AND reservation.child = ?
+          AND NOT EXISTS (
+            SELECT 1 FROM retained_pin_reference others
+            WHERE others.store = ref.store AND others.pin = ref.pin
+              AND others.operation <> ref.operation
+          )
+        ON CONFLICT DO NOTHING
+      `)
+        .run(reservation.operation, reservation.child)
+      this.db
+        .prepare('DELETE FROM reservation WHERE operation = ? AND child = ?')
+        .run(reservation.operation, reservation.child)
+      this.db.exec('COMMIT')
+    } catch (error) {
+      this.db.exec('ROLLBACK')
+      throw error
+    }
+  }
+
+  /** Collect at most one bounded pin batch after the last local reader. */
+  collectPinBatch(id: string): boolean {
+    if (this.readers.has(id)) return false
+    const pending = this.db
+      .prepare(
+        'SELECT pin FROM released_pin WHERE store = ? ORDER BY pin LIMIT 1'
+      )
+      .get(id)
+    if (pending === undefined) return false
+    const pin = String(pending['pin'])
+    const lease = this.openStore(id)
+    try {
+      if (lease.store.releaseRetainedPinBatch(pin))
+        this.db
+          .prepare('DELETE FROM released_pin WHERE store = ? AND pin = ?')
+          .run(id, pin)
+    } finally {
+      lease.close()
+    }
+    return true
   }
 
   async collectStore(id: string): Promise<boolean> {
@@ -322,6 +397,7 @@ export class ForkRetention {
     const directory = join(this.root, record.path)
     await rm(directory, { recursive: true, force: true })
     await syncDirectory(dirname(directory))
+    this.db.prepare('DELETE FROM released_pin WHERE store = ?').run(id)
     this.db
       .prepare(
         "DELETE FROM retained_store WHERE id = ? AND state = 'collecting'"

@@ -247,3 +247,77 @@ test('a retained store resumes a move and waits for actual open SQLite readers',
     rmSync(root, { recursive: true, force: true })
   }
 })
+
+test('the last descendant releases preimages in bounded batches after readers leave', () => {
+  const root = mkdtempSync(join(testTempRoot(), 'retained-collect-'))
+  const path = join(root, 'sessions', 'source')
+  const store = DurableSessionStore.create(path, {
+    sessionId: 'source' as SessionId,
+    providerId: 'fake',
+    bodyVersion: 1,
+    incarnation,
+    settings: {},
+    declaredTools: { tools: [], hash: 'empty' }
+  })
+  const { id, rewrite } = store.historyGeneration()
+  const ownership = new ForkRetention(root)
+  try {
+    ownership.registerStore(id, path)
+    const db = new DatabaseSync(join(path, 'session.sqlite'))
+    const range = {
+      storeId: id,
+      generation: rewrite,
+      first: 1,
+      last: 260,
+      base: 0
+    }
+    const reservation = (child: string): ForkReservation => ({
+      child: child as SessionId,
+      operation: child,
+      ranges: [range],
+      manifest: [{ kind: 'range', pin: 'prefix', range, bindings: [] }]
+    })
+    const parent = reservation('child')
+    const descendant = reservation('grandchild')
+    try {
+      db.prepare(`
+        WITH RECURSIVE positions(n) AS (
+          SELECT 1 UNION ALL SELECT n + 1 FROM positions WHERE n < 260
+        )
+        INSERT INTO history SELECT n, ?, 'seed', NULL, x'01' FROM positions
+      `).run(incarnation)
+      ownership.reserve(parent)
+      store.pinRetainedRange('prefix', {
+        ...range,
+        generation: store.historyGeneration().rewrite
+      })
+      db.exec("UPDATE history SET value = x'02'")
+      ownership.reserve(descendant)
+      ownership.forget(parent, () => undefined)
+      expect(ownership.collectPinBatch(id)).toBe(false)
+
+      const reader = ownership.openStore(id)
+      try {
+        ownership.forget(descendant, () => undefined)
+        expect(ownership.collectPinBatch(id)).toBe(false)
+      } finally {
+        reader.close()
+      }
+      const count = () =>
+        db.prepare('SELECT count(*) AS n FROM retained_row').get()?.['n']
+      expect(count()).toBe(260)
+      for (const left of [132, 4, 0]) {
+        expect(ownership.collectPinBatch(id)).toBe(true)
+        expect(count()).toBe(left)
+      }
+      expect(ownership.collectPinBatch(id)).toBe(false)
+      expect(store.historyRevision()).toBe(260)
+    } finally {
+      db.close()
+    }
+  } finally {
+    ownership.close()
+    store.close()
+    rmSync(root, { recursive: true, force: true })
+  }
+})
