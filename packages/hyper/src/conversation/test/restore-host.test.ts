@@ -805,7 +805,8 @@ test.each([
   if (publication === 'long incarnation chain') {
     const snapshot = host.historySnapshot
     const archives = Array.from({ length: 2048 }, (_, base) => ({
-      incarnation: `retired-incarnation-${base.toString().padStart(12, '0')}`,
+      incarnation:
+        `retired-incarnation-${base.toString().padStart(12, '0')}` as Incarnation,
       base,
       last: base + 1,
       rewrite: null,
