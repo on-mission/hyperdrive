@@ -97,7 +97,7 @@ type Host = Pick<
   Partial<
     Pick<
       ReturnType<typeof createKeeperHost>,
-      'stageRestoreIds' | 'readRestoreIdsProgress'
+      'stageRestoreIds' | 'readRestoreIdsProgress' | 'fitsActiveDisplayRange'
     >
   > & {
     /** `checkpoint` is the one whose small row a read could not use. */
@@ -378,27 +378,105 @@ const cachedRow = <T>(read: () => T): T | undefined => {
 type RestoreTurnIndexHead = TurnIndexHead &
   Required<Pick<TurnIndexHead, 'restoreItems' | 'restoreAmbiguousMessages'>>
 
-const hasRestoreMetadata = (head: TurnIndexHead) =>
+const hasRestoreMetadata = (
+  head: TurnIndexHead
+): head is RestoreTurnIndexHead =>
   Array.isArray(head.restoreItems) &&
   Array.isArray(head.restoreAmbiguousMessages) &&
   head.cuts.every(cut => cut.explicit) &&
   head.turns.every(turn => typeof turn.startId === 'string')
 
-const restoreIndexReady = (head: TurnIndexHead): head is RestoreTurnIndexHead =>
-  head.restoreIdPositions === 'history-rows' && hasRestoreMetadata(head)
+/** Limit how far a restore can extend a published tail on the request path. */
+const maxRestoreOverlayRows = 1024
+const maxRestoreOverlayBytes = 8 * 1024 * 1024
+export const maxRestoreOverlayWindow =
+  TURN_INDEX_CHECKPOINT_EVERY + maxRestoreOverlayRows
 
-/** Read an exact published head without extending or rebuilding it. */
-export const currentTurnIndex = (host: Host, { view }: SnapshotRead) =>
-  cachedRow(() => {
-    const head = asHead(host.readTurnIndexRow(view.sessionId, 0))
-    return head !== undefined &&
-      head.epoch === view.epoch &&
-      head.model === modelOf(view) &&
-      restoreIndexReady(head) &&
-      same(head.segments, segmentsOf(view))
-      ? head
-      : undefined
-  })
+/** Keep the turn index and prefix ID proof at their independently covered cursors. */
+export const restoreTurnIndex = async (
+  host: Host,
+  at: SnapshotRead,
+  options: { name: Names; signal?: AbortSignal },
+  miss: (reason: string) => undefined
+): Promise<
+  | {
+      head: RestoreTurnIndexHead
+      proofThrough: number | null
+      overlay: boolean
+    }
+  | undefined
+> => {
+  const { view } = at
+  const head = cachedRow(() => asHead(host.readTurnIndexRow(view.sessionId, 0)))
+  if (head === undefined) return miss('head-missing-or-unreadable')
+  if (head.epoch !== view.epoch) return miss('head-epoch-mismatch')
+  if (head.model !== modelOf(view)) return miss('head-model-mismatch')
+  if (!hasRestoreMetadata(head)) return miss('head-restore-metadata-missing')
+  const segments = segmentsOf(view)
+  if (!prefixOf(head.segments, segments)) return miss('head-chain-mismatch')
+  const progress =
+    head.restoreIdPositions === 'history-rows'
+      ? undefined
+      : cachedRow(() => host.readRestoreIdsProgress?.(view.sessionId))
+  const proofThrough =
+    head.restoreIdPositions === 'history-rows'
+      ? head.cursor
+      : isObject(progress) &&
+          progress['logic'] === TURN_INDEX_LOGIC &&
+          progress['epoch'] === view.epoch &&
+          typeof progress['cursor'] === 'number' &&
+          Number.isSafeInteger(progress['cursor']) &&
+          progress['cursor'] >= 0
+        ? progress['cursor']
+        : null
+
+  const ready = (candidate: TurnIndexHead, overlay: boolean) =>
+    hasRestoreMetadata(candidate)
+      ? { head: candidate, proofThrough, overlay }
+      : miss('overlay-restore-metadata-missing')
+
+  if (proofThrough === null && view.historyRevision > maxRestoreOverlayRows)
+    return miss('prefix-id-proof-missing')
+  if (same(head.segments, segments)) return ready(head, false)
+  if (head.segments.length !== segments.length)
+    return miss('overlay-crosses-promotion')
+  if (
+    head.cursor === null ||
+    head.cursor > view.historyRevision ||
+    view.historyRevision - head.cursor > maxRestoreOverlayRows
+  )
+    return miss('overlay-row-budget')
+  if (
+    host.fitsActiveDisplayRange?.(view, head.cursor, maxRestoreOverlayBytes) ===
+    false
+  )
+    return miss('overlay-active-display-budget')
+
+  const tail = cachedRow(() =>
+    asCheckpoint(host.readTurnIndexRow(view.sessionId, TAIL_ROW))
+  )
+  if (
+    tail === undefined ||
+    tail.position !== head.position ||
+    tail.cursor !== head.cursor
+  )
+    return miss('overlay-tail-checkpoint-missing')
+  const result = await feed(
+    host,
+    at,
+    segments,
+    { head, from: tail },
+    Infinity,
+    {
+      ...options,
+      restoreOverlay: true
+    }
+  )
+  if (result === 'from-start') return miss('overlay-reaches-prefix')
+  if (result.head.cursor !== view.historyRevision)
+    return miss('overlay-tail-incomplete')
+  return ready(result.head, true)
+}
 
 /**
  * The session's turn index brought up to its log: read, extended a page at a
@@ -541,6 +619,7 @@ const feed = async (
     name: Names
     signal?: AbortSignal
     checkBackground?: () => void
+    restoreOverlay?: boolean
   }
 ): Promise<
   | 'from-start'
@@ -640,8 +719,10 @@ const feed = async (
     checkpoint => checkpoint.position <= position
   )
   const slice = timeSlice()
+  const budget = options.restoreOverlay ? sliceWork(options.signal) : undefined
   const pages = host.historyPages(view, {
     raw: false,
+    ...(options.restoreOverlay ? { parts: true } : {}),
     ...(cursor === null ? {} : { after: { entry: cursor, eventIndex: null } })
   })
   try {
@@ -704,7 +785,14 @@ const feed = async (
           }
           fed.set(entry.id, position)
           if (entry.type === 'turn.completed') completed.add(entry.id)
-          turnIndex.push(entry)
+          if (budget === undefined) turnIndex.push(entry)
+          else {
+            const work = turnIndex.pushInSteps(entry)
+            if (work !== undefined) await finishWorkInSlices(work, budget)
+            if (turnIndex.reachesTrimmed()) return 'from-start'
+            const pause = budget()
+            if (pause !== undefined) await pause
+          }
           if (
             restoreItems !== undefined &&
             (entry.type === 'session.compacted' ||
@@ -1079,6 +1167,7 @@ const foldWindow = async (
   const budget = options.restore ? sliceWork(options.signal) : undefined
   const pages = host.historyPages(view, {
     raw: false,
+    ...(options.restore ? { parts: true } : {}),
     ...(row?.cursor == null
       ? {}
       : { after: { entry: row.cursor, eventIndex: null } })
@@ -1256,6 +1345,9 @@ export const readTurnWindow = async (
     at?: SnapshotRead
     head?: TurnIndexHead
     restore?: boolean
+    maxRestoreRows?: number
+    restoreProofThrough?: number | null
+    restoreMiss?: (reason: string) => undefined
   }
 ): Promise<TurnReadWindow | undefined> => {
   const id = sessionId as SessionId
@@ -1335,12 +1427,36 @@ export const readTurnWindow = async (
       }
     }
   }
+  // The duplicate-ID proof only covers the prefix through its saved cursor.
+  const proofThrough = options.restoreProofThrough
+  const checkpoints =
+    proofThrough === undefined
+      ? head.checkpoints
+      : head.checkpoints.filter(
+          candidate =>
+            proofThrough !== null &&
+            candidate.cursor !== null &&
+            candidate.cursor <= proofThrough
+        )
   const readFrom = async (
     from: number
   ): Promise<TurnReadWindow | 'missing-request' | undefined> => {
-    const checkpoint = head.checkpoints
+    const checkpoint = checkpoints
       .filter(candidate => candidate.position <= from)
       .at(-1)
+    if (
+      checkpoint === undefined &&
+      proofThrough !== undefined &&
+      head.checkpoints.some(candidate => candidate.position <= from)
+    )
+      return options.restoreMiss?.('prefix-id-proof-incomplete')
+    if (
+      options.maxRestoreRows !== undefined &&
+      (checkpoint?.cursor == null
+        ? view.historyRevision > maxRestoreOverlayRows
+        : view.historyRevision - checkpoint.cursor > options.maxRestoreRows)
+    )
+      return options.restoreMiss?.('overlay-window-budget')
     const readCheckpoint = (key: number) =>
       asCheckpoint(host.readTurnIndexRow(id, key))
     const row =
@@ -1356,8 +1472,16 @@ export const readTurnWindow = async (
         row.position !== checkpoint.position ||
         row.cursor !== checkpoint.cursor)
     )
-      return undefined
-    const folded = await foldWindow(host, at, row, end, options)
+      return options.restoreMiss?.('window-checkpoint-missing')
+    const folded = await foldWindow(
+      host,
+      at,
+      row,
+      options.maxRestoreRows === undefined ? end : Infinity,
+      options
+    )
+    if (options.maxRestoreRows !== undefined && folded.reachesTrimmed)
+      return options.restoreMiss?.('overlay-window-reaches-prefix')
     const { index: built } = folded
     // Restore compares event IDs. The carried request reference is enough
     // for the cut, and a fresh handoff reads its retained range from row zero.
@@ -1412,7 +1536,7 @@ export const readTurnWindow = async (
   // bounds. A late item on an earlier retained turn uses carried ownership.
   // Only a cut in the checkpoint prelude can require an earlier checkpoint.
   for (let from = start; ; ) {
-    const checkpoint = head.checkpoints
+    const checkpoint = checkpoints
       .filter(candidate => candidate.position <= from)
       .at(-1)
     const offset = checkpoint?.position ?? 0
@@ -1426,7 +1550,7 @@ export const readTurnWindow = async (
       if (read !== 'missing-request') return read
     }
     from =
-      head.checkpoints.filter(candidate => candidate.position < offset).at(-1)
+      checkpoints.filter(candidate => candidate.position < offset).at(-1)
         ?.position ?? 0
   }
 }

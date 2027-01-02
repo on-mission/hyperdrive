@@ -807,6 +807,28 @@ export const createSessionHistory = (
    * versions never meet in one read. `maxRawBytes` leaves larger raw frames
    * undecoded in a `parts` read that prepares slots.
    */
+  /** Preflight an appended display range without opening archived stores. */
+  const fitsActiveDisplayRange = (
+    view: HistorySnapshot,
+    after: number,
+    bytes: number
+  ): boolean => {
+    const from = after - (view.historyRevision - view.tail.position)
+    if (from < 0 || after > view.historyRevision) return false
+    const { store, close } = files.openActive(view.sessionId)
+    try {
+      const tail = store.historyTail()
+      return (
+        tail.incarnation === view.tail.incarnation &&
+        tail.position >= view.tail.position &&
+        store.historyGeneration().rewrite === view.activeRewrite &&
+        store.displayHistoryBytes(from, view.tail.position) <= bytes
+      )
+    } finally {
+      close()
+    }
+  }
+
   /** Read an appended fork suffix out of the active store alone. */
   const boundedForkSuffix = (
     sessionId: SessionId,
@@ -1315,6 +1337,7 @@ export const createSessionHistory = (
     pages,
     boundedForkHistory,
     boundedForkSuffix,
+    fitsActiveDisplayRange,
     typedPages,
     append,
     confirmedMessage

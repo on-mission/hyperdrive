@@ -594,6 +594,120 @@ test.each([
   expect(phases).not.toContain('read-project-history')
 })
 
+test.each([
+  false,
+  true
+])('restore at a newly appended turn reads a bounded tail (ordinary head refreshed: %s)', async refreshed => {
+  const previous = 1_024
+  const log = turns(
+    Array.from({ length: previous + 2 }, (_, index) => `message ${index + 1}`)
+  )
+  const fake = fakeHost(
+    true,
+    Array.from({ length: previous }, (_, index) =>
+      log.slice(index * 4, index * 4 + 4)
+    )
+  )
+  const host = fake.open()
+  const name = (_provider: string, model: string) => unreadModelName(model)
+  await extendTurnIndex(host, sessionId, {
+    every: 16,
+    name,
+    repairRestoreIndex: true
+  })
+  fake.appendHistory({ entries: log.slice(previous * 4) as JsonValue[] })
+  if (refreshed) await extendTurnIndex(host, sessionId, { every: 16, name })
+
+  const request = { ...input, at: { messageId: `message-${previous + 1}` } }
+  const before = projectHistory(sessionId, host.readHistory({ sessionId }))
+  const whole = planRestore(request, before.entries, before.initialBindingId)
+  const publish = vi.spyOn(host, 'saveTurnIndex')
+  const repair = vi.fn()
+  const phases = new Map<string, string | undefined>()
+  const pages = host.historyPages
+  const offsets: number[] = []
+  let decoded = 0
+  host.historyPages = function* (view, options) {
+    offsets.push(options?.after?.entry ?? 0)
+    for (const page of pages(view, options)) {
+      decoded += page.length
+      yield page
+    }
+  }
+  const result = await restoreTo(host, request, {
+    requestTurnIndex: repair,
+    diagnostic: phase => (_status, _error, detail) => {
+      phases.set(phase, detail)
+    }
+  })
+  expect(result).toMatchObject({
+    nativePrefix: true,
+    pivotTurn: whole.pivotTurn,
+    keptTurnIds: whole.keptTurnIds,
+    discardedTurnIds: whole.discardedTurnIds,
+    discardedEventIds: whole.discardedEventIds,
+    restoredMessageText: whole.restoredMessageText
+  })
+  expect(fake.saved.get(`prefix/${request.commandId}`)?.input.mode).toEqual({
+    kind: 'fork',
+    point: { kind: 'through-turn', turnId: `vendor-${previous}` }
+  })
+  expect(phases.get('read-restore-window')).toEqual(
+    `indexPath=${refreshed ? 'exact' : 'overlay'} rowsDecoded=${decoded} indexMiss=none`
+  )
+  expect(phases.has('read-project-history')).toBe(false)
+  expect(offsets.every(offset => offset >= previous - 16)).toBe(true)
+  expect(decoded).toBeGreaterThan(0)
+  expect(decoded).toBeLessThanOrEqual(32)
+  expect(publish).not.toHaveBeenCalled()
+  expect(repair).toHaveBeenCalledTimes(refreshed ? 0 : 1)
+})
+
+test('an over-budget restore overlay falls back before decoding a suffix row', async () => {
+  const fake = fakeHost(true)
+  const host = fake.open()
+  await extendTurnIndex(host, sessionId, {
+    name: (_provider, model) => unreadModelName(model),
+    repairRestoreIndex: true
+  })
+  fake.appendHistory({
+    entries: turns(['one', 'two', 'three']).slice(8) as JsonValue[]
+  })
+  const fitsActiveDisplayRange = vi.fn(() => false)
+  const phases = new Map<string, string | undefined>()
+  await restoreTo(
+    { ...host, fitsActiveDisplayRange },
+    { ...input, at: { turnId: TurnId.nth(3) } },
+    {
+      diagnostic: phase => (_status, _error, detail) => {
+        phases.set(phase, detail)
+      }
+    }
+  )
+  expect(fitsActiveDisplayRange).toHaveBeenCalledWith(
+    expect.objectContaining({ historyRevision: 5 }),
+    1,
+    8 * 1024 * 1024
+  )
+  expect(phases.get('read-restore-window')).toBe(
+    'indexPath=none rowsDecoded=0 indexMiss=overlay-active-display-budget'
+  )
+  expect(phases.has('read-project-history')).toBe(true)
+})
+
+test('a cold restore names the index miss and counts no indexed rows', async () => {
+  const phases = new Map<string, string | undefined>()
+  await restoreTo(fakeHost(true).open(), input, {
+    diagnostic: phase => (_status, _error, detail) => {
+      phases.set(phase, detail)
+    }
+  })
+  expect(phases.get('read-restore-window')).toBe(
+    'indexPath=none rowsDecoded=0 indexMiss=head-missing-or-unreadable'
+  )
+  expect(phases.has('read-project-history')).toBe(true)
+})
+
 test('repeating a restore after a crash continues the recorded fork without replanning', async () => {
   const fake = fakeHost(true)
   fake.state.failBeforePromotion = true

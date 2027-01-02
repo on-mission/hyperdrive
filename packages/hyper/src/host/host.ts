@@ -431,6 +431,7 @@ export const createKeeperHost = (options: KeeperHostOptions) => {
         store => store.historyRange(0, 1, false)[0]?.resume
       ),
     boundedForkHistory: history.boundedForkHistory,
+    fitsActiveDisplayRange: history.fitsActiveDisplayRange,
     messageTailPages(
       view: Parameters<typeof history.pages>[0],
       from: number,
