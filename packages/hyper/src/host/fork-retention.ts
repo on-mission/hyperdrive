@@ -5,9 +5,10 @@ import { DatabaseSync } from 'node:sqlite'
 import { isDeepStrictEqual } from 'node:util'
 import { deserialize, serialize } from 'node:v8'
 import { assertIdentifier } from '../events/id.js'
-import type { SessionId } from '../events/values.js'
+import type { JsonValue, SessionId } from '../events/values.js'
 import { dataFolder } from '../platform/data-folder.js'
 import { syncDirectory } from '../platform/file-io.js'
+import type { RetainedForkPart } from './retained-fork-reader.js'
 import { DurableSessionStore, type HistoryCursor } from './session-store.js'
 
 export type RetainedForkRange = {
@@ -34,6 +35,7 @@ export type ForkReservation = {
   readonly operation: string
   readonly child: SessionId
   readonly ranges: readonly RetainedForkRange[]
+  readonly manifest?: readonly RetainedForkPart<JsonValue>[]
 }
 
 type ReceiptReader = (child: SessionId) => ForkReservation | undefined
@@ -47,7 +49,10 @@ export class ForkRetention {
   private readonly db: DatabaseSync
   private readonly readers = new Map<string, number>()
 
-  constructor(private readonly root: string) {
+  private readonly root: string
+
+  constructor(root: string) {
+    this.root = root
     const path = dataFolder.forkRetention(root)
     mkdirSync(dirname(path), { recursive: true, mode: 0o700 })
     this.db = new DatabaseSync(path)
@@ -174,6 +179,16 @@ export class ForkRetention {
       if (prior.path !== path || prior.state !== 'source')
         throw new Error('This physical store already has a different locator.')
       return
+    }
+    const store = DurableSessionStore.open(directory, { retainedHistory: true })
+    try {
+      if (store.historyGeneration().id !== id)
+        throw new Error(
+          'The retained store locator points to a different database.'
+        )
+      store.fenceRetainedHistory()
+    } finally {
+      store.close()
     }
     this.db
       .prepare("INSERT INTO retained_store VALUES (?, ?, NULL, 'source')")

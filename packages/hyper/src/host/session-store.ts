@@ -4059,6 +4059,61 @@ export class DurableSessionStore<Body extends JsonValue> {
     }
   }
 
+  /**
+   * Return a bounded page from an existing physical pin. The two seek
+   * streams contain current rows without preimages and surviving preimages.
+   * Tombstones contribute neither to the entries nor to their logical rank.
+   */
+  retainedHistoryPage(
+    pin: string,
+    after: number,
+    through: number,
+    limit: number,
+    raw: boolean,
+    bindings: ReturnType<DurableSessionStore<Body>['savedBindings']>
+  ): readonly HistoryEntry<Body>[] {
+    const range = this.db
+      .prepare('SELECT first, last FROM retained_pin WHERE id = ?')
+      .get(pin)
+    if (
+      range === undefined ||
+      after < Number(range['first']) - 1 ||
+      through > Number(range['last']) ||
+      !Number.isSafeInteger(limit) ||
+      limit < 1
+    )
+      throw new Error('The read is outside the retained history pin.')
+
+    const positions = this.db
+      .prepare(`
+      SELECT position, 0 AS saved FROM history
+      WHERE position > ? AND position <= ?
+        AND NOT EXISTS (SELECT 1 FROM retained_row r WHERE r.pin = ? AND r.position = history.position)
+      UNION ALL
+      SELECT position, 1 FROM retained_row
+      WHERE pin = ? AND position > ? AND position <= ? AND display IS NOT NULL
+      ORDER BY position LIMIT ?
+    `)
+      .all(after, through, pin, pin, after, through, limit)
+    const current = this.historyRows(raw, 'WHERE position = ?')
+    const saved = this.db.prepare(`
+      SELECT position, binding, source, seq, display AS value
+        ${raw ? ', raw, codec AS raw_codec' : ''}
+      FROM retained_row WHERE pin = ? AND position = ?
+    `)
+    const rows = positions.map(row => {
+      const position = Number(row['position'])
+      return Number(row['saved']) === 1
+        ? saved.get(pin, position)
+        : current.get(position)
+    })
+    if (rows.some(row => row === undefined))
+      throw new Error(
+        'A retained history row disappeared while reading the pin.'
+      )
+    return this.unpackHistory(rows as Record<string, unknown>[], bindings, raw)
+  }
+
   history(raw = true): readonly HistoryEntry<Body>[] {
     return this.unpackHistory(
       this.historyRows(raw, 'ORDER BY position').iterate()
