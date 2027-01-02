@@ -62,6 +62,8 @@ const TAIL_ROW = -1
 
 /** Optional, byte-capped checkpoint for the request-path restore overlay. */
 const RESTORE_TAIL_ROW = Number.MIN_SAFE_INTEGER
+const RESTORE_HEAD_ROW = RESTORE_TAIL_ROW + 1
+const maxRestorePublicationBytes = 64 * 1024
 const maxRestoreCheckpointBytes = 512 * 1024
 const maxRestoreHeadBytes = 2 * 1024 * 1024
 type RestoreTail = TurnIndexCheckpointRow & { uniqueStarts: boolean }
@@ -294,6 +296,20 @@ const asLog = (value: unknown): IndexedLog | undefined =>
     ? (value as IndexedLog)
     : undefined
 
+const restoreHeadRow = (head: TurnIndexHead, every: number) => ({
+  id: RESTORE_HEAD_ROW,
+  position: head.position,
+  value: {
+    version,
+    epoch: head.epoch,
+    segments: head.segments,
+    logic: head.logic,
+    model: head.model,
+    every,
+    usable: false
+  } satisfies IndexedLog
+})
+
 /** None for a head saved without all this needs: a read asks for its repair. */
 const logRows = (head: TurnIndexHead, every: number) => {
   if (!hasRestoreMetadata(head) || head.settings === undefined) return []
@@ -396,9 +412,10 @@ const hasRestoreMetadata = (
   head.cuts.every(cut => cut.explicit) &&
   head.turns.every(turn => typeof turn.startId === 'string')
 
-/** Limit how far a restore can extend a published tail on the request path. */
+/** A stale head can extend by at most 1,024 rows and 8 MiB of display data. */
 const maxRestoreOverlayRows = 1024
 const maxRestoreOverlayBytes = 8 * 1024 * 1024
+/** Cut replay can also include one checkpoint gap. It has its own 8 MiB cap. */
 export const maxRestoreOverlayWindow =
   TURN_INDEX_CHECKPOINT_EVERY + maxRestoreOverlayRows
 
@@ -418,9 +435,30 @@ export const restoreTurnIndex = async (
   | undefined
 > => {
   const { view } = at
-  const head = cachedRow(() =>
-    asHead(host.readTurnIndexRow(view.sessionId, 0, maxRestoreHeadBytes))
-  )
+  const segments = segmentsOf(view)
+  const readHead = (maxBytes?: number) =>
+    cachedRow(() => asHead(host.readTurnIndexRow(view.sessionId, 0, maxBytes)))
+  const boundedHead = readHead(maxRestoreHeadBytes)
+  const currentPublication = (row: number) => {
+    const published = cachedRow(() =>
+      asLog(
+        host.readTurnIndexRow(view.sessionId, row, maxRestorePublicationBytes)
+      )
+    )
+    return (
+      published?.epoch === view.epoch &&
+      published.model === modelOf(view) &&
+      same(published.segments, segments)
+    )
+  }
+  // Preserve the existing indexed cut for current heads of any size. An
+  // older writer can leave our publication behind, so validate the head
+  // itself again before using it. Only the capped head may seed an overlay.
+  const head =
+    boundedHead ??
+    (currentPublication(RESTORE_HEAD_ROW) || currentPublication(LOG_ROW)
+      ? readHead()
+      : undefined)
   const progress = cachedRow(() =>
     host.readRestoreIdsProgress?.(view.sessionId)
   )
@@ -439,7 +477,6 @@ export const restoreTurnIndex = async (
   if (head.epoch !== view.epoch) return miss('head-epoch-mismatch')
   if (head.model !== modelOf(view)) return miss('head-model-mismatch')
   if (!hasRestoreMetadata(head)) return miss('head-restore-metadata-missing')
-  const segments = segmentsOf(view)
   if (!prefixOf(head.segments, segments)) return miss('head-chain-mismatch')
   const ready = (candidate: TurnIndexHead, overlay: boolean) =>
     hasRestoreMetadata(candidate)
@@ -447,6 +484,7 @@ export const restoreTurnIndex = async (
       : miss('overlay-restore-metadata-missing')
 
   if (same(head.segments, segments)) return ready(head, false)
+  if (boundedHead === undefined) return miss('overlay-head-oversized')
   if (head.segments.length !== segments.length)
     return miss('overlay-crosses-promotion')
   if (
@@ -684,6 +722,7 @@ export const extendTurnIndex = async (
         position: result.tail.position,
         value: overlayTail
       },
+      restoreHeadRow(result.head, every),
       ...(resumed === undefined || run === 'from-start' || complete
         ? logRows(result.head, every)
         : []),

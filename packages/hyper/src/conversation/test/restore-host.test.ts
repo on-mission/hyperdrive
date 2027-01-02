@@ -787,6 +787,92 @@ test.each([
   }
 })
 
+test.each([
+  'current',
+  'legacy publication',
+  'stale'
+] as const)('a head over 2 MiB is decoded only for an exact restore (%s)', async publication => {
+  const log = turns(
+    Array.from({ length: 32 }, (_, index) => `message ${index}`)
+  )
+  const fake = fakeHost(
+    true,
+    log.map(event => [event])
+  )
+  const host = fake.open()
+  const directory = await mkdtemp(join(tmpdir(), 'hyper-restore-large-head-'))
+  const store = DurableSessionStore.create<JsonValue>(directory, definition)
+  const headReads: (number | undefined)[] = []
+  const phases = new Map<string, string | undefined>()
+  try {
+    // A large settings field can make the head exceed the overlay budget
+    // independently of the size of the replay window.
+    host.saveTurnIndex = (_session, rows, fresh) =>
+      store.saveTurnIndex(
+        rows.flatMap(row => {
+          if (
+            publication === 'legacy publication' &&
+            row.id === Number.MIN_SAFE_INTEGER + 1
+          )
+            return []
+          return [
+            {
+              ...row,
+              value:
+                row.id === 0
+                  ? {
+                      ...(row.value as object),
+                      settings: { systemPrompt: 'x'.repeat(2 * 1024 * 1024) }
+                    }
+                  : row.value
+            }
+          ]
+        }),
+        fresh
+      )
+    host.readTurnIndexRow = (_session, row, limit) => {
+      if (row === 0) headReads.push(limit)
+      return store.turnIndexRow(row, limit)
+    }
+    await extendTurnIndex(host, sessionId, {
+      every: 8,
+      name: (_provider, model) => unreadModelName(model),
+      repairRestoreIndex: true
+    })
+    expect(store.turnIndexRow(0, 2 * 1024 * 1024)).toBeUndefined()
+    expect(store.turnIndexRow(0)).toBeDefined()
+    headReads.length = 0
+    if (publication === 'stale')
+      fake.appendHistory({
+        entries: turns(['first', 'second']).slice(4) as JsonValue[]
+      })
+    const pages = vi.spyOn(host, 'historyPages')
+    const result = await restoreTo(
+      host,
+      { ...input, at: { turnId: TurnId.nth(32) } },
+      {
+        diagnostic: phase => (_status, _error, detail) => {
+          phases.set(phase, detail)
+        }
+      }
+    )
+    expect(result.pivotTurn).toBe(TurnId.nth(32))
+    if (publication === 'stale') {
+      expect(headReads).toEqual([2 * 1024 * 1024])
+      expect(phases.has('read-project-history')).toBe(true)
+    } else {
+      expect(headReads).toEqual([2 * 1024 * 1024, undefined])
+      expect(phases.get('read-restore-window')).toContain('indexPath=exact')
+      expect(phases.has('read-project-history')).toBe(false)
+      expect(pages).toHaveBeenCalledOnce()
+      expect(pages.mock.calls[0]?.[1]?.after?.entry).toBeGreaterThan(100)
+    }
+  } finally {
+    store.close()
+    await rm(directory, { recursive: true })
+  }
+})
+
 test('a stale restore window with no checkpoint never reads from row zero', async () => {
   const fake = fakeHost(true)
   const host = fake.open()
